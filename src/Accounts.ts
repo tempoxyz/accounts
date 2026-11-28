@@ -1491,11 +1491,10 @@ export type Accounts<
        *     earlier. Sign in again. This code carries no `reason`. In a browser, the lock
        *     serializes the refreshes of the store across every tab, so the first refusal throws.
        *     So does a lock in a process on a store of that process alone, such as `Store.memory`,
-       *     also without Web Locks, as in React Native. So does the store's own `lock`, which spans
-       *     every process on the store, such as the lock file of `Store.file`, unless the store
-       *     records a rotation of the token that received no answer. Elsewhere, such as after the
-       *     store's `lock` rejected, another process on the store can rotate the same refresh token
-       *     at once. Tempo ID then refuses the token until that rotation returns. After the first
+       *     also without Web Locks, as in React Native. So does the lock file of `Store.file`, which spans every
+       *     process on the file, while the refresh still holds it and the store records no rotation
+       *     of the token without an answer. Elsewhere, such as on `Store.redis`, whose lease passes no
+       *     check, another process on the store can rotate the same refresh token at once. Tempo ID then refuses the token until that rotation returns. After the first
        *     `invalid_grant`, the refresh reads the store again. If the store holds other tokens,
        *     the refresh returns that session. Otherwise it sends the same refresh token again
        *     after one second, and receives that rotation's tokens. A second refusal throws.

@@ -66,6 +66,11 @@ export type ChangeOptions = {
 /** The locks that a run of `exclusive` holds. */
 export type Hold = {
   /**
+   * Throws once another process took the store's `lock` over, as the lock file of `Store.file` does
+   * after it goes stale. Absent for a store whose `lock` passes no check, such as `Store.redis`.
+   */
+  check?: (() => Promise<void>) | undefined
+  /**
    * Whether the run holds the store's own `lock`, which spans every process on a shared store, such
    * as the lock file of `Store.file`. `false` for a store without one, and when it rejected before the run.
    */
@@ -508,7 +513,7 @@ export function create(options: create.Options): create.ReturnType {
    * Runs `fn` while no other run of the session's `exclusive` does. A browser's tabs share the
    * session through its store, so their Web Lock spans them. A shared store with a `lock` of its
    * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. `fn`
-   * receives whether it holds the store's own lock. A run without `counted` saves no session, so
+   * receives whether it holds the store's own lock, and the lock's check. A run without `counted` saves no session, so
    * another tab's sign-out applies at once beside it.
    */
   function exclusive<value>(
@@ -528,7 +533,6 @@ export function create(options: create.Options): create.ReturnType {
         exclusives -= 1
       }
     }
-    const held = counted({ store: true })
     const unheld = counted({ store: false })
     // The store's lock takes a name apart from the Web Lock's, so a store that locks with Web Locks
     // never waits for the lock that its caller holds.
@@ -540,9 +544,9 @@ export function create(options: create.Options): create.ReturnType {
     if (!locks && fallback)
       return fallback(key, async () => {
         let started = false
-        const run = () => {
+        const run = (check?: () => Promise<void>) => {
           started = true
-          return held()
+          return counted({ check, store: true })()
         }
         return await lock(key, run).catch((error: unknown) => {
           if (started) throw error
@@ -560,9 +564,9 @@ export function create(options: create.Options): create.ReturnType {
     // holds the Web Lock alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
     return locks.request(`${name}:exclusive`, async () => {
       let started = false
-      const run = () => {
+      const run = (check?: () => Promise<void>) => {
         started = true
-        return held()
+        return counted({ check, store: true })()
       }
       return await lock(key, run).catch((error: unknown) => {
         if (started) throw error
