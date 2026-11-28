@@ -233,12 +233,14 @@ test.describe('dialog', () => {
     const held = new Promise<void>((resolve) => {
       release = resolve
     })
+    let revoke = () => {}
     const revoking = new Promise<void>((resolve) => {
-      void page.route(`${TempoId.url}/oauth2/revoke`, async (route) => {
-        resolve()
-        await held
-        await route.continue()
-      })
+      revoke = resolve
+    })
+    await page.route(`${TempoId.url}/oauth2/revoke`, async (route) => {
+      revoke()
+      await held
+      await route.continue()
     })
 
     await test.step('signs in in the frame, whose posted authorization names another state', async () => {
