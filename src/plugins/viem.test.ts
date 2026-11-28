@@ -1612,6 +1612,64 @@ describe('viem', () => {
     `)
   })
 
+  test("throws PageRequiredError for a payment of a fixed session's whole limit, whose fee the limit pays, and sends nothing to the node", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          // Nothing listens at the URL, so the transport records each request that would reach a node.
+          transport: http('http://127.0.0.1:9', {
+            async onFetchRequest(request) {
+              const body = (await request.clone().json()) as { method: string }
+              sent.push(body.method)
+            },
+            retryCount: 0,
+          }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    // The fee spends the same limit, so the chain would revert the transfer and charge its fee.
+    expect({ name: error?.name, sent }).toMatchInlineSnapshot(`
+      {
+        "name": "Actions.account.PageRequiredError",
+        "sent": [],
+      }
+    `)
+  })
+
   test("opens the payment page for a payment above the access key's limit, and sends nothing to the node", async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()

@@ -270,8 +270,9 @@ export declare namespace RetryClosedError {
  * as on a backend, the access key of that session sends it. Without `relay`, the
  * limit of the fee token must also hold 0.1 for the fee: `feeToken` or the chain's, else the payment's token if
  * it is a `USD` stablecoin other than MACH. A sponsoring `transport` counts as
- * no relay. Outside a page, the access key sends any amount within the whole limit. With the `device`
- * plugin, it also sends an amount above the limit, and the retry of the spent limit raises it.
+ * no relay. Outside a page, the access key sends any amount below the whole limit, also up to it
+ * with `relay` or a fee token of another limit. With the `device` plugin, it also sends an amount
+ * above the limit, and the retry of the spent limit raises it.
  *
  * @example
  * ```ts
@@ -3037,8 +3038,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             raises:
               !payment.session && retries !== false && retries.limit !== false,
             // Outside a page, no payment page takes the payment, so the access key sends any amount
-            // within the whole limit, as before the allowance, and the chain decides.
-            relayed: !page || !!routing(payment.chainId).relay,
+            // below the whole limit, and the chain decides. An amount of the whole limit leaves no
+            // fee, so the chain would revert its transfer and charge the fee.
+            fee: page ? 'estimate' : 'any',
+            relayed: !!routing(payment.chainId).relay,
           },
         )
         if (!transfer || !chainOf(payment.chainId)) return undefined
