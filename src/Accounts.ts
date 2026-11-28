@@ -477,9 +477,11 @@ export class SignedOutError extends Error {
 
   constructor(options: SignedOutError.Options = {}) {
     super(
-      options.pending
-        ? "The client's account holds no session while the instance reads the saved session or a sign-in runs. Await `session.get()` or the sign-in before sending."
-        : "The client's account is signed out. Sign in before sending.",
+      options.stateless
+        ? "The instance keeps no session without a `store` outside a browser. Pass the sign-in's session as `session`, or create the instance with a `store`."
+        : options.pending
+          ? "The client's account holds no session while the instance reads the saved session or a sign-in runs. Await `session.get()` or the sign-in before sending."
+          : "The client's account is signed out. Sign in before sending.",
       { cause: options.cause },
     )
   }
@@ -497,6 +499,11 @@ export declare namespace SignedOutError {
      * sign-in runs. Defaults to `false`.
      */
     pending?: boolean | undefined
+    /**
+     * Whether the instance keeps no session, since it runs outside a browser without a `store`. A
+     * sign-in then returns its session and keeps none. Defaults to `false`.
+     */
+    stateless?: boolean | undefined
   }
 }
 
@@ -1962,7 +1969,7 @@ export function create<
   const restores = plugins.some((plugin) => plugin.hooks?.restore !== undefined)
   // A store of one user's, a CLI's shared file, or a browser's IndexedDB holds the session. A
   // backend's instance passes no store, since it serves many users.
-  const enabled = merged.store !== undefined || typeof indexedDB !== 'undefined'
+  const enabled = !DefaultStore.none(merged.store)
 
   const ids = new Set<string>()
   for (const plugin of plugins) {

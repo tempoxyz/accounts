@@ -31,6 +31,25 @@ import { backend } from './backend.js'
 import { machines, viem } from './viem.js'
 
 describe('viem', () => {
+  test('throws SignedOutError that names the `session` override for an instance without a store outside a browser, which keeps no session of a sign-in', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example',
+      plugins: [viem()],
+    })
+    await accounts.session.get()
+
+    const error = (() => {
+      try {
+        return accounts.viem.account.address
+      } catch (error) {
+        return error
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The instance keeps no session without a \`store\` outside a browser. Pass the sign-in's session as \`session\`, or create the instance with a \`store\`.]`,
+    )
+  })
   test('throws SignedOutError that names `session.get` while the saved session is unread, and the sign-in once the read finds none', async () => {
     const accounts = Accounts.create({
       clientId: 'cli:acme-example',

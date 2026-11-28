@@ -2618,6 +2618,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   const { status } = context.session.status.get()
                   return status === 'pending' || status === 'reauthorizing'
                 },
+                stateless: DefaultStore.none(context.config.store),
               },
             )
 
