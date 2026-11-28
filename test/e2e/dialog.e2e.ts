@@ -212,6 +212,61 @@ test.describe('dialog', () => {
     })
   })
 
+  test('rejects a refused posted authorization at once, and revokes its refresh token beside the rejection', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    // The frame posts the token response of the code that Tempo ID redeemed, with the request's
+    // `state`. Another `state` reads as a forged result, which the page refuses.
+    await page.route(`${TempoId.url}/v1/auth/code/verify`, async (route) => {
+      const response = await route.fetch()
+      const body = (await response.json()) as {
+        result?: { web_message?: { state?: string } }
+      }
+      if (body.result?.web_message) body.result.web_message.state = 'forged'
+      await route.fulfill({ json: body, response })
+    })
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const revoking = new Promise<void>((resolve) => {
+      void page.route(`${TempoId.url}/oauth2/revoke`, async (route) => {
+        resolve()
+        await held
+        await route.continue()
+      })
+    })
+
+    await test.step('signs in in the frame, whose posted authorization names another state', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      await revoking
+      await capture('revoking')
+    })
+
+    await test.step('rejects while the revocation of the refresh token still runs', async () => {
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        {
+          state: 'rejected',
+          value: { code: 'invalid_request', name: 'Accounts.RequestError' },
+        },
+      )
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('rejected')
+    })
+
+    await test.step('revokes the refresh token', async () => {
+      const revoked = page.waitForResponse(`${TempoId.url}/oauth2/revoke`)
+      release()
+      expect((await revoked).ok()).toBe(true)
+      await capture('revoked')
+    })
+  })
+
   test('loads the frame before a sign-in, and signs in without it with `preload: false`', async ({
     capture,
     code,
