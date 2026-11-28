@@ -231,7 +231,7 @@ describe('machines.sheet', () => {
     ])
   })
 
-  test('drops the callback of a request that the dialog hid before it, and routes the next request’s', () => {
+  test('drops the callback of each request that the dialog hid before it, and routes the next request’s', () => {
     const received: unknown[] = []
     const actor = createActor(
       machines.sheet.provide({
@@ -255,17 +255,21 @@ describe('machines.sheet', () => {
       }) as const
 
     actor.send({ resources: false, trusted: true, type: 'embed.loaded' })
-    actor.send({ ...show('a'), deferred: false })
-    actor.send({ id: 'a', type: 'embed.close' })
-    actor.send({ animate: false, type: 'hide' })
+    for (const id of ['a', 'b']) {
+      actor.send({ ...show(id), deferred: false })
+      actor.send({ id, type: 'embed.close' })
+      actor.send({ animate: false, type: 'hide' })
+    }
     actor.send(callback('a'))
-    actor.send({ ...show('b'), deferred: false })
     actor.send(callback('b'))
+    actor.send({ ...show('c'), deferred: false })
+    actor.send(callback('c'))
 
-    expect(actor.getSnapshot().context.ended).toBe('a')
+    expect(actor.getSnapshot().context.ended).toEqual(['a', 'b'])
     expect(received).toEqual([
       ['onDropped', 'a'],
-      ['onCallback', 'b'],
+      ['onDropped', 'b'],
+      ['onCallback', 'c'],
     ])
   })
 })

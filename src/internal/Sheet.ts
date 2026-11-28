@@ -1350,11 +1350,13 @@ export namespace machines {
       arm: () => {},
       /** Shows that the browser blocked the popup. `Sheet.ts` provides it. */
       blocked: () => {},
-      /** Ends the current request, and holds its ID, whose late callback the page discards. */
+      /** Ends the current request, and adds its ID to those whose late callback the page discards. */
       clear: assign(({ context }) => ({
         challenge: undefined,
         current: undefined,
-        ended: context.current?.id ?? context.ended,
+        ended: context.current
+          ? [...context.ended, context.current.id]
+          : context.ended,
         request: undefined,
       })),
       /** Takes the dialog out of the top layer, the accessibility tree, and focus. `Sheet.ts` provides it. */
@@ -1455,10 +1457,10 @@ export namespace machines {
         event.method !== undefined &&
         event.activated,
       current: ({ context }) => context.current !== undefined,
-      // A callback of the request that the dialog hid before it, such as one that the user closed
+      // A callback of a request that the dialog hid before it, such as one that the user closed
       // while Tempo ID redeemed its code, carries tokens that no call takes.
       ended: ({ context, event }) =>
-        event.type === 'embed.callback' && event.id === context.ended,
+        event.type === 'embed.callback' && context.ended.includes(event.id),
       failed: stateIn('#sheet.open.frame.failed'),
       // A popup without an ID concerns the frame, which takes no request.
       frame: ({ context, event }) =>
@@ -1483,7 +1485,7 @@ export namespace machines {
     context: {
       challenge: undefined,
       current: undefined,
-      ended: undefined,
+      ended: [],
       request: undefined,
       resources: undefined,
       trusted: undefined,
@@ -1753,10 +1755,10 @@ export namespace machines {
           }
         | undefined
       /**
-       * The ID of the last request that the dialog hid, whose callback a frame can still post, such
-       * as after the user closed the dialog while Tempo ID redeemed its code. Absent before any hide.
+       * The IDs of the requests that the dialog hid, whose callback the frame can still post, such as
+       * after the user closed the dialog while Tempo ID redeemed its code. Empty before any hide.
        */
-      ended: string | undefined
+      ended: readonly string[]
       /** The authorization request that the page has not received yet, until the page loads. */
       request: string | undefined
       /**

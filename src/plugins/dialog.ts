@@ -607,8 +607,9 @@ export function dialog<const options extends dialog.Options = {}>(
          * @throws {DOMException} With the name `AbortError`, when the user closes the dialog or the
          *   popup, or when the next sign-in of the instance replaces a pending one. If the call ends
          *   while the page redeems the code, it revokes the refresh token that the redemption returns.
-         *   If the frame posts tokens after the call ended, such as after a close of the dialog while
-         *   Tempo ID redeemed the code, it revokes their refresh token.
+         *   If the frame posts tokens after a close of the dialog or an abort of `signal` while Tempo
+         *   ID redeemed the code, it revokes their refresh token. A frame that a later sign-in
+         *   replaced posts nothing that the page receives.
          * @throws {Actions.dialog.BlockedError} When the browser blocks the popup, since the call
          *   ran outside a user gesture.
          * @throws {Actions.dialog.OriginError} When the redirect URI is on another origin than the
