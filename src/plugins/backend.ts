@@ -287,7 +287,19 @@ export function backend(options: backend.Options) {
           })
           if (!tokenHeaders) return undefined
           const response = await send(tokenHeaders)
-          if (!(await Api.refusesToken(response))) return response
+          // An abort during the read of a slow body rejects at once with the signal's reason, as in
+          // `session.fetch`, so a caller tells a cancellation from a refusal.
+          const signal = init.signal ?? undefined
+          const refuses = await (signal
+            ? new Promise<boolean>((resolve, reject) => {
+                const abort = () => reject(signal.reason)
+                signal.addEventListener('abort', abort, { once: true })
+                Api.refusesToken(response)
+                  .then(resolve, reject)
+                  .finally(() => signal.removeEventListener('abort', abort))
+              })
+            : Api.refusesToken(response))
+          if (!refuses) return response
 
           // The API refused a token that the session still holds, so the session refreshes once. The
           // request already reached the API, so a failed refresh returns its response. Sessions that
