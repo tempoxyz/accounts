@@ -477,11 +477,13 @@ export class SignedOutError extends Error {
 
   constructor(options: SignedOutError.Options = {}) {
     super(
-      options.stateless
-        ? "The instance keeps no session without a `store` outside a browser. Pass the sign-in's session as `session`, or create the instance with a `store`."
-        : options.pending
-          ? "The client's account holds no session while the instance reads the saved session or a sign-in runs. Await `session.get()` or the sign-in before sending."
-          : "The client's account is signed out. Sign in before sending.",
+      (() => {
+        if (options.stateless)
+          return "The instance keeps no session without a `store` outside a browser. Pass the sign-in's session as `session`, or create the instance with a `store`."
+        if (options.pending)
+          return "The client's account holds no session while the instance reads the saved session or a sign-in runs. Await `session.get()` or the sign-in before sending."
+        return "The client's account is signed out. Sign in before sending."
+      })(),
       { cause: options.cause },
     )
   }
