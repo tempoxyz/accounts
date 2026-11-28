@@ -1384,8 +1384,10 @@ export type Accounts<
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
        * A stream body returns the first response after the refresh, so the next call sends the new
-       * tokens. A session without a refresh token, a failed refresh, and a sign-in of another user
-       * return the first response. A refused refresh token ends the session.
+       * tokens.
+       *
+       * A session without a refresh token, a failed refresh, and a sign-in of another user return
+       * the first response. A refused refresh token ends the session.
        *
        * A cross-origin API must list `WWW-Authenticate` in `Access-Control-Expose-Headers`. Without
        * it, the page cannot read the challenge, and the call returns the first response.
