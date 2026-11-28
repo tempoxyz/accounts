@@ -63,6 +63,15 @@ export type ChangeOptions = {
   update?: boolean | undefined
 }
 
+/** The locks that a run of `exclusive` holds. */
+export type Hold = {
+  /**
+   * Whether the run holds the store's own `lock`, which spans every process on a shared store, such
+   * as the lock file of `Store.file`. `false` for a store without one, and when it rejected before the run.
+   */
+  store: boolean
+}
+
 /** One refresh token rotation that the store records. */
 export type Rotation = {
   /** When the refresh saved the new refresh token, in milliseconds since the epoch. */
@@ -498,25 +507,29 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Runs `fn` while no other run of the session's `exclusive` does. A browser's tabs share the
    * session through its store, so their Web Lock spans them. A shared store with a `lock` of its
-   * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. A run
-   * without `counted` saves no session, so another tab's sign-out applies at once beside it.
+   * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. `fn`
+   * receives whether it holds the store's own lock. A run without `counted` saves no session, so
+   * another tab's sign-out applies at once beside it.
    */
   function exclusive<value>(
-    fn: () => Promise<value>,
+    fn: (hold: Hold) => Promise<value>,
     options: { counted?: boolean | undefined } = {},
   ): Promise<value> {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
     const counts = options.counted !== false
-    const counted = async () => {
-      if (!counts) return await fn()
+    /** Returns the run of `fn` that holds `hold`. */
+    const counted = (hold: Hold) => async () => {
+      if (!counts) return await fn(hold)
       exclusives += 1
       try {
-        return await fn()
+        return await fn(hold)
       } finally {
         exclusives -= 1
       }
     }
+    const held = counted({ store: true })
+    const unheld = counted({ store: false })
     // The store's lock takes a name apart from the Web Lock's, so a store that locks with Web Locks
     // never waits for the lock that its caller holds.
     const key = `${name}:store`
@@ -529,16 +542,17 @@ export function create(options: create.Options): create.ReturnType {
         let started = false
         const run = () => {
           started = true
-          return counted()
+          return held()
         }
         return await lock(key, run).catch((error: unknown) => {
           if (started) throw error
-          return counted()
+          return unheld()
         })
       })
-    if (!locks) return lock(key, counted)
+    // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
+    if (!locks) return lock(key, unheld)
     if (!store?.lock || store.local)
-      return locks.request(`${name}:exclusive`, counted)
+      return locks.request(`${name}:exclusive`, unheld)
     // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
     // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
     // token once. The Web Lock orders the runs within the process first, so they wait in order.
@@ -548,11 +562,11 @@ export function create(options: create.Options): create.ReturnType {
       let started = false
       const run = () => {
         started = true
-        return counted()
+        return held()
       }
       return await lock(key, run).catch((error: unknown) => {
         if (started) throw error
-        return counted()
+        return unheld()
       })
     })
   }
@@ -2476,9 +2490,9 @@ export declare namespace create {
     }) => Promise<Session.Any | undefined>
     /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of a
-     * browser, through its Web Locks.
+     * browser, through its Web Locks. `fn` receives the locks that the run holds.
      */
-    exclusive: <value>(fn: () => Promise<value>) => Promise<value>
+    exclusive: <value>(fn: (hold: Hold) => Promise<value>) => Promise<value>
     /**
      * Starts the one read of the saved session that `load` shares, such as beside a restore's own
      * reads. The next `load` takes its result, a failure too, and a later `load` reads again. Never
