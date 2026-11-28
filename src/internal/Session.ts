@@ -1663,11 +1663,17 @@ export function create(options: create.Options): create.ReturnType {
           // record of the rotation also stays.
           const received = session.refreshToken!
           const known = entries?.find((entry) => entry.from === digest(sent))
+          // A browser's Web Locks span every context on the store, and the refresh holds them, so
+          // no other context received the new token, also after a failed read of the rotations.
+          const spansContexts =
+            typeof indexedDB !== 'undefined' &&
+            !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
           const shared = machines.shares({
             digest: digest(received),
             digests,
             entries,
             received,
+            spansContexts,
           })
           await Promise.all([
             revoked.write(digests, [sent]),
@@ -4083,7 +4089,7 @@ export namespace machines {
    *
    * | Case                                                          | Result |
    * | ------------------------------------------------------------- | ------ |
-   * | The read of the rotations failed                              | true   |
+   * | The read of the rotations failed, outside a browser           | true   |
    * | The revoked digests hold the new token                        | true   |
    * | A rotation names the new token as its successor or its source | true   |
    * | Otherwise                                                     | false  |
@@ -4091,8 +4097,8 @@ export namespace machines {
   export function shares(
     options: machines.shares.Options,
   ): machines.shares.ReturnType {
-    const { digest, digests, entries, received } = options
-    if (!entries) return true
+    const { digest, digests, entries, received, spansContexts } = options
+    if (!entries) return !spansContexts
     if (digests.includes(digest)) return true
     return entries.some(
       (entry) => entry.to === received || entry.from === digest,
@@ -4109,6 +4115,11 @@ export namespace machines {
       entries: readonly Rotation[] | undefined
       /** The new refresh token. */
       received: string
+      /**
+       * Whether Web Locks span every context on the store, as in a browser, where the refresh holds
+       * them, so no other context received the new token.
+       */
+      spansContexts: boolean
     }
 
     type ReturnType = boolean

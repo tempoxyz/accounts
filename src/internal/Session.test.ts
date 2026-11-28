@@ -1163,35 +1163,52 @@ describe('machines.session', () => {
   describe('shares', () => {
     const rotation = { at: 1, from: '0xsent' }
     const cases = [
-      ['after a failed read of the rotations', [], undefined, true],
+      ['after a failed read of the rotations', [], undefined, false, true],
+      [
+        "after a failed read of the rotations under a browser's Web Locks",
+        [],
+        undefined,
+        true,
+        false,
+      ],
       [
         'when the revoked digests hold the new token',
         ['0xreceived'],
         [rotation],
+        false,
         true,
       ],
       [
         'when a rotation names the new token as its successor',
         [],
         [{ ...rotation, to: 'received' }],
+        false,
         true,
       ],
       [
         'when a rotation starts from the new token',
         [],
         [{ at: 1, from: '0xreceived' }],
+        false,
         true,
       ],
-      ['when no record names the new token', ['0xsent'], [rotation], false],
+      [
+        'when no record names the new token',
+        ['0xsent'],
+        [rotation],
+        false,
+        false,
+      ],
     ] as const
 
-    for (const [name, digests, entries, expected] of cases)
+    for (const [name, digests, entries, spansContexts, expected] of cases)
       test(`returns ${expected} ${name}`, () => {
         const result = machines.shares({
           digest: '0xreceived',
           digests,
           entries,
           received: 'received',
+          spansContexts,
         })
 
         expect(result).toBe(expected)
