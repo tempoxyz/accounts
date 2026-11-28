@@ -4131,6 +4131,96 @@ describe('session.refresh', () => {
     `)
   }, 20_000)
 
+  test('keeps the session at a refusal under the lock file of `Store.file` while a process whose lock rejected rotates the token', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'store.json')
+    // The program runs in Node without `navigator`, so each instance stands for one process. While
+    // the first instance holds the lock file, the second one's lock rejects, as after a timeout. It
+    // sends the same refresh token, and Tempo ID refuses the first send during its rotation. A
+    // later send of the token returns that rotation's tokens, as within 30 seconds of a rotation.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'const requests = []',
+          `const file = Store.file(${JSON.stringify(path)})`,
+          'await file.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          "const tokens = () => Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'Bearer' })",
+          'let rotate',
+          'let sent',
+          'const rotating = new Promise((resolve) => { rotate = resolve })',
+          'const sending = new Promise((resolve) => { sent = resolve })',
+          'const create = (options) => Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'https://app.example.com',",
+          "  url: 'http://127.0.0.1:9',",
+          '  ...options,',
+          '})',
+          'const unlocked = create({',
+          '  async fetch(input, init) {',
+          "    requests.push('unlocked ' + new URLSearchParams(String(init?.body)).get('refresh_token'))",
+          '    sent()',
+          '    await rotating',
+          '    return tokens()',
+          '  },',
+          '  store: Store.from({',
+          '    getItem: (key) => file.getItem(key),',
+          "    lock: () => Promise.reject(new Error('Timed out on the lock.')),",
+          '    removeItem: (key) => file.removeItem(key),',
+          '    setItem: (key, value, options) => file.setItem(key, value, options),',
+          '  }),',
+          '})',
+          'let first',
+          'const locked = create({',
+          '  async fetch(input, init) {',
+          "    requests.push('locked ' + new URLSearchParams(String(init?.body)).get('refresh_token'))",
+          '    if (first) return tokens()',
+          '    first = unlocked.session.refresh()',
+          '    await sending',
+          "    return Response.json({ error: 'invalid_grant', error_description: 'invalid refresh token' }, { status: 400 })",
+          '  },',
+          '  store: file,',
+          '})',
+          'await Promise.all([unlocked.session.get(), locked.session.get()])',
+          'const session = await locked.session.refresh().catch((error) => ({ error: error.code }))',
+          'rotate()',
+          'await first',
+          'console.log(JSON.stringify({ error: session.error, refreshToken: session.refreshToken, requests }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module', '--no-experimental-global-navigator'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+    Fs.rmSync(directory, { force: true, recursive: true })
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "refreshToken": "refresh-token-1",
+        "requests": [
+          "locked refresh-token",
+          "unlocked refresh-token",
+          "locked refresh-token",
+        ],
+      }
+    `)
+  }, 20_000)
+
   test("revokes the new tokens of a refresh that another instance's sign-out overtook, and never the rotated token", async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'

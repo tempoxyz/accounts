@@ -397,8 +397,9 @@ export function refresh(
     // Tempo ID still rotates its token. A refusal of that token, or after a failed read of the
     // rotations, is then not final. The store's own lock, such as the lock file of `Store.file`,
     // serializes the refreshes of every process on a shared store. A refusal under it is final only
-    // while its check shows that no other process took it over, since a new holder can rotate the
-    // token at once. A lock without a check, such as the lease of `Store.redis`, keeps the retry.
+    // while its check shows that no other process took it over or ran without it, since such a
+    // process can rotate the token at once. A lock without a check, such as the lease of
+    // `Store.redis`, keeps the retry.
     const sentDigest = Hash.sha256(Bytes.fromString(refreshToken), {
       as: 'Hex',
     })
@@ -410,7 +411,7 @@ export function refresh(
       (context.config.store?.local === true &&
         !pending &&
         (locks || !!context.config.store.lock))
-    /** Returns whether a refusal is final, after the store's lock shows that this run still holds it. */
+    /** Returns whether a refusal is final, after the check of the store's lock passes. */
     const finalRefusal = async () => {
       if (final) return true
       if (pending || !hold.store || !hold.check) return false

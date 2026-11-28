@@ -22,6 +22,11 @@ import * as Lock from './Lock.js'
 import * as StoreValue from './StoreValue.js'
 import * as TempoAccount from './TempoAccount.js'
 
+/** Thrown by the check of a hold after a run of another process skipped the store's lock. */
+class LockBypassedError extends Error {
+  override readonly name = 'Session.LockBypassedError'
+}
+
 /** How a change yields to others. A sign-out overtakes every change that started before it. */
 export type ChangeOptions = {
   /**
@@ -67,7 +72,11 @@ export type ChangeOptions = {
 export type Hold = {
   /**
    * Throws once another process took the store's `lock` over, as the lock file of `Store.file` does
-   * after it goes stale. Absent for a store whose `lock` passes no check, such as `Store.redis`.
+   * after it goes stale. It also throws for a minute after a run of another process whose `lock`
+   * rejected, such as after a timeout, since that run sends without the lock. Absent for a store
+   * whose `lock` passes no check, such as `Store.redis`. On `Store.file`, a takeover runs the
+   * `exclusive` callback again under a new lock file, so the callback repeats its steps before the
+   * check. Its error after a run without the lock runs the callback no second time.
    */
   check?: (() => Promise<void>) | undefined
   /**
@@ -534,6 +543,30 @@ export function create(options: create.Options): create.ReturnType {
       }
     }
     const unheld = counted({ store: false })
+    // A run whose store lock rejected, such as after a timeout, can send the refresh token beside
+    // the lock's holder. It marks the store first, so the holder's check throws for
+    // `bypassWindow`, and the holder's refusal of the token is not final.
+    const marker = `${name}:bypassed`
+    const bypass = async () => {
+      const at = Date.now()
+      await store
+        ?.setItem(marker, at, { expiresAt: at + bypassWindow })
+        .catch(() => undefined)
+      return await unheld()
+    }
+    /** Runs `fn` under the store's lock, whose check also throws after a recent `bypass`. */
+    const held = (check?: () => Promise<void>) =>
+      counted({
+        check:
+          check &&
+          (async () => {
+            await check()
+            const at = await store?.getItem(marker)
+            if (typeof at === 'number' && Date.now() - at < bypassWindow)
+              throw new LockBypassedError()
+          }),
+        store: true,
+      })()
     // The store's lock takes a name apart from the Web Lock's, so a store that locks with Web Locks
     // never waits for the lock that its caller holds.
     const key = `${name}:store`
@@ -546,11 +579,11 @@ export function create(options: create.Options): create.ReturnType {
         let started = false
         const run = (check?: () => Promise<void>) => {
           started = true
-          return counted({ check, store: true })()
+          return held(check)
         }
         return await lock(key, run).catch((error: unknown) => {
           if (started) throw error
-          return unheld()
+          return bypass()
         })
       })
     // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
@@ -566,11 +599,11 @@ export function create(options: create.Options): create.ReturnType {
       let started = false
       const run = (check?: () => Promise<void>) => {
         started = true
-        return counted({ check, store: true })()
+        return held(check)
       }
       return await lock(key, run).catch((error: unknown) => {
         if (started) throw error
-        return unheld()
+        return bypass()
       })
     })
   }
@@ -2579,6 +2612,12 @@ export type Status<session extends Session.Any = Session.Any> = {
     ) => void,
   ) => () => void
 }
+
+/**
+ * Milliseconds that the run of another process without the store's lock makes the check of a hold
+ * throw, which covers its refresh request.
+ */
+const bypassWindow = 60_000
 
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8
