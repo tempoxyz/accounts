@@ -212,6 +212,83 @@ test.describe('dialog', () => {
     })
   })
 
+  test('revokes the refresh token that the frame posts after the user closes the dialog', async ({
+    capture,
+    code,
+    email,
+    page,
+    request,
+  }) => {
+    // The frame redeems the code of a request in the web message mode, and posts the token response.
+    await page.addInitScript(() => {
+      window.addEventListener('message', (event) => {
+        const data = event.data as {
+          authorization?: { refresh_token?: unknown }
+          type?: unknown
+        } | null
+        const refreshToken = data?.authorization?.refresh_token
+        if (
+          data?.type === 'tempo-id:embed.result' &&
+          typeof refreshToken === 'string'
+        )
+          sessionStorage.setItem('tempo-id-test:posted', refreshToken)
+      })
+    })
+    await page.goto(url)
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const verifying = new Promise<void>((resolve) => {
+      void page.route(`${TempoId.url}/v1/auth/code/verify`, async (route) => {
+        const response = await route.fetch()
+        resolve()
+        await held
+        await route.fulfill({ response })
+      })
+    })
+
+    await test.step('signs in in the frame, and holds the verification of the code', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      await verifying
+      await capture('verifying')
+    })
+
+    await test.step('rejects at once when the user closes the dialog', async () => {
+      await page.keyboard.press('Escape')
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        {
+          state: 'rejected',
+          value: closed,
+        },
+      )
+      await capture('closed')
+    })
+
+    await test.step('revokes the refresh token that the frame posts, and keeps no session', async () => {
+      // The response, not the request, shows that Tempo ID revoked the refresh token.
+      const revoked = page.waitForResponse(`${TempoId.url}/oauth2/revoke`)
+      release()
+      expect((await revoked).ok()).toBe(true)
+
+      const refreshToken = await page.evaluate(() =>
+        sessionStorage.getItem('tempo-id-test:posted'),
+      )
+      const refreshed = await request.post(`${TempoId.url}/oauth2/token`, {
+        form: {
+          client_id: Apps.web.clientId,
+          grant_type: 'refresh_token',
+          refresh_token: refreshToken!,
+        },
+      })
+      expect(refreshed.status()).toBe(400)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('revoked')
+    })
+  })
+
   test('loads the frame before a sign-in, and signs in without it with `preload: false`', async ({
     capture,
     code,

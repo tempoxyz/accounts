@@ -230,6 +230,44 @@ describe('machines.sheet', () => {
       ['post', undefined, 'q-b&challenge=m'],
     ])
   })
+
+  test('drops the callback of a request that the dialog hid before it, and routes the next request’s', () => {
+    const received: unknown[] = []
+    const actor = createActor(
+      machines.sheet.provide({
+        actions: {
+          onCallback: (args) => {
+            if (args.event.type === 'embed.callback')
+              received.push(['onCallback', args.event.id])
+          },
+          onDropped: (args) => {
+            if (args.event.type === 'embed.callback')
+              received.push(['onDropped', args.event.id])
+          },
+        },
+      }),
+    ).start()
+    const callback = (id: string) =>
+      ({
+        callback: { authorization: { refresh_token: `r-${id}` }, state: id },
+        id,
+        type: 'embed.callback',
+      }) as const
+
+    actor.send({ resources: false, trusted: true, type: 'embed.loaded' })
+    actor.send({ ...show('a'), deferred: false })
+    actor.send({ id: 'a', type: 'embed.close' })
+    actor.send({ animate: false, type: 'hide' })
+    actor.send(callback('a'))
+    actor.send({ ...show('b'), deferred: false })
+    actor.send(callback('b'))
+
+    expect(actor.getSnapshot().context.ended).toBe('a')
+    expect(received).toEqual([
+      ['onDropped', 'a'],
+      ['onCallback', 'b'],
+    ])
+  })
 })
 
 describe('machines.automatic', () => {
