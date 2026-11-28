@@ -1035,9 +1035,9 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Revokes the refresh token of `session`, which a sign-in replaced, under the lock, unless a
-   * refresh rotated it or a context revoked it. It ends no Tempo ID session. A failed revocation
-   * leaves the token live.
+   * Revokes the refresh token of `session`, which a sign-in or a restore replaced, under the lock,
+   * unless a refresh rotated it or a context revoked it. It ends no Tempo ID session. A failed
+   * revocation leaves the token live.
    */
   async function revokeReplaced(session: Session.Any, since: number) {
     const { refreshToken } = session
@@ -1805,8 +1805,8 @@ export function create(options: create.Options): create.ReturnType {
             }
             throw saved.error
           }
-          // The revocation runs beside the sign-in, so the sign-in waits for no round trip, and it
-          // rejects nothing.
+          // The revocation runs beside the sign-in or the restore, such as `authorize`, so the change
+          // waits for no round trip, and it rejects nothing.
           if (revocable) void revokeReplaced(revocable, since)
           if (overwriting)
             void overwriting.then(async (stored) => {
