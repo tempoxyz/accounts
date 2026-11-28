@@ -1378,6 +1378,17 @@ export type Accounts<
        * the `TypeError` of a relative `url` outside a page. A browser tab's sign-out that waits for
        * the refresh revokes its new tokens after the request.
        *
+       * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
+       * refreshes the tokens once. Examples are an access token that expired at the API first, or a
+       * Tempo ID session that ended elsewhere.
+       *
+       * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
+       * A stream body, a session without a refresh token, a failed refresh, and a sign-in of another
+       * user return the first response. A refused refresh token ends the session.
+       *
+       * A cross-origin API must list `WWW-Authenticate` in `Access-Control-Expose-Headers`. Without
+       * it, the page cannot read the challenge, and the call returns the first response.
+       *
        * With the `backend` plugin, `fetch(request, parameters)` sends the request with the access
        * token of the session that the server request's session cookie names, after a refresh if
        * necessary. It returns `undefined` without that session, and for a SIWE session, which holds
@@ -1431,7 +1442,10 @@ export type Accounts<
        * sign-in. A third-party client ID, such as an origin, also returns `undefined`, with no
        * authorization request, since it signs in only on an approval page. So does an instance
        * outside a browser without `redirectUri`, such as a CLI's. Tempo ID accepts no redirect URI
-       * for its headless authorization, so it signs in again with the device grant. A
+       * for its headless authorization, so it signs in again with the device grant. So does an
+       * instance outside a browser whose `redirectUri` has a custom scheme, such as
+       * `myapp://callback`, since Tempo ID refuses a native app's headless authorization without a
+       * client attestation. It signs in again with the `redirect` plugin's `open`. A
        * `webauthn_required`
        * from a passkey's ceremony that ran on the page and failed, such as a dismissed prompt with
        * `passkey: true`, throws with the ceremony's error as its `cause`. A function receives every
@@ -1513,6 +1527,13 @@ export type Accounts<
        * an instance without a session, such as a backend's, which never calls the listener. `get`
        * returns the same object while the status is unchanged, so the pair fits
        * `useSyncExternalStore` as it is. `accounts.useSession()` reads it in React.
+       *
+       * The first `subscribe` before any read loads the saved session, after the code that
+       * subscribes, so the status leaves `pending` with no other call. A `session.get` in that code
+       * reads first. The load runs no restore hook, so an instance with a plugin that restores, such
+       * as `redirect`, loads nothing at a subscription, and its status leaves `pending` at the
+       * page's `session.get`. If the store rejects the read, or the saved session's access key
+       * expired, the status stays `pending`.
        *
        * @example
        * ```ts
@@ -1936,6 +1957,9 @@ export function create<
   }
   const config = from(merged)
   const plugins: readonly Plugin.Plugin[] = named
+  // Whether a plugin restores at a read, such as the `redirect` plugin's callback, which a status
+  // subscription's load leaves to the page's `session.get`.
+  const restores = plugins.some((plugin) => plugin.hooks?.restore !== undefined)
   // A store of one user's, a CLI's shared file, or a browser's IndexedDB holds the session. A
   // backend's instance passes no store, since it serves many users.
   const enabled = merged.store !== undefined || typeof indexedDB !== 'undefined'
@@ -2782,17 +2806,54 @@ export function create<
         // refresh, as `fetch` rejects at the abort.
         const signal = parameters.init?.signal ?? undefined
         if (signal?.aborted) throw aborted(signal)
-        const token = await (() => {
-          if (!signal) return accessToken()
-          return new Promise<string>((resolve, reject) => {
+        // Rejects at the abort, and leaves `promise` running, since other calls can share it.
+        const until = <value>(promise: Promise<value>) => {
+          if (!signal) return promise
+          return new Promise<value>((resolve, reject) => {
             const abort = () => reject(aborted(signal))
             signal.addEventListener('abort', abort, { once: true })
-            accessToken()
+            promise
               .then(resolve, reject)
               .finally(() => signal.removeEventListener('abort', abort))
           })
-        })()
-        return Actions.fetch(config, { ...parameters, accessToken: token })
+        }
+        const token = await until(accessToken())
+        // The call started for the user of this token, so its retry never sends another user's token.
+        const started = context.session.get()
+        const subject = started && Session.subject(started)
+        const response = await Actions.fetch(config, {
+          ...parameters,
+          accessToken: token,
+        })
+        if (
+          !Api.refusesToken(response) ||
+          !Api.resendable(parameters.init?.body)
+        )
+          return response
+
+        // The API refused a live access token. A slow device clock or a Tempo ID session that ended
+        // elsewhere causes this. One refresh separates the two cases, as `account.get` does.
+        // If another call replaced the refused token already, the request sends its token.
+        const current = context.session.get()
+        if (!current?.refreshToken) return response
+        if (current.accessToken === token) {
+          // A refused refresh token ends the session, and the call returns the first response.
+          const failed = await until(
+            refresh().then(
+              () => false,
+              () => true,
+            ),
+          )
+          if (failed) return response
+        }
+        // The resend takes the token of the session that the subject check read, so a sign-in of
+        // another user during the cancel of the first body never authenticates the request.
+        const latest = context.session.get()
+        if (!latest || Session.subject(latest) !== subject) return response
+        const renewed = latest.accessToken
+        if (!renewed || renewed === token) return response
+        await response.body?.cancel()
+        return Actions.fetch(config, { ...parameters, accessToken: renewed })
       },
       get: (parameters: Core.getSession.Parameters | Request = {}) => {
         if (parameters instanceof Request)
@@ -2852,7 +2913,28 @@ export function create<
         }))
       },
       refresh,
-      status: session.status,
+      status: {
+        get: session.status.get,
+        subscribe(listener: Parameters<typeof session.status.subscribe>[0]) {
+          const unsubscribe = session.status.subscribe(listener)
+          // A subscriber that reads no session, such as a router guard, still sees the status leave
+          // `pending`, since the first subscription loads the saved session after the code that
+          // subscribes, where a page's own `session.get` reads first. The load runs no restore hook,
+          // such as a redirect's callback, which only `session.get` completes and reports, so an
+          // instance with one loads nothing here. A failed read keeps `pending`, as `session.get`
+          // does. An expired access key keeps its session in the store and the status `pending`.
+          // The page's `session.get` then renews it inside an authorization, with no `signedOut`.
+          if (!restores)
+            queueMicrotask(() => {
+              if (
+                session.actor &&
+                !InternalSession.machines.loaded(session.actor.getSnapshot())
+              )
+                void session.load({ expired: 'keep' }).catch(() => undefined)
+            })
+          return unsubscribe
+        },
+      },
       subscribe: session.subscribe,
     },
     signOut: (parameters?: NonNullable<Parameters<Accounts['signOut']>[0]>) =>

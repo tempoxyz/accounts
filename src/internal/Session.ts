@@ -1491,13 +1491,14 @@ export function create(options: create.Options): create.ReturnType {
 
   return {
     actor,
-    async authorize(fn) {
+    async authorize(fn, options = {}) {
+      const { lock = true } = options
       if (!actor) return await fn()
       // Only the first authorization of the instance takes the lock. A nested one, or one beside
       // another, runs as it is, since the one that holds the lock can wait for it.
       const first = authorizations.size === 0 && context().delegations === 0
       actor.send({ type: 'authorize.start' })
-      const promise = first ? serialized(fn) : fn()
+      const promise = first && lock ? serialized(fn) : fn()
       const entry = promise.then(
         () => undefined,
         () => undefined,
@@ -1915,6 +1916,7 @@ export function create(options: create.Options): create.ReturnType {
         actor.send({ type: 'load' })
         return session
       }
+      if (options.expired === 'keep') return undefined
       // The read and the empty write run under the lock, so a refresh in another tab never saves a
       // successor between them, which the write would erase.
       const empty = async () => {
@@ -2427,7 +2429,17 @@ export declare namespace create {
      * Runs `fn`, an authorization of the browser's Tempo ID session, and holds the status at
      * `pending`, or at `reauthorizing` while it renews a saved session whose access key expired.
      */
-    authorize: <value>(fn: () => Promise<value>) => Promise<value>
+    authorize: <value>(
+      fn: () => Promise<value>,
+      options?: {
+        /**
+         * Whether the authorization waits for one of another instance on the store, such as another
+         * tab's restore. A renewal that a transaction retries waits for none, so its request starts
+         * at once. Defaults to `true`.
+         */
+        lock?: boolean | undefined
+      },
+    ) => Promise<value>
     /** Begins a change to the session, or with `update`, a change of the current session's tokens. */
     change: (options?: ChangeOptions) => Change
     /**
@@ -2456,9 +2468,16 @@ export declare namespace create {
     idle: () => Promise<boolean>
     /**
      * Reads the saved session once, and returns the session. Empties a session whose access key
-     * expired, under the lock unless `options.locked` says that the caller holds it.
+     * expired, under the lock unless `options.locked` says that the caller holds it. With
+     * `expired: 'keep'`, an expired session stays in the store, the status stays `pending`, and the
+     * load returns `undefined`.
      */
     load: (options?: {
+      /**
+       * The handling of a saved session whose access key expired. `'empty'` empties it and revokes
+       * its refresh token, and `'keep'` leaves it for a later read. Defaults to `'empty'`.
+       */
+      expired?: 'empty' | 'keep' | undefined
       locked?: boolean | undefined
     }) => Promise<Session.Any | undefined>
     /**
@@ -2918,6 +2937,7 @@ export namespace machines {
         assertEvent(args.event, 'adopt')
         const { context, event } = args
         return {
+          adopted: true,
           loaded: true,
           // The next authorization renews the expired session that another tab emptied, or keeps
           // renewing this instance's own, as `set` does.
@@ -3110,6 +3130,9 @@ export namespace machines {
         assertEvent(args.event, 'set')
         const { context, event } = args
         return {
+          // A change of the adopted session, such as its refresh or its account read, keeps the mark.
+          // A sign-in or a sign-out of the instance itself clears it.
+          adopted: !!event.session && !event.signIn && context.adopted,
           loaded: true,
           // A new session replaces the expired one that an authorization renews. Without one, the
           // next authorization renews it, also after `load` emptied it outside an authorization.
@@ -3222,6 +3245,7 @@ export namespace machines {
     },
   }).createMachine({
     context: {
+      adopted: false,
       authorizations: 0,
       checked: undefined,
       delegations: 0,
@@ -3310,6 +3334,13 @@ export namespace machines {
      * the changes, as {@link Event} describes, and no app reads them.
      */
     export type Context = {
+      /**
+       * Whether the last change of the session came from another context, such as another tab's
+       * sign-in, which the instance adopted without a write. A later change of that session, such as
+       * its refresh, keeps it. `false` after a sign-in or a sign-out of the instance itself, and at
+       * the start.
+       */
+      adopted: boolean
       /** The number of authorizations in progress, which hold the status at `pending` or `reauthorizing`. */
       authorizations: number
       /**
@@ -4537,6 +4568,14 @@ export namespace machines {
    */
   export function signIns(snapshot: machines.session.Snapshot): number {
     return snapshot.context.signIns
+  }
+
+  /**
+   * Returns whether the last change of the session came from another context, such as another tab's
+   * sign-in, rather than from the instance itself.
+   */
+  export function adopted(snapshot: machines.session.Snapshot): boolean {
+    return snapshot.context.adopted
   }
 
   /**

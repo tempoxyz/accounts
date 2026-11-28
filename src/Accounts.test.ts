@@ -2146,6 +2146,230 @@ describe('RequestError', () => {
 })
 
 describe('session.fetch', () => {
+  test('refreshes once, and sends the request again with the new access token, when the API refuses the live access token', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          requests.push(`${request.method} ${pathname}`)
+          return Response.json({
+            access_token: 'access-token-new',
+            expires_in: 300,
+            refresh_token: 'refresh-token-new',
+            token_type: 'Bearer',
+          })
+        }
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.get('authorization')} ${await request.text()}`,
+        )
+        // The access token expired at the API before its `expiresAt` on the device, such as with a
+        // device clock that runs slow.
+        if (request.headers.get('authorization') === 'Bearer access-token')
+          return Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          )
+        return Response.json({ ok: true })
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.session.fetch({
+      init: { body: 'note', method: 'POST' },
+      url: 'https://api.example.com/notes',
+    })
+
+    expect({
+      body: await response.json(),
+      requests,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "ok": true,
+        },
+        "requests": [
+          "POST /notes Bearer access-token note",
+          "POST /oauth2/token",
+          "POST /notes Bearer access-token-new note",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('returns the refusal, and signs out, when Tempo ID refuses the refresh token after the API refuses the access token', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      // The user's Tempo ID session ended elsewhere, so Tempo ID and the API refuse both tokens.
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        requests.push(`${request.method} ${pathname}`)
+        if (pathname === '/oauth2/token')
+          return Promise.resolve(
+            Response.json(
+              {
+                error: 'invalid_grant',
+                error_description: 'invalid refresh token',
+              },
+              { status: 400 },
+            ),
+          )
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.session.fetch({
+      url: 'https://api.example.com/me',
+    })
+
+    expect({
+      requests,
+      status: response.status,
+      session: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me",
+          "POST /oauth2/token",
+        ],
+        "session": "signedOut",
+        "status": 401,
+      }
+    `)
+  })
+
+  test('rejects at the abort while the refresh after a refused access token waits for its answer', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const controller = new AbortController()
+    let answer = () => {}
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      // The token endpoint answers only after the abort, so only the abort ends the call.
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        requests.push(`${request.method} ${pathname}`)
+        if (pathname === '/oauth2/token')
+          return new Promise<Response>((resolve) => {
+            answer = () =>
+              resolve(
+                Response.json(
+                  {
+                    error: 'invalid_grant',
+                    error_description: 'invalid refresh token',
+                  },
+                  { status: 400 },
+                ),
+              )
+          })
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const result = accounts.session
+      .fetch({
+        init: { signal: controller.signal },
+        url: 'https://api.example.com/me',
+      })
+      .catch((error: Error) => `${error.name}: ${error.message}`)
+    await expect.poll(() => requests.length).toBe(2)
+    controller.abort()
+    const settled = await result
+    // The refresh holds the lock until its answer, which ends the session.
+    answer()
+    await expect
+      .poll(() => accounts.session.status.get().status)
+      .toBe('signedOut')
+
+    expect({ requests, result: settled }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me",
+          "POST /oauth2/token",
+        ],
+        "result": "AbortError: This operation was aborted",
+      }
+    `)
+  })
+
   test('throws SignedOutError, and sends no request, when another context signs out while the access token expires', async () => {
     const store = Store.memory()
     const accounts = Accounts.create({
@@ -2392,6 +2616,30 @@ describe('session.get', () => {
     })
 
     // A third-party app signs in only on an approval page, so the page shows its sign-in.
+    const session = await accounts.session.get({ reauthorize: true })
+
+    expect(session).toMatchInlineSnapshot(`undefined`)
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"signedOut"`,
+    )
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('returns no session, and sends no request, with `reauthorize` outside a page for a redirect URI with a custom scheme', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+      fetch: (input, init) => {
+        requests.push(String(input))
+        return globalThis.fetch(input, init)
+      },
+      redirectUri: 'myapp://callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    // A native app signs in only in an authentication sheet, so the app shows its sign-in.
     const session = await accounts.session.get({ reauthorize: true })
 
     expect(session).toMatchInlineSnapshot(`undefined`)
@@ -3395,7 +3643,229 @@ describe('session.status', () => {
       state: { session: { accessToken: 'access-token' } },
     })
   })
-  test("follows another instance's sign-in on the same store before a read of its own, such as another tab's, as it follows that instance's sign-out", async () => {
+  test('reads the saved session at the first subscription, so a router guard that calls no `session.get` leaves `pending`', async () => {
+    const saved = Store.memory()
+    await saved.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    const guard = (store: Store.Store) => {
+      const accounts = Accounts.create({
+        chain: 1337,
+        clientId: 'client_1',
+        fetch: (input, init) => {
+          requests.push(`${init?.method ?? 'GET'} ${String(input)}`)
+          return globalThis.fetch(input, init)
+        },
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      const statuses: string[] = []
+      accounts.session.status.subscribe((status, previous) =>
+        statuses.push(
+          `${previous.status} > ${status.status} ${status.session?.user.email}`,
+        ),
+      )
+      return { accounts, statuses }
+    }
+    // A returning visitor's page, and a new visitor's.
+    const returning = guard(saved)
+    const visitor = guard(Store.memory())
+
+    await expect
+      .poll(() => returning.accounts.session.status.get().status, {
+        timeout: 2_000,
+      })
+      .toBe('signedIn')
+    await expect
+      .poll(() => visitor.accounts.session.status.get().status, {
+        timeout: 2_000,
+      })
+      .toBe('signedOut')
+
+    expect({
+      requests,
+      returning: returning.statuses,
+      visitor: visitor.statuses,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [],
+        "returning": [
+          "pending > signedIn user@example.com",
+        ],
+        "visitor": [
+          "pending > signedOut undefined",
+        ],
+      }
+    `)
+  })
+  test("keeps a saved session whose access key expired, and `pending`, at the first subscription, for the page's `session.get` to renew", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const store = Store.memory()
+    const requests: string[] = []
+    // The access key expired a minute ago, as when a returning user opens the app after its expiry.
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    const saved = Session.from({
+      accessKey: {
+        account: owner.address,
+        chainId: 42431,
+        keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      refreshToken: 'refresh-token',
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    await store.setItem(name, { state: { session: saved }, version: 0 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(`${init?.method ?? 'GET'} ${String(input)}`)
+        return globalThis.fetch(input, init)
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+
+    // A router guard follows the status, and the page reads no session.
+    accounts.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+
+    // The status never leaves `pending` within the bound.
+    await expect(
+      expect
+        .poll(() => accounts.session.status.get().status, {
+          interval: 10,
+          timeout: 200,
+        })
+        .not.toBe('pending'),
+    ).rejects.toThrow()
+    const stored = Json.stringify(await store.getItem(name))
+
+    expect({
+      kept: stored.includes('"refreshToken":"refresh-token"'),
+      requests,
+      statuses,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": true,
+        "requests": [],
+        "statuses": [],
+      }
+    `)
+  })
+  test("shows no `signedOut` before a restore hook sets the session, such as a redirect's callback, and runs the hook once beside the page's read", async () => {
+    const session = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    // The hook completes a callback, as the `redirect` plugin's does.
+    const hooks: string[] = []
+    const callback = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            async restore(context) {
+              hooks.push('restore')
+              await context.session.change().commit(session)
+            },
+          },
+          id: 'test',
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+    callback.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+
+    // The page reads the session in the code that subscribes its guard.
+    await callback.session.get()
+
+    expect({ hooks, statuses }).toMatchInlineSnapshot(`
+      {
+        "hooks": [
+          "restore",
+        ],
+        "statuses": [
+          "pending > signedIn",
+        ],
+      }
+    `)
+  })
+  test("loads nothing at a subscription of an instance with a restore hook, whose failure the page's `session.get` throws", async () => {
+    // The hook refuses once, as the `redirect` plugin's refused callback does.
+    let refused = false
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            restore() {
+              if (refused) return Promise.resolve()
+              refused = true
+              return Promise.reject(new Error('Refused callback.'))
+            },
+          },
+          id: 'test',
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+    accounts.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+
+    // The page reads the session later, such as in an effect.
+    await new Promise<void>((resolve) => queueMicrotask(resolve))
+    const before = accounts.session.status.get().status
+    const first = await accounts.session
+      .get()
+      .catch((error: Error) => error.message)
+
+    expect({ before, first, refused, statuses }).toMatchInlineSnapshot(`
+      {
+        "before": "pending",
+        "first": "Refused callback.",
+        "refused": true,
+        "statuses": [
+          "pending > signedOut",
+        ],
+      }
+    `)
+  })
+  test("follows another instance's sign-in on the same store, such as another tab's, as it follows that instance's sign-out", async () => {
     const store = Store.memory()
     const create = () =>
       Accounts.create({
@@ -3440,7 +3910,8 @@ describe('session.status', () => {
 
     expect(statuses).toMatchInlineSnapshot(`
       [
-        "pending > signedIn user@example.com",
+        "pending > signedOut undefined",
+        "signedOut > signedIn user@example.com",
         "signedIn > signedOut undefined",
       ]
     `)

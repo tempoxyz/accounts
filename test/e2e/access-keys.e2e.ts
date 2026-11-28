@@ -597,6 +597,8 @@ test.describe('access keys', () => {
       await test.step('rejects the transfer once the user closes the deposit page', async () => {
         await Playwright.submit(page, { amount: '1', to: recipient })
         const deposit = await Playwright.deposit(await Playwright.dialog(page))
+        // The transfer pays its fee in OUSD too, so the hint holds the fee allowance.
+        await expect(deposit.hint).toContainText('at least $1.10')
         await capture('deposit page')
         await deposit.close.click()
 
@@ -1216,6 +1218,50 @@ test.describe('access keys', () => {
           await Chain.balance({ address: recipient, token: Chain.ousd }),
         ).toBe(2_000_000n)
         await capture('sent again')
+      })
+    })
+
+    test('shows reauthorizing while a transfer after the expiry renews the access key with no screen', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const key = await Web.enter(page, {
+        accessKey: { ...five, expiry: '15s' },
+        capture,
+        code,
+        email,
+      })
+
+      await test.step('shows signedOut at the expiry of the access key', async () => {
+        const first = await Playwright.send(page, {
+          amount: '1',
+          to: recipient,
+        })
+        expect(first.state).toBe('fulfilled')
+        await expired(key)
+
+        await expect(page.locator('#history')).toHaveText(
+          'pending signedOut signedIn signedOut',
+        )
+        await capture('expired')
+      })
+
+      await test.step('shows reauthorizing during the renewal of the transfer, then signedIn', async () => {
+        const transfer = await Playwright.send(page, {
+          amount: '1',
+          to: recipient,
+        })
+
+        expect(transfer.state).toBe('fulfilled')
+        await expect(page.locator('#history')).toHaveText(
+          'pending signedOut signedIn signedOut reauthorizing signedIn',
+        )
+        const session = await Playwright.run(page, { name: 'Session' })
+        expect(session.value.key.id).not.toBe(key.id)
+        await capture('renewed')
       })
     })
 
