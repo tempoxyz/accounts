@@ -140,22 +140,48 @@ describe('examples/mobile', () => {
 
 describe('examples/* (Workers)', () => {
   test('bundles none of the default plugins of the root entry in a Worker that names its plugins', async () => {
-    const workers = ['backend', 'sponsored-self-hosted', 'sponsored-tempo-api']
+    // Each example with a Wrangler configuration is a Worker, whose `main` names its entry.
+    const workers: readonly (readonly [name: string, main: string])[] =
+      Fs.readdirSync(examples)
+        .filter((name) =>
+          Fs.existsSync(Path.join(examples, name, 'wrangler.jsonc')),
+        )
+        .map((name) => {
+          const config = Fs.readFileSync(
+            Path.join(examples, name, 'wrangler.jsonc'),
+            'utf8',
+          )
+          const main = /"main":\s*"([^"]+)"/.exec(config)?.[1]
+          if (!main)
+            throw new Error(`examples/${name}/wrangler.jsonc names no main.`)
+          return [name, main] as const
+        })
 
     const bundled = await Promise.all(
-      workers.map(async (name) => {
+      workers.map(async ([name, main]) => {
         // Wrangler bundles a Worker in one file, with the conditions of workerd.
         const { metafile } = await Esbuild.build({
           bundle: true,
           conditions: ['src', 'workerd', 'worker', 'browser'],
-          // An output file, which `write: false` keeps in memory, holds the bytes of each module.
-          outfile: 'worker.js',
-          entryPoints: [Path.join(examples, name, 'worker.ts')],
-          external: ['cloudflare:workers', 'node:*'],
+          entryPoints: [Path.join(examples, name, main)],
           format: 'esm',
           logLevel: 'silent',
           metafile: true,
+          // An output file, which `write: false` keeps in memory, holds the bytes of each module.
+          outfile: 'worker.js',
           platform: 'neutral',
+          plugins: [
+            {
+              name: 'external',
+              // The check reads only the package's own modules, so every other package stays external.
+              setup: (build) =>
+                build.onResolve({ filter: /^[^./]/ }, (args) =>
+                  /^accounts(\/|$)/.test(args.path)
+                    ? undefined
+                    : { external: true },
+                ),
+            },
+          ],
           write: false,
         })
         // A module that tree-shaking drops holds no bytes of the output.
@@ -178,7 +204,14 @@ describe('examples/* (Workers)', () => {
 
     expect(Object.fromEntries(bundled)).toMatchInlineSnapshot(`
       {
+        "authenticated-api": [],
         "backend": [],
+        "mcp": [],
+        "mpp-charge": [],
+        "mpp-session": [],
+        "mpp-subscription": [],
+        "siwe": [],
+        "siwe-pay": [],
         "sponsored-self-hosted": [],
         "sponsored-tempo-api": [],
       }
