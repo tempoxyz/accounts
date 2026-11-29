@@ -21,6 +21,7 @@ import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
 import * as BackendOperations from './internal/BackendOperations.js'
 import * as AccountActions from './actions/account.js'
+import type * as PasskeyActions from './actions/passkey.js'
 import type * as GuestActions from './actions/guest.js'
 import * as AccessKey_internal from './internal/AccessKey.js'
 import * as Actions from './internal/Actions.js'
@@ -564,6 +565,12 @@ export type Config = {
    * holds one. `JSON.stringify` and `util.inspect` of the configuration show it as `[redacted]`.
    */
   clientSecret?: string | undefined
+  /**
+   * Runs the creation ceremony of a new passkey, in place of `navigator.credentials.create`, such as
+   * for `passkey.register` and a new user's passkey account at `email.signIn`. The `passkey` plugin
+   * sets its own `createFn`.
+   */
+  createFn?: PasskeyActions.register.Options['createFn'] | undefined
   /**
    * The DPoP key that binds the app's tokens ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)).
    * Each token request sends a proof from it, and Tempo ID issues `DPoP` tokens. Absent, the tokens

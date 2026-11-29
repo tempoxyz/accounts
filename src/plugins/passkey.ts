@@ -298,7 +298,7 @@ export function passkey(options: passkey.Options = {}) {
           // The type parameter follows the caller's parameters. The union narrows on `accessKey`.
           const input: passkey.register.Parameters = parameters
           const ceremonies = {
-            createFn: creation(change, input.createFn ?? options.createFn),
+            createFn: creation(change, input.createFn ?? config.createFn),
             getFn: ceremony(change),
           }
           // A registration without an access key commits no session, so only its rejection reports
@@ -569,8 +569,12 @@ export function passkey(options: passkey.Options = {}) {
         },
       }
     },
-    // The instance's `getFn` also runs the ceremonies of a restored session's account.
-    config: () => (options.getFn ? { getFn: options.getFn } : {}),
+    // The instance's `getFn` also runs the ceremonies of a restored session's account. The instance's
+    // `createFn` also runs the creation of a new user's passkey account at `email.signIn`.
+    config: () => ({
+      ...(options.createFn ? { createFn: options.createFn } : {}),
+      ...(options.getFn ? { getFn: options.getFn } : {}),
+    }),
     id: 'passkey',
   })
 }
@@ -579,7 +583,8 @@ export declare namespace passkey {
   type Options = {
     /**
      * Runs the creation ceremony of `passkey.register` in place of `navigator.credentials.create`,
-     * such as on a device. A `createFn` of the call replaces it.
+     * such as on a device. A `createFn` of the call replaces it. It is also the instance's default
+     * `createFn`, which a new user's passkey account at `email.signIn` uses.
      */
     createFn?: PasskeyActions.register.Options['createFn'] | undefined
     /**
