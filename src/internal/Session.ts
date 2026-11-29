@@ -186,9 +186,9 @@ export function create(options: create.Options): create.ReturnType {
       ? new BroadcastChannel(`${name}:session`)
       : undefined
   // A sign-out applies at once, since the tab that signs out holds the lock through its logout
-  // request, unless this instance runs a refresh. The refresh then saves its new tokens first, and
-  // the sign-out revokes them. Any other change waits for the lock, so it follows a sign-out that
-  // asked for the lock first, which empties the tokens that another tab's refresh saved after it.
+  // request, unless this instance runs a refresh. The refresh then reads the sign-out from the
+  // store, and revokes its new tokens. Any other change waits for the lock. It then follows a
+  // sign-out that asked for the lock first.
   const receive = (data: unknown, connected?: boolean) => {
     const message = data as Message | undefined
     const options = {
@@ -639,6 +639,17 @@ export function create(options: create.Options): create.ReturnType {
     const session = context().session
     if (options.hooks && machines.signsIn({ current, session }))
       void (async () => onSignIn?.(session!))().catch(() => undefined)
+    // Another context's sign-out emptied the session. Its message then finds no session here, so the
+    // reload runs the sign-out hooks. An expired session that the reload keeps for its renewal is no
+    // sign-out.
+    if (
+      machines.endsOnReload({
+        current,
+        renewing: context().renewing,
+        session,
+      })
+    )
+      void (async () => onSignOut?.())().catch(() => undefined)
     return session
   }
 
@@ -1658,11 +1669,17 @@ export function create(options: create.Options): create.ReturnType {
           // record of the rotation also stays.
           const received = session.refreshToken!
           const known = entries?.find((entry) => entry.from === digest(sent))
+          // A browser's Web Locks span every context on the store, and the refresh holds them, so
+          // no other context received the new token, also after a failed read of the rotations.
+          const spansContexts =
+            typeof indexedDB !== 'undefined' &&
+            !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
           const shared = machines.shares({
             digest: digest(received),
             digests,
             entries,
             received,
+            spansContexts,
           })
           await Promise.all([
             revoked.write(digests, [sent]),
@@ -4086,7 +4103,7 @@ export namespace machines {
    *
    * | Case                                                          | Result |
    * | ------------------------------------------------------------- | ------ |
-   * | The read of the rotations failed                              | true   |
+   * | The read of the rotations failed, outside a browser           | true   |
    * | The revoked digests hold the new token                        | true   |
    * | A rotation names the new token as its successor or its source | true   |
    * | Otherwise                                                     | false  |
@@ -4094,8 +4111,8 @@ export namespace machines {
   export function shares(
     options: machines.shares.Options,
   ): machines.shares.ReturnType {
-    const { digest, digests, entries, received } = options
-    if (!entries) return true
+    const { digest, digests, entries, received, spansContexts } = options
+    if (!entries) return !spansContexts
     if (digests.includes(digest)) return true
     return entries.some(
       (entry) => entry.to === received || entry.from === digest,
@@ -4112,6 +4129,11 @@ export namespace machines {
       entries: readonly Rotation[] | undefined
       /** The new refresh token. */
       received: string
+      /**
+       * Whether Web Locks span every context on the store, as in a browser, where the refresh holds
+       * them, so no other context received the new token.
+       */
+      spansContexts: boolean
     }
 
     type ReturnType = boolean
@@ -4803,6 +4825,30 @@ export namespace machines {
       context: session.Context
       /** The session that the store holds. */
       stored: Session.Any | undefined
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether a reload that read another context's sign-out ends the instance's session, for
+   * the plugins' `afterSignOut` hooks: it held a session, and keeps none, also none for a renewal.
+   */
+  export function endsOnReload(
+    options: machines.endsOnReload.Options,
+  ): machines.endsOnReload.ReturnType {
+    const { current, renewing, session } = options
+    return !!current && !session && !renewing
+  }
+
+  export declare namespace endsOnReload {
+    type Options = {
+      /** The instance's session before the reload. */
+      current: Session.Any | undefined
+      /** The expired session that the reload keeps for the next authorization. Absent without one. */
+      renewing: Session.Any | undefined
+      /** The instance's session after the reload. */
+      session: Session.Any | undefined
     }
 
     type ReturnType = boolean
