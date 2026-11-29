@@ -1283,6 +1283,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * refresh, or for a token that another DPoP key binds, the request carries none. If the route
        * refuses the access token with an `invalid_token` challenge, such as where its clock reads the
        * token as expired, the tokens refresh once and the request goes again, as `session.fetch` sends it.
+       * A page reads the challenge of a route at another origin only if the route lists
+       * `WWW-Authenticate` in `Access-Control-Expose-Headers`.
        */
       async function relayFetch(
         input: string | URL | Request,
@@ -1300,9 +1302,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           return send()
 
         const session = sessions.get(config)
-        const token = await session?.accessToken().catch(() => undefined)
-        if (!session || !token) return send()
-        return session.fetch({ init, url })
+        if (!session) return send()
+        // `session.fetch` reads the access token once. A failure of that read, such as a sign-out or
+        // a failed refresh, sends the request without a token. Only the request's own failure, a
+        // `TypeError` of `fetch` or an abort, rejects.
+        return session.fetch({ init, url }).catch((error: unknown) => {
+          if (error instanceof TypeError) throw error
+          if (error instanceof Error && error.name === 'AbortError') throw error
+          return send()
+        })
       }
 
       /**
@@ -3228,7 +3236,9 @@ export declare namespace viem {
      * and a fixed `session`'s client, send none. Without a token, such as while signed out or after
      * a failed refresh, a request carries none. If the route refuses the token with a 401 whose
      * `WWW-Authenticate` names `invalid_token`, the tokens refresh once and the request goes
-     * again, as `session.fetch` sends it. In the object form of the plugin, it applies to the
+     * again, as `session.fetch` sends it. A route at another origin must list `WWW-Authenticate`
+     * in `Access-Control-Expose-Headers`, or the page cannot read the challenge. In the object form
+     * of the plugin, it applies to the
      * same chain as `transport`, and other chains pay their own fees. A call's `transport` override
      * sends without it. Absent, each transaction pays its own fees, unless `transport` sponsors
      * them.
