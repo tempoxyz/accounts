@@ -10,7 +10,9 @@ import * as Fs from 'node:fs'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { describe, expect, test } from 'vite-plus/test'
+import { Base64 } from 'ox'
 import * as Accounts from '../Accounts.js'
+import * as DeviceStore from '../internal/DeviceStore.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -539,6 +541,71 @@ describe('redirect', () => {
     expect(prompts).toMatchInlineSnapshot(`
       [
         "login",
+      ]
+    `)
+  })
+
+  test("sends no prompt=login from an instance whose sign-out another instance's sign-in already answered", async () => {
+    const values = new Map<string, string>()
+    // Two `expo` presets of one app share the device's secure store.
+    const secureStore = {
+      deleteItemAsync: (key: string) =>
+        Promise.resolve(void values.delete(key)),
+      getItemAsync: (key: string) => Promise.resolve(values.get(key) ?? null),
+      setItemAsync: (key: string, value: string) =>
+        Promise.resolve(void values.set(key, value)),
+    }
+    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const prompts: (string | null)[] = []
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The user signs in on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              prompts.push(params.get('prompt'))
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: DeviceStore.create(secureStore),
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create()
+    const other = create()
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    // The first sign-in after the sign-out asks for a new login. The user then holds a new
+    // Tempo ID session in the browser, so a later sign-in of either instance reuses it.
+    await other.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+    await other.redirect.signIn({ accessKey: false })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+        null,
       ]
     `)
   })
