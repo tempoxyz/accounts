@@ -7,8 +7,11 @@
  * session's access key.
  * @module
  */
-import { Accounts } from 'accounts'
-import { DurableObject as AccountsObject, Sessions } from 'accounts/cloudflare'
+import {
+  Accounts,
+  DurableObject as AccountsObject,
+  Sessions,
+} from 'accounts/cloudflare'
 import { backend, viem } from 'accounts/plugins'
 import { DurableObject, env } from 'cloudflare:workers'
 import { Hono } from 'hono'
