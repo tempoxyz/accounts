@@ -795,7 +795,8 @@ export type Accounts<
      * browser, with no sign-in. Sets the session, and returns it, or empties it and returns
      * `undefined` when the browser holds no Tempo ID session. If the instance holds no session
      * at the empty result, that result writes nothing to the store, so another tab's sign-in during
-     * the call stays.
+     * the call stays. If the result replaces a session that the instance holds, the call revokes
+     * that session's refresh token in the background, as a sign-in does.
      * Only a
      * [first-party app](https://github.com/tempoxyz/id/blob/main/docs/apps.md#first-party-apps)
      * authorizes this way, and the access key must fit the
@@ -1213,7 +1214,7 @@ export type Accounts<
      * instance reads the stored session first, and Tempo ID only if the session holds no account.
      * A third-party client ID, such as an origin, sends no read, and the payment page picks the
      * account. So does a session that signed in without a Tempo Account on an instance with
-     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request.
+     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment.
      * Call it in a click handler, with `account` for a popup on another chain than the instance's,
      * since a popup opens only before any read. Throws the
      * errors of `Actions.account.pay`, and {@link SignedOutError} without an account.
@@ -2793,8 +2794,20 @@ export function create<
           payment: true,
           sender: false,
         })
+      const attempt = send(0)
+      // Outside a page, no page takes a payment that no plugin sent. A session that `Session.expired`
+      // reports, such as one whose every access key expired, is signed out, as its status shows.
+      const settled =
+        typeof document === 'undefined' && !fixed
+          ? (attempt ?? Promise.resolve(undefined)).then((sent) => {
+              const current = context.session.get()
+              if (!sent && current && Session.expired(current))
+                throw new SignedOutError()
+              return sent
+            })
+          : attempt
       // The payment page loads in a hidden dialog while a plugin sends, and shows only if none sent.
-      return await AccountActions.pay(config, { ...payment, attempt: send(0) })
+      return await AccountActions.pay(config, { ...payment, attempt: settled })
     },
     session: {
       accessToken,
