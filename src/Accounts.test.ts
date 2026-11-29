@@ -1882,6 +1882,73 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test("throws SignedOutError once the session's only access key expires, as the session's status shows, and sends no request", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890124'
+    const accessKey = Account.fromSecp256k1(privateKey, { access: owner })
+    const store = Store.memory()
+    // A native app's session, whose access key expires after the load.
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 1337,
+              keyAuthorization: KeyAuthorization.toRpc(
+                await owner.signKeyAuthorization(accessKey, {
+                  chainId: 1337n,
+                  expiry: Math.floor(Date.now() / 1000) + 2,
+                }),
+              ),
+              privateKey,
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    await expect
+      .poll(() => accounts.session.status.get().status, { timeout: 5_000 })
+      .toBe('signedOut')
+
+    const error = await accounts
+      .pay({
+        amount: '5',
+        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        token: 'pathusd',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    expect(error?.name).toMatchInlineSnapshot(`"Accounts.SignedOutError"`)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test("rejects an `account` other than the account of a fixed session's access key with `invalid_field`, and sends no request", async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',
@@ -2217,6 +2284,95 @@ describe('session.fetch', () => {
           "POST /notes Bearer access-token-new note",
         ],
         "status": 200,
+      }
+    `)
+  })
+
+  test('refreshes once, and returns the refusal, when the API refuses the live access token of a request with a stream body', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          requests.push(`${request.method} ${pathname}`)
+          return Response.json({
+            access_token: 'access-token-new',
+            expires_in: 300,
+            refresh_token: 'refresh-token-new',
+            token_type: 'Bearer',
+          })
+        }
+        // The API reads the body, which consumes a stream, as a network transport does.
+        const authorization = request.headers.get('authorization')
+        requests.push(
+          `${request.method} ${pathname} ${authorization} ${await request.text()}`,
+        )
+        // The access token expired at the API before its `expiresAt` on the device, such as with a
+        // device clock that runs slow.
+        if (authorization === 'Bearer access-token')
+          return Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          )
+        return Response.json({ ok: true })
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    // A stream body reads once, so the call cannot send the request again.
+    const upload = await accounts.session.fetch({
+      init: {
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('note'))
+            controller.close()
+          },
+        }),
+        duplex: 'half',
+        method: 'POST',
+      } as RequestInit,
+      url: 'https://api.example.com/notes',
+    })
+    const next = await accounts.session.fetch({
+      url: 'https://api.example.com/notes',
+    })
+
+    expect({
+      requests,
+      statuses: [upload.status, next.status],
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes Bearer access-token note",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-new ",
+        ],
+        "statuses": [
+          401,
+          200,
+        ],
       }
     `)
   })

@@ -202,9 +202,11 @@ export function create(options: create.Options): create.ReturnType {
     // The plugins' hooks run after the lock releases, since a hook that takes the lock, such as
     // through `exclusive`, would otherwise wait for itself.
     void (async () => {
+      // An adoption sends no request, and the message came from a context that the Web Lock spans,
+      // so it waits for no lock of other processes, such as the lock of `Store.postgres`.
       const hooks = await (options.signOut && exclusives === 0
         ? adopt(options)
-        : exclusive(() => adopt(options)))
+        : exclusive(() => adopt(options), { local: true }))
       await hooks?.()
     })().catch(() => undefined)
   }
@@ -499,11 +501,15 @@ export function create(options: create.Options): create.ReturnType {
    * Runs `fn` while no other run of the session's `exclusive` does. A browser's tabs share the
    * session through its store, so their Web Lock spans them. A shared store with a `lock` of its
    * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. A run
-   * without `counted` saves no session, so another tab's sign-out applies at once beside it.
+   * without `counted` saves no session, so another tab's sign-out applies at once beside it. A run
+   * with `local` holds only the Web Lock, where Web Locks exist.
    */
   function exclusive<value>(
     fn: () => Promise<value>,
-    options: { counted?: boolean | undefined } = {},
+    options: {
+      counted?: boolean | undefined
+      local?: boolean | undefined
+    } = {},
   ): Promise<value> {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
@@ -537,7 +543,7 @@ export function create(options: create.Options): create.ReturnType {
         })
       })
     if (!locks) return lock(key, counted)
-    if (!store?.lock || store.local)
+    if (!store?.lock || store.local || options.local)
       return locks.request(`${name}:exclusive`, counted)
     // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
     // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
@@ -1035,9 +1041,9 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Revokes the refresh token of `session`, which a sign-in replaced, under the lock, unless a
-   * refresh rotated it or a context revoked it. It ends no Tempo ID session. A failed revocation
-   * leaves the token live.
+   * Revokes the refresh token of `session`, which a sign-in or a restore replaced, under the lock,
+   * unless a refresh rotated it or a context revoked it. It ends no Tempo ID session. A failed
+   * revocation leaves the token live.
    */
   async function revokeReplaced(session: Session.Any, since: number) {
     const { refreshToken } = session
@@ -1739,6 +1745,11 @@ export function create(options: create.Options): create.ReturnType {
           // sign-out reads.
           const signIn = !!session && !options.update && !options.restore
           const replaced = signIn ? context().session : undefined
+          const revocable = machines.revokesReplaced({
+            held: context().session,
+            session,
+            update: !!options.update,
+          })
           // Another context, such as a second run of a CLI's login, can have saved a session that this
           // instance never read. The sign-in's save replaces it, so the read starts before the save,
           // and the sign-in never waits for it.
@@ -1800,13 +1811,9 @@ export function create(options: create.Options): create.ReturnType {
             }
             throw saved.error
           }
-          // The revocation runs beside the sign-in, so the sign-in waits for no round trip, and it
-          // rejects nothing.
-          if (
-            replaced?.refreshToken &&
-            replaced.refreshToken !== session?.refreshToken
-          )
-            void revokeReplaced(replaced, since)
+          // The revocation runs beside the sign-in or the restore, such as `authorize`, so the change
+          // waits for no round trip, and it rejects nothing.
+          if (revocable) void revokeReplaced(revocable, since)
           if (overwriting)
             void overwriting.then(async (stored) => {
               const overwritten = machines.overwrites({
@@ -2595,8 +2602,9 @@ type Saved = {
 /**
  * Returns `session` on `chainId`: its access key on that chain as `accessKey`, and its other access
  * keys in `accessKeys`. The account drops with the access key that leaves `accessKey`, since an
- * account's address can differ by chain. Returns `session` itself when `accessKey` is on `chainId`
- * already, or when it holds no access key.
+ * account's address can differ by chain. Each access key appears once, also for a session that an
+ * earlier release saved with its access key in `accessKeys` too. Returns `session` itself when
+ * `accessKey` is on `chainId` already, or when it holds no access key.
  *
  * @example
  * ```ts
@@ -2612,8 +2620,14 @@ export function toChain(
   if (session.accessKey && Number(session.accessKey.chainId) === chainId)
     return session
 
+  // One public access key can act on several chains, so the chain and the key ID identify an entry.
+  const id = (entry: NonNullable<Session.Any['accessKey']>) =>
+    `${Number(entry.chainId)}:${entry.keyAuthorization.keyId.toLowerCase()}`
   const all = [session.accessKey, ...(session.accessKeys ?? [])].filter(
-    (entry): entry is NonNullable<typeof entry> => !!entry,
+    (entry, index, entries): entry is NonNullable<typeof entry> =>
+      !!entry &&
+      entries.findIndex((other) => !!other && id(other) === id(entry)) ===
+        index,
   )
   const accessKey = all.find((entry) => Number(entry.chainId) === chainId)
   const accessKeys = all.filter((entry) => entry !== accessKey)
@@ -4462,6 +4476,34 @@ export namespace machines {
       current: Session.Any | undefined
       /** The session that the store holds. */
       stored: Session.Any | undefined
+    }
+
+    type ReturnType = Session.Any | undefined
+  }
+
+  /**
+   * Returns the session whose refresh token a change's commit revokes: the session that the
+   * instance holds, which the result replaces. A sign-in replaces it, and so does a restore, such as
+   * an `authorize` of a new access key. An update of the same session's tokens, an empty result, and
+   * a result with the same refresh token revoke none.
+   */
+  export function revokesReplaced(
+    options: machines.revokesReplaced.Options,
+  ): machines.revokesReplaced.ReturnType {
+    const { held, session, update } = options
+    if (!session || update || !held?.refreshToken) return undefined
+    if (held.refreshToken === session.refreshToken) return undefined
+    return held
+  }
+
+  export declare namespace revokesReplaced {
+    type Options = {
+      /** The session that the instance holds when the change commits. */
+      held: Session.Any | undefined
+      /** The session of the change's result. Absent for an empty result. */
+      session: Session.Any | undefined
+      /** Whether the change updates the tokens of the session that the instance holds. */
+      update: boolean
     }
 
     type ReturnType = Session.Any | undefined
