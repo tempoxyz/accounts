@@ -7,8 +7,8 @@
  * as its name.
  * @module
  */
-import { Accounts } from 'accounts'
 import * as AccountsCloudflare from 'accounts/cloudflare'
+import { Accounts } from 'accounts/lite'
 import { backend } from 'accounts/plugins'
 import { DurableObject, env } from 'cloudflare:workers'
 import { type Context, Hono } from 'hono'
