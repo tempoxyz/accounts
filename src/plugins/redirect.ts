@@ -376,9 +376,10 @@ export function redirect(options: redirect.Options = {}) {
           // the same store wrote since.
           const started = signOuts.get(context.config) ?? 0
           const own = signingOut.get(context.config)
-          // The store held the instance's flag before the read, so the read shows it, or shows that
-          // another instance's sign-in since removed it, after the user signed in again.
-          const unread = own === landed ? undefined : own
+          // The store held the instance's flag before the read, so a read that succeeds shows it, or
+          // shows that another instance's sign-in since removed it. A failed read shows neither.
+          const read = flag !== undefined && 'value' in flag
+          const unread = read && own === landed ? undefined : own
           // A custom store may return `null` for a missing item.
           const signedOut = ending || unread !== undefined || stored != null
           const { pending, url } = await RedirectActions.createUrl(config, {

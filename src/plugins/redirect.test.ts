@@ -610,6 +610,46 @@ describe('redirect', () => {
     `)
   })
 
+  test('requests prompt=login after a sign-out whose flag the store wrote, when the read of the flag fails', async () => {
+    const memory = Store.memory()
+    // The read of the sign-out flag fails, as a store that does not respond does.
+    const store = Store.from({
+      async getItem(key) {
+        if (key.startsWith('tempo-id:signed-out:'))
+          throw new Error('The store did not respond.')
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    await accounts.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+      ]
+    `)
+  })
+
   test('keeps prompt=login for the next sign-in after a guest selection that follows a sign-out', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","example-mobile",42431]'
