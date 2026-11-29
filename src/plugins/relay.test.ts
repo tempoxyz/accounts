@@ -11,6 +11,7 @@ import { custom } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { Relay } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
+import * as AccessToken from '../AccessToken.js'
 import * as Accounts from '../Accounts.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as Store from '../Store.js'
@@ -556,6 +557,26 @@ describe('relay guard', () => {
         ],
       ]
     `)
+  })
+
+  test('refuses a DPoP token with the Bearer scheme and no proof with invalid_token', async () => {
+    const keys = await issuer()
+    const dpop = await Dpop.create()
+    const verifier = AccessToken.create(instance(keys).config)
+
+    const error = await verifier
+      .verify({
+        accessToken: await keys.sign({ jkt: Dpop.thumbprint(dpop) }),
+        dpop: {
+          method: 'POST',
+          proof: null,
+          scheme: 'Bearer',
+          url: 'https://app.example/api/relay',
+        },
+      })
+      .catch((error: AccessToken.InvalidError) => error.reason)
+
+    expect(error).toMatchInlineSnapshot(`"invalid_token"`)
   })
 
   test('refuses a DPoP proof of another URL with invalid_dpop_proof, so a caller sends no refresh', async () => {

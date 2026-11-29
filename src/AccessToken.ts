@@ -25,9 +25,9 @@ import * as KeySet from './internal/KeySet.js'
 export class InvalidError extends Error {
   override readonly name = 'AccessToken.InvalidError'
   /**
-   * Why the request fails, as the error of its `WWW-Authenticate` challenge (RFC 9449 §7.1):
-   * `invalid_dpop_proof` for a DPoP token whose proof is missing or does not verify, which a new
-   * proof fixes, and `invalid_token` for any other failure, which a new access token fixes.
+   * Why the request fails, as the error of its `WWW-Authenticate` challenge (RFC 9449 §7.1).
+   * `invalid_dpop_proof` names a DPoP request whose proof is missing or fails. A new proof fixes it.
+   * `invalid_token` names any other failure, such as an expired token or the wrong scheme.
    */
   readonly reason: InvalidError.Reason
 
@@ -597,18 +597,20 @@ async function proof(options: {
   dpop: create.Proof | undefined
 }) {
   const { accessToken, boundTo, dpop } = options
+  // A request of another scheme needs the DPoP scheme first, so its refusal names the token, also
+  // without a proof.
+  if (dpop?.scheme?.toLowerCase() !== 'dpop')
+    throw new InvalidError({
+      cause: new Error(
+        'Invalid authorization scheme: a DPoP key binds the token. Send the token with the DPoP scheme.',
+      ),
+    })
   if (!dpop?.proof)
     throw new InvalidError({
       cause: new Error(
         'Missing DPoP proof: a DPoP key binds the token. Send the request with the DPoP proof.',
       ),
       reason: 'invalid_dpop_proof',
-    })
-  if (dpop.scheme?.toLowerCase() !== 'dpop')
-    throw new InvalidError({
-      cause: new Error(
-        'Invalid authorization scheme: a DPoP key binds the token. Send the token with the DPoP scheme.',
-      ),
     })
 
   const { payload, protectedHeader } = await jwtVerify(
