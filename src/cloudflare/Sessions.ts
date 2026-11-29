@@ -5,6 +5,7 @@
  */
 import { PendingNotFoundError } from '../Accounts.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
+import * as Dpop from '../internal/Dpop.js'
 import type { backend } from '../plugins/backend.js'
 import type { sessions } from './DurableObject.js'
 import * as Rpc from './Rpc.js'
@@ -20,10 +21,12 @@ const maxNameSize = 1024
  * `namespace` that its session ID names, whose class `DurableObject.sessions` returns. An object's
  * name holds the app's client ID beside the session ID, so one namespace serves several apps.
  *
- * The plugin calls the returned function once with the instance's `clientId`, `scope`, and `url`.
- * It returns the operations of the sessions, each of which calls the RPC method of the same name on
- * the object of its session ID, with the instance's `scope` and `url`. The object uses each of the
- * two that its `config` does not name. `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the
+ * The plugin calls the returned function once with the instance's `clientId`, `dpop`, `scope`, and
+ * `url`. It returns the operations of the sessions, each of which calls the RPC method of the same
+ * name on the object of its session ID, with the instance's `scope` and `url`. The object uses each
+ * of the two that its `config` does not name. The object signs each DPoP proof with the `dpop` of
+ * its `config`, since no `CryptoKey` crosses RPC. Each call thus names the thumbprint of the
+ * instance's DPoP key, and the object refuses it if `config` holds another DPoP key, or none. `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the
  * index of its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
  * `discard`. Its `store` keeps each entry in the object that the entry's key names, so every
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
@@ -39,7 +42,9 @@ const maxNameSize = 1024
  * @throws {Accounts.PendingNotFoundError} From a returned operation, when an object returns it.
  * @throws {Accounts.RedirectUriRequiredError} From `start`, when neither the call nor the instance
  * names a `redirectUri`.
- * @throws {Accounts.RequestError} From a returned operation, for a refusal that an object returns.
+ * @throws {Accounts.RequestError} From a returned operation, for a refusal that an object returns,
+ * and with `invalid_dpop_proof` and status 400 when the instance's DPoP key differs from the DPoP
+ * key of the object's `config`.
  *
  * @example
  * ```ts
@@ -71,6 +76,9 @@ export function durableObject(
   return (app) => {
     // Each object that holds a session uses the instance's Tempo ID, unless its `config` names one.
     const { scope, url: tempoIdUrl } = app
+    // No `CryptoKey` crosses RPC, so each call names the instance's DPoP key by its thumbprint,
+    // and the object refuses the call if its own DPoP key differs.
+    const jkt = app.dpop && Dpop.thumbprint(app.dpop)
     const stub = (id: string) =>
       namespace.getByName(Rpc.name({ clientId: app.clientId, id }))
     const index = (sid: string) =>
@@ -87,6 +95,7 @@ export function durableObject(
             Rpc.unwrap(
               await stub(options.id).complete({
                 ...options,
+                jkt,
                 scope,
                 tempoIdUrl,
               }),
@@ -106,6 +115,7 @@ export function durableObject(
             await stub(id).endSid({
               id,
               issuedAt,
+              jkt,
               revoke,
               scope,
               sid,
@@ -117,36 +127,46 @@ export function durableObject(
         // ends the session of any issue.
         else if (revoke === false)
           Rpc.unwrap(
-            await stub(id).discard({ id, issuedAt, scope, tempoIdUrl }),
+            await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl }),
           )
-        else Rpc.unwrap(await stub(id).end({ id, scope, tempoIdUrl }))
+        else Rpc.unwrap(await stub(id).end({ id, jkt, scope, tempoIdUrl }))
       },
       async get(options) {
         if (!named(options.id)) return undefined
         const wire = Rpc.unwrap(
-          await stub(options.id).get({ ...options, scope, tempoIdUrl }),
+          await stub(options.id).get({ ...options, jkt, scope, tempoIdUrl }),
         )
         return wire && current(Rpc.fromWire(wire), options.id)
       },
       async headers(options) {
         if (!named(options.id)) return undefined
         return Rpc.unwrap(
-          await stub(options.id).headers({ ...options, scope, tempoIdUrl }),
+          await stub(options.id).headers({
+            ...options,
+            jkt,
+            scope,
+            tempoIdUrl,
+          }),
         )
       },
       async issue(options) {
         Rpc.unwrap(
-          await stub(options.id).issue({ ...options, scope, tempoIdUrl }),
+          await stub(options.id).issue({ ...options, jkt, scope, tempoIdUrl }),
         )
       },
       async close(options) {
         return Rpc.unwrap(
-          await index(options.sid).close({ ...options, scope, tempoIdUrl }),
+          await index(options.sid).close({
+            ...options,
+            jkt,
+            scope,
+            tempoIdUrl,
+          }),
         )
       },
       async link(options) {
         return Rpc.unwrap(
-          await index(options.sid).link({ ...options, scope, tempoIdUrl }),
+          await index(options.sid).link({ ...options, jkt, scope, tempoIdUrl }),
         )
       },
       async save(options) {
@@ -154,6 +174,7 @@ export function durableObject(
         const saved = Rpc.unwrap(
           await stub(options.id).save({
             id: options.id,
+            jkt,
             scope,
             session: Rpc.toWire(session),
             tempoIdUrl,
@@ -169,7 +190,7 @@ export function durableObject(
       },
       async start(options) {
         return Rpc.unwrap(
-          await stub(options.id).start({ ...options, scope, tempoIdUrl }),
+          await stub(options.id).start({ ...options, jkt, scope, tempoIdUrl }),
         )
       },
       // Each entry, such as a mark of a registered access key, lives in the object that its key
@@ -189,12 +210,17 @@ export function durableObject(
       async take(options) {
         if (!named(options.id)) return undefined
         return Rpc.unwrap(
-          await stub(options.id).take({ ...options, scope, tempoIdUrl }),
+          await stub(options.id).take({ ...options, jkt, scope, tempoIdUrl }),
         )
       },
       async unlink(options) {
         Rpc.unwrap(
-          await index(options.sid).unlink({ ...options, scope, tempoIdUrl }),
+          await index(options.sid).unlink({
+            ...options,
+            jkt,
+            scope,
+            tempoIdUrl,
+          }),
         )
       },
     }
