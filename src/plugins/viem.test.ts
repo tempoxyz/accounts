@@ -187,6 +187,50 @@ describe('viem', () => {
     `)
   })
 
+  test('refreshes the tokens once, and sends the request again, when the relay route refuses a live access token with an `invalid_token` challenge', async () => {
+    const requests: string[] = []
+    const accounts = relayInstance({
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.get('authorization')}`,
+        )
+        if (pathname === '/oauth2/token')
+          return Response.json({
+            access_token: 'new-access-token',
+            expires_in: 3600,
+            refresh_token: 'new-refresh-token',
+          })
+        // The route's clock reads the first access token as expired, as for a device clock that
+        // runs slow.
+        if (request.headers.get('authorization') === 'Bearer access-token')
+          return Response.json(
+            { error: { code: -32000, message: 'Invalid access token.' } },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          )
+        const body = (await request.json()) as { id: number }
+        return Response.json({ id: body.id, jsonrpc: '2.0', result: {} })
+      }) as typeof globalThis.fetch,
+      store: await sessionStore({ refreshToken: 'refresh-token' }),
+    })
+    await accounts.session.get()
+
+    const result = await fill(accounts).catch((error: BaseError) => error.name)
+
+    expect(result).toMatchInlineSnapshot(`{}`)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /relay Bearer access-token",
+        "POST /oauth2/token null",
+        "POST /relay Bearer new-access-token",
+      ]
+    `)
+  })
+
   test('sends the token of a session without a refresh token until it expires', async () => {
     const route = relayRoute()
     const accounts = relayInstance({
@@ -2401,8 +2445,16 @@ function relayInstance(options: {
   })
 }
 
-/** Returns a store that holds a session of `user_1` without a refresh token, which expires at `expiresAt`. */
-async function sessionStore(options: { expiresAt?: number | undefined } = {}) {
+/**
+ * Returns a store that holds a session of `user_1`, which expires at `expiresAt`, with
+ * `refreshToken`, or without a refresh token.
+ */
+async function sessionStore(
+  options: {
+    expiresAt?: number | undefined
+    refreshToken?: string | undefined
+  } = {},
+) {
   const store = Store.memory()
   await store.setItem(
     'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
@@ -2411,6 +2463,7 @@ async function sessionStore(options: { expiresAt?: number | undefined } = {}) {
         session: Session.from({
           accessToken: 'access-token',
           expiresAt: options.expiresAt ?? Date.now() + 60 * 60 * 1000,
+          refreshToken: options.refreshToken,
           user: { email: 'user@example.com', id: 'user_1' },
         }),
       },
