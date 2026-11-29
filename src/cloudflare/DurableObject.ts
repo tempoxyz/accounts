@@ -228,7 +228,8 @@ export declare namespace connections {
  * A DPoP key binds the session's tokens only if the object holds the same DPoP key at each
  * refresh. The object can lose its memory at any time, so `config` imports a stored DPoP key,
  * which `crypto.subtle.importKey` does asynchronously. The object refuses each call of a Worker's
- * instance whose `dpop` differs from the `dpop` of `config`, since the object signs each proof.
+ * instance whose `dpop` differs from the `dpop` of `config`, since the object signs each proof. A
+ * call that ends a session passes, so the session's refresh token is still revoked.
  *
  * The Worker's Wrangler configuration binds the class with a SQLite migration:
  *
@@ -329,7 +330,7 @@ export function sessions<env>(
       options: sessions.Call<{ id: string; issuedAt?: number | undefined }>,
     ) {
       return Rpc.wrap(async () =>
-        (await this.#sessions(options)).end({
+        (await this.#unchecked(options)).end({
           id: options.id,
           issuedAt: options.issuedAt,
           revoke: false,
@@ -339,7 +340,7 @@ export function sessions<env>(
 
     end(options: sessions.Call<{ id: string }>) {
       return Rpc.wrap(async () =>
-        (await this.#sessions(options)).end({ id: options.id }),
+        (await this.#unchecked(options)).end({ id: options.id }),
       )
     }
 
@@ -351,7 +352,7 @@ export function sessions<env>(
         sid: string
       }>,
     ) {
-      return Rpc.wrap(async () => (await this.#sessions(options)).end(options))
+      return Rpc.wrap(async () => (await this.#unchecked(options)).end(options))
     }
 
     get(options: sessions.Call<{ id: string }>) {
@@ -379,12 +380,14 @@ export function sessions<env>(
 
     close(options: sessions.Call<BackendSessions.close.Options>) {
       return Rpc.wrap(async () =>
-        (await this.#sessions(options)).close(options),
+        (await this.#unchecked(options)).close(options),
       )
     }
 
     link(options: sessions.Call<BackendSessions.link.Options>) {
-      return Rpc.wrap(async () => (await this.#sessions(options)).link(options))
+      return Rpc.wrap(async () =>
+        (await this.#unchecked(options)).link(options),
+      )
     }
 
     removeItem(options: { key: string }) {
@@ -434,7 +437,7 @@ export function sessions<env>(
 
     unlink(options: sessions.Call<BackendSessions.unlink.Options>) {
       return Rpc.wrap(async () =>
-        (await this.#sessions(options)).unlink(options),
+        (await this.#unchecked(options)).unlink(options),
       )
     }
 
@@ -458,6 +461,15 @@ export function sessions<env>(
           status: 400,
         })
       return sessions
+    }
+
+    /**
+     * Returns the sessions of the configuration without the check of `jkt`, for the calls that end
+     * a session or write the index of a `sid`. They sign no DPoP proof, so a Worker of another
+     * DPoP key still revokes and deletes the sessions that it holds.
+     */
+    async #unchecked(call: sessions.Call<object>) {
+      return (await this.#configure(call)).sessions
     }
 
     /** Returns the sessions of the configuration, which the first call creates and concurrent calls share. */
@@ -614,8 +626,9 @@ export declare namespace sessions {
    */
   type Call<options> = options & {
     /**
-     * The thumbprint of the DPoP key of the Worker's instance (RFC 7638). The object refuses the
-     * call if `config` holds another DPoP key, or none. Absent without a DPoP key, and from a
+     * The thumbprint of the DPoP key of the Worker's instance (RFC 7638). The object refuses a call
+     * that issues or uses tokens if `config` holds another DPoP key, or none. A call that ends a
+     * session, or writes the index of a `sid`, passes. Absent without a DPoP key, and from a
      * Worker of an earlier release.
      */
     jkt?: string | undefined

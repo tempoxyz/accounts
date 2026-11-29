@@ -26,7 +26,8 @@ const maxNameSize = 1024
  * name on the object of its session ID, with the instance's `scope` and `url`. The object uses each
  * of the two that its `config` does not name. The object signs each DPoP proof with the `dpop` of
  * its `config`, since no `CryptoKey` crosses RPC. Each call thus names the thumbprint of the
- * instance's DPoP key, and the object refuses it if `config` holds another DPoP key, or none. `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the
+ * instance's DPoP key, and the object refuses a call that issues or uses tokens if `config` holds
+ * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass. `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the
  * index of its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
  * `discard`. Its `store` keeps each entry in the object that the entry's key names, so every
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an

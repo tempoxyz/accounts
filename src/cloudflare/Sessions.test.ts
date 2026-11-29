@@ -207,6 +207,30 @@ describe('Sessions.durableObject', () => {
       ]
     `)
   })
+  test("behavior: ends a session for an instance whose DPoP key differs from the DPoP key of the object's `config`", async () => {
+    const key = await jwk()
+
+    const result = await run([
+      'const scoped = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      `  dpop: await dpop(${JSON.stringify(key)}),`,
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      "const ended = await scoped.backend.end({ id: 'session' }).then(() => 'ended', (e) => e.reason)",
+      "const discarded = await scoped.backend.end({ id: 'session', revoke: false }).then(() => 'ended', (e) => e.reason)",
+      'return Response.json([ended, discarded])',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        "ended",
+        "ended",
+      ]
+    `)
+  })
 })
 
 /** Returns a new P-256 private key as a JWK, which a test Worker imports as a DPoP key. */
