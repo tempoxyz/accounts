@@ -9,8 +9,8 @@ import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { describe, expect, test } from 'vite-plus/test'
 import { Base64 } from 'ox'
+import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
 import * as Plugin from '../Plugin.js'
@@ -641,6 +641,47 @@ describe('redirect', () => {
     await accounts.session.get()
 
     await accounts.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+      ]
+    `)
+  })
+
+  test('requests prompt=login after its own sign-out on a store without update, whose removal of the flag can drop a newer flag', async () => {
+    const memory = Store.memory()
+    // Without `update`, a sign-in removes the flag in a read and a write, so the store can lose a
+    // flag that another instance wrote between them.
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    // The stored flag is lost, as after such a removal by another instance.
+    await accounts.signOut()
+    await memory.removeItem(
+      'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]',
+    )
     await accounts.redirect.signIn({ accessKey: false })
 
     expect(prompts).toMatchInlineSnapshot(`

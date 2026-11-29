@@ -377,8 +377,10 @@ export function redirect(options: redirect.Options = {}) {
           const started = signOuts.get(context.config) ?? 0
           const own = signingOut.get(context.config)
           // The store held the instance's flag before the read, so a read that succeeds shows it, or
-          // shows that another instance's sign-in since removed it. A failed read shows neither.
-          const read = flag !== undefined && 'value' in flag
+          // shows that another instance's sign-in since removed it. A failed read shows neither. A
+          // store without `update` removes the flag in a read and a write, which can drop a newer
+          // flag, so only a store with `update` shows the removal of this flag.
+          const read = flag !== undefined && 'value' in flag && !!store?.update
           const unread = read && own === landed ? undefined : own
           // A custom store may return `null` for a missing item.
           const signedOut = ending || unread !== undefined || stored != null
