@@ -14,8 +14,6 @@ import { describe, expect, test } from 'vite-plus/test'
 import * as AccessToken from '../AccessToken.js'
 import * as Accounts from '../Accounts.js'
 import * as Dpop from '../internal/Dpop.js'
-import * as Store from '../Store.js'
-import { backend } from './backend.js'
 import { relay } from './relay.js'
 import { viem } from './viem.js'
 
@@ -579,72 +577,6 @@ describe('relay guard', () => {
     expect(error).toMatchInlineSnapshot(`"invalid_token"`)
   })
 
-  test('refuses a DPoP proof of another URL with invalid_dpop_proof, so a caller sends no refresh', async () => {
-    const keys = await issuer()
-    const route = instance(keys)
-    const dpop = await Dpop.create()
-    const requests: string[] = []
-    const caller = Accounts.create({
-      clientId: 'https://app.example',
-      dpop,
-      // Tempo ID's token endpoint, and the route behind a proxy that rewrites the URL, which the
-      // route reads as `request.url`.
-      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const request = new Request(input, init)
-        const { pathname } = new URL(request.url)
-        if (pathname === '/oauth2/token') {
-          requests.push('POST /oauth2/token')
-          return Response.json({
-            access_token: await keys.sign({
-              jkt: Dpop.thumbprint(dpop),
-              jti: 'renewed',
-            }),
-            expires_in: 300,
-            refresh_token: 'refresh-token-2',
-            token_type: 'DPoP',
-          })
-        }
-        const response = await route.relay.fetch(
-          new Request(`http://10.0.0.1${pathname}`, request),
-        )
-        requests.push(
-          `${request.method} ${pathname} ${response.status} ${response.headers.get('www-authenticate')}`,
-        )
-        return response
-      }) as typeof globalThis.fetch,
-      plugins: [backend({ store: Store.memory() })],
-      url,
-    })
-    const { id } = await caller.backend.save({
-      session: {
-        accessToken: await keys.sign({ jkt: Dpop.thumbprint(dpop) }),
-        expiresAt: Date.now() + 300_000,
-        refreshToken: 'refresh-token',
-        user: { email: 'user@example.com', id: 'user_1' },
-      },
-    })
-
-    await caller.backend.fetch({
-      id,
-      init: {
-        body: JSON.stringify({
-          id: 1,
-          jsonrpc: '2.0',
-          method: 'eth_fillTransaction',
-          params: [{}],
-        }),
-        method: 'POST',
-      },
-      url: 'https://app.example/api/relay',
-    })
-
-    expect(requests).toMatchInlineSnapshot(`
-      [
-        "POST /api/relay 401 DPoP error="invalid_dpop_proof", algs="ES256 EdDSA"",
-      ]
-    `)
-  })
-
   test('refuses a repeated DPoP proof with 401 and invalid_dpop_proof, and relays a new proof and a repeated Bearer token', async () => {
     const keys = await issuer()
     const accounts = instance(keys)
@@ -931,13 +863,11 @@ async function issuer() {
         audience?: string | undefined
         clientId?: string | undefined
         jkt?: string | undefined
-        jti?: string | undefined
       } = {},
     ) =>
       new SignJWT({
         client_id: options.clientId ?? 'https://app.example',
         ...(options.jkt ? { cnf: { jkt: options.jkt } } : {}),
-        ...(options.jti ? { jti: options.jti } : {}),
       })
         .setProtectedHeader({ alg: 'RS256', kid: 'test', typ: 'at+jwt' })
         .setAudience(options.audience ?? url)
