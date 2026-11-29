@@ -23,7 +23,7 @@
  */
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js'
-import { type AccessToken, Accounts } from 'accounts'
+import { type AccessToken, Accounts } from 'accounts/lite'
 import { tokens } from 'accounts/plugins'
 import { Hono } from 'hono'
 import { Transport } from 'mppx/mcp-sdk/server'
