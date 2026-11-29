@@ -190,7 +190,10 @@ export function preload(auth: Config, options: preload.Options = {}): void {
     entry: {
       options,
       redirectUri,
-      sheet: Sheet.create({ url: frameUrl(auth, { redirectUri }) }),
+      sheet: Sheet.create({
+        onDropped: (callback) => revokeDropped(auth, callback),
+        url: frameUrl(auth, { redirectUri }),
+      }),
     },
     type: 'preload',
   })
@@ -733,7 +736,10 @@ async function authorize<
     }
     const request = toRequest(popupUrl)
     if (mode === 'iframe')
-      sheet ??= Sheet.create({ url: frameUrl(auth, { redirectUri }) })
+      sheet ??= Sheet.create({
+        onDropped: (callback) => revokeDropped(auth, callback),
+        url: frameUrl(auth, { redirectUri }),
+      })
     name = channel({ state })
     // A popup's callback page reads the item, in either mode, since the dialog can fall back to one.
     // A custom store can take long, so the signal and a later sign-in end the wait.
@@ -1005,6 +1011,19 @@ declare namespace discard {
     /** The redemption of the callback's code, which settles after the call ended. */
     redemption: Promise<{ refreshToken?: string | undefined }>
   }
+}
+
+/**
+ * Revokes the refresh token of an authorization that the frame posts for a sign-in that ended
+ * before it, such as one that the user closed while Tempo ID redeemed its code. No caller holds the
+ * token. A callback URL holds only a code, which issues nothing unredeemed.
+ */
+function revokeDropped(auth: Config, callback: Callback.Received) {
+  if (!('authorization' in callback)) return
+  const refreshToken = callback.authorization.refresh_token
+  // The sign-in already ended, so no call waits for the revocation, and a failed one changes nothing.
+  if (typeof refreshToken === 'string')
+    void Api.revoke(auth, { refreshToken }).catch(() => undefined)
 }
 
 export declare namespace signIn {
