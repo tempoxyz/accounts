@@ -1,6 +1,7 @@
 /**
- * Tests the mobile example as a copy of it installs: the workspace installs the versions that its
- * `package.json` names, so CI type-checks what an app installs, and Metro loads its configuration.
+ * Tests the examples as a copy of each installs: the workspace installs the versions that the mobile
+ * example's `package.json` names, so CI type-checks what an app installs, and Metro loads its
+ * configuration. Each Worker example bundles only the plugins that it names.
  * @module
  */
 import * as ChildProcess from 'node:child_process'
@@ -12,6 +13,16 @@ import { describe, expect, test } from 'vite-plus/test'
 
 /** The folder of the mobile example. */
 const root = Path.resolve(import.meta.dirname, '../examples/mobile')
+
+/**
+ * The modules of the plugins that the root entry's `Accounts.create` adds. A Worker bundles each in
+ * its one file, also those that a page loads from chunks of their own.
+ */
+const defaults =
+  /^src\/(internal\/Default(Dialog|Mpp)|plugins\/(dialog|funding))\.ts$|^src\/mpp\//
+
+/** The folder of each example. */
+const examples = Path.resolve(import.meta.dirname, '../examples')
 
 /** The manifest of a package. */
 type Manifest = {
@@ -125,6 +136,87 @@ describe('examples/mobile', () => {
 
     expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`""`)
   }, 20_000)
+})
+
+describe('examples/* (Workers)', () => {
+  test('bundles none of the default plugins of the root entry in a Worker that names its plugins', async () => {
+    // Each example with a Wrangler configuration is a Worker, whose `main` names its entry.
+    const workers: readonly (readonly [name: string, main: string])[] =
+      Fs.readdirSync(examples)
+        .filter((name) =>
+          Fs.existsSync(Path.join(examples, name, 'wrangler.jsonc')),
+        )
+        .map((name) => {
+          const config = Fs.readFileSync(
+            Path.join(examples, name, 'wrangler.jsonc'),
+            'utf8',
+          )
+          const main = /"main":\s*"([^"]+)"/.exec(config)?.[1]
+          if (!main)
+            throw new Error(`examples/${name}/wrangler.jsonc names no main.`)
+          return [name, main] as const
+        })
+
+    const bundled = await Promise.all(
+      workers.map(async ([name, main]) => {
+        // Wrangler bundles a Worker in one file, with the conditions of workerd.
+        const { metafile } = await Esbuild.build({
+          bundle: true,
+          conditions: ['src', 'workerd', 'worker', 'browser'],
+          entryPoints: [Path.join(examples, name, main)],
+          format: 'esm',
+          logLevel: 'silent',
+          metafile: true,
+          // An output file, which `write: false` keeps in memory, holds the bytes of each module.
+          outfile: 'worker.js',
+          platform: 'neutral',
+          plugins: [
+            {
+              name: 'external',
+              // The check reads only the package's own modules, so every other package stays external.
+              setup: (build) =>
+                build.onResolve({ filter: /^[^./]/ }, (args) =>
+                  /^accounts(\/|$)/.test(args.path)
+                    ? undefined
+                    : { external: true },
+                ),
+            },
+          ],
+          write: false,
+        })
+        // A module that tree-shaking drops holds no bytes of the output.
+        const modules = Object.values(metafile.outputs)
+          .flatMap((output) =>
+            Object.entries(output.inputs)
+              .filter(([, input]) => input.bytesInOutput > 0)
+              .map(([input]) => input),
+          )
+          .map((input) =>
+            Path.relative(
+              Path.join(examples, '..'),
+              Path.resolve(process.cwd(), input),
+            ),
+          )
+          .filter((input) => defaults.test(input))
+        return [name, modules] as const
+      }),
+    )
+
+    expect(Object.fromEntries(bundled)).toMatchInlineSnapshot(`
+      {
+        "authenticated-api": [],
+        "backend": [],
+        "mcp": [],
+        "mpp-charge": [],
+        "mpp-session": [],
+        "mpp-subscription": [],
+        "siwe": [],
+        "siwe-pay": [],
+        "sponsored-self-hosted": [],
+        "sponsored-tempo-api": [],
+      }
+    `)
+  }, 60_000)
 })
 
 /** Returns the manifest at `path`. */
