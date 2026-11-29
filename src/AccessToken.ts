@@ -24,12 +24,22 @@ import * as KeySet from './internal/KeySet.js'
  */
 export class InvalidError extends Error {
   override readonly name = 'AccessToken.InvalidError'
+  /**
+   * Why the request fails, as the error of its `WWW-Authenticate` challenge (RFC 9449 §7.1):
+   * `invalid_dpop_proof` for a DPoP token whose proof is missing or does not verify, which a new
+   * proof fixes, and `invalid_token` for any other failure, which a new access token fixes.
+   */
+  readonly reason: InvalidError.Reason
 
   constructor(options: InvalidError.Options = {}) {
+    const { reason = 'invalid_token' } = options
     super(
-      'Invalid access token: the token does not verify, has expired, or names an app that the API does not allow. Request a new access token.',
+      reason === 'invalid_dpop_proof'
+        ? 'Invalid DPoP proof: the proof is missing, does not verify, or names another request, access token, or DPoP key. Send a new proof for the request.'
+        : 'Invalid access token: the token does not verify, has expired, or names an app that the API does not allow. Request a new access token.',
       { cause: options.cause },
     )
+    this.reason = reason
   }
 }
 
@@ -37,7 +47,12 @@ export declare namespace InvalidError {
   type Options = {
     /** The error that caused this one, such as jose's `JWTExpired`. */
     cause?: unknown
+    /** Why the request fails. Defaults to `invalid_token`. */
+    reason?: Reason | undefined
   }
+
+  /** Why the request fails: its proof, or its access token. */
+  type Reason = 'invalid_dpop_proof' | 'invalid_token'
 }
 
 /** The `typ` header of an access key request token, which Tempo ID posts to an API's access key endpoint. */
@@ -587,6 +602,7 @@ async function proof(options: {
       cause: new Error(
         'Missing DPoP proof: a DPoP key binds the token. Send the request with the DPoP proof.',
       ),
+      reason: 'invalid_dpop_proof',
     })
   if (dpop.scheme?.toLowerCase() !== 'dpop')
     throw new InvalidError({
@@ -606,14 +622,14 @@ async function proof(options: {
       typ: 'dpop+jwt',
     },
   ).catch((error: unknown) => {
-    throw new InvalidError({ cause: error })
+    throw new InvalidError({ cause: error, reason: 'invalid_dpop_proof' })
   })
   // A relative URL, such as Node's `req.url`, names no origin, so no proof matches it.
   const url = (() => {
     try {
       return new URL(dpop.url)
     } catch (error) {
-      throw new InvalidError({ cause: error })
+      throw new InvalidError({ cause: error, reason: 'invalid_dpop_proof' })
     }
   })()
   const ath = Base64.fromBytes(Hash.sha256(Bytes.fromString(accessToken)), {
@@ -630,6 +646,7 @@ async function proof(options: {
       cause: new Error(
         'Invalid DPoP proof: the proof names another request, access token, or key. Send a new proof for the request.',
       ),
+      reason: 'invalid_dpop_proof',
     })
   return {
     // jose accepts the proof until its age, in whole seconds, exceeds the window and the tolerance.
