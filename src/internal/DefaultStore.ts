@@ -10,6 +10,14 @@ import * as IndexedDb from './IndexedDb.js'
 let indexedDb: Store | undefined
 
 /**
+ * Returns whether an instance with `store` keeps no session: outside a browser without `store`,
+ * such as a backend's instance, which serves many users.
+ */
+export function none(store: Store | undefined) {
+  return store === undefined && typeof indexedDB === 'undefined'
+}
+
+/**
  * Returns `store`, or else IndexedDB in a browser. Returns `undefined` outside a browser without
  * `store`.
  */

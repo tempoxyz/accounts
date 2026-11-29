@@ -477,9 +477,13 @@ export class SignedOutError extends Error {
 
   constructor(options: SignedOutError.Options = {}) {
     super(
-      options.pending
-        ? "The client's account holds no session while the instance reads the saved session or a sign-in runs. Await `session.get()` or the sign-in before sending."
-        : "The client's account is signed out. Sign in before sending.",
+      (() => {
+        if (options.stateless)
+          return "The instance keeps no session without a `store` outside a browser. Pass the sign-in's session as `session`, or create the instance with a `store`."
+        if (options.pending)
+          return "The client's account holds no session while the instance reads the saved session or a sign-in runs. Await `session.get()` or the sign-in before sending."
+        return "The client's account is signed out. Sign in before sending."
+      })(),
       { cause: options.cause },
     )
   }
@@ -497,6 +501,11 @@ export declare namespace SignedOutError {
      * sign-in runs. Defaults to `false`.
      */
     pending?: boolean | undefined
+    /**
+     * Whether the instance keeps no session, since it runs outside a browser without a `store`. A
+     * sign-in then returns its session and keeps none. Defaults to `false`.
+     */
+    stateless?: boolean | undefined
   }
 }
 
@@ -795,7 +804,8 @@ export type Accounts<
      * browser, with no sign-in. Sets the session, and returns it, or empties it and returns
      * `undefined` when the browser holds no Tempo ID session. If the instance holds no session
      * at the empty result, that result writes nothing to the store, so another tab's sign-in during
-     * the call stays.
+     * the call stays. If the result replaces a session that the instance holds, the call revokes
+     * that session's refresh token in the background, as a sign-in does.
      * Only a
      * [first-party app](https://github.com/tempoxyz/id/blob/main/docs/apps.md#first-party-apps)
      * authorizes this way, and the access key must fit the
@@ -1213,7 +1223,7 @@ export type Accounts<
      * instance reads the stored session first, and Tempo ID only if the session holds no account.
      * A third-party client ID, such as an origin, sends no read, and the payment page picks the
      * account. So does a session that signed in without a Tempo Account on an instance with
-     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request.
+     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment.
      * Call it in a click handler, with `account` for a popup on another chain than the instance's,
      * since a popup opens only before any read. Throws the
      * errors of `Actions.account.pay`, and {@link SignedOutError} without an account.
@@ -1383,8 +1393,11 @@ export type Accounts<
        * Tempo ID session that ended elsewhere.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
-       * A stream body, a session without a refresh token, a failed refresh, and a sign-in of another
-       * user return the first response. A refused refresh token ends the session.
+       * A stream body returns the first response after the refresh, so the next call sends the new
+       * tokens.
+       *
+       * A session without a refresh token, a failed refresh, and a sign-in of another user return
+       * the first response. A refused refresh token ends the session.
        *
        * A cross-origin API must list `WWW-Authenticate` in `Access-Control-Expose-Headers`. Without
        * it, the page cannot read the challenge, and the call returns the first response.
@@ -1484,7 +1497,8 @@ export type Accounts<
        * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
        * Returns `undefined` without a session or a refresh token. Overlapping calls on one store,
        * also in other tabs, send one request, and each returns the same session, unless its access
-       * token expired while the call waited.
+       * token expired while the call waited. A sign-out during the refresh, also in another tab,
+       * makes it return `undefined` and revoke the new tokens, so the status stays `signedOut`.
        *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
@@ -1964,7 +1978,7 @@ export function create<
   const restores = plugins.some((plugin) => plugin.hooks?.restore !== undefined)
   // A store of one user's, a CLI's shared file, or a browser's IndexedDB holds the session. A
   // backend's instance passes no store, since it serves many users.
-  const enabled = merged.store !== undefined || typeof indexedDB !== 'undefined'
+  const enabled = !DefaultStore.none(merged.store)
 
   const ids = new Set<string>()
   for (const plugin of plugins) {
@@ -2792,8 +2806,20 @@ export function create<
           payment: true,
           sender: false,
         })
+      const attempt = send(0)
+      // Outside a page, no page takes a payment that no plugin sent. A session that `Session.expired`
+      // reports, such as one whose every access key expired, is signed out, as its status shows.
+      const settled =
+        typeof document === 'undefined' && !fixed
+          ? (attempt ?? Promise.resolve(undefined)).then((sent) => {
+              const current = context.session.get()
+              if (!sent && current && Session.expired(current))
+                throw new SignedOutError()
+              return sent
+            })
+          : attempt
       // The payment page loads in a hidden dialog while a plugin sends, and shows only if none sent.
-      return await AccountActions.pay(config, { ...payment, attempt: send(0) })
+      return await AccountActions.pay(config, { ...payment, attempt: settled })
     },
     session: {
       accessToken,
@@ -2827,11 +2853,7 @@ export function create<
           ...parameters,
           accessToken: token,
         })
-        if (
-          !Api.refusesToken(response) ||
-          !Api.resendable(parameters.init?.body)
-        )
-          return response
+        if (!Api.refusesToken(response)) return response
 
         // The API refused a live access token. A slow device clock or a Tempo ID session that ended
         // elsewhere causes this. One refresh separates the two cases, as `account.get` does.
@@ -2848,6 +2870,9 @@ export function create<
           )
           if (failed) return response
         }
+        // A stream body reads once, so the call returns the first response. The refresh still ran,
+        // so the next call sends the new token, and a refused refresh token ends the session.
+        if (!Api.resendable(parameters.init?.body)) return response
         // The resend takes the token of the session that the subject check read, so a sign-in of
         // another user during the cancel of the first body never authenticates the request.
         const latest = context.session.get()

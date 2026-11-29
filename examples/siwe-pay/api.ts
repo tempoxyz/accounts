@@ -5,8 +5,11 @@
  * on another origin than the API would. Each session lives in a Durable Object.
  * @module
  */
-import { Accounts } from 'accounts'
-import { DurableObject as AccountsObject, Sessions } from 'accounts/cloudflare'
+import {
+  Accounts,
+  DurableObject as AccountsObject,
+  Sessions,
+} from 'accounts/cloudflare'
 import { backend, siwe } from 'accounts/plugins'
 import { env } from 'cloudflare:workers'
 import { Hono } from 'hono'

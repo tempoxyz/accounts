@@ -31,6 +31,25 @@ import { backend } from './backend.js'
 import { machines, viem } from './viem.js'
 
 describe('viem', () => {
+  test('throws SignedOutError that names the `session` override for an instance without a store outside a browser, which keeps no session of a sign-in', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example',
+      plugins: [viem()],
+    })
+    await accounts.session.get()
+
+    const error = (() => {
+      try {
+        return accounts.viem.account.address
+      } catch (error) {
+        return error
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The instance keeps no session without a \`store\` outside a browser. Pass the sign-in's session as \`session\`, or create the instance with a \`store\`.]`,
+    )
+  })
   test('throws SignedOutError that names `session.get` while the saved session is unread, and the sign-in once the read finds none', async () => {
     const accounts = Accounts.create({
       clientId: 'cli:acme-example',
@@ -1601,6 +1620,109 @@ describe('viem', () => {
       )
 
     // The node's failure shows that the fixed session's access key sent the payment.
+    expect({ name: error?.name, sent }).toMatchInlineSnapshot(`
+      {
+        "name": "ContractFunctionExecutionError",
+        "sent": [
+          "eth_fillTransaction",
+          "eth_call",
+        ],
+      }
+    `)
+  })
+
+  test("throws PageRequiredError for a payment of a fixed session's whole limit, whose fee the limit pays through the chain's own RPC, before any request", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [viem()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    // The fee spends the same limit, so the chain would revert the transfer and charge its fee.
+    expect(error?.name).toMatchInlineSnapshot(
+      `"Actions.account.PageRequiredError"`,
+    )
+  })
+
+  test("sends a payment of a fixed session's whole limit through a `transport`, which can sponsor the fee", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          // A sponsor relay can pay the fee. Nothing listens at the URL, so the transport records each request.
+          transport: http('http://127.0.0.1:9', {
+            async onFetchRequest(request) {
+              const body = (await request.clone().json()) as { method: string }
+              sent.push(body.method)
+            },
+            retryCount: 0,
+          }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
     expect({ name: error?.name, sent }).toMatchInlineSnapshot(`
       {
         "name": "ContractFunctionExecutionError",
