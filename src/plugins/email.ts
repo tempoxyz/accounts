@@ -202,7 +202,7 @@ export function email(options: email.Options = {}) {
          *   fails. The user is signed in without an account, and `signedIn` is `true`. If a
          *   ceremony failed, `passkey.register` of the `passkey` plugin, with `accessKey`,
          *   creates the passkey and the account, with no new code. Pass it the sign-in's
-         *   `challenge` and the plugin's `createFn`, which it does not read from this plugin.
+         *   `challenge`. It runs the `createFn` of the `passkey` plugin, not of this plugin.
          *   - `server_error` with status 0: The creation or proof ceremony failed, such as when the
          *     user dismisses the prompt.
          *   - `passkey_limit`, `passkey_not_permitted`, `webauthn_rejected`: Tempo ID refused the

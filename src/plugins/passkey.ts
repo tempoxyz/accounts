@@ -167,7 +167,7 @@ export function passkey(options: passkey.Options = {}) {
           return read()
         },
         /**
-         * Registers a new passkey for the signed-in user, with the plugin's `getFn`, and returns
+         * Registers a new passkey for the signed-in user, with the plugin's `createFn` and `getFn`, and returns
          * its `address` and `id`. On a chain whose accounts are configurable, the passkey joins the
          * account of `existingAccessKey` as an owner. Leaves the session as it is. Call it from a
          * click, since the user approves two prompts.
@@ -298,7 +298,7 @@ export function passkey(options: passkey.Options = {}) {
           // The type parameter follows the caller's parameters. The union narrows on `accessKey`.
           const input: passkey.register.Parameters = parameters
           const ceremonies = {
-            createFn: creation(change, input.createFn),
+            createFn: creation(change, input.createFn ?? options.createFn),
             getFn: ceremony(change),
           }
           // A registration without an access key commits no session, so only its rejection reports
@@ -577,6 +577,11 @@ export function passkey(options: passkey.Options = {}) {
 
 export declare namespace passkey {
   type Options = {
+    /**
+     * Runs the creation ceremony of `passkey.register` in place of `navigator.credentials.create`,
+     * such as on a device. A `createFn` of the call replaces it.
+     */
+    createFn?: PasskeyActions.register.Options['createFn'] | undefined
     /**
      * Runs the passkey ceremony in place of `navigator.credentials.get`, such as on a device. Its
      * assertion must report the page's origin. It is also the instance's default `getFn`, which a
