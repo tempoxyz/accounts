@@ -3,6 +3,7 @@
  * @module
  */
 import { Base64 } from 'ox'
+import { KeyAuthorization } from 'ox/tempo'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from '../internal/Authorization.js'
 import type * as Funding from '../internal/Funding.js'
@@ -46,6 +47,20 @@ export async function authorize<
 ): Promise<authorize.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
   const { accessKey } = options
   const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
+  const authorization =
+    resolved && accessKey
+      ? keyAuthorization(auth, {
+          accessKey: { ...accessKey, account: resolved.signer },
+        })
+      : undefined
+  // The lifetime counts from the request, so the user's time on the device page leaves it whole,
+  // as a redirect's does.
+  const lifetime = authorization?.expiry
+    ? {
+        expiry: authorization.expiry,
+        seconds: authorization.expiry - Math.floor(Date.now() / 1000),
+      }
+    : undefined
   // The device authorization request (RFC 8628 §3.1), with the access key as base64url JSON.
   const body = new URLSearchParams({
     // A challenge without an access key names the instance's chain, whose view of the account signs it.
@@ -60,16 +75,12 @@ export async function authorize<
     device: options.device ?? hostname(),
     ...fundingParameters(options.funding),
     ...guestParameters(auth, { challenge: options.challenge }),
-    ...(resolved && accessKey
+    ...(authorization
       ? {
-          key_authorization: Base64.fromString(
-            JSON.stringify(
-              keyAuthorization(auth, {
-                accessKey: { ...accessKey, account: resolved.signer },
-              }),
-            ),
-            { pad: false, url: true },
-          ),
+          key_authorization: Base64.fromString(JSON.stringify(authorization), {
+            pad: false,
+            url: true,
+          }),
         }
       : {}),
   })
@@ -183,7 +194,8 @@ export async function authorize<
         backoff *= 2
         return undefined
       })
-      if (result?.status === 'approved') return result.authorization
+      if (result?.status === 'approved')
+        return withLifetime(result.authorization)
       if (signal?.aborted) throw aborted()
       if (!result) continue
       backoff = 1
@@ -195,6 +207,28 @@ export async function authorize<
       message: 'Device code expired. Request a new code.',
       status: 400,
     })
+  }
+
+  /**
+   * Returns `authorization` with the requested lifetime, which a renewal requests again. An earlier
+   * expiry means that Tempo ID shortened the request, so the lifetime then counts from the granted
+   * expiry, as for a sign-in that recorded none.
+   */
+  function withLifetime(
+    authorization: authorize.Authorized<
+      ChainId<accessKey>,
+      HasAccessKey<accessKey>
+    >,
+  ): authorize.Authorized<ChainId<accessKey>, HasAccessKey<accessKey>> {
+    if (!lifetime || !('accessKey' in authorization)) return authorization
+    const granted = KeyAuthorization.fromRpc(
+      authorization.accessKey.keyAuthorization,
+    ).expiry
+    if (!granted || granted < lifetime.expiry) return authorization
+    return {
+      ...authorization,
+      accessKey: { ...authorization.accessKey, lifetime: lifetime.seconds },
+    }
   }
 
   return {
