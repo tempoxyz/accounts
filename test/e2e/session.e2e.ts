@@ -435,9 +435,10 @@ test.describe('session', () => {
     await page.goto(url)
     await enter(page, { code, email })
     // The second tab keeps its own copy of the session, which the first tab's sign-out cannot empty.
+    // A local store authorizes nothing at a mount by default, so the tab asks for it.
     const tab = await context.newPage()
     const sent = grants(tab)
-    await tab.goto(`${url}?store=memory`)
+    await tab.goto(`${url}?store=memory&reauthorize=1`)
     await expect(tab.locator('#status')).toHaveText('signedIn')
 
     await test.step('signs the second tab out at the first tab’s logout', async () => {
@@ -662,6 +663,47 @@ test.describe('session', () => {
       await capture('second tab refreshed', tab)
     })
   })
+
+  test('keeps a tab signed out at another tab’s sign-out during its refresh, and revokes the new tokens', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    const tab = await context.newPage()
+    await Promise.all([page.goto(passive), tab.goto(passive)])
+    await enter(page, { code, email })
+    await expect(tab.locator('#status')).toHaveText('signedIn')
+
+    // The second tab's refresh waits for its answer until the first tab signs out, so the sign-out
+    // empties the store while the refresh holds the lock.
+    const requests = record(tab)
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    await context.route(tokenUrl, async (route) => {
+      await held
+      await route.continue()
+    })
+
+    await test.step('returns no session, and never shows the second tab signed in again', async () => {
+      await Playwright.start(tab, { name: 'Refresh' })
+      await expect.poll(() => requests).toEqual(['POST /oauth2/token'])
+      await Playwright.start(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      release()
+
+      const refreshed = await Playwright.outcome(tab, { name: 'Refresh' })
+      expect(refreshed).toEqual({ state: 'fulfilled', value: null })
+      await expect(tab.locator('#history')).toHaveText(
+        'pending signedOut signedIn signedOut',
+      )
+      await expect
+        .poll(() => requests)
+        .toEqual(['POST /oauth2/token', 'POST /oauth2/revoke'])
+      await capture('second tab signed out', tab)
+    })
+  })
 })
 
 test.describe('useSession', () => {
@@ -742,6 +784,54 @@ test.describe('useSession', () => {
       await expect(page.locator('#history')).toHaveText('pending signedOut')
       expect(requests).toEqual([])
       await capture('reloaded')
+    })
+  })
+
+  test('stays signed out at a page load after a sign-out on `Store.memory`, and authorizes nothing', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    // A page load empties the store, and the signed-out mark with it, while the browser keeps its
+    // Tempo ID session.
+    await page.goto(`${url}?store=memory`)
+
+    await test.step('signs in, then signs out of the app alone', async () => {
+      await enter(page, { code, email })
+      await Playwright.run(page, { name: 'Sign out' })
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('signed out')
+    })
+
+    await test.step('authorizes nothing at the next page load', async () => {
+      const requests = record(page)
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedOut')
+      expect(
+        requests.filter((request) => request.startsWith('POST /v1/authorize')),
+      ).toEqual([])
+      await capture('reloaded')
+    })
+  })
+
+  test('renews the session at a page load on `Store.memory` with `reauthorizeOnMount: true`', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(`${url}?store=memory&reauthorize=1`)
+    await enter(page, { code, email })
+
+    await test.step('signs in at the next page load with the browser’s Tempo ID session', async () => {
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      await capture('renewed')
     })
   })
 

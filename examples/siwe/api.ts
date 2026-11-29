@@ -6,8 +6,11 @@
  * deletion.
  * @module
  */
-import { Accounts } from 'accounts'
-import { DurableObject as AccountsObject, Sessions } from 'accounts/cloudflare'
+import {
+  Accounts,
+  DurableObject as AccountsObject,
+  Sessions,
+} from 'accounts/cloudflare'
 import { backend, siwe } from 'accounts/plugins'
 import { DurableObject, env } from 'cloudflare:workers'
 import { type Context, Hono } from 'hono'

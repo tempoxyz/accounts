@@ -123,13 +123,14 @@ export declare namespace fromSession {
 /**
  * Returns an account that reads through to `get()` at each use, so it follows a session that changes.
  * While `get()` returns `undefined`, a read throws `Accounts.SignedOutError`, which names
- * `session.get` while `options.pending` returns `true`.
+ * `session.get` while `options.pending` returns `true`, and the `session` override with
+ * `options.stateless`.
  */
 export function live(
   get: () => LocalAccount | undefined,
   options: live.Options = {},
 ): LocalAccount {
-  const { pending } = options
+  const { pending, stateless } = options
 
   // Viem reads a client's account when an action runs, through property reads, `in` checks, and
   // spreads. Each trap reads through to the current account.
@@ -140,7 +141,7 @@ export function live(
       // Promise resolution, serialization, and inspection probe these, which must not throw.
       if (typeof key === 'symbol' || key === 'then' || key === 'toJSON')
         return undefined
-      throw new SignedOutError({ pending: pending?.() })
+      throw new SignedOutError({ pending: pending?.(), stateless })
     },
     getOwnPropertyDescriptor(_, key) {
       const target = get()
@@ -167,6 +168,11 @@ export declare namespace live {
      * status `pending` or `reauthorizing`. Absent, a read without a session names the sign-in.
      */
     pending?: (() => boolean) | undefined
+    /**
+     * Whether the instance keeps no session, so a read without a session names the `session`
+     * override. Defaults to `false`.
+     */
+    stateless?: boolean | undefined
   }
 }
 

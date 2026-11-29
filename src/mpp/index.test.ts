@@ -481,6 +481,18 @@ describe('mpp', () => {
     )
   })
 
+  test('refuses a payment of an instance without a store outside a browser with Accounts.SignedOutError that names the `session` override, before any request', async () => {
+    const accounts = DefaultAccounts.create({ clientId: 'https://app.example' })
+
+    const error = await accounts
+      .fetch('http://127.0.0.1:9/content')
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The instance keeps no session without a \`store\` outside a browser. Pass the sign-in's session as \`session\`, or create the instance with a \`store\`.]`,
+    )
+  })
+
   test('refuses each request of a session manager of an instance without a stored session with Accounts.SignedOutError, before any request', async () => {
     const accounts = instance({ store: Store.memory() })
 
