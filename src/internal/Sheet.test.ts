@@ -265,12 +265,28 @@ describe('machines.sheet', () => {
     actor.send({ ...show('c'), deferred: false })
     actor.send(callback('c'))
 
-    expect(actor.getSnapshot().context.ended).toEqual(['a', 'b'])
-    expect(received).toEqual([
-      ['onDropped', 'a'],
-      ['onDropped', 'b'],
-      ['onCallback', 'c'],
-    ])
+    expect(actor.getSnapshot().context.ended).toMatchInlineSnapshot(`
+      [
+        "a",
+        "b",
+      ]
+    `)
+    expect(received).toMatchInlineSnapshot(`
+      [
+        [
+          "onDropped",
+          "a",
+        ],
+        [
+          "onDropped",
+          "b",
+        ],
+        [
+          "onCallback",
+          "c",
+        ],
+      ]
+    `)
   })
 })
 
