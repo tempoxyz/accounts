@@ -691,6 +691,53 @@ describe('redirect', () => {
     `)
   })
 
+  test('requests prompt=login after its own sign-out on a store that other processes share, whose update can drop a newer flag', async () => {
+    const memory = Store.memory()
+    // A store that other processes share, such as `Store.redis` on a cluster, can run `update` as
+    // a read and a write that another process's `setItem` does not wait for.
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+      async update(key, fn) {
+        const { result, value } = fn(await memory.getItem(key))
+        if (value === undefined) await memory.removeItem(key)
+        else await memory.setItem(key, value)
+        return result
+      },
+    })
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    // The stored flag is lost, as after such an `update` of another process.
+    await accounts.signOut()
+    await memory.removeItem(
+      'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]',
+    )
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+      ]
+    `)
+  })
+
   test('keeps prompt=login for the next sign-in after a guest selection that follows a sign-out', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","example-mobile",42431]'
