@@ -855,7 +855,7 @@ async function authorize<
     }
     // Tempo ID redeemed the code of a request in the web message mode, and posted its authorization.
     if ('authorization' in callback) {
-      const authorization = await (async () => {
+      const authorization = (() => {
         try {
           return redirect.handleResult({
             accessKey: rest.accessKey,
@@ -866,10 +866,11 @@ async function authorize<
           }) as result
         } catch (error) {
           // No session holds the refresh token of a refused response, so it is revoked, as a refused
-          // redemption's is. A failed revocation leaves the refusal as the error.
+          // redemption's is. The call rejects at once, and the revocation runs beside it, so a slow
+          // or failing revocation holds back no refusal.
           const refreshToken = callback.authorization.refresh_token
           if (typeof refreshToken === 'string')
-            await Api.revoke(auth, { refreshToken }).catch(() => undefined)
+            void Api.revoke(auth, { refreshToken }).catch(() => undefined)
           throw error
         }
       })()
