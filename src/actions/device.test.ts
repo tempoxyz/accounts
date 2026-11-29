@@ -40,8 +40,21 @@ async function granted(options: granted.Options) {
   )
   let requested: { address: Address.Address; expiry: number } | undefined
   let polls = 0
-  const server = Http.createServer(async (request, response) => {
-    const body = new URLSearchParams(await new Response(request).text())
+  const server = Http.createServer((request, response) => {
+    let text = ''
+    request.setEncoding('utf8')
+    request.on('data', (chunk: string) => (text += chunk))
+    request.on('end', () =>
+      respond(request, response, new URLSearchParams(text)),
+    )
+  })
+
+  /** Answers the code request, then a poll that finds the code pending, then the approval. */
+  function respond(
+    request: Http.IncomingMessage,
+    response: Http.ServerResponse,
+    body: URLSearchParams,
+  ) {
     const json = (status: number, value: unknown) =>
       response
         .writeHead(status, { 'content-type': 'application/json' })
@@ -84,7 +97,7 @@ async function granted(options: granted.Options) {
       ),
       token_type: 'Bearer',
     })
-  })
+  }
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const { port } = server.address() as AddressInfo
   const auth = from({
