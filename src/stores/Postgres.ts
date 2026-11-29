@@ -25,9 +25,9 @@ import * as Redis from './Redis.js'
  * hold runs, until the lease ends 120 seconds after the hold starts. So replicas that share the
  * table refresh a session's token once, also when the refresh outlasts the lease. A crashed
  * holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds. The instances on
- * one store hear each other's saved changes in memory through `connect`, so a sign-out empties the
- * session of every instance in the process at once. An instance in another process reads the
- * sign-out from the table at its next refresh.
+ * one table hear each other's saved changes in memory through `connect`, also through another store
+ * of the same `client`, so a sign-out empties the session of every such instance in the process at
+ * once. An instance in another process reads the sign-out from the table at its next refresh.
  *
  * `client` is any client with `query(text, values)`, such as a `pg` pool. Its refusals hold the
  * SQLSTATE in `code`, `errno`, or `meta.code`.
@@ -123,10 +123,13 @@ export function create(
   }
 
   return {
-    // The instances on the store in this process hear the saved changes of each other through it.
-    // A runtime without `WeakRef` has no `connect`, so its instances read sign-outs from the table
-    // instead.
-    ...(typeof WeakRef === 'function' ? { connect: Broadcast.create() } : {}),
+    // The instances on the table in this process hear the saved changes of each other through it,
+    // also through another store of the same client, such as one that each module of an app
+    // creates. A runtime without `WeakRef` has no `connect`, so its instances read sign-outs from
+    // the table instead.
+    ...(typeof WeakRef === 'function'
+      ? { connect: connection(client, { table }) }
+      : {}),
     async getItem(key) {
       const { rows } = await query(
         `select value from ${table} where key = $1 and (expires_at is null or expires_at > $2)`,
@@ -322,6 +325,28 @@ const lease = 30_000
  * `fn` never settles frees the lock for other replicas.
  */
 const holdLimit = 120_000
+
+/**
+ * The `connect` of each table of each client in the process, by the quoted table name. No instance
+ * owns a client, which the app shares, so the stores of a client share the `connect` of a table. A
+ * client that the app drops frees its entry.
+ */
+const connections = new WeakMap<
+  create.Client,
+  Map<string, NonNullable<Store.Store['connect']>>
+>()
+
+/** Returns the `connect` of `options.table` of `client`, which each store of the pair shares. */
+function connection(client: create.Client, options: { table: string }) {
+  const { table } = options
+  const tables =
+    connections.get(client) ??
+    new Map<string, NonNullable<Store.Store['connect']>>()
+  connections.set(client, tables)
+  const connect = tables.get(table) ?? Broadcast.create()
+  tables.set(table, connect)
+  return connect
+}
 
 /**
  * Returns whether `error` is Postgres's refusal of a query that names no table (`42P01`). Clients
