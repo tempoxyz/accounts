@@ -190,7 +190,10 @@ export function preload(auth: Config, options: preload.Options = {}): void {
     entry: {
       options,
       redirectUri,
-      sheet: Sheet.create({ url: frameUrl(auth, { redirectUri }) }),
+      sheet: Sheet.create({
+        onDropped: (callback) => revokeDropped(auth, callback),
+        url: frameUrl(auth, { redirectUri }),
+      }),
     },
     type: 'preload',
   })
@@ -733,7 +736,10 @@ async function authorize<
     }
     const request = toRequest(popupUrl)
     if (mode === 'iframe')
-      sheet ??= Sheet.create({ url: frameUrl(auth, { redirectUri }) })
+      sheet ??= Sheet.create({
+        onDropped: (callback) => revokeDropped(auth, callback),
+        url: frameUrl(auth, { redirectUri }),
+      })
     name = channel({ state })
     // A popup's callback page reads the item, in either mode, since the dialog can fall back to one.
     // A custom store can take long, so the signal and a later sign-in end the wait.
@@ -849,7 +855,7 @@ async function authorize<
     }
     // Tempo ID redeemed the code of a request in the web message mode, and posted its authorization.
     if ('authorization' in callback) {
-      const authorization = await (async () => {
+      const authorization = (() => {
         try {
           return redirect.handleResult({
             accessKey: rest.accessKey,
@@ -860,10 +866,11 @@ async function authorize<
           }) as result
         } catch (error) {
           // No session holds the refresh token of a refused response, so it is revoked, as a refused
-          // redemption's is. A failed revocation leaves the refusal as the error.
+          // redemption's is. The call rejects at once, and the revocation runs beside it, so a slow
+          // or failing revocation holds back no refusal.
           const refreshToken = callback.authorization.refresh_token
           if (typeof refreshToken === 'string')
-            await Api.revoke(auth, { refreshToken }).catch(() => undefined)
+            void Api.revoke(auth, { refreshToken }).catch(() => undefined)
           throw error
         }
       })()
@@ -1004,6 +1011,19 @@ declare namespace discard {
     /** The redemption of the callback's code, which settles after the call ended. */
     redemption: Promise<{ refreshToken?: string | undefined }>
   }
+}
+
+/**
+ * Revokes the refresh token of an authorization that the frame posts for a sign-in that ended
+ * before it, such as one that the user closed while Tempo ID redeemed its code. No caller holds the
+ * token. A callback URL holds only a code, which issues nothing unredeemed.
+ */
+function revokeDropped(auth: Config, callback: Callback.Received) {
+  if (!('authorization' in callback)) return
+  const refreshToken = callback.authorization.refresh_token
+  // The sign-in already ended, so no call waits for the revocation, and a failed one changes nothing.
+  if (typeof refreshToken === 'string')
+    void Api.revoke(auth, { refreshToken }).catch(() => undefined)
 }
 
 export declare namespace signIn {

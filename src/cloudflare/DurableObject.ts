@@ -9,6 +9,7 @@ import type { TransactionReceipt } from 'viem'
 import * as Accounts from '../Accounts.js'
 import * as InternalConnections from '../internal/Connections.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
+import * as Dpop from '../internal/Dpop.js'
 import * as Rpc from './Rpc.js'
 import * as Store from './Store.js'
 
@@ -226,7 +227,9 @@ export declare namespace connections {
  *
  * A DPoP key binds the session's tokens only if the object holds the same DPoP key at each
  * refresh. The object can lose its memory at any time, so `config` imports a stored DPoP key,
- * which `crypto.subtle.importKey` does asynchronously.
+ * which `crypto.subtle.importKey` does asynchronously. The object refuses each call of a Worker's
+ * instance whose `dpop` differs from the `dpop` of `config`, since the object signs each proof. A
+ * call that ends a session passes, so the session's refresh token is still revoked.
  *
  * The Worker's Wrangler configuration binds the class with a SQLite migration:
  *
@@ -243,8 +246,9 @@ export declare namespace connections {
  * The error reaches the Worker's call.
  * @throws {Accounts.RedirectUriRequiredError} In an object, from `start` without a `redirectUri`.
  * The error reaches the Worker's call.
- * @throws {Accounts.RequestError} In an object, as the `backend` plugin's actions throw it. The
- * refusal reaches the Worker's call.
+ * @throws {Accounts.RequestError} In an object, as the `backend` plugin's actions throw it, and with
+ * `invalid_dpop_proof` and status 400 for a Worker's instance whose `dpop` differs from the `dpop`
+ * of `config`. The refusal reaches the Worker's call.
  *
  * @example
  * ```ts
@@ -303,7 +307,13 @@ export function sessions<env>(
      * The sessions in the object's storage, which the first call creates and concurrent calls share.
      * An alarm needs none.
      */
-    #instance: Promise<BackendSessions.create.ReturnType> | undefined
+    #instance:
+      | Promise<{
+          /** The thumbprint of the DPoP key of `config`. Absent without one. */
+          jkt: string | undefined
+          sessions: BackendSessions.create.ReturnType
+        }>
+      | undefined
 
     /** Deletes the expired entries. An alarm can fire more than once, which changes nothing. */
     alarm() {
@@ -320,7 +330,7 @@ export function sessions<env>(
       options: sessions.Call<{ id: string; issuedAt?: number | undefined }>,
     ) {
       return Rpc.wrap(async () =>
-        (await this.#sessions(options)).end({
+        (await this.#unchecked(options)).end({
           id: options.id,
           issuedAt: options.issuedAt,
           revoke: false,
@@ -330,7 +340,7 @@ export function sessions<env>(
 
     end(options: sessions.Call<{ id: string }>) {
       return Rpc.wrap(async () =>
-        (await this.#sessions(options)).end({ id: options.id }),
+        (await this.#unchecked(options)).end({ id: options.id }),
       )
     }
 
@@ -342,7 +352,7 @@ export function sessions<env>(
         sid: string
       }>,
     ) {
-      return Rpc.wrap(async () => (await this.#sessions(options)).end(options))
+      return Rpc.wrap(async () => (await this.#unchecked(options)).end(options))
     }
 
     get(options: sessions.Call<{ id: string }>) {
@@ -370,12 +380,14 @@ export function sessions<env>(
 
     close(options: sessions.Call<BackendSessions.close.Options>) {
       return Rpc.wrap(async () =>
-        (await this.#sessions(options)).close(options),
+        (await this.#unchecked(options)).close(options),
       )
     }
 
     link(options: sessions.Call<BackendSessions.link.Options>) {
-      return Rpc.wrap(async () => (await this.#sessions(options)).link(options))
+      return Rpc.wrap(async () =>
+        (await this.#unchecked(options)).link(options),
+      )
     }
 
     removeItem(options: { key: string }) {
@@ -425,7 +437,7 @@ export function sessions<env>(
 
     unlink(options: sessions.Call<BackendSessions.unlink.Options>) {
       return Rpc.wrap(async () =>
-        (await this.#sessions(options)).unlink(options),
+        (await this.#unchecked(options)).unlink(options),
       )
     }
 
@@ -433,9 +445,35 @@ export function sessions<env>(
      * Returns the sessions of the app that the object's name holds. Without a `url` of `config`,
      * the sessions use `tempoIdUrl`, the Tempo ID of the Worker's instance, and without a `scope`
      * of `config`, the `scope` of the Worker's instance. A configuration that rejects leaves no
-     * instance, so the next call reads it again.
+     * instance, so the next call reads it again. Throws `invalid_dpop_proof` for a call whose `jkt`
+     * names another DPoP key than the DPoP key of `config`, or a DPoP key that `config` lacks.
      */
-    #sessions(call: sessions.Call<object>) {
+    async #sessions(call: sessions.Call<object>) {
+      const { jkt, sessions } = await this.#configure(call)
+      // The object signs each proof of the session, so the Worker's DPoP key would bind no token.
+      if (call.jkt !== undefined && call.jkt !== jkt)
+        throw new Accounts.RequestError({
+          code: 'invalid_dpop_proof',
+          message: jkt
+            ? 'Invalid DPoP key: the instance holds another DPoP key than the configuration of the sessions, which binds their tokens. Set the same `dpop` in both.'
+            : 'Missing DPoP key: the configuration of the sessions holds no DPoP key, which binds their tokens. Set the `dpop` of the instance in it.',
+          reason: 'invalid_dpop_proof',
+          status: 400,
+        })
+      return sessions
+    }
+
+    /**
+     * Returns the sessions of the configuration without the check of `jkt`, for the calls that end
+     * a session or write the index of a `sid`. They sign no DPoP proof, so a Worker of another
+     * DPoP key still revokes and deletes the sessions that it holds.
+     */
+    async #unchecked(call: sessions.Call<object>) {
+      return (await this.#configure(call)).sessions
+    }
+
+    /** Returns the sessions of the configuration, which the first call creates and concurrent calls share. */
+    #configure(call: sessions.Call<object>) {
       if (this.#instance) return this.#instance
       const { scope, tempoIdUrl } = call
       const instance = (async () => {
@@ -443,15 +481,18 @@ export function sessions<env>(
         const configured = await config(this.env, { clientId })
         // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
         // each falls back to the Worker's instance.
-        return BackendSessions.create(
-          Accounts.create({
-            ...configured,
-            clientId,
-            scope: configured.scope ?? scope,
-            url: configured.url ?? tempoIdUrl,
-          }).config,
-          { store: this.#store },
-        )
+        return {
+          jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
+          sessions: BackendSessions.create(
+            Accounts.create({
+              ...configured,
+              clientId,
+              scope: configured.scope ?? scope,
+              url: configured.url ?? tempoIdUrl,
+            }).config,
+            { store: this.#store },
+          ),
+        }
       })().catch((error: unknown) => {
         this.#instance = undefined
         throw error
@@ -584,6 +625,13 @@ export declare namespace sessions {
    * instance, which `Sessions.durableObject` sends with each call.
    */
   type Call<options> = options & {
+    /**
+     * The thumbprint of the DPoP key of the Worker's instance (RFC 7638). The object refuses a call
+     * that issues or uses tokens if `config` holds another DPoP key, or none. A call that ends a
+     * session, or writes the index of a `sid`, passes. Absent without a DPoP key, and from a
+     * Worker of an earlier release.
+     */
+    jkt?: string | undefined
     /**
      * The `scope` of the Worker's instance. The object's sessions use it without a `scope` of
      * `config`, so a sign-in requests the scopes of the Worker's instance. Absent from a Worker of

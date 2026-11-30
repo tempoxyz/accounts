@@ -21,6 +21,7 @@ import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
 import * as BackendOperations from './internal/BackendOperations.js'
 import * as AccountActions from './actions/account.js'
+import type * as PasskeyActions from './actions/passkey.js'
 import type * as GuestActions from './actions/guest.js'
 import * as AccessKey_internal from './internal/AccessKey.js'
 import * as Actions from './internal/Actions.js'
@@ -401,7 +402,6 @@ export declare namespace RequestError {
     | 'missing_permissions'
     | 'not_configurable'
     | 'origin_required'
-    | 'owner_app_taken'
     | 'owner_exists'
     | 'owner_unavailable'
     | 'passkey_limit'
@@ -477,9 +477,13 @@ export class SignedOutError extends Error {
 
   constructor(options: SignedOutError.Options = {}) {
     super(
-      options.pending
-        ? "The client's account holds no session while the instance reads the saved session or a sign-in runs. Await `session.get()` or the sign-in before sending."
-        : "The client's account is signed out. Sign in before sending.",
+      (() => {
+        if (options.stateless)
+          return "The instance keeps no session without a `store` outside a browser. Pass the sign-in's session as `session`, or create the instance with a `store`."
+        if (options.pending)
+          return "The client's account holds no session while the instance reads the saved session or a sign-in runs. Await `session.get()` or the sign-in before sending."
+        return "The client's account is signed out. Sign in before sending."
+      })(),
       { cause: options.cause },
     )
   }
@@ -497,6 +501,11 @@ export declare namespace SignedOutError {
      * sign-in runs. Defaults to `false`.
      */
     pending?: boolean | undefined
+    /**
+     * Whether the instance keeps no session, since it runs outside a browser without a `store`. A
+     * sign-in then returns its session and keeps none. Defaults to `false`.
+     */
+    stateless?: boolean | undefined
   }
 }
 
@@ -555,6 +564,12 @@ export type Config = {
    * holds one. `JSON.stringify` and `util.inspect` of the configuration show it as `[redacted]`.
    */
   clientSecret?: string | undefined
+  /**
+   * Runs the creation ceremony of a new passkey, in place of `navigator.credentials.create`, such as
+   * for `passkey.register` and a new user's passkey account at `email.signIn`. The `passkey` plugin
+   * sets its own `createFn`.
+   */
+  createFn?: PasskeyActions.register.Options['createFn'] | undefined
   /**
    * The DPoP key that binds the app's tokens ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)).
    * Each token request sends a proof from it, and Tempo ID issues `DPoP` tokens. Absent, the tokens
@@ -795,7 +810,8 @@ export type Accounts<
      * browser, with no sign-in. Sets the session, and returns it, or empties it and returns
      * `undefined` when the browser holds no Tempo ID session. If the instance holds no session
      * at the empty result, that result writes nothing to the store, so another tab's sign-in during
-     * the call stays.
+     * the call stays. If the result replaces a session that the instance holds, the call revokes
+     * that session's refresh token in the background, as a sign-in does.
      * Only a
      * [first-party app](https://github.com/tempoxyz/id/blob/main/docs/apps.md#first-party-apps)
      * authorizes this way, and the access key must fit the
@@ -1379,15 +1395,20 @@ export type Accounts<
        * the refresh revokes its new tokens after the request.
        *
        * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
-       * refreshes the tokens once. Examples are an access token that expired at the API first, or a
-       * Tempo ID session that ended elsewhere.
+       * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
+       * body whose `error` is `invalid_token` refreshes them too. Examples are an access token
+       * that expired at the API first, or a Tempo ID session that ended elsewhere.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
-       * A stream body, a session without a refresh token, a failed refresh, and a sign-in of another
-       * user return the first response. A refused refresh token ends the session.
+       * A stream body returns the first response after the refresh, so the next call sends the new
+       * tokens.
        *
-       * A cross-origin API must list `WWW-Authenticate` in `Access-Control-Expose-Headers`. Without
-       * it, the page cannot read the challenge, and the call returns the first response.
+       * A session without a refresh token, a failed refresh, and a sign-in of another user return
+       * the first response. A refused refresh token ends the session.
+       *
+       * A cross-origin API that answers with no such body must list `WWW-Authenticate` in
+       * `Access-Control-Expose-Headers`. Without it, the page cannot read the challenge, and the
+       * call returns the first response.
        *
        * With the `backend` plugin, `fetch(request, parameters)` sends the request with the access
        * token of the session that the server request's session cookie names, after a refresh if
@@ -1484,17 +1505,20 @@ export type Accounts<
        * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
        * Returns `undefined` without a session or a refresh token. Overlapping calls on one store,
        * also in other tabs, send one request, and each returns the same session, unless its access
-       * token expired while the call waited.
+       * token expired while the call waited. A sign-out during the refresh, also in another tab,
+       * makes it return `undefined` and revoke the new tokens, so the status stays `signedOut`.
        *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
        *     earlier. Sign in again. This code carries no `reason`. In a browser, the lock
        *     serializes the refreshes of the store across every tab, so the first refusal throws.
        *     So does a lock in a process on a store of that process alone, such as `Store.memory`,
-       *     also without Web Locks, as in React Native.
-       *     Elsewhere, the lock spans one process only. Another process on the store, such as a
-       *     second run of a CLI on one `Store.file`, can rotate the same refresh token at once.
-       *     Tempo ID then refuses the token until that rotation returns. After the first
+       *     also without Web Locks, as in React Native. So does the lock file of `Store.file`. It
+       *     spans every process on the file, while the refresh still holds it. A rotation of the
+       *     token without an answer, or a recent refresh of another process without the lock file,
+       *     keeps the retry. Elsewhere, such as on `Store.redis`, whose lease passes no check,
+       *     another process on the store can rotate the same refresh token at once. Tempo ID then
+       *     refuses the token until that rotation returns. After the first
        *     `invalid_grant`, the refresh reads the store again. If the store holds other tokens,
        *     the refresh returns that session. Otherwise it sends the same refresh token again
        *     after one second, and receives that rotation's tokens. A second refusal throws.
@@ -1962,7 +1986,7 @@ export function create<
   const restores = plugins.some((plugin) => plugin.hooks?.restore !== undefined)
   // A store of one user's, a CLI's shared file, or a browser's IndexedDB holds the session. A
   // backend's instance passes no store, since it serves many users.
-  const enabled = merged.store !== undefined || typeof indexedDB !== 'undefined'
+  const enabled = !DefaultStore.none(merged.store)
 
   const ids = new Set<string>()
   for (const plugin of plugins) {
@@ -2837,11 +2861,8 @@ export function create<
           ...parameters,
           accessToken: token,
         })
-        if (
-          !Api.refusesToken(response) ||
-          !Api.resendable(parameters.init?.body)
-        )
-          return response
+        // An abort during the read of a slow body rejects at once, as the waits above do.
+        if (!(await until(Api.refusesToken(response)))) return response
 
         // The API refused a live access token. A slow device clock or a Tempo ID session that ended
         // elsewhere causes this. One refresh separates the two cases, as `account.get` does.
@@ -2858,6 +2879,9 @@ export function create<
           )
           if (failed) return response
         }
+        // A stream body reads once, so the call returns the first response. The refresh still ran,
+        // so the next call sends the new token, and a refused refresh token ends the session.
+        if (!Api.resendable(parameters.init?.body)) return response
         // The resend takes the token of the session that the subject check read, so a sign-in of
         // another user during the cancel of the first body never authenticates the request.
         const latest = context.session.get()

@@ -128,9 +128,11 @@ export function payable(
   // A fee token other than the payment's spends another limit, which the chain checks.
   const fees = (() => {
     if (relayed) return 0n
-    if (feeToken)
-      return Address.isEqual(feeToken, resolved.token) ? Retry.fees : 0n
-    return paysFees(resolved.token) ? Retry.fees : 0n
+    const pays = feeToken
+      ? Address.isEqual(feeToken, resolved.token)
+      : paysFees(resolved.token)
+    if (!pays) return 0n
+    return options.fee === 'any' ? 1n : Retry.fees
   })()
   const within = limits && Retry.within(limits, { fees, parameters })
   if (limits && within !== true && !(options.raises && within === false))
@@ -140,6 +142,12 @@ export function payable(
 
 export declare namespace payable {
   type Options = Pick<Payment, 'account' | 'amount' | 'chainId' | 'token'> & {
+    /**
+     * The fee that the limit of the fee token holds beside the amount: `estimate`, the 0.1 that a
+     * fee can take, or `any`, a fee above 0. With `any`, an amount of the whole limit does not
+     * send, since the chain reverts its transfer and charges the fee. Defaults to `estimate`.
+     */
+    fee?: 'any' | 'estimate' | undefined
     /**
      * The token that pays the fee of the transaction, such as the plugin's `feeToken`. Absent, the
      * payment's token pays it if it is a `USD` stablecoin other than MACH.

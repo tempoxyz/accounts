@@ -39,6 +39,7 @@ import * as AccountActions from '../actions/account.js'
 import * as Guest from '../actions/guest.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
+import * as DefaultStore from '../internal/DefaultStore.js'
 import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
@@ -858,7 +859,10 @@ export function mpp(options: mpp.Options = {}) {
         }
 
         const current = overrides.session ?? context.session.get()
-        if (!current) throw new Accounts.SignedOutError()
+        if (!current)
+          throw new Accounts.SignedOutError({
+            stateless: DefaultStore.none(context.config.store),
+          })
         // A guest session's key pair signs each charge as the root account, with no access key and
         // no identity, since Tempo ID issued it no tokens.
         const guest = overrides.session ? undefined : context.session.get()

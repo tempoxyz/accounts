@@ -22,6 +22,11 @@ import * as Lock from './Lock.js'
 import * as StoreValue from './StoreValue.js'
 import * as TempoAccount from './TempoAccount.js'
 
+/** Thrown by the check of a hold after a run of another process skipped the store's lock. */
+class LockBypassedError extends Error {
+  override readonly name = 'Session.LockBypassedError'
+}
+
 /** How a change yields to others. A sign-out overtakes every change that started before it. */
 export type ChangeOptions = {
   /**
@@ -61,6 +66,24 @@ export type ChangeOptions = {
    * change overtakes, so an update never writes an earlier user's tokens.
    */
   update?: boolean | undefined
+}
+
+/** The locks that a run of `exclusive` holds. */
+export type Hold = {
+  /**
+   * Throws once another process took the store's `lock` over, as the lock file of `Store.file` does
+   * after it goes stale. It also throws for a minute after a run of another process whose `lock`
+   * rejected, such as after a timeout, since that run sends without the lock. Absent for a store
+   * whose `lock` passes no check, such as `Store.redis`. On `Store.file`, a takeover runs the
+   * `exclusive` callback again under a new lock file, so the callback repeats its steps before the
+   * check. Its error after a run without the lock runs the callback no second time.
+   */
+  check?: (() => Promise<void>) | undefined
+  /**
+   * Whether the run holds the store's own `lock`, which spans every process on a shared store, such
+   * as the lock file of `Store.file`. `false` for a store without one, and when it rejected before the run.
+   */
+  store: boolean
 }
 
 /** One refresh token rotation that the store records. */
@@ -186,9 +209,9 @@ export function create(options: create.Options): create.ReturnType {
       ? new BroadcastChannel(`${name}:session`)
       : undefined
   // A sign-out applies at once, since the tab that signs out holds the lock through its logout
-  // request, unless this instance runs a refresh. The refresh then saves its new tokens first, and
-  // the sign-out revokes them. Any other change waits for the lock, so it follows a sign-out that
-  // asked for the lock first, which empties the tokens that another tab's refresh saved after it.
+  // request, unless this instance runs a refresh. The refresh then reads the sign-out from the
+  // store, and revokes its new tokens. Any other change waits for the lock. It then follows a
+  // sign-out that asked for the lock first.
   const receive = (data: unknown, connected?: boolean) => {
     const message = data as Message | undefined
     const options = {
@@ -500,12 +523,13 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Runs `fn` while no other run of the session's `exclusive` does. A browser's tabs share the
    * session through its store, so their Web Lock spans them. A shared store with a `lock` of its
-   * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. A run
-   * without `counted` saves no session, so another tab's sign-out applies at once beside it. A run
-   * with `local` holds only the Web Lock, where Web Locks exist.
+   * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. `fn`
+   * receives whether it holds the store's own lock, and the lock's check. A run without `counted` saves no
+   * session, so another tab's sign-out applies at once beside it. A run with `local` holds only the Web
+   * Lock, where Web Locks exist.
    */
   function exclusive<value>(
-    fn: () => Promise<value>,
+    fn: (hold: Hold) => Promise<value>,
     options: {
       counted?: boolean | undefined
       local?: boolean | undefined
@@ -514,15 +538,41 @@ export function create(options: create.Options): create.ReturnType {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
     const counts = options.counted !== false
-    const counted = async () => {
-      if (!counts) return await fn()
+    /** Returns the run of `fn` that holds `hold`. */
+    const counted = (hold: Hold) => async () => {
+      if (!counts) return await fn(hold)
       exclusives += 1
       try {
-        return await fn()
+        return await fn(hold)
       } finally {
         exclusives -= 1
       }
     }
+    const unheld = counted({ store: false })
+    // A run whose store lock rejected, such as after a timeout, can send the refresh token beside
+    // the lock's holder. It marks the store first, so the holder's check throws for
+    // `bypassWindow`, and the holder's refusal of the token is not final.
+    const marker = `${name}:bypassed`
+    const bypass = async () => {
+      const at = Date.now()
+      await store
+        ?.setItem(marker, at, { expiresAt: at + bypassWindow })
+        .catch(() => undefined)
+      return await unheld()
+    }
+    /** Runs `fn` under the store's lock, whose check also throws after a recent `bypass`. */
+    const held = (check?: () => Promise<void>) =>
+      counted({
+        check:
+          check &&
+          (async () => {
+            await check()
+            const at = await store?.getItem(marker)
+            if (typeof at === 'number' && Date.now() - at < bypassWindow)
+              throw new LockBypassedError()
+          }),
+        store: true,
+      })()
     // The store's lock takes a name apart from the Web Lock's, so a store that locks with Web Locks
     // never waits for the lock that its caller holds.
     const key = `${name}:store`
@@ -533,18 +583,19 @@ export function create(options: create.Options): create.ReturnType {
     if (!locks && fallback)
       return fallback(key, async () => {
         let started = false
-        const run = () => {
+        const run = (check?: () => Promise<void>) => {
           started = true
-          return counted()
+          return held(check)
         }
         return await lock(key, run).catch((error: unknown) => {
           if (started) throw error
-          return counted()
+          return bypass()
         })
       })
-    if (!locks) return lock(key, counted)
+    // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
+    if (!locks) return lock(key, unheld)
     if (!store?.lock || store.local || options.local)
-      return locks.request(`${name}:exclusive`, counted)
+      return locks.request(`${name}:exclusive`, unheld)
     // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
     // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
     // token once. The Web Lock orders the runs within the process first, so they wait in order.
@@ -552,13 +603,13 @@ export function create(options: create.Options): create.ReturnType {
     // holds the Web Lock alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
     return locks.request(`${name}:exclusive`, async () => {
       let started = false
-      const run = () => {
+      const run = (check?: () => Promise<void>) => {
         started = true
-        return counted()
+        return held(check)
       }
       return await lock(key, run).catch((error: unknown) => {
         if (started) throw error
-        return counted()
+        return bypass()
       })
     })
   }
@@ -639,6 +690,17 @@ export function create(options: create.Options): create.ReturnType {
     const session = context().session
     if (options.hooks && machines.signsIn({ current, session }))
       void (async () => onSignIn?.(session!))().catch(() => undefined)
+    // Another context's sign-out emptied the session. Its message then finds no session here, so the
+    // reload runs the sign-out hooks. An expired session that the reload keeps for its renewal is no
+    // sign-out.
+    if (
+      machines.endsOnReload({
+        current,
+        renewing: context().renewing,
+        session,
+      })
+    )
+      void (async () => onSignOut?.())().catch(() => undefined)
     return session
   }
 
@@ -1041,9 +1103,9 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Revokes the refresh token of `session`, which a sign-in replaced, under the lock, unless a
-   * refresh rotated it or a context revoked it. It ends no Tempo ID session. A failed revocation
-   * leaves the token live.
+   * Revokes the refresh token of `session`, which a sign-in or a restore replaced, under the lock,
+   * unless a refresh rotated it or a context revoked it. It ends no Tempo ID session. A failed
+   * revocation leaves the token live.
    */
   async function revokeReplaced(session: Session.Any, since: number) {
     const { refreshToken } = session
@@ -1658,11 +1720,17 @@ export function create(options: create.Options): create.ReturnType {
           // record of the rotation also stays.
           const received = session.refreshToken!
           const known = entries?.find((entry) => entry.from === digest(sent))
+          // A browser's Web Locks span every context on the store, and the refresh holds them, so
+          // no other context received the new token, also after a failed read of the rotations.
+          const spansContexts =
+            typeof indexedDB !== 'undefined' &&
+            !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
           const shared = machines.shares({
             digest: digest(received),
             digests,
             entries,
             received,
+            spansContexts,
           })
           await Promise.all([
             revoked.write(digests, [sent]),
@@ -1745,6 +1813,11 @@ export function create(options: create.Options): create.ReturnType {
           // sign-out reads.
           const signIn = !!session && !options.update && !options.restore
           const replaced = signIn ? context().session : undefined
+          const revocable = machines.revokesReplaced({
+            held: context().session,
+            session,
+            update: !!options.update,
+          })
           // Another context, such as a second run of a CLI's login, can have saved a session that this
           // instance never read. The sign-in's save replaces it, so the read starts before the save,
           // and the sign-in never waits for it.
@@ -1806,13 +1879,9 @@ export function create(options: create.Options): create.ReturnType {
             }
             throw saved.error
           }
-          // The revocation runs beside the sign-in, so the sign-in waits for no round trip, and it
-          // rejects nothing.
-          if (
-            replaced?.refreshToken &&
-            replaced.refreshToken !== session?.refreshToken
-          )
-            void revokeReplaced(replaced, since)
+          // The revocation runs beside the sign-in or the restore, such as `authorize`, so the change
+          // waits for no round trip, and it rejects nothing.
+          if (revocable) void revokeReplaced(revocable, since)
           if (overwriting)
             void overwriting.then(async (stored) => {
               const overwritten = machines.overwrites({
@@ -2482,9 +2551,9 @@ export declare namespace create {
     }) => Promise<Session.Any | undefined>
     /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of a
-     * browser, through its Web Locks.
+     * browser, through its Web Locks. `fn` receives the locks that the run holds.
      */
-    exclusive: <value>(fn: () => Promise<value>) => Promise<value>
+    exclusive: <value>(fn: (hold: Hold) => Promise<value>) => Promise<value>
     /**
      * Starts the one read of the saved session that `load` shares, such as beside a restore's own
      * reads. The next `load` takes its result, a failure too, and a later `load` reads again. Never
@@ -2567,6 +2636,12 @@ export type Status<session extends Session.Any = Session.Any> = {
     ) => void,
   ) => () => void
 }
+
+/**
+ * Milliseconds that the run of another process without the store's lock makes the check of a hold
+ * throw, which covers its refresh request.
+ */
+const bypassWindow = 60_000
 
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8
@@ -4085,7 +4160,7 @@ export namespace machines {
    *
    * | Case                                                          | Result |
    * | ------------------------------------------------------------- | ------ |
-   * | The read of the rotations failed                              | true   |
+   * | The read of the rotations failed, outside a browser           | true   |
    * | The revoked digests hold the new token                        | true   |
    * | A rotation names the new token as its successor or its source | true   |
    * | Otherwise                                                     | false  |
@@ -4093,8 +4168,8 @@ export namespace machines {
   export function shares(
     options: machines.shares.Options,
   ): machines.shares.ReturnType {
-    const { digest, digests, entries, received } = options
-    if (!entries) return true
+    const { digest, digests, entries, received, spansContexts } = options
+    if (!entries) return !spansContexts
     if (digests.includes(digest)) return true
     return entries.some(
       (entry) => entry.to === received || entry.from === digest,
@@ -4111,6 +4186,11 @@ export namespace machines {
       entries: readonly Rotation[] | undefined
       /** The new refresh token. */
       received: string
+      /**
+       * Whether Web Locks span every context on the store, as in a browser, where the refresh holds
+       * them, so no other context received the new token.
+       */
+      spansContexts: boolean
     }
 
     type ReturnType = boolean
@@ -4481,6 +4561,34 @@ export namespace machines {
   }
 
   /**
+   * Returns the session whose refresh token a change's commit revokes: the session that the
+   * instance holds, which the result replaces. A sign-in replaces it, and so does a restore, such as
+   * an `authorize` of a new access key. An update of the same session's tokens, an empty result, and
+   * a result with the same refresh token revoke none.
+   */
+  export function revokesReplaced(
+    options: machines.revokesReplaced.Options,
+  ): machines.revokesReplaced.ReturnType {
+    const { held, session, update } = options
+    if (!session || update || !held?.refreshToken) return undefined
+    if (held.refreshToken === session.refreshToken) return undefined
+    return held
+  }
+
+  export declare namespace revokesReplaced {
+    type Options = {
+      /** The session that the instance holds when the change commits. */
+      held: Session.Any | undefined
+      /** The session of the change's result. Absent for an empty result. */
+      session: Session.Any | undefined
+      /** Whether the change updates the tokens of the session that the instance holds. */
+      update: boolean
+    }
+
+    type ReturnType = Session.Any | undefined
+  }
+
+  /**
    * Returns whether the stored session replaces the instance's, as {@link newer} decides. After a
    * failed write, the store can hold this instance's earlier copy, such as the session that a
    * sign-out failed to empty, so only the same user's later tokens replace it.
@@ -4774,6 +4882,30 @@ export namespace machines {
       context: session.Context
       /** The session that the store holds. */
       stored: Session.Any | undefined
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether a reload that read another context's sign-out ends the instance's session, for
+   * the plugins' `afterSignOut` hooks: it held a session, and keeps none, also none for a renewal.
+   */
+  export function endsOnReload(
+    options: machines.endsOnReload.Options,
+  ): machines.endsOnReload.ReturnType {
+    const { current, renewing, session } = options
+    return !!current && !session && !renewing
+  }
+
+  export declare namespace endsOnReload {
+    type Options = {
+      /** The instance's session before the reload. */
+      current: Session.Any | undefined
+      /** The expired session that the reload keeps for the next authorization. Absent without one. */
+      renewing: Session.Any | undefined
+      /** The instance's session after the reload. */
+      session: Session.Any | undefined
     }
 
     type ReturnType = boolean

@@ -151,6 +151,22 @@ export function create(options: create.Options): Handler.Handler {
         })
         // `verify` rejects only with errors.
         .catch((error: Error) => error)
+      // A new proof fixes a proof that fails, so the caller signs one rather than refresh its token
+      // (RFC 9449 §7.1). A Bearer request receives the Bearer challenge.
+      if (
+        token instanceof AccessToken.InvalidError &&
+        token.reason === 'invalid_dpop_proof' &&
+        scheme?.toLowerCase() === 'dpop'
+      )
+        return failure({
+          headers: {
+            'www-authenticate': `DPoP error="invalid_dpop_proof", algs="${Dpop.algorithms.join(' ')}"`,
+          },
+          message:
+            'Invalid DPoP proof: the proof is missing, does not verify, or names another request, access token, or DPoP key. Send a new proof for the request.',
+          reason: 'invalid_dpop_proof',
+          status: 401,
+        })
       if (token instanceof AccessToken.InvalidError) return unauthorized(scheme)
       // The issuer's key set cannot be fetched, so the token can still be valid.
       if (token instanceof RequestError && token.status === 0)

@@ -45,6 +45,7 @@ import type * as Accounts from '../Accounts.js'
 import {
   AccessKeyRequiredError,
   RequestError,
+  RevokedError,
   SignedOutError,
   SupersededError,
 } from '../Accounts.js'
@@ -270,8 +271,9 @@ export declare namespace RetryClosedError {
  * as on a backend, the access key of that session sends it. Without `relay`, the
  * limit of the fee token must also hold 0.1 for the fee: `feeToken` or the chain's, else the payment's token if
  * it is a `USD` stablecoin other than MACH. A sponsoring `transport` counts as
- * no relay. Outside a page, the access key sends any amount within the whole limit. With the `device`
- * plugin, it also sends an amount above the limit, and the retry of the spent limit raises it.
+ * no relay. Outside a page, the access key sends any amount below the whole limit, also up to it
+ * with `relay`, a `transport`, or a fee token of another limit. With the `device` plugin, it also sends an amount
+ * above the limit, and the retry of the spent limit raises it.
  *
  * @example
  * ```ts
@@ -303,9 +305,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
   // Only a page shows Tempo ID's screens, which fix a transaction that the node refuses.
   const page = typeof document !== 'undefined'
 
-  // The `session.accessToken` of each instance, by its configuration, which `extend` sets. The relay
-  // route's requests read it, so they refresh, wait, and check the DPoP binding as `session.fetch`.
-  const sessionTokens = new WeakMap<Accounts.Config, () => Promise<string>>()
+  // The `session.accessToken` and `session.fetch` of each instance, by its configuration, which
+  // `extend` sets. The relay route's requests send through them, so they refresh, wait, check the
+  // DPoP binding, and refresh once at a refusal of the access token, as `session.fetch` does.
+  const sessions = new WeakMap<
+    Accounts.Config,
+    {
+      accessToken: () => Promise<string>
+      fetch: (
+        parameters: Actions_accounts.fetch.Parameters,
+      ) => Promise<Response>
+    }
+  >()
   // The `device.request` of each instance with the `device` plugin, which `extend` sets. Outside a
   // page, the retry shows the code of its device grant through it.
   const deviceRequests = new WeakMap<
@@ -1271,7 +1282,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * or `clientId`. With `include`, any route does, and with `omit`, none, as for a fixed
        * session's client. A request that already names an `Authorization` header, such as from a
        * relay URL's credentials, keeps it. Without a token, such as while signed out, after a failed
-       * refresh, or for a token that another DPoP key binds, the request carries none.
+       * refresh, or for a token that another DPoP key binds, the request carries none. If the route
+       * refuses the access token with an `invalid_token` challenge, such as where its clock reads the
+       * token as expired, the tokens refresh once and the request goes again, as `session.fetch` sends it.
+       * A page reads the challenge of a route at another origin only if the route lists
+       * `WWW-Authenticate` in `Access-Control-Expose-Headers`.
        */
       async function relayFetch(
         input: string | URL | Request,
@@ -1288,14 +1303,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         )
           return send()
 
-        const token = await sessionTokens
-          .get(config)?.()
-          .catch(() => undefined)
-        if (!token) return send()
-        return Actions_accounts.fetch(config, {
-          accessToken: token,
-          init,
-          url,
+        const session = sessions.get(config)
+        if (!session) return send()
+        // `session.fetch` reads the access token once. A failure of that read, such as a sign-out or
+        // a failed refresh, sends the request without a token. Only the request's own failure, a
+        // `TypeError` of `fetch` or an abort, rejects.
+        return session.fetch({ init, url }).catch((error: unknown) => {
+          if (error instanceof TypeError) throw error
+          if (error instanceof Error && error.name === 'AbortError') throw error
+          return send()
         })
       }
 
@@ -1334,7 +1350,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * Returns `undefined` when the instance holds another user's session.
        */
       async function accessToken(session: Session.Any) {
-        const read = sessionTokens.get(config)
+        const read = sessions.get(config)?.accessToken
         const token = await (async () => {
           // An instance that the `relay` plugin extends without a session refreshes through the
           // context alone.
@@ -1455,7 +1471,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * drops the material of the session's access key that it revoked. The access key stays as
        * data, as one that another app holds, so the next transaction rejects with
        * `Accounts.AccessKeyRequiredError` before the node receives it, and the store keeps no private
-       * key that signs nothing.
+       * key that signs nothing. A {@link RevokedError}, for an access key that the chain holds
+       * revoked already, such as after a revocation on Tempo ID's connections page, drops it too.
        */
       async function revokeOwn<value>(
         accessKey: AccessKey.revoke.Parameters['accessKey'],
@@ -1463,10 +1480,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           accessToken: (() => Promise<string | undefined>) | undefined,
         ) => Promise<value>,
       ) {
-        const result = await fn(ownAccessToken(accessKey))
+        const result = await fn(ownAccessToken(accessKey)).catch(
+          async (error: unknown) => {
+            if (error instanceof RevokedError) await drop(accessKey)
+            throw error
+          },
+        )
+        await drop(accessKey)
+        return result
+      }
+
+      /**
+       * Drops the material of the session's access key `accessKey`, which the chain holds revoked,
+       * and keeps the access key as data.
+       */
+      async function drop(accessKey: AccessKey.revoke.Parameters['accessKey']) {
         const session = context.session.get()
         // A guest session holds no access key.
-        if (!session || Session.guest(session)) return result
+        if (!session || Session.guest(session)) return
         const address = (
           typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
         ).toLowerCase()
@@ -1489,9 +1520,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           accessKeys?.every((entry, i) => entry === session.accessKeys![i]) !==
             false
         )
-          return result
+          return
         await context.session.change({ update: true }).commit(next)
-        return result
       }
 
       /**
@@ -2618,6 +2648,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   const { status } = context.session.status.get()
                   return status === 'pending' || status === 'reauthorizing'
                 },
+                stateless: DefaultStore.none(context.config.store),
               },
             )
 
@@ -2773,8 +2804,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            * app's own, need no scope: they send the session's access token to
            * `POST /v1/access-keys/revoke`, for any app. On a page without a live access token,
            * such as after a failed refresh, they send the session cookie, as for any other access
-           * key. Once Tempo ID revokes the session's own access key, the session keeps it without
-           * its private key, so the store holds no material that signs nothing. As for an access
+           * key. Once Tempo ID revokes the session's own access key, or finds it revoked already,
+           * the session keeps it without its private key, so the store holds no material that
+           * signs nothing. As for an access
            * key of another app, the next transaction rejects with
            * `Accounts.AccessKeyRequiredError`, and on a page a `token.transfer` opens Tempo ID's
            * payment page. An access key that the chain has not
@@ -3033,12 +3065,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           payment.session ?? context.session.get(),
           {
             ...payment,
+            // Outside a page, no payment page takes the payment, so the access key sends any amount
+            // below the whole limit, and the chain decides. An amount of the whole limit leaves no
+            // fee, so the chain would revert its transfer and charge the fee.
+            fee: page ? 'estimate' : 'any',
             feeToken,
             raises:
               !payment.session && retries !== false && retries.limit !== false,
-            // Outside a page, no payment page takes the payment, so the access key sends any amount
-            // within the whole limit, as before the allowance, and the chain decides.
-            relayed: !page || !!routing(payment.chainId).relay,
+            // Outside a page, a `transport` can sponsor the fee, such as a sponsor relay, so the
+            // access key sends up to the whole limit. Only the chain's own RPC leaves the fee to the
+            // limit.
+            relayed:
+              !!routing(payment.chainId).relay ||
+              (!page && resolve(payment.chainId).transport !== undefined),
           },
         )
         if (!transfer || !chainOf(payment.chainId)) return undefined
@@ -3068,7 +3107,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // A restored or new session reads its access key's mark before its first transaction.
       // The `relay` plugin extends a partial instance without a session, whose route sends no fill.
       if (instance.session)
-        sessionTokens.set(instance.config, instance.session.accessToken)
+        sessions.set(instance.config, {
+          accessToken: instance.session.accessToken,
+          // The page's form of `session.fetch`, which every instance with a session holds.
+          fetch: instance.session.fetch as (
+            parameters: Actions_accounts.fetch.Parameters,
+          ) => Promise<Response>,
+        })
       const devices = instance as unknown as Devices
       if (devices.device)
         deviceRequests.set(instance.config, devices.device.request)
@@ -3214,7 +3259,11 @@ export declare namespace viem {
      * `session.accessToken` returns, so the route can verify its caller. The object form's
      * `credentials` changes which routes receive it. A request whose URL holds its own credentials,
      * and a fixed `session`'s client, send none. Without a token, such as while signed out or after
-     * a failed refresh, a request carries none. In the object form of the plugin, it applies to the
+     * a failed refresh, a request carries none. If the route refuses the token with a 401 whose
+     * `WWW-Authenticate` names `invalid_token`, the tokens refresh once and the request goes
+     * again, as `session.fetch` sends it. A route at another origin must list `WWW-Authenticate`
+     * in `Access-Control-Expose-Headers`, or the page cannot read the challenge. In the object form
+     * of the plugin, it applies to the
      * same chain as `transport`, and other chains pay their own fees. A call's `transport` override
      * sends without it. Absent, each transaction pays its own fees, unless `transport` sponsors
      * them.

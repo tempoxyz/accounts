@@ -842,6 +842,108 @@ describe('Store.postgres', () => {
       `)
   })
 
+  test('behavior: a sign-out of one instance empties the session of an instance on another store of the same client at once', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const client = {
+      query: (text: string, values: readonly unknown[]) =>
+        database.query(text, [...values]),
+    }
+    await Postgres.create(client).setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // Each instance creates its own store on the app's one client, as two modules of an app do. The
+    // session holds no refresh token, so its sign-out sends no request.
+    const create = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        store: Postgres.create(client),
+        url: 'http://127.0.0.1:9',
+      })
+    const first = create()
+    const second = create()
+    await Promise.all([first.session.get(), second.session.get()])
+
+    // The second instance reads no store before its next refresh, so only a message tells it of the
+    // sign-out.
+    await first.signOut()
+
+    await expect
+      .poll(() => second.session.status.get().status, { timeout: 1_000 })
+      .toBe('signedOut')
+  })
+
+  test('behavior: connect delivers a message to the stores of the same client and table, and to no store of another table', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const client = {
+      query: (text: string, values: readonly unknown[]) =>
+        database.query(text, [...values]),
+    }
+    const received: string[] = []
+    const post = Postgres.create(client).connect!('session', () => {})
+    Postgres.create(client).connect!('session', () => received.push('same'))
+    Postgres.create(client, { table: 'other' }).connect!('session', () =>
+      received.push('other'),
+    )
+
+    post('signed out')
+    // Each listener receives the message in a later microtask, which runs before this one.
+    await Promise.resolve()
+
+    expect(received).toMatchInlineSnapshot(`
+      [
+        "same",
+      ]
+    `)
+  })
+
+  test('behavior: connect delivers no message between the stores of a frozen client, which holds no registry', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const client = Object.freeze({
+      query: (text: string, values: readonly unknown[]) =>
+        database.query(text, [...values]),
+    })
+    const received: string[] = []
+    const post = Postgres.create(client).connect!('session', () => {})
+    Postgres.create(client).connect!('session', () => received.push('same'))
+
+    post('signed out')
+    await Promise.resolve()
+
+    expect(received).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('behavior: a store of a Proxy client that forwards reads to another object reads and writes', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const pool = {
+      query: (text: string, values: readonly unknown[]) =>
+        database.query(text, [...values]),
+    }
+    // A client such as the `sql` export of `@vercel/postgres`, whose `get` trap reads from a pool.
+    const client = new Proxy({} as typeof pool, {
+      get: (_, property) => Reflect.get(pool, property),
+    })
+
+    const store = Postgres.create(client)
+    await store.setItem('key', 'value')
+
+    expect(await store.getItem('key')).toMatchInlineSnapshot(`"value"`)
+  })
+
   test('behavior: an instance adopts the sign-in of another instance on the store without the lock of other processes', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

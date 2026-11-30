@@ -311,7 +311,7 @@ export function refresh(
 
   // One refresh runs at a time, also across a browser's tabs, and each reads the stored session
   // first, so it never sends a refresh token that another tab rotated.
-  return context.session.exclusive(async () => {
+  return context.session.exclusive(async (hold) => {
     // A change that is no update yields only to a sign-out that empties this instance's session at
     // once, as its own does. Another tab's sign-out waits for the lock that the refresh holds, so
     // only the refresh's read of the store sets it, which the refresh's own change yields to.
@@ -395,7 +395,11 @@ export function refresh(
     // in React Native, the store's own lock serializes them. A store that outlives the process, such
     // as `Store.durableObject`, can hold the pending rotation of a run that a restart ended while
     // Tempo ID still rotates its token. A refusal of that token, or after a failed read of the
-    // rotations, is then not final.
+    // rotations, is then not final. The store's own lock, such as the lock file of `Store.file`,
+    // serializes the refreshes of every process on a shared store. A refusal under it is final only
+    // while its check shows that no other process took it over or ran without it, since such a
+    // process can rotate the token at once. A lock without a check, such as the lease of
+    // `Store.redis`, keeps the retry.
     const sentDigest = Hash.sha256(Bytes.fromString(refreshToken), {
       as: 'Hex',
     })
@@ -407,9 +411,18 @@ export function refresh(
       (context.config.store?.local === true &&
         !pending &&
         (locks || !!context.config.store.lock))
+    /** Returns whether a refusal is final, after the check of the store's lock passes. */
+    const finalRefusal = async () => {
+      if (final) return true
+      if (pending || !hold.store || !hold.check) return false
+      return await hold.check().then(
+        () => true,
+        () => false,
+      )
+    }
     // Where the lock spans every context, it serializes the refreshes of this store, so a refusal
-    // is final. Elsewhere, such as two runs of a CLI on one file, another process can rotate the
-    // same token at once, and Tempo ID refuses it until that rotation returns. After the first
+    // is final. Elsewhere, such as a shared store whose own lock rejected, another process can
+    // rotate the same token at once, and Tempo ID refuses it until that rotation returns. After the first
     // refusal, the refresh sends the same token again once, unless the store holds other tokens
     // already. An attempt after an unanswered one also retries a refusal.
     const send = () => Api.refresh(context.config, { refreshToken })
@@ -444,7 +457,7 @@ export function refresh(
           result.error.code === 'invalid_grant'
         const retry =
           unanswered(result.error) ||
-          (refusal && (rotating || (!final && !refused)))
+          (refusal && (rotating || (!refused && !(await finalRefusal()))))
         // After Tempo ID refused the token, the refresh ends with that refusal, whatever answered
         // the attempts after it, so the session never keeps the token.
         if (!retry || delay === undefined) throw refusalError ?? result.error
@@ -512,41 +525,26 @@ export function refresh(
       return change.fail(error, { unanswered: rotating || refused })
     })
     if (!tokens) return replaced
-    // A sign-in in another tab takes no lock, so the refresh reads the store again, and a newer
-    // session there overtakes it. The commit of an overtaken refresh changes nothing, and after a
-    // sign-out it revokes the new tokens.
-    const held = context.session.get()
-    const latest = await context.session.reload()
+    // A sign-in in another tab takes no lock, so the refresh reads the store again. A newer session
+    // there overtakes the refresh, and its commit changes nothing.
+    //
+    // After a sign-out, here or in another tab, the commit revokes the new tokens. It records the
+    // sent token as rotated, so a sign-out that waits for the lock revokes neither. The session
+    // stays empty, and the refresh returns no session.
+    await context.session.reload()
     // A refresh may omit the ID token, which still names the same user, so the session keeps it.
     const session = {
       ...current,
       ...tokens,
       idToken: tokens.idToken ?? current.idToken,
     }
-    const commit = () =>
-      change.commit(session).then(
-        () => session,
-        (error: unknown) => {
-          if (error instanceof SupersededError) return context.session.get()
-          throw error
-        },
-      )
-    // A sign-out in another tab emptied the store, and waits for this lock to revoke the token that
-    // it reads then. The new session goes to the store, so that sign-out revokes the new token, and
-    // never the rotated one. Without a lock that spans the contexts, the sign-out in another
-    // process can have ended, and the store stays empty. The commit then revokes the new tokens,
-    // and marks the sent token revoked, so a sign-out that waits for the lock skips it.
-    if (held && !latest) {
-      // A refusal or a sign-out in this instance emptied the session. The commit then revokes the
-      // new tokens, and records the sent token as rotated, so neither revokes it. The hand-off
-      // would set the session again, which that sign-out would keep. Another tab's sign-out also
-      // moves the version, and keeps the hand-off below.
-      if (change.refused() || signedOut()) return commit()
-      if (!spansContexts) return commit()
-      await context.session.change({ update: true }).commit(session)
-      return session
-    }
-    return commit()
+    return change.commit(session).then(
+      () => session,
+      (error: unknown) => {
+        if (error instanceof SupersededError) return context.session.get()
+        throw error
+      },
+    )
   })
 }
 

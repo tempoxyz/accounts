@@ -25,9 +25,9 @@ import * as Redis from './Redis.js'
  * hold runs, until the lease ends 120 seconds after the hold starts. So replicas that share the
  * table refresh a session's token once, also when the refresh outlasts the lease. A crashed
  * holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds. The instances on
- * one store hear each other's saved changes in memory through `connect`, so a sign-out empties the
- * session of every instance in the process at once. An instance in another process reads the
- * sign-out from the table at its next refresh.
+ * one table hear each other's saved changes in memory through `connect`, also through another store
+ * of the same `client`, so a sign-out empties the session of every such instance in the process at
+ * once. An instance in another process reads the sign-out from the table at its next refresh.
  *
  * `client` is any client with `query(text, values)`, such as a `pg` pool. Its refusals hold the
  * SQLSTATE in `code`, `errno`, or `meta.code`.
@@ -123,10 +123,13 @@ export function create(
   }
 
   return {
-    // The instances on the store in this process hear the saved changes of each other through it.
-    // A runtime without `WeakRef` has no `connect`, so its instances read sign-outs from the table
-    // instead.
-    ...(typeof WeakRef === 'function' ? { connect: Broadcast.create() } : {}),
+    // The instances on the table in this process hear the saved changes of each other through it,
+    // also through another store of the same client, such as one that each module of an app
+    // creates. A runtime without `WeakRef` has no `connect`, so its instances read sign-outs from
+    // the table instead.
+    ...(typeof WeakRef === 'function'
+      ? { connect: connection(client, { table }) }
+      : {}),
     async getItem(key) {
       const { rows } = await query(
         `select value from ${table} where key = $1 and (expires_at is null or expires_at > $2)`,
@@ -324,6 +327,36 @@ const lease = 30_000
 const holdLimit = 120_000
 
 /**
+ * The property of a client that holds the `connect` of each of its tables, by the quoted table name.
+ * The client owns the registry, so a client that the app drops frees it.
+ */
+const connections = Symbol('postgres.connections')
+
+/**
+ * Returns the `connect` of `options.table` of `client`, which each store of the pair shares. A
+ * client that holds no new property, such as a frozen wrapper or a Proxy that forwards reads to
+ * another object, gives each store its own `connect`.
+ */
+function connection(client: create.Client, options: { table: string }) {
+  const { table } = options
+  const owner = client as {
+    [connections]?: Map<string, NonNullable<Store.Store['connect']>>
+  }
+  // `Reflect.defineProperty` reports a refusal instead of throwing. A configurable property lets a
+  // Proxy's `get` trap return another value without breaking the Proxy's invariants.
+  if (!owner[connections])
+    Reflect.defineProperty(client, connections, {
+      configurable: true,
+      value: new Map(),
+    })
+  const tables = owner[connections]
+  if (!tables) return Broadcast.create()
+  const connect = tables.get(table) ?? Broadcast.create()
+  tables.set(table, connect)
+  return connect
+}
+
+/**
  * Returns whether `error` is Postgres's refusal of a query that names no table (`42P01`). Clients
  * hold the SQLSTATE in `code`, as `pg` and `postgres` do, in `errno`, as Bun's `SQL` does, or in
  * `meta.code`, as Prisma does.
@@ -341,7 +374,9 @@ function undefinedTable(error: unknown) {
 export declare namespace create {
   /**
    * A Postgres client with positional parameters, such as a `pg` pool or client. For `postgres`,
-   * pass `{ query: async (text, values) => ({ rows: await sql.unsafe(text, values) }) }`.
+   * pass `{ query: async (text, values) => ({ rows: await sql.unsafe(text, values) }) }`. Create
+   * such a wrapper once and pass the same object to each store, since the stores of one object
+   * share `connect`.
    */
   type Client = {
     /** Runs `text` with the positional `values`, and resolves with the rows. */

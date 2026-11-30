@@ -230,6 +230,64 @@ describe('machines.sheet', () => {
       ['post', undefined, 'q-b&challenge=m'],
     ])
   })
+
+  test('drops the callback of each request that the dialog hid before it, and routes the next request’s', () => {
+    const received: unknown[] = []
+    const actor = createActor(
+      machines.sheet.provide({
+        actions: {
+          onCallback: (args) => {
+            if (args.event.type === 'embed.callback')
+              received.push(['onCallback', args.event.id])
+          },
+          onDropped: (args) => {
+            if (args.event.type === 'embed.callback')
+              received.push(['onDropped', args.event.id])
+          },
+        },
+      }),
+    ).start()
+    const callback = (id: string) =>
+      ({
+        callback: { authorization: { refresh_token: `r-${id}` }, state: id },
+        id,
+        type: 'embed.callback',
+      }) as const
+
+    actor.send({ resources: false, trusted: true, type: 'embed.loaded' })
+    for (const id of ['a', 'b']) {
+      actor.send({ ...show(id), deferred: false })
+      actor.send({ id, type: 'embed.close' })
+      actor.send({ animate: false, type: 'hide' })
+    }
+    actor.send(callback('a'))
+    actor.send(callback('b'))
+    actor.send({ ...show('c'), deferred: false })
+    actor.send(callback('c'))
+
+    expect(actor.getSnapshot().context.ended).toMatchInlineSnapshot(`
+      [
+        "a",
+        "b",
+      ]
+    `)
+    expect(received).toMatchInlineSnapshot(`
+      [
+        [
+          "onDropped",
+          "a",
+        ],
+        [
+          "onDropped",
+          "b",
+        ],
+        [
+          "onCallback",
+          "c",
+        ],
+      ]
+    `)
+  })
 })
 
 describe('machines.automatic', () => {

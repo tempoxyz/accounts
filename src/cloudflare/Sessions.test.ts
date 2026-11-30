@@ -29,6 +29,7 @@ async function run(
         "import * as Accounts from '../Accounts.ts'",
         "import { backend } from '../plugins/backend.ts'",
         "import { DurableObject, Sessions } from './index.ts'",
+        'const dpop = async (jwk) => ({ jwk: { crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y }, privateKey: await crypto.subtle.importKey("jwk", jwk, { name: "ECDSA", namedCurve: "P-256" }, false, ["sign"]) })',
         `export const SESSIONS = DurableObject.sessions(${config})`,
         'export default {',
         '  async fetch(request, env) {',
@@ -165,4 +166,79 @@ describe('Sessions.durableObject', () => {
       ]
     `)
   })
+
+  test("behavior: refuses a call of an instance whose DPoP key differs from the DPoP key of the object's `config`", async () => {
+    const [a, b] = await Promise.all([jwk(), jwk()])
+    const config = (key: JsonWebKey | undefined) =>
+      key
+        ? `async () => ({ clientSecret: 'secret', dpop: await dpop(${JSON.stringify(key)}) })`
+        : "() => ({ clientSecret: 'secret' })"
+    const contents = (key: JsonWebKey | undefined) => [
+      'const scoped = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      `  dpop: ${key ? `await dpop(${JSON.stringify(key)})` : 'undefined'},`,
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'return Response.json(',
+      '  await scoped.backend.start({ par: false }).then(',
+      '    ({ url }) => new URL(url).pathname,',
+      '    (e) => `${e.name} ${e.reason} ${e.status}: ${e.message}`,',
+      '  ),',
+      ')',
+    ]
+
+    const result = await Promise.all([
+      run(contents(a), { config: config(undefined) }),
+      run(contents(a), { config: config(b) }),
+      run(contents(a), { config: config(a) }),
+      run(contents(undefined), { config: config(a) }),
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        "Accounts.RequestError invalid_dpop_proof 400: Missing DPoP key: the configuration of the sessions holds no DPoP key, which binds their tokens. Set the \`dpop\` of the instance in it.",
+        "Accounts.RequestError invalid_dpop_proof 400: Invalid DPoP key: the instance holds another DPoP key than the configuration of the sessions, which binds their tokens. Set the same \`dpop\` in both.",
+        "/oauth2/authorize",
+        "/oauth2/authorize",
+      ]
+    `)
+  })
+  test("behavior: ends a session for an instance whose DPoP key differs from the DPoP key of the object's `config`", async () => {
+    const key = await jwk()
+
+    const result = await run([
+      'const scoped = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      `  dpop: await dpop(${JSON.stringify(key)}),`,
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      "const ended = await scoped.backend.end({ id: 'session' }).then(() => 'ended', (e) => e.reason)",
+      "const discarded = await scoped.backend.end({ id: 'session', revoke: false }).then(() => 'ended', (e) => e.reason)",
+      'return Response.json([ended, discarded])',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        "ended",
+        "ended",
+      ]
+    `)
+  })
 })
+
+/** Returns a new P-256 private key as a JWK, which a test Worker imports as a DPoP key. */
+async function jwk() {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify'],
+  )
+  return crypto.subtle.exportKey('jwk', pair.privateKey)
+}

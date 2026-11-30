@@ -1171,35 +1171,52 @@ describe('machines.session', () => {
   describe('shares', () => {
     const rotation = { at: 1, from: '0xsent' }
     const cases = [
-      ['after a failed read of the rotations', [], undefined, true],
+      ['after a failed read of the rotations', [], undefined, false, true],
+      [
+        "after a failed read of the rotations under a browser's Web Locks",
+        [],
+        undefined,
+        true,
+        false,
+      ],
       [
         'when the revoked digests hold the new token',
         ['0xreceived'],
         [rotation],
+        false,
         true,
       ],
       [
         'when a rotation names the new token as its successor',
         [],
         [{ ...rotation, to: 'received' }],
+        false,
         true,
       ],
       [
         'when a rotation starts from the new token',
         [],
         [{ at: 1, from: '0xreceived' }],
+        false,
         true,
       ],
-      ['when no record names the new token', ['0xsent'], [rotation], false],
+      [
+        'when no record names the new token',
+        ['0xsent'],
+        [rotation],
+        false,
+        false,
+      ],
     ] as const
 
-    for (const [name, digests, entries, expected] of cases)
+    for (const [name, digests, entries, spansContexts, expected] of cases)
       test(`returns ${expected} ${name}`, () => {
         const result = machines.shares({
           digest: '0xreceived',
           digests,
           entries,
           received: 'received',
+          spansContexts,
         })
 
         expect(result).toBe(expected)
@@ -2216,6 +2233,36 @@ describe('machines.session', () => {
       })
   })
 
+  describe('revokesReplaced', () => {
+    const cases = [
+      [
+        "a sign-in's or a restore's new tokens",
+        expired,
+        renewed,
+        false,
+        'expired',
+      ],
+      ["another user's sign-in", expired, other, false, 'expired'],
+      [
+        'a result with the held refresh token',
+        renewed,
+        other,
+        false,
+        undefined,
+      ],
+      ['an update of the held tokens', expired, renewed, true, undefined],
+      ['an empty result', expired, undefined, false, undefined],
+      ['no held session', undefined, renewed, false, undefined],
+    ] as const
+
+    for (const [name, held, session, update, expected] of cases)
+      test(`revokes ${expected ?? 'nothing'} for ${name}`, () => {
+        const result = machines.revokesReplaced({ held, session, update })
+
+        expect(result?.refreshToken).toBe(expected)
+      })
+  })
+
   describe('renews', () => {
     const cases = [
       [
@@ -2435,6 +2482,28 @@ describe('machines.session', () => {
         "last": [],
       }
     `)
+  })
+
+  describe('endsOnReload', () => {
+    const cases = [
+      ["another context's sign-out", renewed, undefined, undefined, true],
+      [
+        'an expired session kept for its renewal',
+        expired,
+        expired,
+        undefined,
+        false,
+      ],
+      ['a session that the reload keeps', renewed, undefined, renewed, false],
+      ['no session held', undefined, undefined, undefined, false],
+    ] as const
+
+    for (const [name, current, renewing, session, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.endsOnReload({ current, renewing, session })
+
+        expect(result).toBe(expected)
+      })
   })
 
   describe('refusing', () => {
