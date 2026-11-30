@@ -1,3 +1,4 @@
+import { KeyAuthorization, SignatureEnvelope } from 'ox/tempo'
 import { afterEach, describe, expect, test, vi } from 'vp/test'
 
 import * as Authenticator from '../../../test/authenticator.js'
@@ -1696,5 +1697,90 @@ describe('background registration', () => {
     await provider.request({ method: 'wallet_disconnect' })
 
     expect(logout).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('server-issued login challenges', () => {
+  const origin = 'http://localhost'
+
+  /**
+   * Provider whose server ceremony runs against an in-process
+   * `Handler.webAuthn` that ignores a caller's `challenge` and issues its own,
+   * so the login's assertion never signs a requested digest.
+   */
+  function setup() {
+    const authenticator = Authenticator.create({ origin, rpId: 'localhost' })
+    vi.stubGlobal(
+      'window',
+      Object.assign(new EventTarget(), {
+        location: { hostname: 'localhost', origin },
+        navigator: { credentials: authenticator.credentials },
+      }),
+    )
+    const handler = handler_webAuthn({
+      kv: Kv.memory(),
+      origin,
+      path: '/webauthn',
+      rpId: 'localhost',
+      session: false,
+    })
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      if (!new URL(request.url).pathname.endsWith('/login/options')) return handler.fetch(request)
+      const { challenge: _, ...body } = (await request.json()) as Record<string, unknown>
+      return handler.fetch(new Request(request, { body: JSON.stringify(body), method: 'POST' }))
+    })
+    const create = (storage: Storage.Storage) =>
+      Provider.create({
+        adapter: webAuthn({ ceremony: WebAuthnCeremony.server({ url: `${origin}/webauthn` }) }),
+        chains: [chain],
+        storage,
+      })
+    return { create, provider: create(Storage.memory()) }
+  }
+
+  /** Connects with an access key and returns whether its authorization verifies. */
+  async function authorize(provider: ReturnType<typeof setup>['provider']) {
+    const { accounts } = await provider.request({
+      method: 'wallet_connect',
+      params: [
+        {
+          capabilities: {
+            authorizeAccessKey: {
+              address: '0x0000000000000000000000000000000000000001',
+              expiry: 2_000_000_000,
+              keyType: 'secp256k1',
+            },
+          },
+        },
+      ],
+    })
+    const authorization = accounts[0]!.capabilities.keyAuthorization!
+    return SignatureEnvelope.verify(SignatureEnvelope.fromRpc(authorization.signature), {
+      address: accounts[0]!.address,
+      payload: KeyAuthorization.getSignPayload(KeyAuthorization.fromRpc(authorization)),
+    })
+  }
+
+  test('behavior: signs a key authorization with a known passkey', async () => {
+    const { provider } = setup()
+    await provider.request({
+      method: 'wallet_connect',
+      params: [{ capabilities: { method: 'register', name: 'alice' } }],
+    })
+    await provider.request({ method: 'wallet_disconnect' })
+
+    expect(await authorize(provider)).toBe(true)
+  })
+
+  test('behavior: signs a key authorization with a passkey the page does not know', async () => {
+    const { create, provider } = setup()
+    await provider.request({
+      method: 'wallet_connect',
+      params: [{ capabilities: { method: 'register', name: 'alice' } }],
+    })
+
+    // A new page: no stored credential, so the login lets the authenticator pick the passkey.
+    expect(await authorize(create(Storage.memory()))).toBe(true)
   })
 })
