@@ -1223,7 +1223,8 @@ export type Accounts<
      * once the deposit arrives. A close of the deposit page rejects with
      * `Plugins.viem.RetryClosedError`. Outside a page, with the `device` plugin, a payment above the
      * access key's limit starts a device grant for an access key whose limit adds the amount, and the
-     * access key sends again after the approval. On a page, the payment page shows after a transfer that the
+     * access key sends again after the approval. A refusal or a failure of the grant rejects with its
+     * {@link RequestError}, such as `expired_token` for a code that the user did not approve. On a page, the payment page shows after a transfer that the
      * chain refuses for the access key, such as for its scopes or a spent limit, or for a balance
      * that is still low after the deposit. Without `account`, the session's account on the chain pays. The
      * instance reads the stored session first, and Tempo ID only if the session holds no account.
