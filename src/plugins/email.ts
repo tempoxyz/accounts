@@ -5,6 +5,7 @@
  */
 import * as EmailActions from '../actions/email.js'
 import type * as Api from '../internal/Api.js'
+import * as DefaultStore from '../internal/DefaultStore.js'
 import * as SignIn from '../internal/SignIn.js'
 import type * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
@@ -12,6 +13,28 @@ import type * as Session from '../Session.js'
 
 /** The milliseconds that Tempo ID's refusal of an unlisted chain holds for later sign-ins. */
 const unlistedTtl = 10 * 60_000
+
+/**
+ * Returns the store's key of the chains that Tempo ID refused as unlisted. The key names only the
+ * deployment, since its list of chains holds for each app.
+ */
+function unlistedKey(config: Plugin.Context['config']) {
+  return `tempo-id:unlisted:${new URL(config.url).origin}`
+}
+
+/**
+ * Returns the unexpired deadlines of a stored value of {@link unlistedKey}, as chain ID and deadline
+ * pairs. A value of another shape holds none.
+ */
+function unlistedOf(value: unknown) {
+  if (!value || typeof value !== 'object') return []
+  const now = Date.now()
+  return Object.entries(value).flatMap(([chain, deadline]) =>
+    typeof deadline === 'number' && deadline > now
+      ? [[Number(chain), deadline] as const]
+      : [],
+  )
+}
 
 /**
  * Returns the plugin of sign-in with an emailed code, which adds `email.sendCode` and `email.signIn`.
@@ -54,8 +77,23 @@ export function email(options: email.Options = {}) {
       const backend = Boolean(config.clientSecret || config.clientAssertion)
       // The time in milliseconds until which each chain counts as unlisted, after Tempo ID refused
       // its account view. A later sign-in on it sends no chain, and no second request. The refusal
-      // expires, so a chain that Tempo ID lists later returns its Tempo Account again.
+      // expires, so a chain that Tempo ID lists later returns its Tempo Account again. The store
+      // holds it too, so a later instance on the store, such as another tab, skips the chain.
       const unlisted = new Map<number, number>()
+      const store = backend ? undefined : DefaultStore.get(config.store)
+      // The read of the stored refusals, shared by every sign-in. A failed read clears it, so the
+      // next sign-in reads again.
+      let loadingUnlisted: Promise<void> | undefined
+      function loadUnlisted() {
+        loadingUnlisted ??= (async () => {
+          const value = await store?.getItem(unlistedKey(config))
+          for (const [chain, deadline] of unlistedOf(value))
+            unlisted.set(chain, Math.max(unlisted.get(chain) ?? 0, deadline))
+        })().catch(() => {
+          loadingUnlisted = undefined
+        })
+        return loadingUnlisted
+      }
 
       return {
         /**
@@ -99,7 +137,8 @@ export function email(options: email.Options = {}) {
          * Signs the user in with the emailed code, sets the instance's session, and returns it.
          * With an access key, the session holds it. On a browser page, the session holds the
          * user's Tempo Account from the sign-in's own response, with no request after it. A chain
-         * that Tempo ID does not list leaves the account out.
+         * that Tempo ID does not list leaves the account out. After Tempo ID refuses the chain, a
+         * sign-in on it sends no chain for 10 minutes, also on a later instance on the same `store`.
          *
          * A new user of an app whose first account is a passkey holds no account to sign the access
          * key. On the page of an app with `tempo-id:sign`, Tempo ID then returns the passkey
@@ -241,7 +280,8 @@ export function email(options: email.Options = {}) {
           // keeps the chain. The change starts at the call, so a sign-out after it overtakes it.
           const loading = context.chain.load().catch(() => undefined)
           const change = context.session.change({ loading })
-          await loading
+          // The stored refusals load once, beside the chain's first read.
+          await Promise.all([loading, loadUnlisted()])
           const { challenge, code, link, userIp } = parameters
           const accessKey = SignIn.accessKey(context, parameters.accessKey, {
             account: parameters.account,
@@ -289,8 +329,18 @@ export function email(options: email.Options = {}) {
               !skipped &&
               'chainListed' in result &&
               result.chainListed === false
-            )
-              unlisted.set(chain, Date.now() + unlistedTtl)
+            ) {
+              const deadline = Date.now() + unlistedTtl
+              unlisted.set(chain, deadline)
+              // The refusal only saves a request, so a failed write keeps the sign-in.
+              await store
+                ?.setItem(
+                  unlistedKey(config),
+                  Object.fromEntries(unlistedOf(Object.fromEntries(unlisted))),
+                  { expiresAt: deadline },
+                )
+                .catch(() => undefined)
+            }
             return result
           })().catch(change.fail)
 
