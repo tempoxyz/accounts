@@ -420,13 +420,26 @@ export function webAuthn(options: webAuthn.Options = {}): Adapter.Adapter {
         const rpId = options.publicKey?.rpId
         if (!rpId) throw new Error('rpId is required')
 
-        const response = await (async () => {
-          if (!signed) return await Authentication.sign({ options })
-          if (matches(options, options_local!)) return await signed
+        // `response_digest` is the assertion over `digest`, if one of the
+        // prompts signed it.
+        const { response, response_digest } = await (async () => {
+          if (!signed) {
+            const response = await Authentication.sign({ options })
+            return {
+              response,
+              response_digest: sameChallenge(options, digest) ? response : undefined,
+            }
+          }
+          if (matches(options, options_local!)) {
+            const response = await signed
+            return { response, response_digest: digest ? response : undefined }
+          }
           // The ceremony answered with different options (e.g. its own
-          // challenge); sign those instead once the first prompt settles.
-          await signed.catch(() => {})
-          return await Authentication.sign({ options })
+          // challenge); sign those instead once the first prompt settles. The
+          // first prompt signed the local options, whose challenge is `digest`.
+          const first = await signed.catch(() => undefined)
+          const response = await Authentication.sign({ options })
+          return { response, response_digest: digest ? first : undefined }
         })()
         // The known credential's public key lets a deferred ceremony check the
         // passkey's signature itself and verify the login in the background.
@@ -499,17 +512,24 @@ export function webAuthn(options: webAuthn.Options = {}): Adapter.Adapter {
 
         const account = Account.fromWebAuthnP256({ id: response.id, publicKey }, { rpId })
 
-        const signature = digest
-          ? SignatureEnvelope.serialize(
+        const signature = await (async () => {
+          if (!digest) return undefined
+          // Only an assertion by the account's own passkey over `digest` signs it.
+          if (response_digest && response_digest.id === response.id)
+            return SignatureEnvelope.serialize(
               {
-                metadata: response.metadata,
+                metadata: response_digest.metadata,
                 publicKey: PublicKey.fromHex(publicKey),
-                signature: Signature.from(response.signature),
+                signature: Signature.from(response_digest.signature),
                 type: 'webAuthn',
               },
               { magic: true },
             )
-          : undefined
+          // The ceremony issued its own challenge, so the login's assertion
+          // signs that challenge, not `digest`: sign `digest` in a prompt of
+          // its own.
+          return await account.sign({ hash: digest })
+        })()
 
         return {
           accounts: [
@@ -608,6 +628,16 @@ function same(a: Store.State['accessKeys'][number], b: Store.State['accessKeys']
     a.address.toLowerCase() === b.address.toLowerCase() &&
     a.chainId === b.chainId
   )
+}
+
+/** Whether credential request options ask the authenticator to sign `challenge`. */
+function sameChallenge(
+  options: core_Authentication.Options,
+  challenge: Hex.Hex | undefined,
+): boolean {
+  const value = options.publicKey?.challenge
+  if (!challenge || typeof value !== 'string') return false
+  return value.toLowerCase() === challenge.toLowerCase()
 }
 
 /** Whether two credential request options ask the authenticator for the same assertion. */
