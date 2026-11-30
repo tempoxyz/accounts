@@ -21,6 +21,7 @@ import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
 import * as BackendOperations from './internal/BackendOperations.js'
 import * as AccountActions from './actions/account.js'
+import type * as PasskeyActions from './actions/passkey.js'
 import type * as GuestActions from './actions/guest.js'
 import * as AccessKey_internal from './internal/AccessKey.js'
 import * as Actions from './internal/Actions.js'
@@ -563,6 +564,12 @@ export type Config = {
    * holds one. `JSON.stringify` and `util.inspect` of the configuration show it as `[redacted]`.
    */
   clientSecret?: string | undefined
+  /**
+   * Runs the creation ceremony of a new passkey, in place of `navigator.credentials.create`, such as
+   * for `passkey.register` and a new user's passkey account at `email.signIn`. The `passkey` plugin
+   * sets its own `createFn`.
+   */
+  createFn?: PasskeyActions.register.Options['createFn'] | undefined
   /**
    * The DPoP key that binds the app's tokens ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)).
    * Each token request sends a proof from it, and Tempo ID issues `DPoP` tokens. Absent, the tokens
@@ -1388,8 +1395,9 @@ export type Accounts<
        * the refresh revokes its new tokens after the request.
        *
        * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
-       * refreshes the tokens once. Examples are an access token that expired at the API first, or a
-       * Tempo ID session that ended elsewhere.
+       * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
+       * body whose `error` is `invalid_token` refreshes them too. Examples are an access token
+       * that expired at the API first, or a Tempo ID session that ended elsewhere.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
        * A stream body returns the first response after the refresh, so the next call sends the new
@@ -1398,8 +1406,9 @@ export type Accounts<
        * A session without a refresh token, a failed refresh, and a sign-in of another user return
        * the first response. A refused refresh token ends the session.
        *
-       * A cross-origin API must list `WWW-Authenticate` in `Access-Control-Expose-Headers`. Without
-       * it, the page cannot read the challenge, and the call returns the first response.
+       * A cross-origin API that answers with no such body must list `WWW-Authenticate` in
+       * `Access-Control-Expose-Headers`. Without it, the page cannot read the challenge, and the
+       * call returns the first response.
        *
        * With the `backend` plugin, `fetch(request, parameters)` sends the request with the access
        * token of the session that the server request's session cookie names, after a refresh if
@@ -1504,10 +1513,12 @@ export type Accounts<
        *     earlier. Sign in again. This code carries no `reason`. In a browser, the lock
        *     serializes the refreshes of the store across every tab, so the first refusal throws.
        *     So does a lock in a process on a store of that process alone, such as `Store.memory`,
-       *     also without Web Locks, as in React Native.
-       *     Elsewhere, the lock spans one process only. Another process on the store, such as a
-       *     second run of a CLI on one `Store.file`, can rotate the same refresh token at once.
-       *     Tempo ID then refuses the token until that rotation returns. After the first
+       *     also without Web Locks, as in React Native. So does the lock file of `Store.file`. It
+       *     spans every process on the file, while the refresh still holds it. A rotation of the
+       *     token without an answer, or a recent refresh of another process without the lock file,
+       *     keeps the retry. Elsewhere, such as on `Store.redis`, whose lease passes no check,
+       *     another process on the store can rotate the same refresh token at once. Tempo ID then
+       *     refuses the token until that rotation returns. After the first
        *     `invalid_grant`, the refresh reads the store again. If the store holds other tokens,
        *     the refresh returns that session. Otherwise it sends the same refresh token again
        *     after one second, and receives that rotation's tokens. A second refusal throws.
@@ -2850,7 +2861,8 @@ export function create<
           ...parameters,
           accessToken: token,
         })
-        if (!Api.refusesToken(response)) return response
+        // An abort during the read of a slow body rejects at once, as the waits above do.
+        if (!(await until(Api.refusesToken(response)))) return response
 
         // The API refused a live access token. A slow device clock or a Tempo ID session that ended
         // elsewhere causes this. One refresh separates the two cases, as `account.get` does.

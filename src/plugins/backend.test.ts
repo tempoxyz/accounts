@@ -842,6 +842,53 @@ describe('backend', () => {
     `)
   })
 
+  test('rejects fetch at the abort while it reads the JSON body of a 401 without a challenge', async () => {
+    const requests: string[] = []
+    const controller = new AbortController()
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      // The API sends the headers of its refusal, and its body never ends.
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        requests.push(`${request.method} ${new URL(request.url).pathname}`)
+        return Promise.resolve(
+          new Response(new ReadableStream({ start() {} }), {
+            headers: { 'content-type': 'application/json' },
+            status: 401,
+          }),
+        )
+      }) as typeof globalThis.fetch,
+      plugins: [backend({ store })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: session({ expiry: 3600, refreshToken: 'refresh-token' }),
+    })
+
+    const result = accounts.backend
+      .fetch({
+        id,
+        init: { signal: controller.signal },
+        url: 'https://api.example.com/me',
+      })
+      .then(
+        (response) => response?.status,
+        (error: Error) => `${error.name}: ${error.message}`,
+      )
+    await expect.poll(() => requests.length).toBe(1)
+    controller.abort()
+
+    expect({ requests, result: await result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me",
+        ],
+        "result": "AbortError: This operation was aborted",
+      }
+    `)
+  })
+
   test('rejects with invalid_dpop_proof, sends no refresh, and keeps the session, when another DPoP key binds its tokens', async () => {
     const store = Store.memory()
     const accounts = Accounts.create({

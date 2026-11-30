@@ -10,6 +10,7 @@ import type { Payment } from './internal/Payment.js'
 import type {
   Change,
   ChangeOptions,
+  Hold,
   Rotation,
   Status,
 } from './internal/Session.js'
@@ -254,9 +255,9 @@ export type Context = {
     get: () => Session.Any | undefined
     /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of
-     * a browser.
+     * a browser. `fn` receives the locks that the run holds, such as the store's own `lock`.
      */
-    exclusive: <value>(fn: () => Promise<value>) => Promise<value>
+    exclusive: <value>(fn: (hold: Hold) => Promise<value>) => Promise<value>
     /**
      * Reads the stored session once, and returns the session. `options.locked` marks a caller that
      * holds `exclusive`, so the empty write of an expired session takes no lock again.

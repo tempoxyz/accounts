@@ -2376,6 +2376,79 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('refreshes once, and sends the request again, when the API refuses the live access token with a JSON body and no challenge', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          requests.push(`${request.method} ${pathname}`)
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token-new',
+              expires_in: 300,
+              refresh_token: 'refresh-token-new',
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.get('authorization')}`,
+        )
+        // The API answers as the example of `tokens.verifyAccessToken` does, and a cross-origin page
+        // reads no `WWW-Authenticate` header that the API does not expose.
+        if (request.headers.get('authorization') === 'Bearer access-token')
+          return Promise.resolve(
+            Response.json({ error: 'invalid_token' }, { status: 401 }),
+          )
+        return Promise.resolve(Response.json({ ok: true }))
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.session.fetch({
+      init: { body: 'note', method: 'POST' },
+      url: 'https://api.example.com/notes',
+    })
+
+    expect({
+      body: await response.json(),
+      requests,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "ok": true,
+        },
+        "requests": [
+          "POST /notes Bearer access-token",
+          "POST /oauth2/token",
+          "POST /notes Bearer access-token-new",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
   test('returns the refusal, and signs out, when Tempo ID refuses the refresh token after the API refuses the access token', async () => {
     const store = Store.memory()
     const name =
@@ -2519,6 +2592,64 @@ describe('session.fetch', () => {
         "requests": [
           "GET /me",
           "POST /oauth2/token",
+        ],
+        "result": "AbortError: This operation was aborted",
+      }
+    `)
+  })
+
+  test('rejects at the abort while the call reads the JSON body of a 401 without a challenge', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const controller = new AbortController()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      // The API sends the headers of its refusal, and its body never ends.
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        requests.push(`${request.method} ${new URL(request.url).pathname}`)
+        return Promise.resolve(
+          new Response(new ReadableStream({ start() {} }), {
+            headers: { 'content-type': 'application/json' },
+            status: 401,
+          }),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const result = accounts.session
+      .fetch({
+        init: { signal: controller.signal },
+        url: 'https://api.example.com/me',
+      })
+      .then(
+        (response) => response.status,
+        (error: Error) => `${error.name}: ${error.message}`,
+      )
+    await expect.poll(() => requests.length).toBe(1)
+    controller.abort()
+
+    expect({ requests, result: await result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me",
         ],
         "result": "AbortError: This operation was aborted",
       }
@@ -4358,6 +4489,96 @@ describe('session.refresh', () => {
       {
         "requests": [
           "/oauth2/revoke",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('keeps the session at a refusal under the lock file of `Store.file` while a process whose lock rejected rotates the token', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'store.json')
+    // The program runs in Node without `navigator`, so each instance stands for one process. While
+    // the first instance holds the lock file, the second one's lock rejects, as after a timeout. It
+    // sends the same refresh token, and Tempo ID refuses the first send during its rotation. A
+    // later send of the token returns that rotation's tokens, as within 30 seconds of a rotation.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'const requests = []',
+          `const file = Store.file(${JSON.stringify(path)})`,
+          'await file.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          "const tokens = () => Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'Bearer' })",
+          'let rotate',
+          'let sent',
+          'const rotating = new Promise((resolve) => { rotate = resolve })',
+          'const sending = new Promise((resolve) => { sent = resolve })',
+          'const create = (options) => Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'https://app.example.com',",
+          "  url: 'http://127.0.0.1:9',",
+          '  ...options,',
+          '})',
+          'const unlocked = create({',
+          '  async fetch(input, init) {',
+          "    requests.push('unlocked ' + new URLSearchParams(String(init?.body)).get('refresh_token'))",
+          '    sent()',
+          '    await rotating',
+          '    return tokens()',
+          '  },',
+          '  store: Store.from({',
+          '    getItem: (key) => file.getItem(key),',
+          "    lock: () => Promise.reject(new Error('Timed out on the lock.')),",
+          '    removeItem: (key) => file.removeItem(key),',
+          '    setItem: (key, value, options) => file.setItem(key, value, options),',
+          '  }),',
+          '})',
+          'let first',
+          'const locked = create({',
+          '  async fetch(input, init) {',
+          "    requests.push('locked ' + new URLSearchParams(String(init?.body)).get('refresh_token'))",
+          '    if (first) return tokens()',
+          '    first = unlocked.session.refresh()',
+          '    await sending',
+          "    return Response.json({ error: 'invalid_grant', error_description: 'invalid refresh token' }, { status: 400 })",
+          '  },',
+          '  store: file,',
+          '})',
+          'await Promise.all([unlocked.session.get(), locked.session.get()])',
+          'const session = await locked.session.refresh().catch((error) => ({ error: error.code }))',
+          'rotate()',
+          'await first',
+          'console.log(JSON.stringify({ error: session.error, refreshToken: session.refreshToken, requests }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module', '--no-experimental-global-navigator'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+    Fs.rmSync(directory, { force: true, recursive: true })
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "refreshToken": "refresh-token-1",
+        "requests": [
+          "locked refresh-token",
+          "unlocked refresh-token",
+          "locked refresh-token",
         ],
       }
     `)
