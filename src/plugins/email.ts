@@ -202,7 +202,7 @@ export function email(options: email.Options = {}) {
          *   fails. The user is signed in without an account, and `signedIn` is `true`. If a
          *   ceremony failed, `passkey.register` of the `passkey` plugin, with `accessKey`,
          *   creates the passkey and the account, with no new code. Pass it the sign-in's
-         *   `challenge` and the plugin's `createFn`, which it does not read from this plugin.
+         *   `challenge`. It runs the `createFn` of the `passkey` plugin.
          *   - `server_error` with status 0: The creation or proof ceremony failed, such as when the
          *     user dismisses the prompt.
          *   - `passkey_limit`, `passkey_not_permitted`, `webauthn_rejected`: Tempo ID refused the
@@ -250,7 +250,7 @@ export function email(options: email.Options = {}) {
           // Without a Tempo Account, the sign-in reads none, so Tempo ID creates none on the read.
           const account = SignIn.withAccount(context, parameters)
           const getFn = options.getFn ?? config.getFn
-          const { createFn } = options
+          const createFn = options.createFn ?? config.createFn
 
           const result = await (async () => {
             if (backend) {
@@ -341,7 +341,8 @@ export declare namespace email {
   type Options = {
     /**
      * Runs the creation ceremony of a new user's passkey account in place of
-     * `navigator.credentials.create`.
+     * `navigator.credentials.create`. Defaults to the instance's `createFn`, such as the `passkey`
+     * plugin's.
      */
     createFn?: EmailActions.signIn.Options['createFn'] | undefined
     /**
