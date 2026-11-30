@@ -334,15 +334,21 @@ const connections = Symbol('postgres.connections')
 
 /**
  * Returns the `connect` of `options.table` of `client`, which each store of the pair shares. A
- * client that admits no new property, such as a frozen wrapper, gives each store its own `connect`.
+ * client that holds no new property, such as a frozen wrapper or a Proxy that forwards reads to
+ * another object, gives each store its own `connect`.
  */
 function connection(client: create.Client, options: { table: string }) {
   const { table } = options
   const owner = client as {
     [connections]?: Map<string, NonNullable<Store.Store['connect']>>
   }
-  if (!owner[connections] && Object.isExtensible(client))
-    Object.defineProperty(client, connections, { value: new Map() })
+  // `Reflect.defineProperty` reports a refusal instead of throwing. A configurable property lets a
+  // Proxy's `get` trap return another value without breaking the Proxy's invariants.
+  if (!owner[connections])
+    Reflect.defineProperty(client, connections, {
+      configurable: true,
+      value: new Map(),
+    })
   const tables = owner[connections]
   if (!tables) return Broadcast.create()
   const connect = tables.get(table) ?? Broadcast.create()

@@ -926,6 +926,24 @@ describe('Store.postgres', () => {
     expect(received).toMatchInlineSnapshot(`[]`)
   })
 
+  test('behavior: a store of a Proxy client that forwards reads to another object reads and writes', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const pool = {
+      query: (text: string, values: readonly unknown[]) =>
+        database.query(text, [...values]),
+    }
+    // A client such as the `sql` export of `@vercel/postgres`, whose `get` trap reads from a pool.
+    const client = new Proxy({} as typeof pool, {
+      get: (_, property) => Reflect.get(pool, property),
+    })
+
+    const store = Postgres.create(client)
+    await store.setItem('key', 'value')
+
+    expect(await store.getItem('key')).toMatchInlineSnapshot(`"value"`)
+  })
+
   test('behavior: an instance adopts the sign-in of another instance on the store without the lock of other processes', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())
