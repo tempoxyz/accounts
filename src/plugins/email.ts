@@ -292,11 +292,11 @@ export function email(options: email.Options = {}) {
           const getFn = options.getFn ?? config.getFn
           const createFn = options.createFn ?? config.createFn
 
-          const result = await (async () => {
+          const { result, saved } = await (async () => {
             if (backend) {
               // Only a backend calls these routes, so a page's bundle loads them on demand.
               const BackendEmail = await import('../actions/backend/email.js')
-              return {
+              const result = {
                 ...(await BackendEmail.signIn(config, {
                   accessKey,
                   challenge,
@@ -306,6 +306,7 @@ export function email(options: email.Options = {}) {
                 })),
                 upgradeAvailable: false,
               }
+              return { result, saved: undefined }
             }
             const chain = accessKey?.chainId ?? config.chainId
             const skipped = (unlisted.get(chain) ?? 0) > Date.now()
@@ -326,22 +327,23 @@ export function email(options: email.Options = {}) {
             // Only a refusal that Tempo ID returned starts the deadline. A sign-in that sent no chain
             // keeps it, so the refusal expires on time.
             if (
-              !skipped &&
-              'chainListed' in result &&
-              result.chainListed === false
-            ) {
-              const deadline = Date.now() + unlistedTtl
-              unlisted.set(chain, deadline)
-              // The refusal only saves a request, so a failed write keeps the sign-in.
-              await store
-                ?.setItem(
-                  unlistedKey(config),
-                  Object.fromEntries(unlistedOf(Object.fromEntries(unlisted))),
-                  { expiresAt: deadline },
-                )
-                .catch(() => undefined)
-            }
-            return result
+              skipped ||
+              !('chainListed' in result) ||
+              result.chainListed !== false
+            )
+              return { result, saved: undefined }
+            const deadline = Date.now() + unlistedTtl
+            unlisted.set(chain, deadline)
+            // The refusal only saves a request, so a failed write keeps the sign-in. The write runs
+            // beside the session's commit, since neither depends on the other.
+            const saved = store
+              ?.setItem(
+                unlistedKey(config),
+                Object.fromEntries(unlistedOf(Object.fromEntries(unlisted))),
+                { expiresAt: deadline },
+              )
+              .catch(() => undefined)
+            return { result, saved }
           })().catch(change.fail)
 
           // The sign-in's own response holds the accounts. A browser sign-in without an access key
@@ -363,7 +365,7 @@ export function email(options: email.Options = {}) {
           const session = SignIn.toSession(
             fallback ? { ...result, account: fallback } : result,
           )
-          await change.commit(session)
+          await Promise.all([change.commit(session), saved])
           // A new user's passkey account and its access key stand, so the session holds them, and the
           // call reports the challenge's failure on its own, as `passkey.register` does.
           if ('challengeError' in result && result.challengeError)
