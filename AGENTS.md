@@ -11,7 +11,7 @@ Follow the [Uphill rules](.agents/uphill/rules.md), which `uphill rules --write`
 - Tokens, refresh tokens, client secrets, private keys, and DPoP keys never appear in errors, events, or logs.
 - Redirect or post only to a configured `redirectUri` or Tempo ID's own origin.
 - Loopback redirects are banned. CLIs use device grants. Web apps use popups, redirects, or the dialog.
-- Use Viem's TIP-1130 APIs (`Oidc`, `Actions.oidc.prove`, `Relay.oidc`, `Relay.feePayer`) and ox. Do not reimplement protocol logic from Viem, ox, or wata.
+- Use ox. Do not reimplement protocol logic from Viem or ox.
 - Call precompiles through `viem/tempo` actions (`Actions.token.transferSync`) and `wagmi/tempo` hooks (`Hooks.token.useTransferSync`). Never encode a precompile call with `erc20Abi`, `parseAbi`, or `encodeFunctionData`, anywhere.
 
 ## TypeScript Conventions
