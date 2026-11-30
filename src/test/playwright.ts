@@ -161,7 +161,9 @@ export async function signIn(
 
   const field = target.getByRole('textbox', { exact: true, name: 'Code' })
   if (held) {
-    await expect(field).toBeVisible()
+    // The frame holds the submit while something covers its content, so the code's field can
+    // arrive after the default timeout.
+    await expect(field).toBeVisible({ timeout: 15_000 })
     await shown(target)
   }
   await field.fill(await options.code(email))
