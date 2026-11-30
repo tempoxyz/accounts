@@ -2156,7 +2156,6 @@ describe('RequestError', () => {
       'missing_permissions',
       'not_configurable',
       'origin_required',
-      'owner_app_taken',
       'owner_exists',
       'owner_unavailable',
       'passkey_limit',
