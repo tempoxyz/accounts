@@ -311,7 +311,7 @@ export function refresh(
 
   // One refresh runs at a time, also across a browser's tabs, and each reads the stored session
   // first, so it never sends a refresh token that another tab rotated.
-  return context.session.exclusive(async () => {
+  return context.session.exclusive(async (hold) => {
     // A change that is no update yields only to a sign-out that empties this instance's session at
     // once, as its own does. Another tab's sign-out waits for the lock that the refresh holds, so
     // only the refresh's read of the store sets it, which the refresh's own change yields to.
@@ -395,7 +395,11 @@ export function refresh(
     // in React Native, the store's own lock serializes them. A store that outlives the process, such
     // as `Store.durableObject`, can hold the pending rotation of a run that a restart ended while
     // Tempo ID still rotates its token. A refusal of that token, or after a failed read of the
-    // rotations, is then not final.
+    // rotations, is then not final. The store's own lock, such as the lock file of `Store.file`,
+    // serializes the refreshes of every process on a shared store. A refusal under it is final only
+    // while its check shows that no other process took it over or ran without it, since such a
+    // process can rotate the token at once. A lock without a check, such as the lease of
+    // `Store.redis`, keeps the retry.
     const sentDigest = Hash.sha256(Bytes.fromString(refreshToken), {
       as: 'Hex',
     })
@@ -407,9 +411,18 @@ export function refresh(
       (context.config.store?.local === true &&
         !pending &&
         (locks || !!context.config.store.lock))
+    /** Returns whether a refusal is final, after the check of the store's lock passes. */
+    const finalRefusal = async () => {
+      if (final) return true
+      if (pending || !hold.store || !hold.check) return false
+      return await hold.check().then(
+        () => true,
+        () => false,
+      )
+    }
     // Where the lock spans every context, it serializes the refreshes of this store, so a refusal
-    // is final. Elsewhere, such as two runs of a CLI on one file, another process can rotate the
-    // same token at once, and Tempo ID refuses it until that rotation returns. After the first
+    // is final. Elsewhere, such as a shared store whose own lock rejected, another process can
+    // rotate the same token at once, and Tempo ID refuses it until that rotation returns. After the first
     // refusal, the refresh sends the same token again once, unless the store holds other tokens
     // already. An attempt after an unanswered one also retries a refusal.
     const send = () => Api.refresh(context.config, { refreshToken })
@@ -444,7 +457,7 @@ export function refresh(
           result.error.code === 'invalid_grant'
         const retry =
           unanswered(result.error) ||
-          (refusal && (rotating || (!final && !refused)))
+          (refusal && (rotating || (!refused && !(await finalRefusal()))))
         // After Tempo ID refused the token, the refresh ends with that refusal, whatever answered
         // the attempts after it, so the session never keeps the token.
         if (!retry || delay === undefined) throw refusalError ?? result.error

@@ -22,6 +22,11 @@ import * as Lock from './Lock.js'
 import * as StoreValue from './StoreValue.js'
 import * as TempoAccount from './TempoAccount.js'
 
+/** Thrown by the check of a hold after a run of another process skipped the store's lock. */
+class LockBypassedError extends Error {
+  override readonly name = 'Session.LockBypassedError'
+}
+
 /** How a change yields to others. A sign-out overtakes every change that started before it. */
 export type ChangeOptions = {
   /**
@@ -61,6 +66,24 @@ export type ChangeOptions = {
    * change overtakes, so an update never writes an earlier user's tokens.
    */
   update?: boolean | undefined
+}
+
+/** The locks that a run of `exclusive` holds. */
+export type Hold = {
+  /**
+   * Throws once another process took the store's `lock` over, as the lock file of `Store.file` does
+   * after it goes stale. It also throws for a minute after a run of another process whose `lock`
+   * rejected, such as after a timeout, since that run sends without the lock. Absent for a store
+   * whose `lock` passes no check, such as `Store.redis`. On `Store.file`, a takeover runs the
+   * `exclusive` callback again under a new lock file, so the callback repeats its steps before the
+   * check. Its error after a run without the lock runs the callback no second time.
+   */
+  check?: (() => Promise<void>) | undefined
+  /**
+   * Whether the run holds the store's own `lock`, which spans every process on a shared store, such
+   * as the lock file of `Store.file`. `false` for a store without one, and when it rejected before the run.
+   */
+  store: boolean
 }
 
 /** One refresh token rotation that the store records. */
@@ -500,12 +523,13 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Runs `fn` while no other run of the session's `exclusive` does. A browser's tabs share the
    * session through its store, so their Web Lock spans them. A shared store with a `lock` of its
-   * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. A run
-   * without `counted` saves no session, so another tab's sign-out applies at once beside it. A run
-   * with `local` holds only the Web Lock, where Web Locks exist.
+   * own, such as `Store.redis`, spans other processes too, so the run also holds that lock. `fn`
+   * receives whether it holds the store's own lock, and the lock's check. A run without `counted` saves no
+   * session, so another tab's sign-out applies at once beside it. A run with `local` holds only the Web
+   * Lock, where Web Locks exist.
    */
   function exclusive<value>(
-    fn: () => Promise<value>,
+    fn: (hold: Hold) => Promise<value>,
     options: {
       counted?: boolean | undefined
       local?: boolean | undefined
@@ -514,15 +538,41 @@ export function create(options: create.Options): create.ReturnType {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
     const counts = options.counted !== false
-    const counted = async () => {
-      if (!counts) return await fn()
+    /** Returns the run of `fn` that holds `hold`. */
+    const counted = (hold: Hold) => async () => {
+      if (!counts) return await fn(hold)
       exclusives += 1
       try {
-        return await fn()
+        return await fn(hold)
       } finally {
         exclusives -= 1
       }
     }
+    const unheld = counted({ store: false })
+    // A run whose store lock rejected, such as after a timeout, can send the refresh token beside
+    // the lock's holder. It marks the store first, so the holder's check throws for
+    // `bypassWindow`, and the holder's refusal of the token is not final.
+    const marker = `${name}:bypassed`
+    const bypass = async () => {
+      const at = Date.now()
+      await store
+        ?.setItem(marker, at, { expiresAt: at + bypassWindow })
+        .catch(() => undefined)
+      return await unheld()
+    }
+    /** Runs `fn` under the store's lock, whose check also throws after a recent `bypass`. */
+    const held = (check?: () => Promise<void>) =>
+      counted({
+        check:
+          check &&
+          (async () => {
+            await check()
+            const at = await store?.getItem(marker)
+            if (typeof at === 'number' && Date.now() - at < bypassWindow)
+              throw new LockBypassedError()
+          }),
+        store: true,
+      })()
     // The store's lock takes a name apart from the Web Lock's, so a store that locks with Web Locks
     // never waits for the lock that its caller holds.
     const key = `${name}:store`
@@ -533,18 +583,19 @@ export function create(options: create.Options): create.ReturnType {
     if (!locks && fallback)
       return fallback(key, async () => {
         let started = false
-        const run = () => {
+        const run = (check?: () => Promise<void>) => {
           started = true
-          return counted()
+          return held(check)
         }
         return await lock(key, run).catch((error: unknown) => {
           if (started) throw error
-          return counted()
+          return bypass()
         })
       })
-    if (!locks) return lock(key, counted)
+    // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
+    if (!locks) return lock(key, unheld)
     if (!store?.lock || store.local || options.local)
-      return locks.request(`${name}:exclusive`, counted)
+      return locks.request(`${name}:exclusive`, unheld)
     // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
     // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
     // token once. The Web Lock orders the runs within the process first, so they wait in order.
@@ -552,13 +603,13 @@ export function create(options: create.Options): create.ReturnType {
     // holds the Web Lock alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
     return locks.request(`${name}:exclusive`, async () => {
       let started = false
-      const run = () => {
+      const run = (check?: () => Promise<void>) => {
         started = true
-        return counted()
+        return held(check)
       }
       return await lock(key, run).catch((error: unknown) => {
         if (started) throw error
-        return counted()
+        return bypass()
       })
     })
   }
@@ -2500,9 +2551,9 @@ export declare namespace create {
     }) => Promise<Session.Any | undefined>
     /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of a
-     * browser, through its Web Locks.
+     * browser, through its Web Locks. `fn` receives the locks that the run holds.
      */
-    exclusive: <value>(fn: () => Promise<value>) => Promise<value>
+    exclusive: <value>(fn: (hold: Hold) => Promise<value>) => Promise<value>
     /**
      * Starts the one read of the saved session that `load` shares, such as beside a restore's own
      * reads. The next `load` takes its result, a failure too, and a later `load` reads again. Never
@@ -2585,6 +2636,12 @@ export type Status<session extends Session.Any = Session.Any> = {
     ) => void,
   ) => () => void
 }
+
+/**
+ * Milliseconds that the run of another process without the store's lock makes the check of a hold
+ * throw, which covers its refresh request.
+ */
+const bypassWindow = 60_000
 
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8
