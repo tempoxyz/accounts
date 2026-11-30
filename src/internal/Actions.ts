@@ -251,6 +251,11 @@ export declare namespace authorize {
  * token goes as a Bearer token. Calls the instance's `fetch`. Throws `invalid_dpop_proof`, and
  * sends no request, for a DPoP token that the instance's key does not bind, or without a key.
  *
+ * If the API refuses a DPoP proof with status 401, `use_dpop_nonce`, and a `DPoP-Nonce` header
+ * (RFC 9449 §9), the call sends the request once more with a proof of that nonce. A stream body
+ * reads once, so the call returns the refusal. A cross-origin API must list `DPoP-Nonce` and
+ * `WWW-Authenticate` in `Access-Control-Expose-Headers`.
+ *
  * @example
  * ```ts
  * const response = await Actions.fetch(auth, {
@@ -299,10 +304,29 @@ export async function fetch(
     }
   })()
   const method = (init.method ?? 'GET').toUpperCase()
-  const headers = Api.requestHeaders(init.headers, {
-    tokenHeaders: await Api.tokenHeaders(auth, { accessToken, method, url }),
-  })
-  return (auth.fetch ?? globalThis.fetch)(url, { ...init, headers, method })
+  const send = async (nonce: string | undefined) => {
+    const tokenHeaders = await Api.tokenHeaders(auth, {
+      accessToken,
+      method,
+      nonce,
+      url,
+    })
+    const headers = Api.requestHeaders(init.headers, { tokenHeaders })
+    const response = await (auth.fetch ?? globalThis.fetch)(url, {
+      ...init,
+      headers,
+      method,
+    })
+    return { proved: 'dpop' in tokenHeaders, response }
+  }
+
+  const { proved, response } = await send(undefined)
+  // An API that requires a DPoP nonce refuses a proof without its current one, and names it in
+  // `DPoP-Nonce` (RFC 9449 §9). Only that refusal sends the request again, once.
+  const nonce = proved ? Api.dpopNonce(response) : undefined
+  if (nonce === undefined || !Api.resendable(init.body)) return response
+  await response.body?.cancel()
+  return (await send(nonce)).response
 }
 
 export declare namespace fetch {

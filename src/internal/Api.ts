@@ -403,9 +403,14 @@ const clientAssertionType =
  */
 export async function tokenHeaders(
   auth: Accounts.Config,
-  options: { accessToken: string; method: string; url: string | URL },
+  options: {
+    accessToken: string
+    method: string
+    nonce?: string | undefined
+    url: string | URL
+  },
 ): Promise<Record<string, string>> {
-  const { accessToken, method, url } = options
+  const { accessToken, method, nonce, url } = options
   checkBound(auth, { accessToken })
   if (!auth.dpop || !bound(accessToken))
     return { authorization: `Bearer ${accessToken}` }
@@ -416,9 +421,22 @@ export async function tokenHeaders(
       // Tempo ID's own routes refuse a fast clock's `iat`, and other APIs keep their own window.
       issuer: new URL(url).origin === new URL(auth.url).origin,
       method,
+      nonce,
       url,
     }),
   }
+}
+
+/**
+ * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
+ * a status 401 with a `WWW-Authenticate` challenge that names `use_dpop_nonce` (RFC 9449 §9).
+ * Returns `undefined` for any other response.
+ */
+export function dpopNonce(response: Response) {
+  if (response.status !== 401) return undefined
+  const challenge = response.headers.get('www-authenticate') ?? ''
+  if (!/\berror="?use_dpop_nonce"?/i.test(challenge)) return undefined
+  return response.headers.get('dpop-nonce') || undefined
 }
 
 /**

@@ -1394,6 +1394,9 @@ export type Accounts<
        * the `TypeError` of a relative `url` outside a page. A browser tab's sign-out that waits for
        * the refresh revokes its new tokens after the request.
        *
+       * If the API requires a DPoP nonce, its `use_dpop_nonce` refusal sends the request once more
+       * with a proof of the nonce, as `Actions.fetch` does.
+       *
        * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
        * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
        * body whose `error` is `invalid_token` refreshes them too. Examples are an access token
