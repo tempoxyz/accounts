@@ -795,6 +795,52 @@ describe('passkey', () => {
     `)
   })
 
+  test("register runs the plugin's createFn for the creation ceremony, where the call names none", async () => {
+    const ceremonies: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        passkey({
+          createFn: () => {
+            ceremonies.push('create')
+            return Promise.reject(
+              new DOMException(
+                'The user closed the prompt.',
+                'NotAllowedError',
+              ),
+            )
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    // A sign-in's registration options save the options request, so the creation runs first.
+    const registration = {
+      expiresAt: Date.now() + 60_000,
+      options: {
+        publicKey: {
+          challenge: `0x${'00'.repeat(16)}` as const,
+          pubKeyCredParams: [{ alg: -7, type: 'public-key' as const }],
+          rp: { id: 'app.example.com', name: 'Tempo' },
+          user: { displayName: 'user', id: 'AAAA', name: 'user' },
+        },
+      },
+    }
+
+    const error = await accounts.passkey
+      .register({ registration })
+      .catch((error: unknown) => error)
+
+    expect(ceremonies).toMatchInlineSnapshot(`
+      [
+        "create",
+      ]
+    `)
+    expect((error as Error).name).toMatchInlineSnapshot(`"AbortError"`)
+  })
+
   test('register throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()
 

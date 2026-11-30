@@ -106,6 +106,7 @@ export function backend(options: backend.Options) {
           )
         return options.sessions({
           clientId: config.clientId,
+          dpop: config.dpop,
           scope: config.scope,
           url: config.url,
         })
@@ -859,6 +860,11 @@ export declare namespace backend {
       type Options = {
         /** The client ID of the instance's app. */
         clientId: string
+        /**
+         * The instance's DPoP key. Sessions that sign in another process bind each session's tokens
+         * to the DPoP key of that process, which must be the same. Absent without a DPoP key.
+         */
+        dpop?: Accounts.Config['dpop']
         /**
          * The scopes of the instance's tokens, separated by spaces, such as
          * `openid email offline_access`. A sign-in requests them.
