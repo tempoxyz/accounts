@@ -621,7 +621,12 @@ export function create(options: create.Options): create.ReturnType {
    * With `options.hooks`, an adoption that `machines.signsIn` counts runs the plugins' hooks. An
    * adoption revokes the refresh token that it drops, as {@link revokeDropped} describes.
    */
-  async function reload(options: { hooks?: boolean | undefined } = {}) {
+  async function reload(
+    options: {
+      hooks?: boolean | undefined
+      rotations?: Promise<readonly Rotation[] | undefined> | undefined
+    } = {},
+  ) {
     if (!actor) return undefined
     // The first read of the store, such as a page's preload beside its restore, holds the store's
     // latest copy, so the reload reads nothing more. A change before it keeps the second read.
@@ -683,7 +688,7 @@ export function create(options: create.Options): create.ReturnType {
       signIn: machines.switches({ current, stored }),
       type: 'adopt',
     })
-    revokeDropped(current, since)
+    revokeDropped(current, since, options.rotations)
     // The plugins' hooks run as for another tab's message, only for a caller that commits no session
     // after the reload, since a commit runs them too. They run beside the reload, since a caller of
     // the reload can hold the lock that a hook takes.
@@ -1090,16 +1095,34 @@ export function create(options: create.Options): create.ReturnType {
    * the later save overwrites a session that no sign-in revokes, and no store holds it. The
    * revocation skips a token that another context rotated into the stored session, or still keeps.
    * An adopted sign-out drops no token: that sign-out revoked the stored tokens under the lock.
-   * `since` is when the instance obtained `current`.
+   * `since` is when the instance obtained `current`. `read` holds the rotations that the caller
+   * read beside the store, such as a refresh that waited for another context's refresh.
    */
-  function revokeDropped(current: Session.Any | undefined, since: number) {
-    if (!current?.refreshToken) return
+  function revokeDropped(
+    current: Session.Any | undefined,
+    since: number,
+    read?: Promise<readonly Rotation[] | undefined>,
+  ) {
+    const refreshToken = current?.refreshToken
+    if (!refreshToken) return
     // Without a stored session, `machines.adopts` keeps every token, so the revocation would only
     // take the lock and read the store.
     const session = context().session
     if (!session) return
-    if (current.refreshToken === session.refreshToken) return
-    void revokeReplaced(current, since)
+    if (refreshToken === session.refreshToken) return
+    if (!read) return void revokeReplaced(current, since)
+    // Another context rotated the dropped token into the adopted session, so `revokeReplaced`
+    // revokes nothing. The instance holds that session now, and a later drop of it revokes it.
+    // A failed read reads them under the lock.
+    void (async () => {
+      const entries = await read.catch(() => undefined)
+      if (
+        entries &&
+        rotations.successor(entries, refreshToken) === session.refreshToken
+      )
+        return
+      await revokeReplaced(current, since)
+    })()
   }
 
   /**
@@ -2569,6 +2592,12 @@ export declare namespace create {
     reload: (options?: {
       /** Whether an adoption runs the plugins' `afterSignIn` hooks. Defaults to `false`. */
       hooks?: boolean | undefined
+      /**
+       * The store's refresh token rotations, as `rotations` reads them beside the reload. If they
+       * show the adopted session as the successor of the dropped refresh token, the adoption
+       * revokes nothing, and takes no lock. Absent, the adoption reads them under the lock.
+       */
+      rotations?: Promise<readonly Rotation[] | undefined> | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Moves the access keys of the kept session whose access key expired to `chainId`, as a switch of
