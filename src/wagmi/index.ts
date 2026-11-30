@@ -1635,10 +1635,13 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         })
         connects.send({ attempt, type: 'connect.end' })
         disconnects.send({ type: 'connection.start' })
+        // wagmi reads `change` only once `connect` returns, so a session that another tab saves
+        // during the call, such as at an overlapping sign-in, connects in place of the call's own.
+        const held = addressOf(context!.session.get()) ?? address
         return {
           accounts: withCapabilities
-            ? [{ address, capabilities: {} }]
-            : [address],
+            ? [{ address: held, capabilities: {} }]
+            : [held],
           chainId: getInstance().chain.get(),
         } as never
       },
