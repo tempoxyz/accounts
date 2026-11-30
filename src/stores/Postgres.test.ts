@@ -909,6 +909,23 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: connect delivers no message between the stores of a frozen client, which holds no registry', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const client = Object.freeze({
+      query: (text: string, values: readonly unknown[]) =>
+        database.query(text, [...values]),
+    })
+    const received: string[] = []
+    const post = Postgres.create(client).connect!('session', () => {})
+    Postgres.create(client).connect!('session', () => received.push('same'))
+
+    post('signed out')
+    await Promise.resolve()
+
+    expect(received).toMatchInlineSnapshot(`[]`)
+  })
+
   test('behavior: an instance adopts the sign-in of another instance on the store without the lock of other processes', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

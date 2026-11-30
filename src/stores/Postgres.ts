@@ -327,22 +327,24 @@ const lease = 30_000
 const holdLimit = 120_000
 
 /**
- * The `connect` of each table of each client in the process, by the quoted table name. No instance
- * owns a client, which the app shares, so the stores of a client share the `connect` of a table. A
- * client that the app drops frees its entry.
+ * The property of a client that holds the `connect` of each of its tables, by the quoted table name.
+ * The client owns the registry, so a client that the app drops frees it.
  */
-const connections = new WeakMap<
-  create.Client,
-  Map<string, NonNullable<Store.Store['connect']>>
->()
+const connections = Symbol('postgres.connections')
 
-/** Returns the `connect` of `options.table` of `client`, which each store of the pair shares. */
+/**
+ * Returns the `connect` of `options.table` of `client`, which each store of the pair shares. A
+ * client that admits no new property, such as a frozen wrapper, gives each store its own `connect`.
+ */
 function connection(client: create.Client, options: { table: string }) {
   const { table } = options
-  const tables =
-    connections.get(client) ??
-    new Map<string, NonNullable<Store.Store['connect']>>()
-  connections.set(client, tables)
+  const owner = client as {
+    [connections]?: Map<string, NonNullable<Store.Store['connect']>>
+  }
+  if (!owner[connections] && Object.isExtensible(client))
+    Object.defineProperty(client, connections, { value: new Map() })
+  const tables = owner[connections]
+  if (!tables) return Broadcast.create()
   const connect = tables.get(table) ?? Broadcast.create()
   tables.set(table, connect)
   return connect
@@ -366,7 +368,9 @@ function undefinedTable(error: unknown) {
 export declare namespace create {
   /**
    * A Postgres client with positional parameters, such as a `pg` pool or client. For `postgres`,
-   * pass `{ query: async (text, values) => ({ rows: await sql.unsafe(text, values) }) }`.
+   * pass `{ query: async (text, values) => ({ rows: await sql.unsafe(text, values) }) }`. Create
+   * such a wrapper once and pass the same object to each store, since the stores of one object
+   * share `connect`.
    */
   type Client = {
     /** Runs `text` with the positional `values`, and resolves with the rows. */
