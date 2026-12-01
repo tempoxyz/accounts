@@ -50,6 +50,55 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn rejects with the reason of a signal that aborted, before any request or prompt, and keeps the user signed out', async () => {
+    const requests: string[] = []
+    const ceremonies: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [
+        passkey({
+          getFn: () => {
+            ceremonies.push('get')
+            return Promise.reject(new Error('The ceremony ran.'))
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const controller = new AbortController()
+    const reason = new Error('The user left the sign-in form.')
+    controller.abort(reason)
+
+    const error = await accounts.passkey
+      .signIn({
+        accessKey: false,
+        mediation: 'conditional',
+        signal: controller.signal,
+      })
+      .catch((error: unknown) => error)
+
+    expect(error === reason).toMatchInlineSnapshot(`true`)
+    expect({
+      ceremonies,
+      requests,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "ceremonies": [],
+        "requests": [],
+        "session": undefined,
+      }
+    `)
+  })
+
   test('prepare returns a handle whose signIn throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()
 

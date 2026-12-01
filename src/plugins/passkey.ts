@@ -78,6 +78,7 @@ export function passkey(options: passkey.Options = {}) {
       // the function for its own signatures, which no later sign-out refuses.
       function ceremony(
         change: ReturnType<Plugin.Context['session']['change']>,
+        signal?: AbortSignal,
       ): NonNullable<passkey.Options['getFn']> {
         let call: 'account' | 'assertion' = 'assertion'
         return async (parameters) => {
@@ -85,9 +86,15 @@ export function passkey(options: passkey.Options = {}) {
           call = 'account'
           if (checked && change.overtaken())
             throw new Accounts.SupersededError()
+          // Only the assertion takes `signal`, since the browser runs one ceremony at a time. The
+          // session's account signs later, without it. An abort before the prompt shows none.
+          if (checked && signal?.aborted)
+            throw new Error('The sign-in was aborted.')
+          const request =
+            checked && signal ? { ...parameters, signal } : parameters
           const credential = getFn
-            ? await getFn(parameters)
-            : await navigator.credentials.get(parameters as never)
+            ? await getFn(request)
+            : await navigator.credentials.get(request as never)
           if (checked && change.overtaken())
             throw new Accounts.SupersededError()
           return credential as never
@@ -143,7 +150,7 @@ export function passkey(options: passkey.Options = {}) {
       // browser's Tempo ID session, for whose user alone Tempo ID offers passkeys, so another user of
       // the page could pick none. Until the next sign-in, the browser thus offers every passkey.
       async function select(
-        parameters: passkey.signIn.Parameters,
+        parameters: Pick<passkey.signIn.Parameters, 'credentialId' | 'select'>,
       ): Promise<boolean | undefined> {
         if (parameters.select !== undefined) return parameters.select
         // `credentialId` names the passkeys to offer, which `select` would replace.
@@ -560,6 +567,9 @@ export function passkey(options: passkey.Options = {}) {
          *   `false` and the session does not change.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out. The session does not change.
+         * @throws {Error} With the reason of `signal`, or an `AbortError` where the signal has no
+         *   reason, when `signal` aborts before or during the passkey prompt. The session does
+         *   not change.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending, also after the email step. If a sign-out completes before
          *   the passkey prompt, the call shows no prompt. If it completes during the prompt, the
@@ -570,12 +580,25 @@ export function passkey(options: passkey.Options = {}) {
          *
          * @example
          * ```ts
-         * const result = await accounts.passkey.signIn({ mediation: 'conditional' })
+         * // Autofill, which the passkey button cancels before its own sign-in:
+         * const controller = new AbortController()
+         * const result = await accounts.passkey.signIn({
+         *   mediation: 'conditional',
+         *   signal: controller.signal,
+         * })
          * ```
          */
         async signIn(
           parameters: passkey.signIn.Parameters = {},
         ): Promise<passkey.signIn.ReturnType> {
+          const { signal } = parameters
+          // Native's `AbortSignal` has no `reason`.
+          const reason = () =>
+            signal?.reason ??
+            Object.assign(new Error('The sign-in was aborted.'), {
+              name: 'AbortError',
+            })
+          if (signal?.aborted) throw reason()
           // The request names the instance's chain, so the stored selection loads first. A failed
           // read keeps the chain. The change starts first, so a sign-out that starts during a read
           // supersedes the sign-in. The read of the mark runs beside the chain's, and the options
@@ -594,10 +617,18 @@ export function passkey(options: passkey.Options = {}) {
             chainId: config.chainId,
             challenge: parameters.challenge,
             credentialId: parameters.credentialId,
-            getFn: ceremony(change),
+            getFn: ceremony(change, signal),
             mediation: parameters.mediation,
             select: selecting,
-          }).catch(change.fail)
+          }).catch((error: unknown) =>
+            // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
+            // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.
+            change.fail(
+              signal?.aborted && !(error instanceof Accounts.RequestError)
+                ? reason()
+                : error,
+            ),
+          )
           return finish(change, result, account)
         },
       }
@@ -629,8 +660,8 @@ export declare namespace passkey {
   }
 
   namespace prepare {
-    /** The parameters of `passkey.signIn`, and `available`. */
-    type Parameters = signIn.Parameters & {
+    /** The parameters of `passkey.signIn`, except `signal`, and `available`. */
+    type Parameters = Omit<signIn.Parameters, 'signal'> & {
       /**
        * Whether a passkey sign-in runs on this page, if the app knows it, such as a first-party app
        * on its own origin. The handle then sends no `GET /v1/realms`. With `true`, it requests the
@@ -757,6 +788,12 @@ export declare namespace passkey {
       credentialId?: readonly string[] | string | undefined
       /** The browser's mediation, such as `conditional` for autofill. Defaults to its own. */
       mediation?: 'conditional' | 'optional' | 'required' | 'silent' | undefined
+      /**
+       * Cancels the sign-in, such as a `conditional` one before a sign-in from a button, since the
+       * browser runs one ceremony at a time. An abort before the ceremony sends no further request.
+       * An abort during it ends the prompt. The call then rejects with the signal's reason.
+       */
+      signal?: AbortSignal | undefined
       /**
        * Whether the browser offers every passkey of the relying party, such as to switch accounts.
        * Defaults to `true` after a `signOut` without `everywhere` and before the next sign-in,
