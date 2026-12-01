@@ -114,6 +114,67 @@ describe('fetch', () => {
       }
     `)
   })
+
+  test('sends the request once more with the nonce of a `use_dpop_nonce` refusal of a DPoP token', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt: Dpop.thumbprint(dpop) }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: unknown[] = []
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      dpop,
+      // The API accepts only a proof with the nonce of its last response (RFC 9449 §9).
+      fetch: async (input, init) => {
+        const request = new Request(input, init)
+        const proof = request.headers.get('dpop') ?? ''
+        const { nonce } = JSON.parse(
+          Base64.toString(proof.split('.')[1] ?? ''),
+        ) as { nonce?: string | undefined }
+        requests.push({ body: await request.text(), nonce })
+        if (nonce === 'nonce-1') return Response.json({ ok: true })
+        return Response.json(
+          { error: 'use_dpop_nonce' },
+          {
+            headers: {
+              'dpop-nonce': 'nonce-1',
+              'www-authenticate': 'DPoP error="use_dpop_nonce"',
+            },
+            status: 401,
+          },
+        )
+      },
+    })
+
+    const response = await Actions.fetch(auth, {
+      accessToken,
+      init: { body: 'note', method: 'POST' },
+      url: 'https://api.example.com/notes',
+    })
+
+    expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          {
+            "body": "note",
+            "nonce": undefined,
+          },
+          {
+            "body": "note",
+            "nonce": "nonce-1",
+          },
+        ],
+        "status": 200,
+      }
+    `)
+  })
 })
 
 describe('authorize', () => {

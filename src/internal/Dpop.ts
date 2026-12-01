@@ -208,7 +208,7 @@ export async function proof(
   dpop: Dpop,
   options: proof.Options,
 ): Promise<string> {
-  const { accessToken, issuer = false, method } = options
+  const { accessToken, issuer = false, method, nonce } = options
   const url = new URL(options.url)
 
   // The header names only the public members of the JWK, so a `jwk` that also holds the private
@@ -235,6 +235,7 @@ export async function proof(
       pad: false,
       url: true,
     }),
+    ...(nonce === undefined ? {} : { nonce }),
   }
   const input = [header, payload]
     .map((part) =>
@@ -261,6 +262,11 @@ export declare namespace proof {
     issuer?: boolean | undefined
     /** The request's HTTP method, such as `POST`. */
     method: string
+    /**
+     * The server's nonce, from the `DPoP-Nonce` header of its `use_dpop_nonce` refusal (RFC 9449
+     * §9). Absent for a server that requires no nonce.
+     */
+    nonce?: string | undefined
     /** The request's URL. The proof leaves out its query and fragment. */
     url: string | URL
   }
