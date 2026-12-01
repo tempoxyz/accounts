@@ -197,6 +197,69 @@ describe('fetch', () => {
     `)
   })
 
+  test('GET /callback removes the reason of returnTo for a denial without a reason', async () => {
+    const accounts = instance()
+    const login = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/login?returnTo=${encodeURIComponent('/report?reason=spam')}`,
+      ),
+    )
+    const state = new URL(login.headers.get('location')!).searchParams.get(
+      'state',
+    )
+
+    const response = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+        { headers: { cookie: cookies(login) } },
+      ),
+    )
+
+    expect(response.headers.get('location')).toMatchInlineSnapshot(
+      `"/report?error=access_denied"`,
+    )
+  })
+
+  test('GET /callback returns to returnTo with the reason of a refused code exchange', async () => {
+    const server = Http.createServer((_request, response) => {
+      response.writeHead(429, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          error: 'invalid_request',
+          error_description: 'Too many requests. Retry later.',
+          reason: 'rate_limited',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [backend({ store: Store.memory() })],
+      url: `http://127.0.0.1:${port}`,
+    })
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
+    )
+    const state = new URL(login.headers.get('location')!).searchParams.get(
+      'state',
+    )
+
+    const response = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/callback?code=code&state=${state}`, {
+        headers: { cookie: cookies(login) },
+      }),
+    )
+
+    expect(response.headers.get('location')).toMatchInlineSnapshot(
+      `"/notes?error=invalid_request&reason=rate_limited"`,
+    )
+  })
+
   test("GET /callback of another sign-in's state returns the page that posts it to the dialog, and keeps the redirect sign-in", async () => {
     const accounts = instance()
     const login = await accounts.handler.fetch(

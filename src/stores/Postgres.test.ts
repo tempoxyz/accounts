@@ -1003,4 +1003,83 @@ describe('Store.postgres', () => {
 
     expect(holds).toMatchInlineSnapshot(`[]`)
   })
+
+  test('behavior: instances that refresh one session at once each hold the lock of other processes once, and send one refresh', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    // Each instance has its own store on the table, as each process of a backend does. Each query
+    // records its first word and the entry it names.
+    const queries: string[] = []
+    const store = () =>
+      Postgres.create({
+        query: (text, values) => {
+          queries.push(
+            `${text.split(' ')[0]} ${String(values[0]).replace(name, 'session')}`,
+          )
+          return database.query(text, [...values])
+        },
+      })
+    await store().setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const refreshes: string[] = []
+    const create = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const request = new Request(input, init)
+          refreshes.push(
+            new URLSearchParams(await request.text()).get('refresh_token')!,
+          )
+          return Response.json({
+            access_token: 'access-token-new',
+            expires_in: 300,
+            refresh_token: 'refresh-token-new',
+            token_type: 'Bearer',
+          })
+        }) as typeof globalThis.fetch,
+        store: store(),
+        url: 'http://127.0.0.1:9',
+      })
+    const instances = [create(), create(), create()]
+    await Promise.all(instances.map((accounts) => accounts.session.get()))
+    queries.length = 0
+
+    const tokens = await Promise.all(
+      instances.map((accounts) => accounts.session.accessToken()),
+    )
+    // Each later run of the lock waits for this Web Lock, so the request settles after them.
+    await navigator.locks.request(`${name}:exclusive`, async () => {})
+
+    expect({
+      holds: queries.filter((query) => query.startsWith('with')).length,
+      queries: queries.length,
+      refreshes,
+      tokens,
+    }).toMatchInlineSnapshot(`
+      {
+        "holds": 3,
+        "queries": 16,
+        "refreshes": [
+          "refresh-token",
+        ],
+        "tokens": [
+          "access-token-new",
+          "access-token-new",
+          "access-token-new",
+        ],
+      }
+    `)
+  })
 })

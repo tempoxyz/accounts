@@ -39,6 +39,8 @@ Open https://id.tempo.xyz/device?code=ZZVF-JWQT and confirm the code ZZVF-JWQT.
 Signed in as alice@example.com.
 $ node --import tsx index.ts whoami
 alice@example.com 0xB93163e0dbC07Ee5744Fb519907ed922d0F1Cc1C
+$ node --import tsx index.ts login
+Already signed in as alice@example.com. Run `logout` to sign in as another user.
 ```
 
 ```ts [index.ts]
@@ -47,7 +49,11 @@ import { accounts } from './tempo.config.js'
 const [command] = process.argv.slice(2)
 const session = await accounts.session.get()
 
-if (command === 'login') {
+if (command === 'login' && session?.accessKey) {
+  console.log(
+    `Already signed in as ${session.user.email}. Run \`logout\` to sign in as another user.`,
+  )
+} else if (command === 'login') {
   const { user } = await accounts.device.signIn()
   console.log(`Signed in as ${user.email}.`)
 } else if (!session?.accessKey) {
@@ -201,6 +207,8 @@ If the user denies the code, or the code expires, <SourceLink name="signIn" path
 With a `cli:` client ID and no <SourceLink name="create.store" path="src/Accounts.ts">`store`</SourceLink> option, the instance saves its session to `~/.tempo/id/store.json`. Every CLI of the user shares the file, with one session for each client ID and chain.
 
 Only the user can read the file and its folder, since the file holds a refresh token and the access key's private key.
+
+The example's `login` reads the saved session first. If the session holds an access key, `login` prints its user and starts no device grant.
 
 A command that sends with the access key, such as the example's `send`, awaits <SourceLink name="session.get" path="src/Accounts.ts">`session.get()`</SourceLink> first. A transfer before the read throws <SourceLink name="SignedOutError" path="src/Accounts.ts">`Accounts.SignedOutError`</SourceLink>. The <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin adds the token actions, as [Send with Viem's token actions](/docs/guides/payments/self-managed#send-with-viems-token-actions) shows.
 

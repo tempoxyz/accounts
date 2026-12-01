@@ -274,6 +274,12 @@ export type Context = {
     reload: (options?: {
       /** Whether an adoption runs the plugins' `afterSignIn` hooks. Defaults to `false`. */
       hooks?: boolean | undefined
+      /**
+       * The store's refresh token rotations, as `rotations` reads them beside the reload. If they
+       * show the adopted session as the successor of the dropped refresh token, the adoption
+       * revokes nothing, and takes no lock. Absent, the adoption reads them under the lock.
+       */
+      rotations?: Promise<readonly Rotation[] | undefined> | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Returns the saved session whose access key expired, which the next authorization in this

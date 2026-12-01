@@ -976,6 +976,43 @@ describe('tempoId', () => {
     `)
   })
 
+  test("connects each tab to the shared store's session when two tabs' sign-ins overlap", async () => {
+    const create = tabs()
+    const tab = create()
+    const other = create()
+    await Promise.all([reconnect(tab), reconnect(other)])
+
+    // Both tabs sign in at once, and the shared store keeps the session that saves last.
+    await Promise.all([
+      connect(tab, { connector: tab.connectors[0]!, signIn } as never),
+      connect(other, { connector: other.connectors[0]!, signIn } as never),
+    ])
+    const accountOf = async (config: typeof tab) => {
+      const instance =
+        (await config.connectors[0]!.getInstance()) as unknown as {
+          session: { get: () => Promise<Session.Any | undefined> }
+        }
+      const session = (await instance.session.get()) as
+        | { account?: { address: string } | undefined }
+        | undefined
+      return session?.account?.address
+    }
+    await expect
+      .poll(async () => (await accountOf(tab)) === (await accountOf(other)))
+      .toBe(true)
+    const held = await accountOf(tab)
+
+    expect({
+      other: getConnection(other).address === held,
+      tab: getConnection(tab).address === held,
+    }).toMatchInlineSnapshot(`
+      {
+        "other": true,
+        "tab": true,
+      }
+    `)
+  })
+
   test("connects a tab whose Tempo ID connection another tab's sign-out ended again at that tab's next sign-in", async () => {
     const create = tabs()
     const tab = create()

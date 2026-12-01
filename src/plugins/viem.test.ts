@@ -11,6 +11,7 @@ import { type BaseError, custom, http } from 'viem'
 import * as TempoViem from 'viem/tempo'
 import { type Account, Actions } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
+import * as Tokens from 'viem/tokens'
 import { describe, expect, test } from 'vite-plus/test'
 import {
   createActor,
@@ -28,9 +29,75 @@ import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { backend } from './backend.js'
+import { device } from './device.js'
 import { machines, viem } from './viem.js'
 
 describe('viem', () => {
+  test('pay rejects with the RequestError of the device grant that its retry of a spent limit starts outside a page', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const token = Tokens.ousd(4217).address
+    const accessKey = createAccessKey({
+      chainId: 4217,
+      limits: [{ limit: 10_000_000n, token }],
+      owner,
+    })
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          // The node refuses each transaction for the access key's spent limit.
+          transport: custom({
+            request(args) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0x1079')
+              return Promise.reject(
+                Object.assign(
+                  new Error(
+                    'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                  ),
+                  { code: 3, data: '0x8a9e71ea' },
+                ),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      // No Tempo ID listens at the URL, so the code request of the retry's device grant fails.
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .pay({
+        amount: '20',
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: 'ousd',
+      })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
+    )
+  })
+
   test('throws SignedOutError that names the `session` override for an instance without a store outside a browser, which keeps no session of a sign-in', async () => {
     const accounts = Accounts.create({
       clientId: 'https://app.example',
@@ -357,6 +424,67 @@ describe('viem', () => {
             "id": "user_1",
           },
         },
+      }
+    `)
+  })
+
+  test("drops the material of the session's own access key that the chain holds revoked already, and throws Accounts.RevokedError", async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKey = createAccessKey({ chainId: 4217, owner })
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      // The user revoked the access key on Tempo ID's connections page, so Tempo ID sends no
+      // transaction, and returns no receipt.
+      fetch(input, init) {
+        const request = new Request(input, init)
+        requests.push(`${request.method} ${new URL(request.url).pathname}`)
+        return Promise.resolve(Response.json({}))
+      },
+      plugins: [
+        viem({
+          transport: http('http://127.0.0.1:9', { retryCount: 0 }),
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts.accessKey
+      .revoke({ accessKey: accessKey.keyAuthorization.keyId })
+      .catch((error: unknown) => (error as Error).name)
+    const session = await accounts.session.get()
+
+    expect({
+      error,
+      material: Boolean(session?.accessKey?.privateKey),
+      requests,
+      session: session?.accessKey?.account === accessKey.account,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.RevokedError",
+        "material": false,
+        "requests": [
+          "POST /v1/access-keys/revoke",
+        ],
+        "session": true,
       }
     `)
   })

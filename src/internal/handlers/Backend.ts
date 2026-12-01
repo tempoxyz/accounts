@@ -291,6 +291,7 @@ export function create(options: create.Options): Handler.Handler {
   /**
    * Redeems the callback for the pending session ID, and sets it as the session's cookie. A denial
    * returns to `returnTo` with `error`, such as `/notes?error=access_denied`, so the page shows it,
+   * and with `reason` for a refusal that has one, such as `/notes?error=invalid_request&reason=rate_limited`,
    * and sets no session cookie. An expired sign-in, which the store no longer holds, matches no
    * entry, and receives the page of a callback of the dialog, so a tab returns to
    * `/?error=invalid_request`.
@@ -331,7 +332,11 @@ export function create(options: create.Options): Handler.Handler {
     if ('refusal' in result) {
       headers.set(
         'location',
-        withError(path, { error: result.refusal.code, origin: url.origin }),
+        withError(path, {
+          error: result.refusal.code,
+          origin: url.origin,
+          reason: result.refusal.reason,
+        }),
       )
       return new Response(null, { headers, status: 302 })
     }
@@ -1349,10 +1354,20 @@ function transient(error: RequestError) {
   return error.status === 0 || error.status === 429 || error.status >= 500
 }
 
-/** Returns the app's path `path` with the callback's `error` in its query. */
-function withError(path: string, options: { error: string; origin: string }) {
+/**
+ * Returns the app's path `path` with the callback's `error` in its query, and its `reason`, if the
+ * refusal has one, so the page can branch on it, as on `Accounts.RequestError.reason`. The callback
+ * owns both parameters: it replaces an `error` or a `reason` that `path` holds, and removes its
+ * `reason` for a refusal without one, so the page never reads a `reason` of another refusal.
+ */
+function withError(
+  path: string,
+  options: { error: string; origin: string; reason?: string | undefined },
+) {
   const url = new URL(path, options.origin)
   url.searchParams.set('error', options.error)
+  if (options.reason) url.searchParams.set('reason', options.reason)
+  else url.searchParams.delete('reason')
   return `${url.pathname}${url.search}${url.hash}`
 }
 
