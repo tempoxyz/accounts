@@ -2017,6 +2017,13 @@ export function create<
     ids.add(plugin.id)
   }
 
+  // Without the `relay` plugin, the handler has no relay route, so it would answer each fill of a
+  // page's `viem({ relay })` with 404.
+  if (handlerOptions.relay && !plugins.some((plugin) => plugin.id === 'relay'))
+    throw new Error(
+      'Invalid `handler.relay`: `plugins` holds no `relay` plugin, so the handler answers each relay request with 404. Add `relay()` to `plugins`, or remove `handler.relay`.',
+    )
+
   // A session belongs to one deployment, app, and configured chain, so another one never restores
   // it. The JSON tuple keeps the key unique, since an origin and a client ID can both hold a colon.
   // Its `[` keeps the name apart from the `backend` plugin's sessions in a shared store, whose keys
@@ -2402,12 +2409,6 @@ export function create<
 
   // The router loads at the first request, so a page's bundle holds none of it.
   let server: Promise<Handler.Handler> | undefined
-  // Without the `relay` plugin, the handler has no relay route, so it would answer each fill of a
-  // page's `viem({ relay })` with 404.
-  if (handlerOptions.relay && !plugins.some((plugin) => plugin.id === 'relay'))
-    throw new Error(
-      'Invalid `handler.relay`: `plugins` holds no `relay` plugin, so the handler answers each relay request with 404. Add `relay()` to `plugins`, or remove `handler.relay`.',
-    )
 
   /** Refreshes the session's tokens. Overlapping calls share one request. */
   const refresh = () =>
