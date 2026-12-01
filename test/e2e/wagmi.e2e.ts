@@ -259,6 +259,46 @@ test.describe('wagmi', () => {
       })
     })
 
+    test('connects the session of another tab’s sign-in that closes the dialog of `connect`', async ({
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      const other = await context.newPage()
+      const wagmi = Web.url({ path: Apps.web.paths.wagmi })
+      await Promise.all([page.goto(wagmi), other.goto(wagmi)])
+      await expect(status(page)).toHaveText('disconnected')
+
+      await test.step('opens the dialog at wagmi’s `connect`, and connects in another tab', async () => {
+        await Playwright.start(page, { name: 'Connect' })
+        await Playwright.dialog(page)
+        await Playwright.start(other, { name: 'Connect' })
+        await Playwright.signIn(await Playwright.dialog(other), {
+          code,
+          email,
+        })
+
+        expect(
+          (await Playwright.outcome(other, { name: 'Connect' })).state,
+        ).toBe('fulfilled')
+        await capture('connected in the other tab', other)
+      })
+
+      await test.step('closes the dialog, and connects the other tab’s session', async () => {
+        const connected = await Playwright.outcome(page, { name: 'Connect' })
+
+        expect(connected).toMatchObject({
+          state: 'fulfilled',
+          value: { chainId: Chain.chain.id },
+        })
+        await Playwright.uncovered(page)
+        await expect(status(page)).toHaveText('connected')
+        await capture('connected')
+      })
+    })
+
     test('switches to a second chain of the config, and sends OUSD there with a new access key', async ({
       capture,
       code,

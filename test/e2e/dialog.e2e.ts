@@ -603,48 +603,80 @@ test.describe('dialog', () => {
     })
   })
 
-  test('closes a pending sign-in when another tab signs in', async ({
+  for (const [variant, pageUrl] of [
+    ['dialog()', url],
+    ['the default dialog', `${url}?default=1`],
+  ] as const)
+    test(`closes a pending sign-in when another tab signs in, with ${variant}`, async ({
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      const other = await context.newPage()
+      await Promise.all([page.goto(pageUrl), other.goto(pageUrl)])
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      // The tokens of the other tab's sign-in serve both tabs, so the page requests or revokes none.
+      const requests: string[] = []
+      page.on('request', (request) => {
+        const { origin, pathname } = new URL(request.url())
+        if (origin === TempoId.url && pathname.startsWith('/oauth2/'))
+          requests.push(`${request.method()} ${pathname}`)
+      })
+
+      await test.step('opens a sign-in, and signs in in another tab', async () => {
+        await Playwright.start(page, { name: 'Sign in' })
+        await Playwright.dialog(page)
+        await Playwright.start(other, { name: 'Sign in' })
+        await Playwright.signIn(await Playwright.dialog(other), { code, email })
+
+        expect(
+          (await Playwright.outcome(other, { name: 'Sign in' })).value,
+        ).toMatchObject({ email })
+        await capture('signed in in the other tab', other)
+      })
+
+      await test.step('ends the pending sign-in, and shows the other tab’s session', async () => {
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({
+          state: 'rejected',
+          value: { name: 'Accounts.SupersededError' },
+        })
+        await Playwright.uncovered(page)
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await expect(page.locator('#email')).toHaveText(email)
+        expect(requests).toEqual([])
+        await capture('signed in')
+      })
+    })
+
+  test('keeps a pending sign-in open at a refresh of the session', async ({
     capture,
     code,
-    context,
     email,
     page,
   }) => {
-    const other = await context.newPage()
-    await Promise.all([page.goto(url), other.goto(url)])
-    await expect(page.locator('#status')).toHaveText('signedOut')
-    // The tokens of the other tab's sign-in serve both tabs, so the page requests or revokes none.
-    const requests: string[] = []
-    page.on('request', (request) => {
-      const { origin, pathname } = new URL(request.url())
-      if (origin === TempoId.url && pathname.startsWith('/oauth2/'))
-        requests.push(`${request.method()} ${pathname}`)
-    })
+    await Web.enter_dialog(page, { capture, code, email, fund: false })
 
-    await test.step('opens a sign-in, and signs in in another tab', async () => {
+    await test.step('refreshes the session while the next sign-in waits for the user', async () => {
       await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.dialog(page)
-      await Playwright.start(other, { name: 'Sign in' })
-      await Playwright.signIn(await Playwright.dialog(other), { code, email })
-
-      expect(
-        (await Playwright.outcome(other, { name: 'Sign in' })).value,
-      ).toMatchObject({ email })
-      await capture('signed in in the other tab', other)
-    })
-
-    await test.step('ends the pending sign-in, and shows the other tab’s session', async () => {
-      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
-        {
-          state: 'rejected',
-          value: { name: 'Accounts.SupersededError' },
-        },
+      const target = await Playwright.dialog(page)
+      // The open dialog covers the page's controls, so the click is the page's own.
+      await page
+        .getByRole('button', { exact: true, name: 'Refresh' })
+        .dispatchEvent('click')
+      expect((await Playwright.outcome(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
       )
-      await Playwright.uncovered(page)
+      await Playwright.approve(target)
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'fulfilled', value: { email } },
+      )
       await expect(page.locator('#status')).toHaveText('signedIn')
-      await expect(page.locator('#email')).toHaveText(email)
-      expect(requests).toEqual([])
-      await capture('signed in')
+      await capture('signed in again')
     })
   })
 

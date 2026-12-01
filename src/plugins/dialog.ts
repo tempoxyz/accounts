@@ -277,16 +277,18 @@ export function dialog<const options extends dialog.Options = {}>(
         // its dialog once that sign-out completes, before the user approves a sign-in that the commit
         // would discard.
         const controller = new AbortController()
-        const entry = {
+        const entry: Entry = {
           controller,
-          // A sign-in that starts while the instance reads or restores its session, at `pending`,
-          // follows no session, so no later session closes its dialog.
-          held:
-            context.session.status.get().status === 'pending'
-              ? null
-              : context.session.get(),
+          held: context.session.get(),
           overtaken: change.overtaken,
+          restoring: true,
         }
+        // An authorization of the instance that runs as the sign-in starts, such as a restore at a
+        // page load, can set a session. That session closes no dialog that the user opened during
+        // it. Without an authorization, the read settles in a microtask.
+        void context.session.settled().then(() => {
+          entry.restoring = false
+        })
         const entries = pending.get(context.config) ?? new Set()
         pending.set(context.config, entries.add(entry))
         try {
@@ -811,12 +813,13 @@ export function dialog<const options extends dialog.Options = {}>(
     },
     hooks: {
       // A sign-in in another tab sets the session that a pending sign-in would replace, so it closes
-      // that sign-in's dialog, as a sign-out does. A sign-in that started once `session` was set,
-      // such as an account switch before this hook runs, holds `session`, so it stays. The
+      // that sign-in's dialog, as a sign-out does. Only a session of another user than the one that
+      // the sign-in started with closes it. A refresh, a `switchChain` update, or an account
+      // switch that started once `session` was set keeps the user, so the dialog stays. The
       // instance's own sign-in runs this hook after its approval arrived, when the abort ends nothing.
       afterSignIn(context, session) {
         for (const entry of pending.get(context.config) ?? [])
-          if (entry.held !== null && entry.held !== session)
+          if (!entry.restoring && !Session.same(entry.held, session))
             entry.controller.abort(new Accounts.SupersededError())
       },
       // Another tab's sign-out runs only this hook.
@@ -842,13 +845,12 @@ export function dialog<const options extends dialog.Options = {}>(
 type Entry = {
   /** Aborts the sign-in, and closes its dialog or its popup. */
   controller: AbortController
-  /**
-   * The session that the instance held when the sign-in started, `undefined` without one, or
-   * `null` when the sign-in started at `pending`.
-   */
-  held: Session.Any | null | undefined
+  /** The session that the instance held when the sign-in started, or `undefined`. */
+  held: Session.Any | undefined
   /** Returns whether a change that overtakes the sign-in completed. */
   overtaken: () => boolean
+  /** Whether an authorization of the instance that ran as the sign-in started still runs. */
+  restoring: boolean
 }
 
 export declare namespace dialog {
