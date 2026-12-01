@@ -33,7 +33,7 @@ describe('Store.postgres', () => {
       await sql.end()
       await container.stop()
     })
-    // The client that the TSDoc of `create.Client` gives for `postgres`, as an app copies it.
+    // The `postgres` client from the TSDoc of `create.Client`, as an app copies it.
     const store = Postgres.create({
       query: async (text, values) => ({
         rows: await sql.unsafe(
