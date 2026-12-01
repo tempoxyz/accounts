@@ -18,7 +18,7 @@ import {
 import { SignatureEnvelope, TokenId, TxEnvelopeTempo } from 'ox/tempo'
 import { type Client, parseUnits, TransactionReceiptNotFoundError } from 'viem'
 import { getTransactionReceipt } from 'viem/actions'
-import { Account } from 'viem/tempo'
+import type { Account } from 'viem/tempo'
 import { token as TokenActions } from 'viem/tempo/actions'
 import { type Config, RequestError, SignedOutError } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
