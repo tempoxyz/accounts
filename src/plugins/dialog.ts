@@ -228,9 +228,14 @@ export function dialog<const options extends dialog.Options = {}>(
        * Drops the private key of the session's access key that an approval revoked, and keeps the
        * access key as data, as `accessKey.revoke` of the `viem` plugin does. So the next transaction
        * sends the node nothing that it refuses, and the store keeps no private key that signs
-       * nothing. Another access key, such as one that the app's server holds, changes no session.
+       * nothing. The access key of another account or chain, such as one that the app's server holds,
+       * changes no session.
        */
-      const drop = async (revoked: { accessKey: string; chainId: number }) => {
+      const drop = async (revoked: {
+        accessKey: string
+        account: string
+        chainId: number
+      }) => {
         const session = context.session.get()
         // A guest session holds no access key.
         if (!session || Session.guest(session)) return
@@ -240,6 +245,7 @@ export function dialog<const options extends dialog.Options = {}>(
           if (
             !entry ||
             Number(entry.chainId) !== revoked.chainId ||
+            entry.account.toLowerCase() !== revoked.account.toLowerCase() ||
             entry.keyAuthorization.keyId.toLowerCase() !==
               revoked.accessKey.toLowerCase()
           )
