@@ -374,7 +374,8 @@ function undefinedTable(error: unknown) {
 export declare namespace create {
   /**
    * A Postgres client with positional parameters, such as a `pg` pool or client. For `postgres`,
-   * pass `{ query: async (text, values) => ({ rows: await sql.unsafe(text, values) }) }`. Create
+   * pass `{ query: async (text, values) => ({ rows: await sql.unsafe(text, values as postgres.ParameterOrJSON<never>[]) }) }`.
+   * The cast is necessary, since `sql.unsafe` takes a mutable array of its own parameter type. Create
    * such a wrapper once and pass the same object to each store, since the stores of one object
    * share `connect`.
    */
