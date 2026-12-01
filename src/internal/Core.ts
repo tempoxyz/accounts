@@ -427,7 +427,12 @@ export function refresh(
     // rotate the same token at once, and Tempo ID refuses it until that rotation returns. After the first
     // refusal, the refresh sends the same token again once, unless the store holds other tokens
     // already. An attempt after an unanswered one also retries a refusal.
-    const send = () => Api.refresh(context.config, { refreshToken })
+    // Each attempt has a deadline, since the loop resends an unanswered one within the replay window.
+    const send = () =>
+      Api.refresh(context.config, {
+        refreshToken,
+        timeout: Api.refreshTimeout,
+      })
 
     // Without Tempo ID's answer, it may have rotated the token. For 30 seconds after a rotation,
     // the rotated token returns the same tokens, so retries within that time recover them. After
@@ -497,6 +502,8 @@ export function refresh(
           // token returns the same tokens. A later send reads as a reuse, which revokes every token.
           if (Date.now() - refusedAt > resendWindow) throw end()
         }
+        // A process that paused during the wait can pass the replay window too.
+        if (!refusal && Date.now() - firstSentAt > replayWindow) throw end()
         if (refusal) refused = true
       }
       throw new Error('Unreachable.')

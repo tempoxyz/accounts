@@ -375,8 +375,7 @@ const refreshRetryDelay = 1000
  * Two refreshes with one refresh token within 30 seconds return the same tokens. A refresh that
  * overlaps another one fails with `invalid_grant` until the other one returns, so this action
  * sends a refused refresh once more after one second.
- * A refresh without a response, such as offline, throws `Accounts.RequestError` with status 0. A
- * refresh still without a response after 10 seconds throws the same.
+ * A refresh without a response, such as offline, throws `Accounts.RequestError` with status 0.
  *
  * @example
  * ```ts
