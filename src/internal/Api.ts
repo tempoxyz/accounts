@@ -798,7 +798,7 @@ export async function refresh(
   // at the fetch, after the client assertion and the DPoP proof, so a slow signer never aborts the
   // request before it is sent. It covers the response's body too, so a response whose body stalls
   // settles. An aborted attempt has no response, as one that rejects.
-  const { timeout } = options
+  const { sent, timeout } = options
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
   // Only a fetch that rejects is a refresh without a response. A fault before it, such as in the
@@ -806,6 +806,7 @@ export async function refresh(
   const config = {
     ...auth,
     fetch: ((input, init) => {
+      sent?.()
       if (timeout !== undefined)
         timer = setTimeout(() => controller.abort(), timeout)
       return (auth.fetch ?? globalThis.fetch)(input, {
@@ -838,6 +839,8 @@ export declare namespace refresh {
   type Options = {
     /** The latest refresh token. */
     refreshToken: string
+    /** Called when the fetch starts, after the client assertion and the DPoP proof. */
+    sent?: (() => void) | undefined
     /**
      * Milliseconds that the attempt waits for its response, from the fetch. Only a caller that resends
      * an unanswered attempt sets it, such as a refresh of the instance's session. Absent, the attempt

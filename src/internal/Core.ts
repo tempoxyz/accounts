@@ -427,10 +427,16 @@ export function refresh(
     // rotate the same token at once, and Tempo ID refuses it until that rotation returns. After the first
     // refusal, the refresh sends the same token again once, unless the store holds other tokens
     // already. An attempt after an unanswered one also retries a refusal.
+    // When the first attempt's fetch started, after its client assertion and DPoP proof. Absent, no
+    // attempt reached the network, so no rotation can have started.
+    let firstSentAt: number | undefined
     // Each attempt has a deadline, since the loop resends an unanswered one within the replay window.
     const send = () =>
       Api.refresh(context.config, {
         refreshToken,
+        sent() {
+          firstSentAt ??= Date.now()
+        },
         timeout: Api.refreshTimeout,
       })
 
@@ -451,7 +457,6 @@ export function refresh(
     // Tempo ID's first refusal of the sent token.
     let refusalError: unknown
     const tokens = await (async () => {
-      const firstSentAt = Date.now()
       for (const delay of retryDelays) {
         const result = await send().then(
           (tokens) => ({ tokens }),
@@ -478,7 +483,11 @@ export function refresh(
         const end = () => refusalError ?? result.error
         // A send that waited for its deadline can pass the window, so a later send could read as a
         // reuse of a token that the first attempt rotated.
-        if (!refusal && Date.now() + delay - firstSentAt > replayWindow)
+        if (
+          !refusal &&
+          firstSentAt !== undefined &&
+          Date.now() + delay - firstSentAt > replayWindow
+        )
           throw end()
         // A wait that ends past the resend window ends the refresh now, with no send after it.
         if (
@@ -503,7 +512,12 @@ export function refresh(
           if (Date.now() - refusedAt > resendWindow) throw end()
         }
         // A process that paused during the wait can pass the replay window too.
-        if (!refusal && Date.now() - firstSentAt > replayWindow) throw end()
+        if (
+          !refusal &&
+          firstSentAt !== undefined &&
+          Date.now() - firstSentAt > replayWindow
+        )
+          throw end()
         if (refusal) refused = true
       }
       throw new Error('Unreachable.')
