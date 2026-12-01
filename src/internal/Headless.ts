@@ -74,7 +74,7 @@ export async function authorize(
       },
     })
     return {
-      ...withLifetime(authorization, span),
+      ...withLifetime(authorization, { lifetime: span }),
       upgradeAvailable: body.upgrade_available === true,
     }
   } catch (error) {
@@ -148,7 +148,7 @@ export async function complete(
       },
     })
     return {
-      ...withLifetime(authorization, options.lifetime),
+      ...withLifetime(authorization, { lifetime: options.lifetime }),
       upgradeAvailable: signed.upgrade_available === true,
     }
   } catch (error) {
@@ -248,13 +248,14 @@ export declare namespace lifetime {
 }
 
 /**
- * Returns `authorization` with the seconds of `span` as its access key's `lifetime`, as a redirect
- * records it. An expiry earlier than the request's means that Tempo ID shortened it, so the access
+ * Returns `authorization` with the seconds of `options.lifetime` as its access key's `lifetime`, as a
+ * redirect records it. An expiry earlier than the request's means that Tempo ID shortened it, so the access
  * key keeps no `lifetime`, and the session counts it from the granted expiry.
  */
 export function withLifetime<
   authorization extends Authorization | Api.WithoutAccessKey,
->(authorization: authorization, span: lifetime.ReturnType): authorization {
+>(authorization: authorization, options: withLifetime.Options): authorization {
+  const { lifetime: span } = options
   if (!span || !('accessKey' in authorization)) return authorization
   const granted = KeyAuthorization.fromRpc(
     authorization.accessKey.keyAuthorization,
@@ -263,6 +264,13 @@ export function withLifetime<
   return {
     ...authorization,
     accessKey: { ...authorization.accessKey, lifetime: span.seconds },
+  }
+}
+
+export declare namespace withLifetime {
+  type Options = {
+    /** The lifetime that {@link lifetime} read from the request. Absent, the authorization stays as it is. */
+    lifetime: lifetime.ReturnType
   }
 }
 

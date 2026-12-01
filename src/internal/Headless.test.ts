@@ -1,0 +1,99 @@
+/**
+ * Tests the lifetime of a headless sign-in's access key: its read from the authorization request,
+ * and its record on the authorization that the response returns.
+ * @module
+ */
+import { Secp256k1 } from 'ox'
+import { KeyAuthorization } from 'ox/tempo'
+import { Account } from 'viem/tempo'
+import { describe, expect, test } from 'vite-plus/test'
+import type { Authorization } from './Authorization.js'
+import * as Headless from './Headless.js'
+
+const ownerKey =
+  '0x0123456789012345678901234567890123456789012345678901234567890123'
+
+const accessKey = Account.fromSecp256k1(
+  '0x0123456789012345678901234567890123456789012345678901234567890124',
+)
+
+/** The expiry that each request names, in Unix seconds. */
+const expiry = 2_000_000_000
+
+describe('lifetime', () => {
+  test('returns none without an access key', () => {
+    expect(Headless.lifetime({})).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('returns none for an access key that never expires', () => {
+    expect(
+      Headless.lifetime({ key_authorization: { expiry: 0 } }),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test("returns the request's expiry, and the seconds from now to it", () => {
+    const now = Math.floor(Date.now() / 1000)
+    const lifetime = Headless.lifetime({
+      key_authorization: { expiry: now + 3600 },
+    })
+
+    expect(lifetime?.expiry).toBe(now + 3600)
+    expect(lifetime?.seconds).toBeGreaterThanOrEqual(3599)
+    expect(lifetime?.seconds).toBeLessThanOrEqual(3600)
+  })
+})
+
+describe('withLifetime', () => {
+  test("records the request's seconds on an access key that the response granted the request's expiry", () => {
+    const authorization = authorized({ expiry })
+
+    const result = Headless.withLifetime(authorization, {
+      lifetime: { expiry, seconds: 3600 },
+    })
+
+    expect(result.accessKey.lifetime).toMatchInlineSnapshot(`3600`)
+  })
+
+  test('records no lifetime on an access key whose granted expiry is earlier than the request', () => {
+    const authorization = authorized({ expiry: expiry - 60 })
+
+    const result = Headless.withLifetime(authorization, {
+      lifetime: { expiry, seconds: 3600 },
+    })
+
+    expect(result.accessKey.lifetime).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('returns the authorization as it is without a lifetime', () => {
+    const authorization = authorized({ expiry })
+
+    const result = Headless.withLifetime(authorization, { lifetime: undefined })
+
+    expect(result).toBe(authorization)
+  })
+})
+
+/** Returns an authorization whose access key the owner signed with \`options.expiry\`. */
+function authorized(options: { expiry: number }): Authorization {
+  const owner = Account.fromSecp256k1(ownerKey)
+  const unsigned = KeyAuthorization.from({
+    address: accessKey.address,
+    chainId: 4217n,
+    expiry: options.expiry,
+    type: 'secp256k1',
+  })
+  const signature = Secp256k1.sign({
+    payload: KeyAuthorization.getSignPayload(unsigned),
+    privateKey: ownerKey,
+  })
+  const keyAuthorization = KeyAuthorization.from(unsigned, {
+    signature: { signature, type: 'secp256k1' },
+  })
+  return {
+    accessKey: {
+      account: owner.address,
+      chainId: 4217,
+      keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+    },
+  } as unknown as Authorization
+}

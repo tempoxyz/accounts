@@ -472,7 +472,11 @@ export async function register<
             'Account mismatch: Tempo ID signed the access key for another account than the new passkey. The passkey is registered, so sign in with it.',
           status: response.status,
         })
-      return Api.authorization<ChainId<accessKey>>(signed, headless.accessKey!)
+      // The access key's lifetime counts from the request, so the ceremonies leave it whole.
+      return Headless.withLifetime(
+        Api.authorization<ChainId<accessKey>>(signed, headless.accessKey!),
+        { lifetime: headless.lifetime },
+      )
     },
   })
   // A proof whose witness is the hash of the challenge signed it, so the authorization carries its

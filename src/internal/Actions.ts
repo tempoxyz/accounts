@@ -153,7 +153,7 @@ export async function authorize<
   const result: Headless.Result & {
     account?: TempoAccount.TempoAccount | undefined
   } = {
-    ...Headless.withLifetime(authorization, lifetime),
+    ...Headless.withLifetime(authorization, { lifetime }),
     // The response lists the authorization's account first, so the app reads no
     // `GET /v1/account`. An account that the client cannot rebuild stays absent, so the session
     // holds the access key alone. Without an access key, a listed response with no account names
