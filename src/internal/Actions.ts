@@ -319,9 +319,15 @@ export async function fetch(
       method,
     })
     const proved = 'dpop' in tokenHeaders
-    // The API names the nonce of the next proof in `DPoP-Nonce`, also on a success (RFC 9449 §8.2).
+    // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. An API that sends
+    // `DPoP-Nonce` without that refusal can refuse the nonce once it expires, so the proofs to it
+    // hold none. After the refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
     const next = proved ? response.headers.get('dpop-nonce') : null
-    if (next) nonces?.set(url.origin, next)
+    if (
+      next &&
+      (nonces?.get(url.origin) !== undefined || Api.dpopNonce(response))
+    )
+      nonces?.set(url.origin, next)
     return { proved, response }
   }
 
@@ -339,9 +345,9 @@ export declare namespace fetch {
     /** The access token, from any sign-in or refresh. */
     accessToken: string
     /**
-     * The DPoP nonce of each API, by origin. The first proof holds the nonce of the URL's origin,
-     * and each `DPoP-Nonce` header of a DPoP request replaces it. Absent, each call starts without
-     * a nonce.
+     * The DPoP nonce of each API, by origin. The first proof holds the nonce of the URL's origin.
+     * A `use_dpop_nonce` refusal sets the nonce, and then each `DPoP-Nonce` header of a DPoP
+     * request replaces it. Absent, each call starts without a nonce.
      */
     nonces?: Pick<Map<string, string>, 'get' | 'set'> | undefined
   }
