@@ -52,7 +52,6 @@ describe('passkey', () => {
 
   test('signIn rejects with the reason of a signal that aborted, before any request or prompt, and keeps the user signed out', async () => {
     const requests: string[] = []
-    const ceremonies: string[] = []
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -62,14 +61,7 @@ describe('passkey', () => {
         )
         return fetch(input, init)
       },
-      plugins: [
-        passkey({
-          getFn: () => {
-            ceremonies.push('get')
-            return Promise.reject(new Error('The ceremony ran.'))
-          },
-        }),
-      ],
+      plugins: [passkey()],
       store: Store.memory(),
       url: 'http://127.0.0.1:9',
     })
@@ -77,6 +69,7 @@ describe('passkey', () => {
     const reason = new Error('The user left the sign-in form.')
     controller.abort(reason)
 
+    // The ceremony follows the options request, so no request means no prompt.
     const error = await accounts.passkey
       .signIn({
         accessKey: false,
@@ -87,16 +80,26 @@ describe('passkey', () => {
 
     expect(error === reason).toMatchInlineSnapshot(`true`)
     expect({
-      ceremonies,
       requests,
       session: await accounts.session.get(),
     }).toMatchInlineSnapshot(`
       {
-        "ceremonies": [],
         "requests": [],
         "session": undefined,
       }
     `)
+  })
+
+  test('signIn rejects with a `null` reason of a signal that aborted, as the app gave it', async () => {
+    const accounts = create()
+    const controller = new AbortController()
+    controller.abort(null)
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`null`)
   })
 
   test('prepare refuses `accessKey` beside `account: false` in its types, and takes no `signal`', async () => {

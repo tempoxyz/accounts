@@ -608,12 +608,13 @@ export function passkey(options: passkey.Options = {}) {
           parameters: passkey.signIn.Parameters = {},
         ): Promise<passkey.signIn.ReturnType> {
           const { signal } = parameters
-          // Native's `AbortSignal` has no `reason`.
+          // Native's `AbortSignal` has no `reason`. A `null` reason is the app's own, so it stays.
           const reason = () =>
-            signal?.reason ??
-            Object.assign(new Error('The sign-in was aborted.'), {
-              name: 'AbortError',
-            })
+            signal?.reason !== undefined
+              ? signal.reason
+              : Object.assign(new Error('The sign-in was aborted.'), {
+                  name: 'AbortError',
+                })
           if (signal?.aborted) throw reason()
           // The request names the instance's chain, so the stored selection loads first. A failed
           // read keeps the chain. The change starts first, so a sign-out that starts during a read
