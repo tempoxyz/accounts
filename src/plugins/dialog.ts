@@ -228,15 +228,18 @@ export function dialog<const options extends dialog.Options = {}>(
        * Drops the private key of the session's access key that an approval revoked, and keeps the
        * access key as data, as `accessKey.revoke` of the `viem` plugin does. So the next transaction
        * sends the node nothing that it refuses, and the store keeps no private key that signs
-       * nothing. The access key of another account or chain, such as one that the app's server holds,
-       * changes no session.
+       * nothing. It drops the access key's `lifetime` too, so the renewal after its expiry requests
+       * the instance's access key, and does not refuse it as the app's own. The access key of another
+       * account or chain, such as one that the app's server holds, changes no session.
        */
       const drop = async (revoked: {
         accessKey: string
         account: string
         chainId: number
       }) => {
-        const session = context.session.get()
+        // A call that names its access key in full reads no session before the revocation, so the
+        // stored session can still be loading.
+        const session = context.session.get() ?? (await context.session.load())
         // A guest session holds no access key.
         if (!session || Session.guest(session)) return
         const strip = <entry extends Session.Any['accessKey']>(
@@ -250,7 +253,12 @@ export function dialog<const options extends dialog.Options = {}>(
               revoked.accessKey.toLowerCase()
           )
             return entry
-          const { keyPair: _keyPair, privateKey: _privateKey, ...data } = entry
+          const {
+            keyPair: _keyPair,
+            lifetime: _lifetime,
+            privateKey: _privateKey,
+            ...data
+          } = entry
           return data as entry
         }
         const accessKeys = session.accessKeys?.map(strip)
@@ -513,7 +521,9 @@ export function dialog<const options extends dialog.Options = {}>(
             redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
             signal: parameters.signal,
           })
-          await drop(revoked)
+          // The chain revoked the access key, so a failed save of the session rejects nothing, and the
+          // caller keeps the transaction. The session then keeps the private key until the next save.
+          await drop(revoked).catch(() => undefined)
           return result
         },
         /**
