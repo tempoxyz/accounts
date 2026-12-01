@@ -167,9 +167,12 @@ export function email(options: email.Options = {}) {
               userIp: parameters.userIp,
             })
           }
-          // The stored refusals load beside the request, so the sign-in that follows reads none.
+          // The stored refusals and the stored chain load beside the request, so the sign-in that
+          // follows reads no store before its request. A page loads the chain with the instance. A
+          // failed read of the chain keeps it, and the sign-in reads it again.
           await Promise.all([
             EmailActions.sendCode(config, { email: parameters.email }),
+            context.chain.load().catch(() => undefined),
             loadUnlisted(),
           ])
         },

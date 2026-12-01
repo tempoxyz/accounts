@@ -138,6 +138,42 @@ describe('email', () => {
     `)
   })
 
+  test('signIn after sendCode reads no store before its request outside a page, since sendCode loads the stored chain', async () => {
+    const memory = Store.memory()
+    const calls: string[] = []
+    const store = Store.from({
+      async getItem(key) {
+        calls.push(`getItem ${key.split(']').at(-1) || 'session'}`)
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    // Records each request, which then fails with a network error.
+    const record = (async (input, init) => {
+      calls.push(`fetch ${new URL(String(input)).pathname}`)
+      return fetch(input, init)
+    }) satisfies typeof fetch
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: record,
+      plugins: [email()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.email
+      .sendCode({ email: 'user@example.com' })
+      .catch(() => undefined)
+    calls.length = 0
+
+    await accounts.email
+      .signIn({ code: '123456', email: 'user@example.com', accessKey: false })
+      .catch(() => undefined)
+
+    expect(calls[0]).toMatchInlineSnapshot(`"fetch /v1/auth/code/verify"`)
+  })
+
   test("signIn reads a code in full-width or Arabic-Indic digits, as a keyboard of the user's script types it, as its ASCII digits, on a page and on a backend", async () => {
     const codes: unknown[] = []
     // Records the code of each sign-in request, which then fails with a network error.
