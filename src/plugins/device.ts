@@ -358,8 +358,9 @@ export function device(options: device.Options = {}) {
          *   server error, `cause` holds that error. Request a new code.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this
          *   sign-in was pending. A sign-out of the instance throws it once the sign-out completes,
-         *   also while the code request or `onCode` is pending, and no poll follows. An instance
-         *   without a session, such as a backend's, keeps its sign-ins.
+         *   also while the code request or `onCode` is pending, and no poll follows. A sign-in that
+         *   starts while a sign-out runs requests no code, and throws it once the sign-out settles.
+         *   An instance without a session, such as a backend's, keeps its sign-ins.
          * @throws {Error} With the reason of `signal` once it aborts, or an `AbortError` where the
          *   platform's `AbortSignal` has no `reason`. An aborted call shows no code.
          * @throws {Store.InvalidFileError} Before the code request, when the `Store.file` file holds
@@ -445,19 +446,25 @@ export function device(options: device.Options = {}) {
             throw stop.signal.reason !== undefined ? stop.signal.reason : error
           }
           try {
-            await until(
-              loading.catch((error: unknown) => {
-                // A store that parses each entry alone, such as `Store.postgres`, saves the session
-                // under its own entry, so an invalid selection keeps the configured chain.
-                if (error instanceof StoreValue.InvalidValueError)
-                  return undefined
-                // The sign-out that aborted the sign-in ended the session already, so the change
-                // runs no cleanup of its own.
-                if (controller.signal.aborted) throw new SupersededError()
-                // An abort of `signal` rejected the call already, so a later failure changes nothing.
-                if (stop.signal.aborted) return undefined
-                return change.fail(error)
-              }),
+            // A sign-out that runs at the call overtakes the sign-in once it settles, so the sign-in
+            // waits for it beside the read of the store, and shows no code that the user approves in
+            // vain. Without a sign-out, the wait ends at once.
+            const [, signingOut] = await until(
+              Promise.all([
+                loading.catch((error: unknown) => {
+                  // A store that parses each entry alone, such as `Store.postgres`, saves the session
+                  // under its own entry, so an invalid selection keeps the configured chain.
+                  if (error instanceof StoreValue.InvalidValueError)
+                    return undefined
+                  // The sign-out that aborted the sign-in ended the session already, so the change
+                  // runs no cleanup of its own.
+                  if (controller.signal.aborted) throw new SupersededError()
+                  // An abort of `signal` rejected the call already, so a later failure changes nothing.
+                  if (stop.signal.aborted) return undefined
+                  return change.fail(error)
+                }),
+                context.session.ended(),
+              ]),
             ).catch((error: unknown) => {
               // A sign-out also aborts `stop`, and either rejection can win the race.
               if (controller.signal.aborted) throw new SupersededError()
@@ -465,6 +472,7 @@ export function device(options: device.Options = {}) {
               if (stop.signal.aborted) return fail(error)
               throw error
             })
+            if (signingOut) await change.check()
             // The request rejects at the abort, except in its wait, which lets a poll in flight
             // finish. So an approval in flight reaches the commit, which revokes its tokens.
             const result = await request({
