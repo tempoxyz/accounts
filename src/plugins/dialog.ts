@@ -228,9 +228,10 @@ export function dialog<const options extends dialog.Options = {}>(
        * Drops the private key of the session's access key that an approval revoked, and keeps the
        * access key as data, as `accessKey.revoke` of the `viem` plugin does. So the next transaction
        * sends the node nothing that it refuses, and the store keeps no private key that signs
-       * nothing. It drops the access key's `lifetime` too, so the renewal after its expiry requests
-       * the instance's access key, and does not refuse it as the app's own. The access key of another
-       * account or chain, such as one that the app's server holds, changes no session.
+       * nothing. The access key keeps its `lifetime`, so no renewal requests a longer one. After its
+       * expiry, the renewal refuses it with `missing_key`, since the session keeps no signer of it.
+       * The access key of another account or chain, such as one that the app's server holds, changes
+       * no session.
        */
       const drop = async (revoked: {
         accessKey: string
@@ -253,12 +254,7 @@ export function dialog<const options extends dialog.Options = {}>(
               revoked.accessKey.toLowerCase()
           )
             return entry
-          const {
-            keyPair: _keyPair,
-            lifetime: _lifetime,
-            privateKey: _privateKey,
-            ...data
-          } = entry
+          const { keyPair: _keyPair, privateKey: _privateKey, ...data } = entry
           return data as entry
         }
         const accessKeys = session.accessKeys?.map(strip)
@@ -495,6 +491,9 @@ export function dialog<const options extends dialog.Options = {}>(
          *   page.
          * @throws {DOMException} With the name `AbortError`, when the user closes the dialog or the
          *   popup.
+         * @throws {Error} The store's error, when the save of the session fails after the
+         *   revocation. The chain holds the access key revoked, so a second call returns `null`,
+         *   and drops the private key.
          *
          * @example
          * ```ts
@@ -521,9 +520,7 @@ export function dialog<const options extends dialog.Options = {}>(
             redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
             signal: parameters.signal,
           })
-          // The chain revoked the access key, so a failed save of the session rejects nothing, and the
-          // caller keeps the transaction. The session then keeps the private key until the next save.
-          await drop(revoked).catch(() => undefined)
+          await drop(revoked)
           return result
         },
         /**
