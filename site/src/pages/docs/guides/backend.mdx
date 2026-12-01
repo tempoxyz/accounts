@@ -174,11 +174,11 @@ export const accounts = Accounts.create({
 
 :::
 
-| Query parameter of the login route | Effect                                                                                 |
-| ---------------------------------- | -------------------------------------------------------------------------------------- |
-| `loginHint`                        | Fills the email field of Tempo ID's sign-in page                                       |
-| `prompt=login`                     | Requests a new sign-in, such as to switch to another account                           |
-| `returnTo`                         | Names the path that the callback returns to, with `error=access_denied` after a denial |
+| Query parameter of the login route | Effect                                                                                                                                                                               |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `loginHint`                        | Fills the email field of Tempo ID's sign-in page                                                                                                                                     |
+| `prompt=login`                     | Requests a new sign-in, such as to switch to another account                                                                                                                         |
+| `returnTo`                         | Names the path that the callback returns to, with `error=access_denied` after a denial, and `reason` for a refusal that has one. The callback replaces both parameters of `returnTo` |
 
 The browser sends the session cookie with each request, so guard each route that changes state against cross-site requests, such as with Hono's CSRF middleware.
 
