@@ -140,8 +140,7 @@ export async function connection(
   auth: Config,
   options: connection.Options,
 ): Promise<Connection> {
-  // A request without a response, such as offline, throws `server_error` with status 0, as the
-  // other requests to Tempo ID do.
+  // A request without a response, such as offline, throws `server_error` with status 0.
   const offline = Api.answered(auth, {
     message:
       'The connection read received no response. Check the connection, and read the connection again.',
@@ -191,8 +190,7 @@ export declare namespace connection {
 export async function connections(
   auth: Config,
 ): Promise<readonly Connection[]> {
-  // A request without a response, such as offline, throws `server_error` with status 0, as the
-  // other requests to Tempo ID do.
+  // A request without a response, such as offline, throws `server_error` with status 0.
   const offline = Api.answered(auth, {
     message:
       'The read of the connections received no response. Check the connection, and read the connections again.',
@@ -232,8 +230,7 @@ export async function disconnect(
   options: disconnect.Options,
 ): Promise<disconnect.ReturnType> {
   const path = '/v1/connection/disconnect'
-  // A request without a response, such as offline, throws `server_error` with status 0, as the
-  // other requests to Tempo ID do.
+  // A request without a response, such as offline, throws `server_error` with status 0.
   const offline = Api.answered(auth, {
     message:
       'The disconnection received no response. Check the connection, and disconnect again.',
@@ -341,8 +338,7 @@ export async function get(
   options: get.Options = {},
 ): Promise<get.ReturnType> {
   const { chain } = options
-  // A request without a response, such as offline, throws `server_error` with status 0, as the
-  // other requests to Tempo ID do.
+  // A request without a response, such as offline, throws `server_error` with status 0.
   const offline = Api.answered(auth, {
     message:
       'The account read received no response. Check the connection, and read the account again.',
