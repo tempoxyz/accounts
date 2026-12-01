@@ -4880,37 +4880,35 @@ describe('signOut', () => {
 
   test('settles signOut while a refresh receives no response, once the deadline of each attempt passes', async () => {
     const store = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
-    await store.setItem(name, {
-      state: {
-        session: Session.from({
-          accessToken: 'access-token',
-          expiresAt: Date.now() + 3_600_000,
-          refreshToken: 'refresh-token',
-          user: { email: 'user@example.com', id: 'user_1' },
-        }),
-      },
-      version: 0,
-    })
     const requests: string[] = []
+    // The server never answers a refresh, as over a stalled connection, and answers every other request.
+    const server = Http.createServer((request, response) => {
+      requests.push(request.url ?? '')
+      if (request.url === '/oauth2/token') return
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'https://app.example.com', 1337])}`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
     const accounts = Accounts.create({
       chain: 1337,
       clientId: 'https://app.example.com',
-      fetch(input, init) {
-        const { pathname } = new URL(String(input))
-        requests.push(pathname)
-        // A stalled connection never answers the refresh. Only an abort ends it.
-        if (pathname === '/oauth2/token')
-          return new Promise((_resolve, reject) =>
-            init?.signal?.addEventListener('abort', () =>
-              reject(init.signal?.reason),
-            ),
-          )
-        return Promise.resolve(new Response(null, { status: 200 }))
-      },
       store,
-      url: 'http://127.0.0.1:9',
+      url,
     })
     await accounts.session.get()
 
@@ -4922,6 +4920,9 @@ describe('signOut', () => {
       () => 'settled',
       (error: Error) => error.message,
     )
+
+    server.closeAllConnections()
+    server.close()
 
     expect({
       refreshed: await refreshed,

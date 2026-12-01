@@ -794,17 +794,19 @@ export async function refresh(
   auth: Accounts.Config,
   options: refresh.Options,
 ): Promise<Tokens> {
-  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer covers
-  // the response's body too, so a response whose body stalls settles. An aborted attempt has no
-  // response, as one that rejects.
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
+  // at the fetch, after the client assertion and the DPoP proof, so a slow signer never aborts the
+  // request before it is sent. It covers the response's body too, so a response whose body stalls
+  // settles. An aborted attempt has no response, as one that rejects.
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), refreshTimeout)
+  let timer: ReturnType<typeof setTimeout> | undefined
   // Only a fetch that rejects is a refresh without a response. A fault before it, such as in the
   // client assertion or the DPoP proof, keeps its own error.
   const config = {
     ...auth,
-    fetch: ((input, init) =>
-      (auth.fetch ?? globalThis.fetch)(input, {
+    fetch: ((input, init) => {
+      timer = setTimeout(() => controller.abort(), refreshTimeout)
+      return (auth.fetch ?? globalThis.fetch)(input, {
         ...init,
         signal: controller.signal,
       }).catch((error: unknown) => {
@@ -815,7 +817,8 @@ export async function refresh(
             'The refresh received no response. Check the connection, and refresh again.',
           status: 0,
         })
-      })) satisfies typeof globalThis.fetch,
+      })
+    }) satisfies typeof globalThis.fetch,
   }
   try {
     return tokens(
