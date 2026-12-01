@@ -6,10 +6,19 @@
  */
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
+import * as Fs from 'node:fs/promises'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
 import { Address, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { createActor } from 'xstate'
-import { beforeAll, describe, expect, test } from 'vite-plus/test'
+import {
+  beforeAll,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+} from 'vite-plus/test'
 import { getShortestPaths } from 'xstate/graph'
 import { create, machines, toChain } from './Session.js'
 
@@ -2838,39 +2847,29 @@ describe('machines.session', () => {
 
 describe('create', () => {
   test('reads the store again at a load after a failed preload with `retry`', async () => {
-    const saved = Store.memory()
-    const reads = { count: 0 }
-    // The first read fails, as an IndexedDB read can while the database opens.
-    const store = Store.from({
-      getItem(key) {
-        reads.count += 1
-        if (reads.count === 1)
-          return Promise.reject(new Error('The read failed.'))
-        return saved.getItem(key)
-      },
-      removeItem: (key) => saved.removeItem(key),
-      setItem: (key, value) => saved.setItem(key, value),
-    })
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    // A directory at the store's path fails each read, until the directory goes.
+    const path = Path.join(directory, 'store.json')
+    await Fs.mkdir(path)
     const instance = create({
       chainId: () => 42431,
       enabled: true,
       name: 'tempo-id:session',
       signOut: () => Promise.resolve(),
-      store,
+      store: Store.file(path),
     })
 
     await instance.preload({ retry: true })
+    await Fs.rmdir(path)
     const loaded = await instance.load().then(
       (session) => ({ session }),
-      (error: Error) => ({ error: error.message }),
+      (error: Error) => ({ error: (error as { code?: string }).code }),
     )
 
-    expect({ loaded, reads: reads.count }).toMatchInlineSnapshot(`
+    expect(loaded).toMatchInlineSnapshot(`
       {
-        "loaded": {
-          "session": undefined,
-        },
-        "reads": 2,
+        "session": undefined,
       }
     `)
   })
