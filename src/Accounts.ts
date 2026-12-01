@@ -956,6 +956,10 @@ export type Accounts<
        * nothing, since Tempo ID revoked the app's tokens. A failed erasure of the stored session
        * rejects.
        *
+       * @throws {RequestError} With `server_error` and status 0, when the disconnection receives
+       *   no response, such as offline. `cause` holds the platform's error. The session stays.
+       *   Disconnect again.
+       *
        * @example
        * ```ts
        * import { Accounts } from 'accounts'
@@ -969,6 +973,9 @@ export type Accounts<
        * Returns the connection at `GET /v1/connection`: the app, and its live access keys, newest
        * first, with each one's `holder`, `{ kind: 'app' }`, or `{ kind: 'api', identifier, name }`
        * for an API that holds it for the connection.
+       *
+       * @throws {RequestError} With `server_error` and status 0, when the read receives no
+       *   response, such as offline. `cause` holds the platform's error. Read the connection again.
        *
        * @example
        * ```ts

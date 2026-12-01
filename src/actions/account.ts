@@ -127,6 +127,9 @@ export declare namespace PageRequiredError {
  * it. Any app reads its own connection. A redirect throws `redirect_refused`, since the request does
  * not follow it. React Native's `fetch` follows it.
  *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the read receives no
+ *   response, such as offline. `cause` holds the platform's error. Read the connection again.
+ *
  * @example
  * ```ts
  * const connection = await Actions.account.connection(auth, { accessToken })
@@ -137,12 +140,18 @@ export async function connection(
   auth: Config,
   options: connection.Options,
 ): Promise<Connection> {
+  // A request without a response, such as offline, throws `server_error` with status 0, as the
+  // other requests to Tempo ID do.
+  const offline = Api.answered(auth, {
+    message:
+      'The connection read received no response. Check the connection, and read the connection again.',
+  })
   const url = new URL(
     `/v1/connection?${new URLSearchParams({ client_id: auth.clientId })}`,
     auth.url,
   )
   const body = await Api.json<Connection.Response>(
-    await (auth.fetch ?? fetch)(url, {
+    await offline.fetch!(url, {
       // The route's CORS response admits any origin without credentials, so the token is the only
       // credential.
       credentials: 'omit',
@@ -171,6 +180,9 @@ export declare namespace connection {
  * `tempo-id:sign` scope, which the session cookie authenticates. A redirect throws `redirect_refused`,
  * since the request does not follow it. React Native's `fetch` follows it.
  *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the read receives no
+ *   response, such as offline. `cause` holds the platform's error. Read the connections again.
+ *
  * @example
  * ```ts
  * const connections = await Actions.account.connections(auth)
@@ -179,10 +191,16 @@ export declare namespace connection {
 export async function connections(
   auth: Config,
 ): Promise<readonly Connection[]> {
+  // A request without a response, such as offline, throws `server_error` with status 0, as the
+  // other requests to Tempo ID do.
+  const offline = Api.answered(auth, {
+    message:
+      'The read of the connections received no response. Check the connection, and read the connections again.',
+  })
   const body = await Api.json<{
     connections: readonly Connection.Response[]
   }>(
-    await (auth.fetch ?? fetch)(
+    await offline.fetch!(
       new URL(
         `/v1/account/connections?${new URLSearchParams({ client_id: auth.clientId })}`,
         auth.url,
@@ -201,6 +219,9 @@ export async function connections(
  * hold for it. Returns the revoked access keys, and in `remaining` those that it could not revoke,
  * such as the access keys of an account that only a passkey owns.
  *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the disconnection
+ *   receives no response, such as offline. `cause` holds the platform's error. Disconnect again.
+ *
  * @example
  * ```ts
  * await Actions.account.disconnect(auth, { accessToken })
@@ -211,8 +232,14 @@ export async function disconnect(
   options: disconnect.Options,
 ): Promise<disconnect.ReturnType> {
   const path = '/v1/connection/disconnect'
+  // A request without a response, such as offline, throws `server_error` with status 0, as the
+  // other requests to Tempo ID do.
+  const offline = Api.answered(auth, {
+    message:
+      'The disconnection received no response. Check the connection, and disconnect again.',
+  })
   const body = await Api.json<disconnect.Response>(
-    await Api.post(auth, path, {
+    await Api.post(offline, path, {
       credentials: 'omit',
       headers: await Api.tokenHeaders(auth, {
         accessToken: options.accessToken,
