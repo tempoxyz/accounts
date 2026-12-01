@@ -103,6 +103,9 @@ export function redirect(options: redirect.Options = {}) {
   // The flag of each instance that signed out since its last sign-in through `open`, so a sign-in that
   // starts before the stored flag is written still sends `prompt=login`.
   const signingOut = new WeakMap<Plugin.Context['config'], string>()
+  // The flag of each instance whose write to the store succeeded last. A sign-in that reads the
+  // store after the write reads that flag, or the removal of it by another instance's sign-in.
+  const written = new WeakMap<Plugin.Context['config'], string>()
   // The number of sign-outs of each instance, so a sign-in removes the flag only when no sign-out
   // started since it read the flag.
   const signOuts = new WeakMap<Plugin.Context['config'], number>()
@@ -334,6 +337,7 @@ export function redirect(options: redirect.Options = {}) {
           // sets its flag, so a sign-out that runs at the call keeps `ended` pending. The sign-in
           // opens without waiting for its revocation and logout, and asks for `prompt=login`.
           const ended = context.session.ended()
+          const landed = written.get(context.config)
           const [loginHint, flag, failure] = await Promise.all([
             hint(),
             store?.getItem(signedOutKey(context.config)).then(
@@ -372,8 +376,19 @@ export function redirect(options: redirect.Options = {}) {
           // the same store wrote since.
           const started = signOuts.get(context.config) ?? 0
           const own = signingOut.get(context.config)
+          // The store held the instance's flag before the read, so a read that succeeds shows it, or
+          // shows that another instance's sign-in since removed it. A failed read shows neither. A
+          // store without `update`, or one that other processes share, such as `Store.redis` on a
+          // cluster, can drop a newer flag at a removal. Only a `local` store with `update`, such as
+          // the device's secure store, shows the removal of this flag.
+          const read =
+            flag !== undefined &&
+            'value' in flag &&
+            !!store?.local &&
+            !!store.update
+          const unread = read && own === landed ? undefined : own
           // A custom store may return `null` for a missing item.
-          const signedOut = ending || own !== undefined || stored != null
+          const signedOut = ending || unread !== undefined || stored != null
           const { pending, url } = await RedirectActions.createUrl(config, {
             ...request(),
             loginHint,
@@ -502,10 +517,10 @@ export function redirect(options: redirect.Options = {}) {
         await Promise.all([
           removed,
           (async () => {
-            await DefaultStore.get(context.config.store)?.setItem(
-              signedOutKey(context.config),
-              flag,
-            )
+            const store = DefaultStore.get(context.config.store)
+            if (!store) return
+            await store.setItem(signedOutKey(context.config), flag)
+            written.set(context.config, flag)
           })().catch(() => undefined),
         ])
       },

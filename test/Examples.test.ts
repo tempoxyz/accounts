@@ -1,15 +1,21 @@
 /**
  * Tests the examples as a copy of each installs: the workspace installs the versions that the mobile
  * example's `package.json` names, so CI type-checks what an app installs, and Metro loads its
- * configuration. Each Worker example bundles only the plugins that it names.
+ * configuration. Each Worker example bundles only the plugins that it names. The CLI example keeps a
+ * returning user's session.
  * @module
  */
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Module from 'node:module'
+import * as Os from 'node:os'
 import * as Path from 'node:path'
 import * as Esbuild from 'esbuild'
+import { Address, Secp256k1 } from 'ox'
+import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, test } from 'vite-plus/test'
+import * as Session from '../src/Session.js'
+import * as Store from '../src/Store.js'
 
 /** The folder of the mobile example. */
 const root = Path.resolve(import.meta.dirname, '../examples/mobile')
@@ -30,6 +36,93 @@ type Manifest = {
   devDependencies?: Record<string, string> | undefined
   version: string
 }
+
+describe('examples/cli', () => {
+  test('login shows no code and sends no request for a returning user with a saved session', async () => {
+    const home = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const owner = Secp256k1.randomPrivateKey()
+    const privateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
+      chainId: 42431n,
+      expiry: Math.floor(Date.now() / 1000) + 86_400,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    // The session that an earlier `login` saved to the file that every CLI of the user shares.
+    await Store.file(Path.join(home, 'id', 'store.json')).setItem(
+      'tempo-id:session:["https://id.tempo.xyz","cli:acme-example",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: Address.fromPublicKey(
+                Secp256k1.getPublicKey({ privateKey: owner }),
+              ),
+              chainId: 42431,
+              keyAuthorization: KeyAuthorization.toRpc(
+                KeyAuthorization.from(authorization, { signature }),
+              ),
+              privateKey,
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const output = await Esbuild.build({
+      bundle: true,
+      conditions: ['src'],
+      entryPoints: [Path.join(examples, 'cli', 'index.ts')],
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      write: false,
+    })
+
+    // Each request goes to a proxy that refuses it, so no request leaves the machine, and a device
+    // grant fails before its code.
+    const proxy = 'http://127.0.0.1:9'
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module', '-', 'login'],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HTTP_PROXY: proxy,
+          HTTPS_PROXY: proxy,
+          http_proxy: proxy,
+          https_proxy: proxy,
+          NODE_USE_ENV_PROXY: '1',
+          TEMPO_HOME: home,
+        },
+        input: output.outputFiles[0]!.text,
+        timeout: 10_000,
+      },
+    )
+    Fs.rmSync(home, { force: true, recursive: true })
+    if (result.error) throw result.error
+
+    expect({
+      status: result.status,
+      stdout: result.stdout,
+    }).toMatchInlineSnapshot(`
+      {
+        "status": 0,
+        "stdout": "Already signed in as user@example.com. Run \`logout\` to sign in as another user.
+      ",
+      }
+    `)
+  }, 20_000)
+})
 
 describe('examples/mobile', () => {
   test('installs a version of each dependency within the range that the example names', () => {
