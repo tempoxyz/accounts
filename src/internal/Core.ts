@@ -446,6 +446,7 @@ export function refresh(
     // Tempo ID's first refusal of the sent token.
     let refusalError: unknown
     const tokens = await (async () => {
+      const firstSentAt = Date.now()
       for (const delay of retryDelays) {
         const result = await send().then(
           (tokens) => ({ tokens }),
@@ -470,6 +471,10 @@ export function refresh(
           refusalError = result.error
         }
         const end = () => refusalError ?? result.error
+        // A send that waited for its deadline can pass the window, so a later send could read as a
+        // reuse of a token that the first attempt rotated.
+        if (!refusal && Date.now() + delay - firstSentAt > replayWindow)
+          throw end()
         // A wait that ends past the resend window ends the refresh now, with no send after it.
         if (
           refusedAt !== undefined &&
@@ -571,6 +576,13 @@ const retryDelays = [1_000, 3_000, 6_000, undefined] as const
  * within the 30 seconds in which a rotated token returns the same tokens.
  */
 const resendWindow = 10_000
+
+/**
+ * The most milliseconds after the first attempt in which a refresh sends the token again after an
+ * attempt without a response. Each attempt waits up to `Api.refreshTimeout`, so the retries stay
+ * within the 30 seconds in which a rotated token returns the same tokens.
+ */
+const replayWindow = 20_000
 
 /**
  * Returns whether a request failed without Tempo ID's answer: a network error, or a server error. A

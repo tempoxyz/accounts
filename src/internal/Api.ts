@@ -316,6 +316,12 @@ export async function clientAuthentication(
 /** Milliseconds that a sign-out's logout waits for its response, so a stalled request settles. */
 export const logoutTimeout = 10_000
 
+/**
+ * Milliseconds that each attempt of a refresh waits for its response, so a stalled request settles,
+ * and the refresh releases the session's lock, which a sign-out waits for.
+ */
+export const refreshTimeout = 10_000
+
 /** Milliseconds that a revocation waits for a response, so a stalled request settles. */
 export const revokeTimeout = 10_000
 
@@ -782,17 +788,26 @@ export async function token(
 /**
  * Exchanges a refresh token for new tokens with one request to the token endpoint, and sends no
  * retry. A refresh without a response, such as offline, throws `Accounts.RequestError` with status 0.
+ * A refresh still without a response after {@link refreshTimeout} throws the same.
  */
 export async function refresh(
   auth: Accounts.Config,
   options: refresh.Options,
 ): Promise<Tokens> {
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer covers
+  // the response's body too, so a response whose body stalls settles. An aborted attempt has no
+  // response, as one that rejects.
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), refreshTimeout)
   // Only a fetch that rejects is a refresh without a response. A fault before it, such as in the
   // client assertion or the DPoP proof, keeps its own error.
   const config = {
     ...auth,
     fetch: ((input, init) =>
-      (auth.fetch ?? globalThis.fetch)(input, init).catch((error: unknown) => {
+      (auth.fetch ?? globalThis.fetch)(input, {
+        ...init,
+        signal: controller.signal,
+      }).catch((error: unknown) => {
         throw new RequestError({
           cause: error,
           code: 'server_error',
@@ -802,12 +817,16 @@ export async function refresh(
         })
       })) satisfies typeof globalThis.fetch,
   }
-  return tokens(
-    await token(config, {
-      grant_type: 'refresh_token',
-      refresh_token: options.refreshToken,
-    }),
-  )
+  try {
+    return tokens(
+      await token(config, {
+        grant_type: 'refresh_token',
+        refresh_token: options.refreshToken,
+      }),
+    )
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export declare namespace refresh {

@@ -4878,6 +4878,69 @@ describe('signOut', () => {
     `)
   })
 
+  test('settles signOut while a refresh receives no response, once the deadline of each attempt passes', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch(input, init) {
+        const { pathname } = new URL(String(input))
+        requests.push(pathname)
+        // A stalled connection never answers the refresh. Only an abort ends it.
+        if (pathname === '/oauth2/token')
+          return new Promise((_resolve, reject) =>
+            init?.signal?.addEventListener('abort', () =>
+              reject(init.signal?.reason),
+            ),
+          )
+        return Promise.resolve(new Response(null, { status: 200 }))
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const refreshed = accounts.session
+      .refresh()
+      .catch((error: Error) => error.message)
+    await expect.poll(() => requests).toContain('/oauth2/token')
+    const signedOut = await accounts.signOut().then(
+      () => 'settled',
+      (error: Error) => error.message,
+    )
+
+    expect({
+      refreshed: await refreshed,
+      requests,
+      signedOut,
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "refreshed": "Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.",
+        "requests": [
+          "/oauth2/token",
+          "/oauth2/token",
+        ],
+        "signedOut": "The refresh received no response. Check the connection, and refresh again.",
+        "status": "signedOut",
+      }
+    `)
+  }, 40_000)
+
   const name =
     'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
 

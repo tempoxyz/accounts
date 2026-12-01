@@ -1545,7 +1545,9 @@ export type Accounts<
        *   - `rate_limited`: The request exceeded a rate limit. Retry later.
        *   - `unexpected`: An unexpected failure. Retry the request.
        * @throws {RequestError} With `server_error` and status 0, when no attempt receives a
-       *   response, such as offline. The session stays. Refresh again.
+       *   response, such as offline. Each attempt waits 10 seconds for its response, and the
+       *   refresh sends no attempt more than 20 seconds after the first. The session stays.
+       *   Refresh again.
        * @throws {RequestError} With `server_error` and status 200, when the response holds no access
        *   token or no lifetime, such as a page of a proxy at `url`. The session stays.
        *
@@ -1634,7 +1636,8 @@ export type Accounts<
      *
      * Outside a page, the sign-out rejects when Tempo ID does not answer the revocation. It also
      * rejects when a refresh in progress had an attempt that received no answer, since that
-     * refresh may have rotated the token, so the sign-out does not revoke it. On a page, both
+     * refresh may have rotated the token, so the sign-out does not revoke it. Each attempt of a
+     * refresh waits 10 seconds for its answer, so a sign-out behind a stalled refresh settles. On a page, both
      * reject only when no logout runs. The session stays empty in both cases. The store keeps the
      * refresh token of a revocation without an answer, and the next `signOut` revokes it beside
      * its own. If that revocation receives no answer again, a `signOut` without a session, such as
