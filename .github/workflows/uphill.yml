@@ -67,6 +67,13 @@ jobs:
       - name: Build
         run: pnpm build
 
+      # The types metrics need Node 26, whose V8 reports the bytes that a check allocates. The build
+      # above runs on the Node 24 of the other jobs.
+      - name: Set up Node 26
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+
       # The notes of earlier runs on main give the report its trends. A repository without notes
       # has none to fetch. `--note` writes its notes with this identity.
       - name: Fetch notes
