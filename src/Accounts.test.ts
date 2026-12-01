@@ -1138,9 +1138,10 @@ describe('pay', () => {
     const accounts = DefaultAccounts.create({
       chain: 4217,
       clientId: 'client_1',
-      fetch: (input) => {
+      // Records each request, and sends it, so a request would reach the closed port.
+      fetch: (input, init) => {
         requests.push(String(input))
-        return Promise.reject(new TypeError('fetch failed'))
+        return fetch(input, init)
       },
       plugins: [viem()],
       url: 'http://127.0.0.1:9',
