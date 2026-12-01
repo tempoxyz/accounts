@@ -434,7 +434,7 @@ export function refresh(
     // The client assertion and the DPoP proof of a resend can take long, so the check runs at the
     // fetch.
     const late = new Error('The replay window of the refresh passed.')
-    // Each attempt has a deadline, since the loop resends an unanswered one within the replay window.
+    // The attempts share a deadline, since the loop resends an unanswered one within the replay window.
     const send = () =>
       Api.refresh(context.config, {
         refreshToken,
@@ -445,8 +445,10 @@ export function refresh(
           )
             throw late
           firstSentAt ??= Date.now()
+          // Every attempt waits until one deadline after the first, so a slow answer still arrives,
+          // and an attempt that the deadline aborts leaves no time for a resend.
+          return firstSentAt + Api.refreshTimeout - Date.now()
         },
-        timeout: Api.refreshTimeout,
       })
     // The error of the last attempt that reached the network, which a late resend ends with.
     let lastError: unknown
@@ -612,9 +614,9 @@ const retryDelays = [1_000, 3_000, 6_000, undefined] as const
 const resendWindow = 10_000
 
 /**
- * The most milliseconds after the first attempt in which a refresh sends the token again after an
- * attempt without a response. Each attempt waits up to `Api.refreshTimeout`, so the retries stay
- * within the 30 seconds in which a rotated token returns the same tokens.
+ * The most milliseconds after the first attempt's fetch in which a refresh sends the token again
+ * after an attempt without a response, so the retries stay within the 30 seconds in which a rotated
+ * token returns the same tokens.
  */
 const replayWindow = 20_000
 

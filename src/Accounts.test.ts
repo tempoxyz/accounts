@@ -4878,7 +4878,7 @@ describe('signOut', () => {
     `)
   })
 
-  test('settles signOut while a refresh receives no response, once the deadline of each attempt passes', async () => {
+  test('settles signOut while a refresh receives no response, once the deadline of the refresh passes', async () => {
     const store = Store.memory()
     const requests: string[] = []
     // The server never answers a refresh, as over a stalled connection, and answers every other request.
@@ -4933,7 +4933,6 @@ describe('signOut', () => {
       {
         "refreshed": "Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.",
         "requests": [
-          "/oauth2/token",
           "/oauth2/token",
         ],
         "signedOut": "The refresh received no response. Check the connection, and refresh again.",
