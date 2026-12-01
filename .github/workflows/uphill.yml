@@ -43,7 +43,7 @@ jobs:
           persist-credentials: false
 
       - name: Install dependencies
-        uses: ./.github/actions/install-dependencies # zizmor: ignore[self-repository]
+        uses: $/.github/actions/install-dependencies
 
       # The packs' scripts run on Bun. The organization allows only GitHub-owned actions, so Bun comes
       # from npm, and Uphill from its GitHub release, each at a pinned version.

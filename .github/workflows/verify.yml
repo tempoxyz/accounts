@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
 
       - name: Install dependencies
-        uses: ./.github/actions/install-dependencies # zizmor: ignore[self-repository]
+        uses: $/.github/actions/install-dependencies
 
       # Without `--fix`, so unformatted code fails the job.
       - name: Check code
@@ -57,7 +57,7 @@ jobs:
           persist-credentials: false
 
       - name: Install dependencies
-        uses: ./.github/actions/install-dependencies # zizmor: ignore[self-repository]
+        uses: $/.github/actions/install-dependencies
 
       - name: Run tests
         run: pnpm test
@@ -127,7 +127,7 @@ jobs:
           done < "$RUNNER_TEMP/images.txt"
 
       - name: Install dependencies
-        uses: ./.github/actions/install-dependencies # zizmor: ignore[self-repository]
+        uses: $/.github/actions/install-dependencies
 
       # The download of Chromium takes less time than a lookup of a cache of it, which can stall.
       - name: Install Playwright browsers

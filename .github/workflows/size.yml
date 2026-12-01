@@ -37,7 +37,7 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
 
       - name: Install dependencies
-        uses: ./.github/actions/install-dependencies # zizmor: ignore[self-repository]
+        uses: $/.github/actions/install-dependencies
 
       # The pull request's script measures the base commit too, so both use the same cases. A base
       # commit that the script cannot measure leaves the report without changes.
