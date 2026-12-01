@@ -820,6 +820,71 @@ describe('backend', () => {
     `)
   })
 
+  test('sends the request again once with a proof of the nonce, and the next request with it at once, when the API requires a DPoP nonce', async () => {
+    const dpop = await Dpop.create()
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      // The API requires a DPoP nonce, and refuses a proof without it (RFC 9449 §9).
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const [, payload = ''] = (request.headers.get('dpop') ?? '').split('.')
+        const { nonce } = JSON.parse(Base64.toString(payload)) as {
+          nonce?: string | undefined
+        }
+        requests.push(
+          `${request.method} ${new URL(request.url).pathname} ${nonce ?? 'no nonce'}`,
+        )
+        if (nonce === 'nonce-1')
+          return Promise.resolve(Response.json({ ok: true }))
+        return Promise.resolve(
+          Response.json(
+            { error: 'use_dpop_nonce' },
+            {
+              headers: {
+                'dpop-nonce': 'nonce-1',
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken: boundToken(dpop) },
+    })
+
+    const first = await accounts.backend.fetch({
+      id,
+      url: 'https://api.example.com/me',
+    })
+    const second = await accounts.backend.fetch({
+      id,
+      url: 'https://api.example.com/me',
+    })
+
+    expect({
+      requests,
+      statuses: [first?.status, second?.status],
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me no nonce",
+          "GET /me nonce-1",
+          "GET /me nonce-1",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('rejects a malformed URL in fetch with a TypeError that quotes none of the URL, and sends no request', async () => {
     const accounts = instance({ store: Store.memory() })
     const { id } = await accounts.backend.save({
