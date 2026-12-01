@@ -184,8 +184,9 @@ export function passkey(options: passkey.Options = {}) {
          *
          * With `accessKey`, the proof's one assertion also signs the access key for the account
          * that the new passkey owns. The call then sets the instance's session and returns it, as
-         * `passkey.signIn` does, with `address`, `id`, and `upgradeAvailable`. The user approves
-         * two prompts: the creation, then the proof. On a chain whose accounts are configurable,
+         * `passkey.signIn` does, with `address`, `id`, and `upgradeAvailable`. The access key names
+         * the chain that `switchChain` selected, also in another instance on the same store. The
+         * user approves two prompts: the creation, then the proof. On a chain whose accounts are configurable,
          * the access key's digest binds the account that the new passkey owns. The call then
          * derives the proof's challenge from the new passkey's public key, with the same prompts
          * and requests.
@@ -283,10 +284,16 @@ export function passkey(options: passkey.Options = {}) {
                 'Invalid account: a passkey registration creates a Tempo Account, which `account: false` creates none of. Create the instance without `account`.',
               status: 0,
             })
-          // The change starts before the read of the mark, so a sign-out that completes during the
-          // read or a prompt overtakes the registration.
-          const change = context.session.change()
-          if (await context.session.signedOut())
+          // The access key names the instance's chain, so the stored selection loads beside the read
+          // of the mark. A failed read keeps the chain. The change starts before both reads, so a
+          // sign-out that completes during a read or a prompt overtakes the registration.
+          const loading = context.chain.load().catch(() => undefined)
+          const change = context.session.change({ loading })
+          const [signedOut] = await Promise.all([
+            context.session.signedOut(),
+            loading,
+          ])
+          if (signedOut)
             throw new Accounts.RequestError({
               code: 'login_required',
               message:
@@ -347,7 +354,9 @@ export function passkey(options: passkey.Options = {}) {
         },
         /**
          * Prepares a passkey sign-in ahead of the user's gesture, such as when the form shows, as
-         * `Actions.passkey.prepare` does, and returns its handle. The handle's `signIn` starts the
+         * `Actions.passkey.prepare` does, and returns its handle. Its options name the chain that
+         * `switchChain` selected, also in another instance on the same store, once that selection
+         * loads. The handle's `signIn` starts the
          * ceremony without a request, except as below, and sets the instance's session as
          * `passkey.signIn` does. Never throws. If Tempo ID refuses the options request, the handle's
          * next `signIn` within 4 minutes, on the same chain, throws that refusal without a request.
@@ -371,7 +380,14 @@ export function passkey(options: passkey.Options = {}) {
         prepare(
           parameters: passkey.prepare.Parameters = {},
         ): passkey.prepare.ReturnType {
-          const { chainId } = config
+          // The handle's requests name the instance's chain once the stored selection loads, so a
+          // handle that a page prepares at its mount names the chain that another tab selected. A
+          // failed read keeps the chain. The first load sets the chain of every later request.
+          let chainId: number | undefined
+          const loaded = context.chain
+            .load()
+            .catch(() => undefined)
+            .then(() => (chainId ??= config.chainId))
           // A refused access key, such as for a store with `json` on a page, prepares no options, and
           // the handle's `signIn` throws it, so the call itself never throws.
           const resolved = (() => {
@@ -409,8 +425,11 @@ export function passkey(options: passkey.Options = {}) {
             // The change commits nothing. It reports a sign-out since the request, here or in
             // another tab, also one between a sign-in and now, whose user before and after is none.
             const { overtaken } = context.session.change()
-            return {
-              handle: PasskeyActions.prepare(config, {
+            // The read of the mark runs beside the realms read and the chain's, and only the options
+            // request awaits it.
+            const selecting = select(parameters)
+            const handle = loaded.then((chainId) =>
+              PasskeyActions.prepare(config, {
                 accessKey: resolved.accessKey,
                 account: resolved.account,
                 available,
@@ -418,10 +437,12 @@ export function passkey(options: passkey.Options = {}) {
                 challenge: parameters.challenge,
                 credentialId: parameters.credentialId,
                 mediation: parameters.mediation,
-                // The read of the mark runs beside the realms read, and only the options request
-                // awaits it, so the handle keeps the chain of the call for its first request.
-                select: select(parameters),
+                select: selecting,
               }),
+            )
+            return {
+              available: handle.then((value) => value.available),
+              handle,
               // The handle's own later requests, such as after its options expire, keep this
               // request's `select`, so a change since then needs a new handle.
               stale: () => subject() !== requested || overtaken(),
@@ -436,18 +457,22 @@ export function passkey(options: passkey.Options = {}) {
           // sign-in, so a stalled request holds no retry.
           let running: Promise<passkey.signIn.ReturnType> | undefined
           return {
-            available: prepared.handle.available,
+            available: prepared.available,
             signIn() {
               if (running) return running
               const current = (async (): Promise<passkey.signIn.ReturnType> => {
-                // The prepared request names its chain, which a switch since can leave.
-                const change = context.session.change({ chainId })
+                // The prepared request names its chain, which a switch since can leave. Until the
+                // stored selection loads, the change starts on the chain that it loads.
+                const change = context.session.change(
+                  chainId === undefined ? { loading: loaded } : { chainId },
+                )
                 if (!fixed && prepared.stale())
                   // The realms read of the handle answered already, so the new options need none.
-                  prepared = request(await prepared.handle.available)
+                  prepared = request(await prepared.available)
+                const handle = await prepared.handle
                 const getFn = ceremony(change)
                 let call: 'account' | 'assertion' = 'assertion'
-                const result = await prepared.handle
+                const result = await handle
                   .signIn({
                     getFn: async (parameters) => {
                       // Only the assertion is the sign-in's ceremony. The session's account keeps
@@ -476,7 +501,8 @@ export function passkey(options: passkey.Options = {}) {
          * account knows yet. The session holds the user's Tempo Account from the sign-in's own
          * response, with no request after it: the account that the access key names, else the one
          * that Tempo ID selects for the app. Without an access key, a Tempo ID that predates the
-         * account in that response is read once more.
+         * account in that response is read once more. The request names the chain that `switchChain`
+         * selected, also in another instance on the same store, such as another tab.
          *
          * A refusal of Tempo ID after the sign-in has `signedIn: true`, and empties the session. A
          * response that the call refuses after the sign-in, such as one without the challenge's
@@ -548,9 +574,14 @@ export function passkey(options: passkey.Options = {}) {
         async signIn(
           parameters: passkey.signIn.Parameters = {},
         ): Promise<passkey.signIn.ReturnType> {
-          // The change starts first, so a sign-out that starts during the read of the mark
-          // supersedes the sign-in. The options request awaits the read beside the access key.
-          const change = context.session.change()
+          // The request names the instance's chain, so the stored selection loads first. A failed
+          // read keeps the chain. The change starts first, so a sign-out that starts during a read
+          // supersedes the sign-in. The read of the mark runs beside the chain's, and the options
+          // request awaits it beside the access key.
+          const loading = context.chain.load().catch(() => undefined)
+          const change = context.session.change({ loading })
+          const selecting = select(parameters)
+          await loading
           const account = SignIn.withAccount(context, parameters)
           const result = await PasskeyActions.signIn(config, {
             accessKey: SignIn.accessKey(context, parameters.accessKey, {
@@ -563,7 +594,7 @@ export function passkey(options: passkey.Options = {}) {
             credentialId: parameters.credentialId,
             getFn: ceremony(change),
             mediation: parameters.mediation,
-            select: select(parameters),
+            select: selecting,
           }).catch(change.fail)
           return finish(change, result, account)
         },
