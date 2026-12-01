@@ -862,7 +862,9 @@ describe('backend', () => {
         })
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    onTestFinished(() => new Promise((resolve) => server.close(resolve)))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
     const { port } = server.address() as AddressInfo
     const accounts = Accounts.create({
       clientId: 'https://app.example.com',
