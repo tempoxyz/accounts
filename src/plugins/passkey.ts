@@ -92,9 +92,25 @@ export function passkey(options: passkey.Options = {}) {
             throw new Error('The sign-in was aborted.')
           const request =
             checked && signal ? { ...parameters, signal } : parameters
-          const credential = getFn
-            ? await getFn(request)
-            : await navigator.credentials.get(request as never)
+          const pending = getFn
+            ? getFn(request)
+            : navigator.credentials.get(request as never)
+          // A `getFn` can ignore `signal`, so the abort ends the ceremony itself, and an assertion
+          // that arrives after the abort is never sent.
+          let abort: (() => void) | undefined
+          const credential = await (checked && signal
+            ? Promise.race([
+                pending,
+                new Promise<never>((_, reject) => {
+                  abort = () => reject(new Error('The sign-in was aborted.'))
+                  signal.addEventListener('abort', abort, { once: true })
+                }),
+              ]).finally(() => {
+                if (abort) signal.removeEventListener('abort', abort)
+              })
+            : pending)
+          if (checked && signal?.aborted)
+            throw new Error('The sign-in was aborted.')
           if (checked && change.overtaken())
             throw new Accounts.SupersededError()
           return credential as never
@@ -607,6 +623,8 @@ export function passkey(options: passkey.Options = {}) {
           const change = context.session.change({ loading })
           const selecting = select(parameters)
           await loading
+          // An abort during the read of the chain sends no options request.
+          if (signal?.aborted) throw reason()
           const account = SignIn.withAccount(context, parameters)
           const result = await PasskeyActions.signIn(config, {
             accessKey: SignIn.accessKey(context, parameters.accessKey, {
@@ -661,7 +679,12 @@ export declare namespace passkey {
 
   namespace prepare {
     /** The parameters of `passkey.signIn`, except `signal`, and `available`. */
-    type Parameters = Omit<signIn.Parameters, 'signal'> & {
+    // `Omit` over each member keeps the union of `account` and `accessKey`.
+    type Parameters = (signIn.Parameters extends infer parameters
+      ? parameters extends unknown
+        ? Omit<parameters, 'signal'>
+        : never
+      : never) & {
       /**
        * Whether a passkey sign-in runs on this page, if the app knows it, such as a first-party app
        * on its own origin. The handle then sends no `GET /v1/realms`. With `true`, it requests the
@@ -790,8 +813,10 @@ export declare namespace passkey {
       mediation?: 'conditional' | 'optional' | 'required' | 'silent' | undefined
       /**
        * Cancels the sign-in, such as a `conditional` one before a sign-in from a button, since the
-       * browser runs one ceremony at a time. An abort before the ceremony sends no further request.
-       * An abort during it ends the prompt. The call then rejects with the signal's reason.
+       * browser runs one ceremony at a time. An abort before the ceremony shows no prompt, and sends
+       * no assertion. An abort before the options request also sends none. An abort during the
+       * ceremony ends it, also for a `getFn` that ignores the signal. The call then rejects with
+       * the signal's reason.
        */
       signal?: AbortSignal | undefined
       /**

@@ -99,6 +99,23 @@ describe('passkey', () => {
     `)
   })
 
+  test('prepare refuses `accessKey` beside `account: false` in its types, and takes no `signal`', async () => {
+    const accounts = create()
+
+    const prepared = accounts.passkey.prepare({
+      // @ts-expect-error The parameters refuse `accessKey` beside `account: false`.
+      accessKey: { expiry: '1h' },
+      account: false,
+    })
+    // @ts-expect-error A prepared sign-in takes no `signal`.
+    accounts.passkey.prepare({ signal: new AbortController().signal })
+    const error = await prepared.signIn().catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[TypeError: Conflicting options: \`accessKey\` describes an access key for a Tempo Account, which \`account: false\` creates none of. Remove \`accessKey\`, or remove \`account\`.]`,
+    )
+  })
+
   test('prepare returns a handle whose signIn throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()
 
