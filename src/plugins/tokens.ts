@@ -105,6 +105,8 @@ export function tokens(options: tokens.Options = {}) {
          *   Tempo ID refuses, such as an expired one.
          * @throws {Accounts.RequestError} With the reason `invalid_dpop_proof`, before any request,
          *   for a DPoP token that the instance's `dpop` does not bind.
+         * @throws {Accounts.RequestError} With `server_error` and status 0, when the read receives
+         *   no response, such as offline. `cause` holds the platform's error. Read the user again.
          *
          * @example
          * ```ts

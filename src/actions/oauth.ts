@@ -13,6 +13,9 @@ import type { User } from '../internal/User.js'
  * resource, which holds every token that it receives. So a backend accepts a token only when every
  * `audience` entry is its own audience or the `userinfo` URL.
  *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the introspection receives no
+ *   response, such as offline. `cause` holds the platform's error. Introspect the token again.
+ *
  * @example
  * ```ts
  * const own = ['https://id.tempo.xyz', 'https://id.tempo.xyz/oauth2/userinfo']
@@ -30,6 +33,11 @@ export async function introspect(
   options: introspect.Options,
 ): Promise<introspect.ReturnType> {
   const { token, tokenTypeHint } = options
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The introspection received no response. Check the connection, and introspect the token again.',
+  })
   const body = await Api.json<{
     active: boolean
     aud?: string | readonly string[] | undefined
@@ -39,7 +47,7 @@ export async function introspect(
     scope?: string | undefined
     sub?: string | undefined
   }>(
-    await (auth.fetch ?? fetch)(new URL('/oauth2/introspect', auth.url), {
+    await offline.fetch!(new URL('/oauth2/introspect', auth.url), {
       body: new URLSearchParams({
         client_id: auth.clientId,
         ...(await Api.clientAuthentication(auth)),
@@ -104,6 +112,9 @@ export declare namespace introspect {
  * signs with a new key, so fetch the set again for an unknown `kid`, at most once in a cooldown.
  * jose's `createRemoteJWKSet` does this from the `/oauth2/jwks` URL.
  *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the read receives no
+ *   response, such as offline. `cause` holds the platform's error. Read the key set again.
+ *
  * @example
  * ```ts
  * import { createLocalJWKSet, errors, jwtVerify } from 'jose'
@@ -141,8 +152,13 @@ export declare namespace introspect {
  * ```
  */
 export async function jwks(auth: Config): Promise<jwks.ReturnType> {
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The key set read received no response. Check the connection, and read the key set again.',
+  })
   return Api.json<jwks.ReturnType>(
-    await (auth.fetch ?? fetch)(new URL('/oauth2/jwks', auth.url)),
+    await offline.fetch!(new URL('/oauth2/jwks', auth.url)),
   )
 }
 
@@ -162,6 +178,9 @@ export declare namespace jwks {
  * not bind, and `redirect_refused` for a redirect, which the request does not follow. React Native's
  * `fetch` follows it.
  *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the read receives no
+ *   response, such as offline. `cause` holds the platform's error. Read the user info again.
+ *
  * @example
  * ```ts
  * const user = await Actions.oauth.userInfo(auth, { accessToken })
@@ -172,8 +191,13 @@ export async function userInfo(
   auth: Config,
   options: userInfo.Options,
 ): Promise<User> {
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The user info read received no response. Check the connection, and read the user info again.',
+  })
   const url = new URL('/oauth2/userinfo', auth.url)
-  const response = await (auth.fetch ?? fetch)(url, {
+  const response = await offline.fetch!(url, {
     headers: await Api.tokenHeaders(auth, {
       accessToken: options.accessToken,
       method: 'GET',
