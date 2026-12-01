@@ -33,8 +33,7 @@ export async function introspect(
   options: introspect.Options,
 ): Promise<introspect.ReturnType> {
   const { token, tokenTypeHint } = options
-  // A request without a response, such as offline, throws `server_error` with status 0, as the
-  // other requests to Tempo ID do.
+  // A request without a response, such as offline, throws `server_error` with status 0.
   const offline = Api.answered(auth, {
     message:
       'The introspection received no response. Check the connection, and introspect the token again.',
@@ -153,8 +152,7 @@ export declare namespace introspect {
  * ```
  */
 export async function jwks(auth: Config): Promise<jwks.ReturnType> {
-  // A request without a response, such as offline, throws `server_error` with status 0, as the
-  // other requests to Tempo ID do.
+  // A request without a response, such as offline, throws `server_error` with status 0.
   const offline = Api.answered(auth, {
     message:
       'The key set read received no response. Check the connection, and read the key set again.',
@@ -193,8 +191,7 @@ export async function userInfo(
   auth: Config,
   options: userInfo.Options,
 ): Promise<User> {
-  // A request without a response, such as offline, throws `server_error` with status 0, as the
-  // other requests to Tempo ID do.
+  // A request without a response, such as offline, throws `server_error` with status 0.
   const offline = Api.answered(auth, {
     message:
       'The user info read received no response. Check the connection, and read the user info again.',
