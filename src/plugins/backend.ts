@@ -280,13 +280,19 @@ export function backend(options: backend.Options) {
           })()
           const method = (init.method ?? 'GET').toUpperCase()
           // The sessions sign the request with the configuration that redeemed the tokens, such as a
-          // Durable Object's, whose DPoP key bound them. The proof holds the API's last nonce.
-          const headers = (refused?: string) =>
+          // Durable Object's, whose DPoP key bound them. The proof holds `nonce`, or else the API's
+          // last nonce.
+          const headers = (
+            options: {
+              nonce?: string | undefined
+              refused?: string | undefined
+            } = {},
+          ) =>
             sessions.headers({
               id: parameters.id,
               method,
-              nonce: nonces.get(url.origin),
-              refused,
+              nonce: options.nonce ?? nonces.get(url.origin),
+              refused: options.refused,
               url: url.href,
             })
           const send = async (tokenHeaders: Record<string, string>) => {
@@ -309,13 +315,13 @@ export function backend(options: backend.Options) {
            */
           const attempt = async (tokenHeaders: Record<string, string>) => {
             const response = await send(tokenHeaders)
-            if (
-              !('dpop' in tokenHeaders) ||
-              !Api.dpopNonce(response) ||
-              !Api.resendable(init.body)
-            )
+            // The retry proves the nonce of this refusal, since a concurrent request to the API can
+            // replace the last nonce of its origin first.
+            const nonce =
+              'dpop' in tokenHeaders ? Api.dpopNonce(response) : undefined
+            if (nonce === undefined || !Api.resendable(init.body))
               return response
-            const proved = await headers()
+            const proved = await headers({ nonce })
             if (!proved) return response
             await response.body?.cancel()
             return send(proved)
@@ -341,7 +347,7 @@ export function backend(options: backend.Options) {
           // request already reached the API, so a failed refresh returns its response. Sessions that
           // ignore `refused` return the same token, and the call returns the first response.
           const refused = accessTokenOf(tokenHeaders)
-          const renewed = await headers(refused).catch(() => undefined)
+          const renewed = await headers({ refused }).catch(() => undefined)
           if (
             !renewed ||
             accessTokenOf(renewed) === refused ||
