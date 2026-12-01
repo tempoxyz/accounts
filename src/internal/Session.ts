@@ -688,7 +688,7 @@ export function create(options: create.Options): create.ReturnType {
       signIn: machines.switches({ current, stored }),
       type: 'adopt',
     })
-    revokeDropped(current, since, options.rotations)
+    revokeDropped(current, { read: options.rotations, since })
     // The plugins' hooks run as for another tab's message, only for a caller that commits no session
     // after the reload, since a commit runs them too. They run beside the reload, since a caller of
     // the reload can hold the lock that a hook takes.
@@ -827,7 +827,7 @@ export function create(options: create.Options): create.ReturnType {
       type: 'adopt',
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
-    revokeDropped(current, since)
+    revokeDropped(current, { since })
     return machines.signsIn({ current: held, session })
       ? async () => onSignIn?.(session!)
       : undefined
@@ -1095,14 +1095,20 @@ export function create(options: create.Options): create.ReturnType {
    * the later save overwrites a session that no sign-in revokes, and no store holds it. The
    * revocation skips a token that another context rotated into the stored session, or still keeps.
    * An adopted sign-out drops no token: that sign-out revoked the stored tokens under the lock.
-   * `since` is when the instance obtained `current`. `read` holds the rotations that the caller
-   * read beside the store, such as a refresh that waited for another context's refresh.
    */
   function revokeDropped(
     current: Session.Any | undefined,
-    since: number,
-    read?: Promise<readonly Rotation[] | undefined>,
+    options: {
+      /**
+       * The rotations that the caller read beside the store, such as a refresh that waited for
+       * another context's refresh. Absent, the revocation reads them under the lock.
+       */
+      read?: Promise<readonly Rotation[] | undefined> | undefined
+      /** When the instance obtained `current`, in milliseconds since the epoch. */
+      since: number
+    },
   ) {
+    const { read, since } = options
     const refreshToken = current?.refreshToken
     if (!refreshToken) return
     // Without a stored session, `machines.adopts` keeps every token, so the revocation would only
