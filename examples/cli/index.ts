@@ -38,7 +38,12 @@ const accounts = Accounts.create({
 const [command, ...args] = process.argv.slice(2)
 const session = await accounts.session.get()
 
-if (command === 'login') {
+if (command === 'login' && session?.accessKey) {
+  // A returning user keeps the saved session, so the command shows no new code.
+  console.log(
+    `Already signed in as ${session.user.email}. Run \`logout\` to sign in as another user.`,
+  )
+} else if (command === 'login') {
   const { user } = await accounts.device.signIn()
   console.log(`Signed in as ${user.email}.`)
 } else if (command === 'logout') {
