@@ -5,6 +5,7 @@
  * @module
  */
 import * as Session from '../Session.js'
+import * as Store from '../Store.js'
 import { Address, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { createActor } from 'xstate'
@@ -2836,6 +2837,44 @@ describe('machines.session', () => {
 })
 
 describe('create', () => {
+  test('reads the store again at a load after a failed preload with `retry`', async () => {
+    const saved = Store.memory()
+    const reads = { count: 0 }
+    // The first read fails, as an IndexedDB read can while the database opens.
+    const store = Store.from({
+      getItem(key) {
+        reads.count += 1
+        if (reads.count === 1)
+          return Promise.reject(new Error('The read failed.'))
+        return saved.getItem(key)
+      },
+      removeItem: (key) => saved.removeItem(key),
+      setItem: (key, value) => saved.setItem(key, value),
+    })
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store,
+    })
+
+    await instance.preload({ retry: true })
+    const loaded = await instance.load().then(
+      (session) => ({ session }),
+      (error: Error) => ({ error: error.message }),
+    )
+
+    expect({ loaded, reads: reads.count }).toMatchInlineSnapshot(`
+      {
+        "loaded": {
+          "session": undefined,
+        },
+        "reads": 2,
+      }
+    `)
+  })
+
   test('clears the signed-out mark at a sign-in of an instance without a session machine', async () => {
     const session = Session.from({
       accessToken: 'a',

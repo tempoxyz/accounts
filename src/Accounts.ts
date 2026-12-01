@@ -2188,8 +2188,10 @@ export function create<
 
   // A page reads the stored session with the instance, beside the stored chain, so the first
   // `session.get` or status subscription, such as at a mount, waits for no read of its own. The read
-  // sets no status, which the first load does. `preload` never rejects.
-  if (enabled && typeof document !== 'undefined') void session.preload()
+  // sets no status, which the first load does. A failed read answers no load, so the first load reads
+  // again. `preload` never rejects.
+  if (enabled && typeof document !== 'undefined')
+    void session.preload({ retry: true })
 
   // A page reads the hint at startup, before the instance reads IndexedDB, which has no synchronous
   // read. A restore without a session, such as after an expired access key, removes it. An access
