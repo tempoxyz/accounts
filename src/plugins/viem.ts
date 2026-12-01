@@ -45,6 +45,7 @@ import type * as Accounts from '../Accounts.js'
 import {
   AccessKeyRequiredError,
   RequestError,
+  RevokedError,
   SignedOutError,
   SupersededError,
 } from '../Accounts.js'
@@ -1470,7 +1471,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * drops the material of the session's access key that it revoked. The access key stays as
        * data, as one that another app holds, so the next transaction rejects with
        * `Accounts.AccessKeyRequiredError` before the node receives it, and the store keeps no private
-       * key that signs nothing.
+       * key that signs nothing. A {@link RevokedError}, for an access key that the chain holds
+       * revoked already, such as after a revocation on Tempo ID's connections page, drops it too.
        */
       async function revokeOwn<value>(
         accessKey: AccessKey.revoke.Parameters['accessKey'],
@@ -1478,10 +1480,24 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           accessToken: (() => Promise<string | undefined>) | undefined,
         ) => Promise<value>,
       ) {
-        const result = await fn(ownAccessToken(accessKey))
+        const result = await fn(ownAccessToken(accessKey)).catch(
+          async (error: unknown) => {
+            if (error instanceof RevokedError) await drop(accessKey)
+            throw error
+          },
+        )
+        await drop(accessKey)
+        return result
+      }
+
+      /**
+       * Drops the material of the session's access key `accessKey`, which the chain holds revoked,
+       * and keeps the access key as data.
+       */
+      async function drop(accessKey: AccessKey.revoke.Parameters['accessKey']) {
         const session = context.session.get()
         // A guest session holds no access key.
-        if (!session || Session.guest(session)) return result
+        if (!session || Session.guest(session)) return
         const address = (
           typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
         ).toLowerCase()
@@ -1504,9 +1520,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           accessKeys?.every((entry, i) => entry === session.accessKeys![i]) !==
             false
         )
-          return result
+          return
         await context.session.change({ update: true }).commit(next)
-        return result
       }
 
       /**
@@ -2789,8 +2804,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            * app's own, need no scope: they send the session's access token to
            * `POST /v1/access-keys/revoke`, for any app. On a page without a live access token,
            * such as after a failed refresh, they send the session cookie, as for any other access
-           * key. Once Tempo ID revokes the session's own access key, the session keeps it without
-           * its private key, so the store holds no material that signs nothing. As for an access
+           * key. Once Tempo ID revokes the session's own access key, or finds it revoked already,
+           * the session keeps it without its private key, so the store holds no material that
+           * signs nothing. As for an access
            * key of another app, the next transaction rejects with
            * `Accounts.AccessKeyRequiredError`, and on a page a `token.transfer` opens Tempo ID's
            * payment page. An access key that the chain has not

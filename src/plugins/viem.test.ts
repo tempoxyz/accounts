@@ -428,6 +428,67 @@ describe('viem', () => {
     `)
   })
 
+  test("drops the material of the session's own access key that the chain holds revoked already, and throws Accounts.RevokedError", async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKey = createAccessKey({ chainId: 4217, owner })
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      // The user revoked the access key on Tempo ID's connections page, so Tempo ID sends no
+      // transaction, and returns no receipt.
+      fetch(input, init) {
+        const request = new Request(input, init)
+        requests.push(`${request.method} ${new URL(request.url).pathname}`)
+        return Promise.resolve(Response.json({}))
+      },
+      plugins: [
+        viem({
+          transport: http('http://127.0.0.1:9', { retryCount: 0 }),
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts.accessKey
+      .revoke({ accessKey: accessKey.keyAuthorization.keyId })
+      .catch((error: unknown) => (error as Error).name)
+    const session = await accounts.session.get()
+
+    expect({
+      error,
+      material: Boolean(session?.accessKey?.privateKey),
+      requests,
+      session: session?.accessKey?.account === accessKey.account,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.RevokedError",
+        "material": false,
+        "requests": [
+          "POST /v1/access-keys/revoke",
+        ],
+        "session": true,
+      }
+    `)
+  })
+
   test('refuses a transfer of a session whose access key expired after the read, with SignedOutError before the node receives it', async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()

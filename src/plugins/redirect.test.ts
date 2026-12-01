@@ -9,8 +9,10 @@ import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import { Base64 } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as DeviceStore from '../internal/DeviceStore.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -535,6 +537,199 @@ describe('redirect', () => {
     const signedOut = accounts.signOut().catch(() => undefined)
     await accounts.redirect.signIn({ accessKey: false })
     await signedOut
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+      ]
+    `)
+  })
+
+  test("sends no prompt=login from an instance whose sign-out another instance's sign-in already answered", async () => {
+    const values = new Map<string, string>()
+    // Two `expo` presets of one app share the device's secure store.
+    const secureStore = {
+      deleteItemAsync: (key: string) =>
+        Promise.resolve(void values.delete(key)),
+      getItemAsync: (key: string) => Promise.resolve(values.get(key) ?? null),
+      setItemAsync: (key: string, value: string) =>
+        Promise.resolve(void values.set(key, value)),
+    }
+    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const prompts: (string | null)[] = []
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The user signs in on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              prompts.push(params.get('prompt'))
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: DeviceStore.create(secureStore),
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create()
+    const other = create()
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    // The first sign-in after the sign-out asks for a new login. The user then holds a new
+    // Tempo ID session in the browser, so a later sign-in of either instance reuses it.
+    await other.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+    await other.redirect.signIn({ accessKey: false })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+        null,
+      ]
+    `)
+  })
+
+  test('requests prompt=login after a sign-out whose flag the store wrote, when the read of the flag fails', async () => {
+    const memory = Store.memory()
+    // The read of the sign-out flag fails, as a store that does not respond does.
+    const store = Store.from({
+      async getItem(key) {
+        if (key.startsWith('tempo-id:signed-out:'))
+          throw new Error('The store did not respond.')
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    await accounts.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+      ]
+    `)
+  })
+
+  test('requests prompt=login after its own sign-out on a store without update, whose removal of the flag can drop a newer flag', async () => {
+    const memory = Store.memory()
+    // Without `update`, a sign-in removes the flag in a read and a write, so the store can lose a
+    // flag that another instance wrote between them.
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    // The stored flag is lost, as after such a removal by another instance.
+    await accounts.signOut()
+    await memory.removeItem(
+      'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]',
+    )
+    await accounts.redirect.signIn({ accessKey: false })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+      ]
+    `)
+  })
+
+  test('requests prompt=login after its own sign-out on a store that other processes share, whose update can drop a newer flag', async () => {
+    const memory = Store.memory()
+    // A store that other processes share, such as `Store.redis` on a cluster, can run `update` as
+    // a read and a write that another process's `setItem` does not wait for.
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+      async update(key, fn) {
+        const { result, value } = fn(await memory.getItem(key))
+        if (value === undefined) await memory.removeItem(key)
+        else await memory.setItem(key, value)
+        return result
+      },
+    })
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    // The stored flag is lost, as after such an `update` of another process.
+    await accounts.signOut()
+    await memory.removeItem(
+      'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]',
+    )
+    await accounts.redirect.signIn({ accessKey: false })
 
     expect(prompts).toMatchInlineSnapshot(`
       [
