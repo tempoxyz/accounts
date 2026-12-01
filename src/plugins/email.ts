@@ -131,7 +131,11 @@ export function email(options: email.Options = {}) {
               userIp: parameters.userIp,
             })
           }
-          return EmailActions.sendCode(config, { email: parameters.email })
+          // The stored refusals load beside the request, so the sign-in that follows reads none.
+          await Promise.all([
+            EmailActions.sendCode(config, { email: parameters.email }),
+            loadUnlisted(),
+          ])
         },
         /**
          * Signs the user in with the emailed code, sets the instance's session, and returns it.
