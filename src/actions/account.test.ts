@@ -43,6 +43,30 @@ describe('Actions.account.connections', () => {
 })
 
 describe('Actions.account.get', () => {
+  test('throws `server_error` with status 0 for a read without a response', async () => {
+    // Nothing listens on port 9, so the read receives no response.
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = (await AccountActions.get(auth, {
+      accessToken: 'token',
+    }).catch((error: unknown) => error)) as Accounts.RequestError
+
+    expect({
+      code: error.code,
+      error,
+      status: error.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "error": [Accounts.RequestError: The account read received no response. Check the connection, and read the account again.],
+        "status": 0,
+      }
+    `)
+  })
+
   test('follows no redirect', async () => {
     const { auth, requests } = recording()
 

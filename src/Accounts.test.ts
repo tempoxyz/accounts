@@ -6535,7 +6535,7 @@ describe('switchChain', () => {
     const other = await accounts.session.get()
 
     expect(same?.account?.address).toBe(owner.address)
-    expect(error).toMatchInlineSnapshot(`"TypeError"`)
+    expect(error).toMatchInlineSnapshot(`"Accounts.RequestError"`)
     expect(accounts.chain.get()).toMatchInlineSnapshot(`4217`)
     expect(other?.account?.address).toBe(owner.address)
   })

@@ -99,8 +99,8 @@ describe('fromSession', () => {
 
     expect(errors).toMatchInlineSnapshot(`
       [
-        [TypeError: fetch failed],
-        [TypeError: fetch failed],
+        [Accounts.RequestError: The account read received no response. Check the connection, and read the account again.],
+        [Accounts.RequestError: The account read received no response. Check the connection, and read the account again.],
       ]
     `)
   })
