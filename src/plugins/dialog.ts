@@ -619,8 +619,10 @@ export function dialog<const options extends dialog.Options = {}>(
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending. A sign-out here or in another tab rejects the sign-in once
          *   the sign-out completes, after its revocation and logout requests, and closes its dialog
-         *   or its popup. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot close
-         *   the popup, but the instance redeems no approval from it.
+         *   or its popup. A sign-in in another tab, or another sign-in of the instance, that sets a
+         *   session while the dialog waits for the user closes the dialog too, and the instance
+         *   keeps that session. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot
+         *   close the popup, but the instance redeems no approval from it.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -799,6 +801,13 @@ export function dialog<const options extends dialog.Options = {}>(
       return {}
     },
     hooks: {
+      // A sign-in in another tab sets the session that a pending sign-in would replace, so it closes
+      // that sign-in's dialog, as a sign-out does. The instance's own sign-in runs this hook after
+      // its approval arrived, when the abort ends nothing.
+      afterSignIn(context) {
+        for (const entry of pending.get(context.config) ?? [])
+          entry.controller.abort(new Accounts.SupersededError())
+      },
       // Another tab's sign-out runs only this hook.
       afterSignOut(context) {
         abort(context)

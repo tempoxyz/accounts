@@ -603,6 +603,51 @@ test.describe('dialog', () => {
     })
   })
 
+  test('closes a pending sign-in when another tab signs in', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    const other = await context.newPage()
+    await Promise.all([page.goto(url), other.goto(url)])
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    // The tokens of the other tab's sign-in serve both tabs, so the page requests or revokes none.
+    const requests: string[] = []
+    page.on('request', (request) => {
+      const { origin, pathname } = new URL(request.url())
+      if (origin === TempoId.url && pathname.startsWith('/oauth2/'))
+        requests.push(`${request.method()} ${pathname}`)
+    })
+
+    await test.step('opens a sign-in, and signs in in another tab', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.dialog(page)
+      await Playwright.start(other, { name: 'Sign in' })
+      await Playwright.signIn(await Playwright.dialog(other), { code, email })
+
+      expect(
+        (await Playwright.outcome(other, { name: 'Sign in' })).value,
+      ).toMatchObject({ email })
+      await capture('signed in in the other tab', other)
+    })
+
+    await test.step('ends the pending sign-in, and shows the other tab’s session', async () => {
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        {
+          state: 'rejected',
+          value: { name: 'Accounts.SupersededError' },
+        },
+      )
+      await Playwright.uncovered(page)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      expect(requests).toEqual([])
+      await capture('signed in')
+    })
+  })
+
   test('shows the dialog as a bottom sheet on a narrow screen', async ({
     capture,
     code,
