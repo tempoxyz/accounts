@@ -1356,7 +1356,9 @@ function transient(error: RequestError) {
 
 /**
  * Returns the app's path `path` with the callback's `error` in its query, and its `reason`, if the
- * refusal has one, so the page can branch on it, as on `Accounts.RequestError.reason`.
+ * refusal has one, so the page can branch on it, as on `Accounts.RequestError.reason`. The callback
+ * owns both parameters: it replaces an `error` or a `reason` that `path` holds, and removes its
+ * `reason` for a refusal without one, so the page never reads a `reason` of another refusal.
  */
 function withError(
   path: string,

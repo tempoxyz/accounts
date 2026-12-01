@@ -197,6 +197,29 @@ describe('fetch', () => {
     `)
   })
 
+  test('GET /callback removes the reason of returnTo for a denial without a reason', async () => {
+    const accounts = instance()
+    const login = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/login?returnTo=${encodeURIComponent('/report?reason=spam')}`,
+      ),
+    )
+    const state = new URL(login.headers.get('location')!).searchParams.get(
+      'state',
+    )
+
+    const response = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+        { headers: { cookie: cookies(login) } },
+      ),
+    )
+
+    expect(response.headers.get('location')).toMatchInlineSnapshot(
+      `"/report?error=access_denied"`,
+    )
+  })
+
   test('GET /callback returns to returnTo with the reason of a refused code exchange', async () => {
     const server = Http.createServer((_request, response) => {
       response.writeHead(429, { 'content-type': 'application/json' })
