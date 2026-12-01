@@ -453,7 +453,11 @@ test.describe('third-party app', () => {
 
       expect(signature).toMatchObject({
         state: 'rejected',
-        value: { message: 'Failed to fetch', name: 'TypeError' },
+        value: {
+          message:
+            'The account read received no response. Check the connection, and read the account again.',
+          name: 'Accounts.RequestError',
+        },
       })
       expect(errors.splice(0)).toEqual(blocked('/v1/account'))
       await capture('no account')
