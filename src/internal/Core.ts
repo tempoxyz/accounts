@@ -320,10 +320,12 @@ export function refresh(
     await context.session.load({ locked: true })
     const loaded = context.session.get()
     // The rotations read beside the session, so the refresh waits for one round trip of the store
-    // before its record of the pending rotation. A refresh that sends no request ignores them.
+    // before its record of the pending rotation. A refresh that sends no request ignores them. The
+    // reload reads them too, so an adoption of another context's refresh takes no lock again.
+    const read = context.session.rotations()
     const [current, rotations] = await Promise.all([
-      context.session.reload(),
-      context.session.rotations(),
+      context.session.reload({ rotations: read }),
+      read,
     ])
     // A sign-out in this instance can empty the session after the read returned it. The refresh
     // then sends no request, since each change below starts after that sign-out, and its commit
