@@ -22,10 +22,11 @@ import {
   test,
 } from 'vite-plus/test'
 import { Account } from 'viem/tempo'
-import { Address, Bytes, Hash, Json, Secp256k1 } from 'ox'
+import { Address, Base64, Bytes, Hash, Json, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import * as Accounts from './Accounts.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
+import * as Dpop from './internal/Dpop.js'
 import * as StoreValue from './internal/StoreValue.js'
 import * as Plugin from './Plugin.js'
 import * as Session from './Session.js'
@@ -2883,6 +2884,92 @@ describe('session.fetch', () => {
         "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
         "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
       ]
+    `)
+  })
+
+  test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt: Dpop.thumbprint(dpop) }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      dpop,
+      // The API accepts only a proof with its current nonce (RFC 9449 §9).
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const proof = request.headers.get('dpop') ?? ''
+        const { nonce } = JSON.parse(
+          Base64.toString(proof.split('.')[1] ?? ''),
+        ) as { nonce?: string | undefined }
+        requests.push(
+          `${request.method} ${new URL(request.url).pathname} nonce=${nonce}`,
+        )
+        if (nonce === 'nonce-1')
+          return Promise.resolve(Response.json({ ok: true }))
+        return Promise.resolve(
+          Response.json(
+            { error: 'use_dpop_nonce' },
+            {
+              headers: {
+                'dpop-nonce': 'nonce-1',
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const first = await accounts.session.fetch({
+      url: 'https://api.example.com/notes',
+    })
+    const second = await accounts.session.fetch({
+      url: 'https://api.example.com/notes',
+    })
+
+    expect({
+      requests,
+      statuses: [first.status, second.status],
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes nonce=undefined",
+          "GET /notes nonce=nonce-1",
+          "GET /notes nonce=nonce-1",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
     `)
   })
 })

@@ -253,7 +253,8 @@ export declare namespace authorize {
  *
  * If the API refuses a DPoP proof with status 401, `use_dpop_nonce`, and a `DPoP-Nonce` header
  * (RFC 9449 §9), the call sends the request once more with a proof of that nonce. A stream body
- * reads once, so the call returns the refusal. A cross-origin API must list `DPoP-Nonce` and
+ * reads once, so the call returns the refusal. With `nonces`, the next call to the API sends the
+ * nonce in its first proof, so it needs no second request. A cross-origin API must list `DPoP-Nonce` and
  * `WWW-Authenticate` in `Access-Control-Expose-Headers`.
  *
  * @example
@@ -268,7 +269,7 @@ export async function fetch(
   auth: Config,
   options: fetch.Options,
 ): Promise<Response> {
-  const { accessToken, init = {} } = options
+  const { accessToken, init = {}, nonces } = options
   // A relative URL resolves against the page, as `fetch` resolves it, so the proof names the URL
   // that the request reaches. Only a relative URL reads `location`, whose getter throws in Deno
   // without `--location`.
@@ -317,10 +318,14 @@ export async function fetch(
       headers,
       method,
     })
-    return { proved: 'dpop' in tokenHeaders, response }
+    const proved = 'dpop' in tokenHeaders
+    // The API names the nonce of the next proof in `DPoP-Nonce`, also on a success (RFC 9449 §8.2).
+    const next = proved ? response.headers.get('dpop-nonce') : null
+    if (next) nonces?.set(url.origin, next)
+    return { proved, response }
   }
 
-  const { proved, response } = await send(undefined)
+  const { proved, response } = await send(nonces?.get(url.origin))
   // An API that requires a DPoP nonce refuses a proof without its current one, and names it in
   // `DPoP-Nonce` (RFC 9449 §9). Only that refusal sends the request again, once.
   const nonce = proved ? Api.dpopNonce(response) : undefined
@@ -333,6 +338,12 @@ export declare namespace fetch {
   type Options = Parameters & {
     /** The access token, from any sign-in or refresh. */
     accessToken: string
+    /**
+     * The DPoP nonce of each API, by origin. The first proof holds the nonce of the URL's origin,
+     * and each `DPoP-Nonce` header of a DPoP request replaces it. Absent, each call starts without
+     * a nonce.
+     */
+    nonces?: Pick<Map<string, string>, 'get' | 'set'> | undefined
   }
 
   type Parameters = {
