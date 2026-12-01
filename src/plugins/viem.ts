@@ -3000,19 +3000,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           })
           return { transaction: receipt.transactionHash }
         } catch (error) {
-          // A close of the deposit page cancels the payment. Viem's error holds it among its causes,
-          // and its own cause is the node's refusal, which would otherwise show the payment page.
-          const closed = (() => {
+          // The retry's own error ends the payment, such as a close of the deposit page, or a refusal
+          // or a failure of its device grant. Viem's error holds it among its causes, and its own
+          // cause can be the node's refusal, which would otherwise show the payment page.
+          const ended = (() => {
             const seen = new Set<unknown>()
             let current = error
             while (current instanceof Error && !seen.has(current)) {
-              if (current instanceof RetryClosedError) return current
+              if (
+                current instanceof RequestError ||
+                current instanceof RetryAccountError ||
+                current instanceof RetryClosedError ||
+                current instanceof SupersededError
+              )
+                return current
               seen.add(current)
               current = current.cause
             }
             return undefined
           })()
-          if (closed) throw closed
+          if (ended) throw ended
           const resolvable =
             retry.classify(error) !== undefined ||
             retry.errorName(error) === 'CallNotAllowed'
