@@ -1223,7 +1223,8 @@ export type Accounts<
      * once the deposit arrives. A close of the deposit page rejects with
      * `Plugins.viem.RetryClosedError`. Outside a page, with the `device` plugin, a payment above the
      * access key's limit starts a device grant for an access key whose limit adds the amount, and the
-     * access key sends again after the approval. On a page, the payment page shows after a transfer that the
+     * access key sends again after the approval. A refusal or a failure of the grant rejects with its
+     * {@link RequestError}, such as `expired_token` for a code that the user did not approve. On a page, the payment page shows after a transfer that the
      * chain refuses for the access key, such as for its scopes or a spent limit, or for a balance
      * that is still low after the deposit. Without `account`, the session's account on the chain pays. The
      * instance reads the stored session first, and Tempo ID only if the session holds no account.
@@ -1393,6 +1394,9 @@ export type Accounts<
        * The access token step runs first, so a refresh or {@link SignedOutError} can come before
        * the `TypeError` of a relative `url` outside a page. A browser tab's sign-out that waits for
        * the refresh revokes its new tokens after the request.
+       *
+       * If the API requires a DPoP nonce, its `use_dpop_nonce` refusal sends the request once more
+       * with a proof of the nonce, as `Actions.fetch` does.
        *
        * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
        * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
