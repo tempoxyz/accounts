@@ -839,7 +839,10 @@ export declare namespace refresh {
   type Options = {
     /** The latest refresh token. */
     refreshToken: string
-    /** Called when the fetch starts, after the client assertion and the DPoP proof. */
+    /**
+     * Called when the fetch starts, after the client assertion and the DPoP proof. If it throws, the
+     * refresh sends no request, and rejects with its error.
+     */
     sent?: (() => void) | undefined
     /**
      * Milliseconds that the attempt waits for its response, from the fetch. Only a caller that resends

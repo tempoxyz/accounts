@@ -430,15 +430,26 @@ export function refresh(
     // When the first attempt's fetch started, after its client assertion and DPoP proof. Absent, no
     // attempt reached the network, so no rotation can have started.
     let firstSentAt: number | undefined
+    // The refusal of a resend whose fetch would start past the replay window, which sends nothing.
+    // The client assertion and the DPoP proof of a resend can take long, so the check runs at the
+    // fetch.
+    const late = new Error('The replay window of the refresh passed.')
     // Each attempt has a deadline, since the loop resends an unanswered one within the replay window.
     const send = () =>
       Api.refresh(context.config, {
         refreshToken,
         sent() {
+          if (
+            firstSentAt !== undefined &&
+            Date.now() - firstSentAt > replayWindow
+          )
+            throw late
           firstSentAt ??= Date.now()
         },
         timeout: Api.refreshTimeout,
       })
+    // The error of the last attempt that reached the network, which a late resend ends with.
+    let lastError: unknown
 
     // Without Tempo ID's answer, it may have rotated the token. For 30 seconds after a rotation,
     // the rotated token returns the same tokens, so retries within that time recover them. After
@@ -463,6 +474,8 @@ export function refresh(
           (error: unknown) => ({ error }),
         )
         if ('tokens' in result) return result.tokens
+        if (result.error === late) throw refusalError ?? lastError
+        lastError = result.error
         // A server error carries no answer, also with `invalid_grant`, so it never counts as a refusal.
         const refusal =
           !unanswered(result.error) &&
