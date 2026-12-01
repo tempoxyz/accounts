@@ -441,7 +441,9 @@ export function passkey(options: passkey.Options = {}) {
               }),
             )
             return {
-              available: handle.then((value) => value.available),
+              // Whether passkeys run on the page needs no chain, so only the options request waits
+              // for the stored selection.
+              available: Promise.resolve(available).catch(() => false),
               handle,
               // The handle's own later requests, such as after its options expire, keep this
               // request's `select`, so a change since then needs a new handle.
