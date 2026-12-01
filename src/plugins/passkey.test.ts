@@ -312,6 +312,60 @@ describe('passkey', () => {
     expect(paths).toMatchInlineSnapshot(`[]`)
   })
 
+  test('signIn, prepare, and register request the access key on the chain that another instance on the same store selected, such as another tab, also at a call right after create', async () => {
+    const requests: string[] = []
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          const { pathname } = new URL(
+            input instanceof Request ? input.url : input,
+          )
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            authorize?: { key_authorization?: { chainId?: string } }
+            continue?: {
+              authorize?: { key_authorization?: { chainId?: string } }
+            }
+          }
+          const authorize = body.continue?.authorize ?? body.authorize
+          requests.push(
+            `${pathname} ${Number(authorize?.key_authorization?.chainId)}`,
+          )
+          return fetch(input, init)
+        },
+        plugins: [passkey()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().switchChain({ chainId: 1337 })
+
+    // Each call runs in a new instance before its first await, as a page that signs in at its mount.
+    await create()
+      .passkey.signIn({ accessKey: { expiry: '1h' } })
+      .catch(() => undefined)
+    await create()
+      .passkey.prepare({ accessKey: { expiry: '1h' }, available: true })
+      .signIn()
+      .catch(() => undefined)
+    await create()
+      .passkey.register({
+        accessKey: { expiry: '1h' },
+        createFn: () => Promise.reject(new Error('Unexpected prompt.')),
+      })
+      .catch(() => undefined)
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "/v1/auth/passkey/options 1337",
+        "/v1/auth/passkey/options 1337",
+        "/v1/auth/passkey/options 1337",
+        "/v1/account/passkey/options 1337",
+      ]
+    `)
+  })
+
   test('register throws session_required, and sends no request, after the instance signs out, also in a new instance on the same store', async () => {
     const paths: string[] = []
     const store = Store.memory()
