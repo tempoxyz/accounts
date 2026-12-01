@@ -37,6 +37,20 @@ function unlistedOf(value: unknown) {
 }
 
 /**
+ * Returns the stored value of {@link unlistedKey} that holds the unexpired deadlines of `value` and
+ * of `deadlines`, the later one of each chain, and when the latest expires.
+ */
+function unlistedMerge(value: unknown, deadlines: ReadonlyMap<number, number>) {
+  const merged = new Map(unlistedOf(value))
+  for (const [chain, deadline] of unlistedOf(Object.fromEntries(deadlines)))
+    merged.set(chain, Math.max(merged.get(chain) ?? 0, deadline))
+  return {
+    expiresAt: Math.max(0, ...merged.values()),
+    value: Object.fromEntries(merged),
+  }
+}
+
+/**
  * Returns the plugin of sign-in with an emailed code, which adds `email.sendCode` and `email.signIn`.
  * An app renders its own form, and Tempo ID emails a 6-digit code to the address. On a page, only a
  * [first-party app](https://github.com/tempoxyz/id/blob/main/docs/apps.md#first-party-apps) signs
@@ -93,6 +107,28 @@ export function email(options: email.Options = {}) {
           loadingUnlisted = undefined
         })
         return loadingUnlisted
+      }
+
+      /**
+       * Saves the refusals of the instance, merged with the stored ones, so a refusal that another
+       * instance saved since this one read them stays. A store with `update` merges in one
+       * conditional write.
+       */
+      async function saveUnlisted() {
+        if (!store) return
+        const key = unlistedKey(config)
+        if (store.update) {
+          await store.update(key, (value) => ({
+            ...unlistedMerge(value, unlisted),
+            result: undefined,
+          }))
+          return
+        }
+        const { expiresAt, value } = unlistedMerge(
+          await store.getItem(key),
+          unlisted,
+        )
+        await store.setItem(key, value, { expiresAt })
       }
 
       return {
@@ -340,13 +376,7 @@ export function email(options: email.Options = {}) {
             unlisted.set(chain, deadline)
             // The refusal only saves a request, so a failed write keeps the sign-in. The write runs
             // beside the session's commit, since neither depends on the other.
-            const saved = store
-              ?.setItem(
-                unlistedKey(config),
-                Object.fromEntries(unlistedOf(Object.fromEntries(unlisted))),
-                { expiresAt: deadline },
-              )
-              .catch(() => undefined)
+            const saved = saveUnlisted().catch(() => undefined)
             return { result, saved }
           })().catch(change.fail)
 
@@ -369,7 +399,11 @@ export function email(options: email.Options = {}) {
           const session = SignIn.toSession(
             fallback ? { ...result, account: fallback } : result,
           )
-          await Promise.all([change.commit(session), saved])
+          // Without a refusal to save, the call returns at the commit's own tick, since a sign-in's caller
+          // can race the revocation that the commit starts in the background.
+          await (saved
+            ? Promise.all([change.commit(session), saved])
+            : change.commit(session))
           // A new user's passkey account and its access key stand, so the session holds them, and the
           // call reports the challenge's failure on its own, as `passkey.register` does.
           if ('challengeError' in result && result.challengeError)
