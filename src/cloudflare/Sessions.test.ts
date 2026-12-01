@@ -167,6 +167,26 @@ describe('Sessions.durableObject', () => {
     `)
   })
 
+  test("behavior: restores a session from objects of a class without `config`, which use the instance's Tempo ID and scope", async () => {
+    const contents = [
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await accounts.backend.save({ session })',
+      'const page = new Request("https://app.example.com/", { headers: { cookie: `__Host-tempo-id.sid=${id}` } })',
+      'names.length = 0',
+      'const restored = await accounts.session.get(page).then((value) => value.user.email, (e) => `${e.name}: ${e.message}`)',
+      'return Response.json({ objects: names.length, restored })',
+    ]
+
+    const result = await run(contents, { config: '' })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "objects": 1,
+        "restored": "user@example.com",
+      }
+    `)
+  })
+
   test("behavior: refuses a call of an instance whose DPoP key differs from the DPoP key of the object's `config`", async () => {
     const [a, b] = await Promise.all([jwk(), jwk()])
     const config = (key: JsonWebKey | undefined) =>
