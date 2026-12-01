@@ -477,7 +477,8 @@ export declare namespace tempoId {
  * [wagmi](https://wagmi.sh) config whose one connector is the instance itself. The config holds
  * Tempo's chains and the instance's chain, each from the options of the `viem` plugin, with the
  * instance's chain first. Without a `viem` plugin in `plugins`, it adds the Viem client itself, as
- * `viem()` does, so the instance holds `accounts.viem` and its actions. An app that needs other
+ * `viem()` does, so the instance holds `accounts.viem` and its actions, and `accounts.pay` sends
+ * with the session's access key. An app that needs other
  * options of the client, such as a `feeToken`, passes `viem({ … })` beside it. `@wagmi/core` is an
  * optional peer dependency of `accounts`, so an app with wagmi installs it beside the package.
  *
@@ -512,12 +513,16 @@ export declare namespace tempoId {
 export function wagmi(options: wagmi.Options = {}) {
   // The sign-out hooks of each instance's connectors, one for each config that the plugin creates.
   const signOuts = new WeakMap<Plugin.Context, Set<() => void>>()
+  // The `viem` plugin that the plugin adds to each instance without one. Its `pay` hook sends the
+  // instance's payments with the access key, as the hook of a `viem` plugin in `plugins` does.
+  const viems = new WeakMap<Plugin.Context, ReturnType<typeof viem>>()
 
   return Plugin.from({
     extend(instance: Accounts.Accounts, context: Plugin.Context) {
       // The instance's `viem` plugin, or one of the plugin's own, whose members the plugin adds.
       const held = (instance as unknown as { viem?: viem.Namespace }).viem
       const added = held ? undefined : viem()
+      if (added) viems.set(context, added)
       const client = held ?? (added!.actions!(context) as viem.Namespace)
       const { chains, transport } = client[
         settings as never
@@ -592,6 +597,8 @@ export function wagmi(options: wagmi.Options = {}) {
       afterSignOut(context) {
         for (const fn of signOuts.get(context) ?? []) fn()
       },
+      pay: (context, payment) =>
+        viems.get(context)?.hooks?.pay?.(context, payment),
     },
     id: 'wagmi',
   })
