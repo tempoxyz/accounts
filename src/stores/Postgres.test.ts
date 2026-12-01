@@ -14,7 +14,7 @@ import * as Store from '../Store.js'
 import * as Postgres from './Postgres.js'
 
 describe('Store.postgres', () => {
-  test('behavior: accepts the `postgres` client of `create.Client`, which `pnpm check:types` checks', async () => {
+  test('behavior: accepts the `postgres` client of `create.Client`, which `pnpm check:types` checks', () => {
     // The client connects at its first query, so the test needs no server.
     const sql = postgres()
     onTestFinished(() => sql.end())
