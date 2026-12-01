@@ -13,6 +13,30 @@ import * as AccountActions from './account.js'
 import { machines } from './account.js'
 
 describe('Actions.account.connection', () => {
+  test('throws `server_error` with status 0 for a read without a response', async () => {
+    // Nothing listens on port 9, so the request receives no response.
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = (await AccountActions.connection(auth, {
+      accessToken: 'token',
+    }).catch((error: unknown) => error)) as Accounts.RequestError
+
+    expect({
+      code: error.code,
+      error,
+      status: error.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "error": [Accounts.RequestError: The connection read received no response. Check the connection, and read the connection again.],
+        "status": 0,
+      }
+    `)
+  })
+
   test('follows no redirect', async () => {
     const { auth, requests } = recording()
 
@@ -29,6 +53,30 @@ describe('Actions.account.connection', () => {
 })
 
 describe('Actions.account.connections', () => {
+  test('throws `server_error` with status 0 for a read without a response', async () => {
+    // Nothing listens on port 9, so the request receives no response.
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = (await AccountActions.connections(auth).catch(
+      (error: unknown) => error,
+    )) as Accounts.RequestError
+
+    expect({
+      code: error.code,
+      error,
+      status: error.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "error": [Accounts.RequestError: The read of the connections received no response. Check the connection, and read the connections again.],
+        "status": 0,
+      }
+    `)
+  })
+
   test('follows no redirect', async () => {
     const { auth, requests } = recording()
 
@@ -38,6 +86,32 @@ describe('Actions.account.connections', () => {
       [
         "/v1/account/connections redirect=manual",
       ]
+    `)
+  })
+})
+
+describe('Actions.account.disconnect', () => {
+  test('throws `server_error` with status 0 for a disconnection without a response', async () => {
+    // Nothing listens on port 9, so the request receives no response.
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = (await AccountActions.disconnect(auth, {
+      accessToken: 'token',
+    }).catch((error: unknown) => error)) as Accounts.RequestError
+
+    expect({
+      code: error.code,
+      error,
+      status: error.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "error": [Accounts.RequestError: The disconnection received no response. Check the connection, and disconnect again.],
+        "status": 0,
+      }
     `)
   })
 })
