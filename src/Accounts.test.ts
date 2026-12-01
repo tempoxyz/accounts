@@ -10,6 +10,8 @@ import { AbortController as NativeAbortController } from 'abort-controller'
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import * as Util from 'node:util'
@@ -21,11 +23,13 @@ import {
   expectTypeOf,
   test,
 } from 'vite-plus/test'
+import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
 import { Account } from 'viem/tempo'
-import { Address, Bytes, Hash, Json, Secp256k1 } from 'ox'
+import { Address, Base64, Bytes, Hash, Json, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import * as Accounts from './Accounts.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
+import * as Dpop from './internal/Dpop.js'
 import * as StoreValue from './internal/StoreValue.js'
 import * as Plugin from './Plugin.js'
 import * as Session from './Session.js'
@@ -2884,6 +2888,106 @@ describe('session.fetch', () => {
         "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
       ]
     `)
+  })
+
+  test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const jkt = Dpop.thumbprint(dpop)
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    // The API verifies each proof: its signature, the key that the token binds, its method, and its
+    // URL. It accepts only a proof with its current nonce (RFC 9449 §9).
+    const server = Http.createServer((request, response) => {
+      const url = `http://${request.headers.host}${request.url}`
+      const proof = String(request.headers.dpop ?? '')
+      jwtVerify(proof, EmbeddedJWK, { typ: 'dpop+jwt' })
+        .then(async ({ payload, protectedHeader }) => {
+          const bound =
+            request.headers.authorization === `DPoP ${accessToken}` &&
+            (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+            payload.htm === request.method &&
+            payload.htu === url
+          const { nonce } = payload as { nonce?: string | undefined }
+          requests.push(
+            `${request.method} ${request.url} bound=${bound} nonce=${nonce}`,
+          )
+          if (bound && nonce === 'nonce-1') {
+            response.writeHead(200, { 'content-type': 'application/json' })
+            return response.end('{"ok":true}')
+          }
+          response.writeHead(401, {
+            'content-type': 'application/json',
+            'dpop-nonce': 'nonce-1',
+            'www-authenticate': 'DPoP error="use_dpop_nonce"',
+          })
+          response.end('{"error":"use_dpop_nonce"}')
+        })
+        .catch(() => {
+          requests.push(`${request.method} ${request.url} invalid proof`)
+          response.writeHead(401).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      dpop,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const first = await accounts.session.fetch({
+        url: `http://127.0.0.1:${port}/notes`,
+      })
+      const second = await accounts.session.fetch({
+        url: `http://127.0.0.1:${port}/notes`,
+      })
+
+      expect({
+        requests,
+        statuses: [first.status, second.status],
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "GET /notes bound=true nonce=undefined",
+            "GET /notes bound=true nonce=nonce-1",
+            "GET /notes bound=true nonce=nonce-1",
+          ],
+          "statuses": [
+            200,
+            200,
+          ],
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 })
 

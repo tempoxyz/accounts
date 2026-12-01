@@ -1405,7 +1405,8 @@ export type Accounts<
        * the refresh revokes its new tokens after the request.
        *
        * If the API requires a DPoP nonce, its `use_dpop_nonce` refusal sends the request once more
-       * with a proof of the nonce, as `Actions.fetch` does.
+       * with a proof of the nonce, as `Actions.fetch` does. The instance keeps the last nonce of
+       * each API origin, so later requests send it in their first proof.
        *
        * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
        * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
@@ -2268,6 +2269,9 @@ export function create<
   // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let rotating: Promise<Session.Any | undefined> | undefined
+  // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
+  // in its first proof.
+  const nonces = new Map<string, string>()
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
@@ -2873,6 +2877,7 @@ export function create<
         const response = await Actions.fetch(config, {
           ...parameters,
           accessToken: token,
+          nonces,
         })
         // An abort during the read of a slow body rejects at once, as the waits above do.
         if (!(await until(Api.refusesToken(response)))) return response
@@ -2902,7 +2907,11 @@ export function create<
         const renewed = latest.accessToken
         if (!renewed || renewed === token) return response
         await response.body?.cancel()
-        return Actions.fetch(config, { ...parameters, accessToken: renewed })
+        return Actions.fetch(config, {
+          ...parameters,
+          accessToken: renewed,
+          nonces,
+        })
       },
       get: (parameters: Core.getSession.Parameters | Request = {}) => {
         if (parameters instanceof Request)

@@ -3,6 +3,8 @@
  * page names, the DPoP token that no key of the instance binds, and the refusal of an access key.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Base64 } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
@@ -174,6 +176,55 @@ describe('fetch', () => {
         "status": 200,
       }
     `)
+  })
+  test('sends no nonce to an API that names one in `DPoP-Nonce` without a `use_dpop_nonce` refusal', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt: Dpop.thumbprint(dpop) }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const nonces: (string | undefined)[] = []
+    // The API accepts each proof, and names a nonce that it never requires (RFC 9449 §8.2).
+    const server = Http.createServer((request, response) => {
+      const proof = String(request.headers.dpop ?? '')
+      const { nonce } = JSON.parse(
+        Base64.toString(proof.split('.')[1] ?? ''),
+      ) as { nonce?: string | undefined }
+      nonces.push(nonce)
+      response.writeHead(200, { 'dpop-nonce': 'nonce-1' })
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = Accounts.from({ clientId: 'client_test', dpop })
+    const map = new Map<string, string>()
+
+    try {
+      for (const _ of [1, 2])
+        await Actions.fetch(auth, {
+          accessToken,
+          nonces: map,
+          url: `http://127.0.0.1:${port}/notes`,
+        })
+
+      expect({ map: [...map], nonces }).toMatchInlineSnapshot(`
+        {
+          "map": [],
+          "nonces": [
+            undefined,
+            undefined,
+          ],
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 })
 
