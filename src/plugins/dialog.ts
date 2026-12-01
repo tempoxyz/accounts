@@ -279,7 +279,12 @@ export function dialog<const options extends dialog.Options = {}>(
         const controller = new AbortController()
         const entry = {
           controller,
-          held: context.session.get(),
+          // A sign-in that starts while the instance reads or restores its session, at `pending`,
+          // follows no session, so no later session closes its dialog.
+          held:
+            context.session.status.get().status === 'pending'
+              ? null
+              : context.session.get(),
           overtaken: change.overtaken,
         }
         const entries = pending.get(context.config) ?? new Set()
@@ -811,7 +816,7 @@ export function dialog<const options extends dialog.Options = {}>(
       // instance's own sign-in runs this hook after its approval arrived, when the abort ends nothing.
       afterSignIn(context, session) {
         for (const entry of pending.get(context.config) ?? [])
-          if (entry.held !== session)
+          if (entry.held !== null && entry.held !== session)
             entry.controller.abort(new Accounts.SupersededError())
       },
       // Another tab's sign-out runs only this hook.
@@ -837,8 +842,11 @@ export function dialog<const options extends dialog.Options = {}>(
 type Entry = {
   /** Aborts the sign-in, and closes its dialog or its popup. */
   controller: AbortController
-  /** The session that the instance held when the sign-in started, or `undefined`. */
-  held: Session.Any | undefined
+  /**
+   * The session that the instance held when the sign-in started, `undefined` without one, or
+   * `null` when the sign-in started at `pending`.
+   */
+  held: Session.Any | null | undefined
   /** Returns whether a change that overtakes the sign-in completed. */
   overtaken: () => boolean
 }
