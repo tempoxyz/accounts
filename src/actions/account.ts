@@ -314,6 +314,12 @@ export async function get(
   options: get.Options = {},
 ): Promise<get.ReturnType> {
   const { chain } = options
+  // A request without a response, such as offline, throws `server_error` with status 0, as the
+  // other requests to Tempo ID do.
+  const offline = Api.answered(auth, {
+    message:
+      'The account read received no response. Check the connection, and read the account again.',
+  })
   const url = new URL(
     `/v1/account?${new URLSearchParams({
       ...(chain !== undefined ? { chain: String(chain) } : {}),
@@ -326,7 +332,7 @@ export async function get(
     id: string
     tempo: readonly Api.TempoAccountResponse[]
   }>(
-    await (auth.fetch ?? fetch)(url, {
+    await offline.fetch!(url, {
       credentials: 'include',
       // A redirect would send the access token or the session cookie's request to another origin.
       redirect: 'manual',
@@ -360,7 +366,7 @@ export async function get(
       id: string
       tempo: readonly Api.TempoAccountResponse[]
     }>(
-      await (auth.fetch ?? fetch)(new URL('/v1/account', auth.url), {
+      await offline.fetch!(new URL('/v1/account', auth.url), {
         body: JSON.stringify({
           ...(chain !== undefined ? { chain } : {}),
           client_id: auth.clientId,
