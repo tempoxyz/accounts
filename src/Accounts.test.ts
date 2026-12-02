@@ -1887,6 +1887,145 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test("throws AccessKeyRequiredError outside a page for the instance's session without an access key, as its viem client and mpp payer do, and sends no request", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const requests: string[] = []
+    const store = Store.memory()
+    // A first-party sign-in with `accessKey: false` stores the account and no access key.
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: {
+          session: Session.from({
+            account: {
+              address: owner.address,
+              keys: [{ address: owner.address, type: 'secp256k1' }],
+              owner: 'secp256k1',
+              owners: [],
+              publicKey: '0x',
+              realm: { id: 'default', name: 'Tempo' },
+              source: 'configurable',
+              type: 'local',
+            } as never,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = DefaultAccounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const errors = await Promise.all(
+      [
+        accounts.pay({
+          amount: '1',
+          to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+          token: 'pathusd',
+        }),
+        accounts.fetch('http://127.0.0.1:9/paid'),
+        accounts.token.transferSync({
+          amount: 1n,
+          to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+          token: '0x20c0000000000000000000000000000000000000',
+        }),
+      ].map((promise) =>
+        promise.then(
+          () => undefined,
+          (error: Error) => error.name,
+        ),
+      ),
+    )
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+        "Accounts.AccessKeyRequiredError",
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test("throws AccessKeyRequiredError outside a page for the instance's session whose access key holds no private key, as after a revocation, and sends no request", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+      { access: owner },
+    )
+    const requests: string[] = []
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 1337,
+              keyAuthorization: KeyAuthorization.toRpc(
+                await owner.signKeyAuthorization(accessKey, {
+                  chainId: 1337n,
+                  expiry: Math.floor(Date.now() / 1000) + 86_400,
+                }),
+              ),
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = DefaultAccounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        token: 'pathusd',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test('throws SignedOutError for a fixed session whose only access key expired, as its viem client and mpp payer do, and sends no request', async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',
