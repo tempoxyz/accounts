@@ -1,7 +1,7 @@
 /**
  * Keeps the part of a redirect's state that redeems its code in the tab's `sessionStorage`, beside
- * the default IndexedDB store: its `state`, redirect URI, and PKCE verifier, and whether it
- * authorizes an access key. The callback page reads it at once, so the code exchange starts before
+ * the default IndexedDB store: its `state`, redirect URI, PKCE verifier, the instance's configured
+ * chain, and whether it authorizes an access key. The callback page reads it at once, so the code exchange starts before
  * IndexedDB's first read, which waits behind the page's first tasks. It holds no material of an
  * access key. With a custom `store`, the tab keeps only the redirect's `state`, its app, its chain,
  * the instance's configured chain, and its redirect URI, so the callback knows that this tab started the redirect.
@@ -22,6 +22,11 @@ export type Ticket = {
   chainId?: number | undefined
   /** The app that started the redirect. */
   clientId?: string | undefined
+  /**
+   * The configured chain of the instance that started the redirect, which `switchChain` never
+   * changes. Absent in a ticket that an earlier version saved.
+   */
+  configured?: number | undefined
   /** The origin of the Tempo ID deployment of the instance that started the redirect. */
   issuer?: string | undefined
   /** Where Tempo ID redirects back to. The code exchange repeats it. */
@@ -55,7 +60,7 @@ export function save(
           state: pending.state,
         } satisfies Mark),
       )
-    else storage.setItem(storageKey, JSON.stringify(ticket(pending)))
+    else storage.setItem(storageKey, JSON.stringify(ticket(auth, pending)))
   } catch {
     // A full or blocked storage leaves the callback to read the instance's store.
   }
@@ -81,14 +86,8 @@ export function started(
     // A mark of an earlier version names no Tempo ID deployment, so no instance owns it.
     if (mark.issuer === undefined) storage.removeItem(markKey)
     // Another instance of the page, such as one of another app or chain, keeps its own redirect's
-    // mark. The configured chain names the instance, since a store that lost a `switchChain`
-    // selection no longer holds the chain that the redirect started on.
-    const own =
-      mark.configured === undefined
-        ? owns(auth, mark)
-        : owns(auth, { clientId: mark.clientId, issuer: mark.issuer }) &&
-          mark.configured === configuredOf(auth)
-    if (!own || mark.state !== options.state) return undefined
+    // mark.
+    if (!owns(auth, mark) || mark.state !== options.state) return undefined
     storage.removeItem(markKey)
     return mark
   } catch {
@@ -117,7 +116,9 @@ export function take(auth: Config): Ticket | undefined {
 
 /**
  * Returns whether the redirect of `pending` belongs to the instance of `auth`: its app, its chain,
- * and its Tempo ID deployment. A redirect of an earlier version names no Tempo ID deployment, and
+ * and its Tempo ID deployment. A redirect that names the configured chain of the instance that
+ * started it compares that chain, since `switchChain`, also in another tab, changes the selected
+ * chain before the return. A redirect of an earlier version names no Tempo ID deployment, and
  * belongs to no instance, since instances of one app and chain on two deployments that share a
  * store each redeem its code at their own deployment. Its sign-in starts again.
  */
@@ -126,12 +127,17 @@ export function owns(
   pending: {
     chainId?: number | undefined
     clientId?: string | undefined
+    configured?: number | undefined
     issuer?: string | undefined
   },
 ): boolean {
+  const chain =
+    pending.configured === undefined
+      ? (pending.chainId ?? auth.chainId) === auth.chainId
+      : pending.configured === configuredOf(auth)
   return (
     (pending.clientId ?? auth.clientId) === auth.clientId &&
-    (pending.chainId ?? auth.chainId) === auth.chainId &&
+    chain &&
     pending.issuer === issuerOf(auth)
   )
 }
@@ -143,12 +149,14 @@ export function issuerOf(auth: Config): string {
 
 /** Returns the ticket of `pending`, without the material of its access key. */
 function ticket(
+  auth: Config,
   pending: Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey,
 ): Ticket {
   return {
     accessKey: pending.accessKey !== false,
     chainId: pending.chainId,
     clientId: pending.clientId,
+    configured: configuredOf(auth),
     issuer: pending.issuer,
     redirectUri: pending.redirectUri,
     state: pending.state,
@@ -200,7 +208,7 @@ export type Mark = {
  * Returns the configured chain of the instance of `auth`, or its chain for a configuration that
  * `Accounts.create` did not build.
  */
-function configuredOf(auth: Config): number {
+export function configuredOf(auth: Config): number {
   const chainId = (auth as Record<symbol, unknown>)[InstanceChain.configured]
   return typeof chainId === 'number' ? chainId : auth.chainId
 }

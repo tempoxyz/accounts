@@ -1895,6 +1895,7 @@ export declare namespace from {
  * @throws {Error} With `connections.metadata`, for `clientAssertion`, `clientId`, or
  *   `clientSecret`, for a `connections.resource` with a query or a fragment, and for a `basePath`
  *   that does not start with `/` or sits inside `/.well-known/oauth-protected-resource`.
+ * @throws {Error} For `handler.relay` without the `relay` plugin in `plugins`.
  *
  * @example
  * ```ts
@@ -2017,6 +2018,13 @@ export function create<
       )
     ids.add(plugin.id)
   }
+
+  // Without the `relay` plugin, the handler has no relay route, so it would answer each fill of a
+  // page's `viem({ relay })` with 404.
+  if (handlerOptions.relay && !plugins.some((plugin) => plugin.id === 'relay'))
+    throw new Error(
+      'Invalid `handler.relay`: `plugins` holds no `relay` plugin, so the handler answers each relay request with 404. Add `relay()` to `plugins`, or remove `handler.relay`.',
+    )
 
   // A session belongs to one deployment, app, and configured chain, so another one never restores
   // it. The JSON tuple keeps the key unique, since an origin and a client ID can both hold a colon.
@@ -2403,7 +2411,6 @@ export function create<
 
   // The router loads at the first request, so a page's bundle holds none of it.
   let server: Promise<Handler.Handler> | undefined
-  const relaying = plugins.some((plugin) => plugin.id === 'relay')
 
   /** Refreshes the session's tokens. Overlapping calls share one request. */
   const refresh = () =>
@@ -2545,10 +2552,9 @@ export function create<
             redirectUri: config.redirectUri,
             // The relay spends the fee payer's balance, so it is served only on request. The `relay` plugin's
             // `extend` adds its route to the instance after this object.
-            relay:
-              handlerOptions.relay && relaying
-                ? () => (instance as { relay: Handler.Handler }).relay
-                : undefined,
+            relay: handlerOptions.relay
+              ? () => (instance as { relay: Handler.Handler }).relay
+              : undefined,
             // The `siwe` plugin's `extend` adds its actions to the instance after this object.
             siwe: (instance as { siwe?: BackendHandler.create.Siwe }).siwe,
           }),
@@ -3312,7 +3318,7 @@ export declare namespace create {
             /**
              * Whether the handler serves the `relay` plugin's route at `/relay`. The relay accepts each
              * signed-in user of the app, and spends the fee payer's balance, so it is off unless set.
-             * Defaults to `false`.
+             * Requires the `relay` plugin in `plugins`. Defaults to `false`.
              */
             relay?: boolean | undefined
           }

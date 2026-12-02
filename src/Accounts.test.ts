@@ -35,6 +35,7 @@ import * as Plugin from './Plugin.js'
 import * as Session from './Session.js'
 import * as Store from './Store.js'
 import { local } from './plugins/local.js'
+import { relay } from './plugins/relay.js'
 import { viem } from './plugins/viem.js'
 
 describe('account.get', () => {
@@ -1043,6 +1044,33 @@ describe('create', () => {
     expect(typed).toThrow(TypeError)
     expect(create(() => undefined)).toThrow(TypeError)
     expect(create(false)).toThrow(TypeError)
+  })
+
+  test('throws for `handler.relay` without the `relay` plugin, whose route would answer each fill with 404', async () => {
+    const create = (plugins: readonly Plugin.Option[]) =>
+      Accounts.create({
+        clientId: 'https://app.example',
+        handler: { relay: true },
+        plugins,
+        store: false,
+      })
+
+    const error = (() => {
+      try {
+        create([])
+        return undefined
+      } catch (error) {
+        return String(error)
+      }
+    })()
+    const response = await create([
+      relay({ apiKey: 'tempo:sk:test', verify: false }),
+    ]).handler.fetch(new Request('https://app.example/api/relay'))
+
+    expect(error).toMatchInlineSnapshot(
+      `"Error: Invalid \`handler.relay\`: \`plugins\` holds no \`relay\` plugin, so the handler answers each relay request with 404. Add \`relay()\` to \`plugins\`, or remove \`handler.relay\`."`,
+    )
+    expect(response.status).toMatchInlineSnapshot(`405`)
   })
 
   test('throws ChainNameInvalidError for a `chain` that names no chain, such as an environment variable', () => {
