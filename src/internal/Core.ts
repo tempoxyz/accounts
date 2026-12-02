@@ -408,11 +408,8 @@ export function refresh(
     const pending =
       !rotations ||
       rotations.some((entry) => entry.from === sentDigest && !entry.to)
-    // Another context recorded a pending rotation of the same token after this call started, and
-    // released the lock without new tokens, so its attempts received no answer, or no refusal. Its
-    // retries spanned this call's wait for the lock, so this call sends the token once more, which
-    // still receives the rotated tokens. Each waiting instance then adds one request, not a whole
-    // retry schedule.
+    // Another context recorded a pending rotation of this token after this call started. It released
+    // the lock without tokens, so its retries got no answer. One more send still recovers the rotation.
     const retried = !!rotations?.some(
       (entry) =>
         entry.from === sentDigest && !entry.to && entry.at >= startedAt,
@@ -473,7 +470,9 @@ export function refresh(
         // the attempts after it, so the session never keeps the token.
         if (!retry || delay === undefined) throw refusalError ?? result.error
         if (!refusal) rotating = true
-        if (!refusal && retried) throw refusalError ?? result.error
+        // After a refusal, the existing schedule keeps its store checks, which can still recover the
+        // rotated tokens.
+        if (!refusal && retried && !refused) throw result.error
         // A retry of a refusal after an unanswered attempt keeps the refusal, also on a local store.
         if (refusal && !spansContexts && refusedAt === undefined) {
           refusedAt = Date.now()

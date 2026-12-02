@@ -1522,6 +1522,89 @@ describe('refresh', () => {
       `)
     },
   )
+  test(
+    'keeps the retry schedule of an instance that waited for the lock, after a refusal and an attempt without an answer',
+    { timeout: 30_000 },
+    async () => {
+      const memory = Store.memory()
+      const name =
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+      const requests: string[] = []
+      await memory.setItem(name, {
+        state: {
+          session: await expired({
+            accessToken: 'old',
+            expiresIn: 60_000,
+            valid: true,
+          }),
+        },
+        version: 0,
+      })
+      // Nothing listens on the discard port, so the first instance's attempts receive no answer.
+      const first = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          requests.push(`first ${new URL(String(input)).pathname}`)
+          return globalThis.fetch(input, init)
+        },
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      })
+      // Tempo ID refuses the second instance's first attempt while it still rotates the token, does
+      // not answer the next one, and then returns the rotated tokens.
+      const second = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const attempt = requests.filter((request) =>
+            request.startsWith('second'),
+          ).length
+          requests.push(`second ${new URL(String(input)).pathname}`)
+          if (attempt === 0)
+            return Response.json({ error: 'invalid_grant' }, { status: 400 })
+          if (attempt === 1) return globalThis.fetch(input, init)
+          return Response.json({
+            access_token: 'new',
+            expires_in: 300,
+            refresh_token: 'refresh-new',
+            token_type: 'Bearer',
+          })
+        }) as typeof globalThis.fetch,
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      })
+      await Promise.all([first.session.get(), second.session.get()])
+
+      const results = await Promise.all(
+        [first, second].map((accounts) =>
+          accounts.session.refresh().then(
+            () => 'refreshed',
+            (error: Accounts.RequestError) => `${error.code} ${error.status}`,
+          ),
+        ),
+      )
+
+      expect({
+        requests: requests.filter((request) => request.startsWith('second')),
+        results,
+        status: second.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "second /oauth2/token",
+            "second /oauth2/token",
+            "second /oauth2/token",
+          ],
+          "results": [
+            "server_error 0",
+            "refreshed",
+          ],
+          "status": "signedIn",
+        }
+      `)
+    },
+  )
 })
 
 describe('signIn', () => {
