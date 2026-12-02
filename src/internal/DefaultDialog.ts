@@ -174,6 +174,8 @@ export function plugin(): Dialog {
     },
     // A sign-out closes the loaded plugin's sign-ins in progress. Before the load, none runs.
     hooks: {
+      afterSignIn: (context, session) =>
+        loaded_plugin?.hooks?.afterSignIn?.(context, session),
       afterSignOut: (context) => loaded_plugin?.hooks?.afterSignOut?.(context),
       beforeSignOut(context) {
         if (loaded_plugin) return loaded_plugin.hooks?.beforeSignOut?.(context)
