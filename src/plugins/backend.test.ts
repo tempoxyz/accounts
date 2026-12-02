@@ -1056,6 +1056,80 @@ describe('backend', () => {
     `)
   })
 
+  test('rejects fetch at the abort while a refresh runs, sends no request to the API, and keeps the refresh for the next read', async () => {
+    const requests: string[] = []
+    const controller = new AbortController()
+    // The server answers as Tempo ID and as the API. It answers the refresh only once the test
+    // releases it.
+    let release = () => {}
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (request.url !== '/oauth2/token') return response.end('ok')
+      release = () => {
+        // The test and its cleanup both release, so only the first answers.
+        if (response.headersSent) return
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token-2',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      release()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    const { port } = server.address() as { port: number }
+    const url = `http://127.0.0.1:${port}`
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url,
+    })
+    const { id } = await accounts.backend.save({
+      session: session({
+        expiresAt: Date.now() + 10_000,
+        expiry: 3600,
+        refreshToken: 'refresh-token',
+      }),
+    })
+
+    let result: string | undefined
+    // The test polls `result` rather than await the call, so on a call that waits for the refresh
+    // it fails at the poll, and does not hang until the test's timeout.
+    void accounts.backend
+      .fetch({
+        id,
+        init: { signal: controller.signal },
+        url: `${url}/me`,
+      })
+      .then(
+        (response) => (result = String(response?.status)),
+        (error: Error) => (result = `${error.name}: ${error.message}`),
+      )
+    await expect.poll(() => requests.length).toBe(1)
+    controller.abort()
+    await expect.poll(() => result).toBeDefined()
+    release()
+    const read = await accounts.backend.get({ id })
+    const accessToken = read?.method === 'tempo-id' ? read.accessToken : read
+
+    expect({ accessToken, requests, result }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "requests": [
+          "POST /oauth2/token",
+        ],
+        "result": "AbortError: This operation was aborted",
+      }
+    `)
+  })
+
   test('rejects with invalid_dpop_proof, sends no refresh, and keeps the session, when another DPoP key binds its tokens', async () => {
     const store = Store.memory()
     const accounts = Accounts.create({

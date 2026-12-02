@@ -248,7 +248,8 @@ export function backend(options: backend.Options) {
          * `invalid_token` refreshes it too. New tokens send the request again, if its body reads
          * twice, such as a string or a `Blob`. A stream body, a refresh that fails or that Tempo ID
          * refuses, and a second refusal of the token that such a refresh issued return the first
-         * response. A refused refresh token ends the session.
+         * response. A refused refresh token ends the session. An abort of `init.signal` rejects at
+         * once with its reason, also during a refresh, which continues for the session's other reads.
          * @throws {Accounts.RequestError} With `invalid_dpop_proof` and status 400, if another DPoP
          *   key, or no key, binds the access token. The call sends no request. Also when a refresh
          *   fails, as `get` describes.
@@ -309,6 +310,9 @@ export function backend(options: backend.Options) {
               nonces.set(url.origin, next)
             return response
           }
+          // An abort during a slow refresh or the read of a slow body rejects at once with the
+          // signal's reason, as in `session.fetch`, so a caller tells a cancellation from a refusal.
+          const signal = init.signal ?? undefined
           /**
            * Sends the request, and sends it once more with a proof of the nonce that a
            * `use_dpop_nonce` refusal names (RFC 9449 §9), as `Actions.fetch` does. Returns the
@@ -323,28 +327,23 @@ export function backend(options: backend.Options) {
               'dpop' in tokenHeaders ? Api.dpopNonce(response) : undefined
             if (nonce === undefined || !Api.resendable(init.body)) return first
             // The request reached the API, so a failed read of the session returns its refusal.
-            const proved = await headers({ nonce }).catch(() => undefined)
+            const proved = await abortable(
+              () => headers({ nonce }).catch(() => undefined),
+              signal,
+            )
             // Sessions that ignore `nonce`, such as of an earlier release, sign no proof of it, which
             // the API refuses again, so the call sends no second request.
             if (!proved?.dpop || nonceOf(proved.dpop) !== nonce) return first
             await response.body?.cancel()
             return { response: await send(proved), sent: proved }
           }
-          const tokenHeaders = await headers()
+          const tokenHeaders = await abortable(() => headers(), signal)
           if (!tokenHeaders) return undefined
           const { response, sent } = await attempt(tokenHeaders)
-          // An abort during the read of a slow body rejects at once with the signal's reason, as in
-          // `session.fetch`, so a caller tells a cancellation from a refusal.
-          const signal = init.signal ?? undefined
-          const refuses = await (signal
-            ? new Promise<boolean>((resolve, reject) => {
-                const abort = () => reject(signal.reason)
-                signal.addEventListener('abort', abort, { once: true })
-                Api.refusesToken(response)
-                  .then(resolve, reject)
-                  .finally(() => signal.removeEventListener('abort', abort))
-              })
-            : Api.refusesToken(response))
+          const refuses = await abortable(
+            () => Api.refusesToken(response),
+            signal,
+          )
           if (!refuses) return response
 
           // The API refused a token that the session still holds, so the session refreshes once. The
@@ -352,7 +351,10 @@ export function backend(options: backend.Options) {
           // ignore `refused` return the same token, and the call returns the first response.
           // The refused token is the one of the last send, which a nonce's resend can read anew.
           const refused = accessTokenOf(sent)
-          const renewed = await headers({ refused }).catch(() => undefined)
+          const renewed = await abortable(
+            () => headers({ refused }).catch(() => undefined),
+            signal,
+          )
           if (
             !renewed ||
             accessTokenOf(renewed) === refused ||
@@ -1055,6 +1057,34 @@ function local(sessions: BackendSessions.create.ReturnType): backend.Sessions {
     take: sessions.take,
     unlink: sessions.unlink,
   }
+}
+
+/**
+ * Returns the result of `fn`, or rejects with the reason of `signal` once it aborts, or with an
+ * `AbortError` for a signal without a reason. An aborted `signal` calls no `fn`. The work of
+ * `fn` continues after an abort, such as a refresh that the session's other requests share.
+ */
+function abortable<value>(
+  fn: () => Promise<value>,
+  signal: AbortSignal | undefined,
+): Promise<value> {
+  if (!signal) return fn()
+  // React Native's `AbortSignal` holds no `reason`, and its `fetch` rejects an abort with an
+  // `AbortError`, so the call rejects with one too.
+  const reason = () =>
+    signal.reason !== undefined
+      ? signal.reason
+      : Object.assign(new Error('The operation was aborted.'), {
+          name: 'AbortError',
+        })
+  if (signal.aborted) return Promise.reject(reason())
+  return new Promise<value>((resolve, reject) => {
+    const abort = () => reject(reason())
+    signal.addEventListener('abort', abort, { once: true })
+    fn()
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', abort))
+  })
 }
 
 /**

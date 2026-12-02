@@ -2,12 +2,12 @@
  * Tests the headers of a request that sends an access token, as `Actions.fetch` and `backend.fetch`
  * build them, the requests to Tempo ID that carry a secret, and the read of a challenge signature
  * from Tempo ID's response, and the refusal of a token response without an access token or a
- * lifetime, or of a key authorization that does not parse, and the refusal of an access token by an
- * API response.
+ * lifetime, or of a key authorization that does not parse, or of an account that is no address, and
+ * the refusal of an access token by an API response.
  * @module
  */
 import { decodeJwt } from 'jose'
-import { Base64 } from 'ox'
+import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import type { RequestError } from '../Accounts.js'
@@ -88,6 +88,50 @@ describe('authorization', () => {
 
     expect(error).toMatchInlineSnapshot(
       `[Accounts.RequestError: Invalid key authorization: the response holds a key authorization that does not parse, such as of a newer signature type. Update the package, then sign in again.]`,
+    )
+    expect({
+      cause: (error as Error).cause,
+      code: (error as RequestError).code,
+      status: (error as RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "code": "server_error",
+        "status": 200,
+      }
+    `)
+  })
+  test('throws server_error with status 200 for an account that is no address, and quotes none of it', () => {
+    const privateKey = Secp256k1.randomPrivateKey()
+    const signature = Signature.toRpc(
+      Secp256k1.sign({ payload: Hex.random(32), privateKey }),
+    )
+    const body = {
+      account: '0xnot-an-address',
+      key_authorization: {
+        chainId: '0x539',
+        expiry: null,
+        keyId: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
+        keyType: 'secp256k1',
+        signature: { type: 'secp256k1', ...signature },
+      },
+      tokens: {
+        access_token: 'access-token',
+        expires_in: 3600,
+        refresh_token: 'refresh-token',
+      },
+    } as unknown as Parameters<typeof Api.authorization>[0]
+
+    const error = (() => {
+      try {
+        return Api.authorization(body, { material: { privateKey } })
+      } catch (error) {
+        return error
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: Invalid account: the response to a request with an access key holds an account that is no address. Sign in again.]`,
     )
     expect({
       cause: (error as Error).cause,
