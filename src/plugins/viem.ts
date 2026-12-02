@@ -90,6 +90,21 @@ export class AccessKeyExpiredError extends Error {
 }
 
 /**
+ * The instance's session changed to another user or Tempo Account while a transaction of the
+ * client's account was prepared, so the transaction did not send. The preparation filled it for the
+ * account of the earlier session. Match it by `name`.
+ */
+export class AccountChangedError extends Error {
+  override readonly name = 'Plugins.viem.AccountChangedError'
+
+  constructor() {
+    super(
+      'The session changed to another account while the transaction was prepared, so the transaction did not send. Send it again.',
+    )
+  }
+}
+
+/**
  * No passkey of the user owns the configurable account of a coordinated transaction, so the
  * transaction did not send. A call that names no `owner`, such as an approval by `hash` alone,
  * throws it when the user's Tempo Account holds no passkey owner, or none that the configuration
@@ -353,6 +368,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       >()
       // The account of `current` for each page's client whose retry renews an expired access key.
       const renewing_accounts = new WeakMap<LocalAccount, LocalAccount>()
+      // The accounts that `bind` returned, which sign the transactions whose preparation read them.
+      const bounds = new WeakSet<object>()
       // The retry of the plugin's clients, whose transports mark the refusals that it retries.
       const retry = Retry.create()
       // The fix in progress for each screen, which concurrent failures that the screen resolves share:
@@ -476,12 +493,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         chain: Chain,
         options_coordinate: {
           account: LocalAccount
+          /**
+           * Returns the account that `account` reads now, for a client whose account follows the
+           * session. Absent for a fixed account.
+           */
+          bind?: (() => LocalAccount | undefined) | undefined
           /** Returns the error that the signature of `account` would reject with. */
           refusal: () => Error
           shared: boolean
         },
       ): Chain {
-        const { account: account_client, refusal, shared } = options_coordinate
+        const {
+          account: account_client,
+          bind,
+          refusal,
+          shared,
+        } = options_coordinate
         const prepare = (chain as TempoChain).prepareTransactionRequest
         if (!Array.isArray(prepare)) return chain
         // Viem types the hook's request by the chain's formatters, which a plain chain does not hold.
@@ -502,7 +529,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 if (refused(args.error, { refusals })) throw args.error
                 return (await fn(request, args)) ?? reattach(request, args)
               }
-              const { account, nonce, nonceKey, parameters } = request
+              const { nonce, nonceKey, parameters } = request
               // The client's own account signs a transaction only with an access key on the chain.
               // Without one, the signature of a send would reject after the fill, so the fill would
               // only read the node, and its refusal, such as for a low balance, would hide the cause.
@@ -510,11 +537,21 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // nothing, still fills.
               if (
                 args.phase === 'beforeFillTransaction' &&
-                account === account_client &&
+                request.account === account_client &&
                 parameters?.includes('sidecars') &&
                 account_client.source !== 'accessKey'
               )
                 throw refusal()
+              // The client's own account follows the session, and Viem reads it again after the fill.
+              // So the preparation takes the account that the session holds now, and that account
+              // signs the transaction. Viem reads the request's account after this phase.
+              const bound =
+                args.phase === 'beforeFillTransaction' &&
+                request.account === account_client
+                  ? bind?.()
+                  : undefined
+              const prepared = bound ? { ...request, account: bound } : request
+              const { account } = prepared
               // Only a transaction whose nonce the node fills takes the protocol nonce. Viem's
               // estimate prepares no nonce, and sends nothing.
               if (
@@ -525,7 +562,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 nonceKey !== undefined ||
                 !parameters?.includes('nonce')
               )
-                return fn(request, args)
+                return fn(prepared, args)
               const concurrent = startSend(account.address.toLowerCase())
               const expiring = await (async () => {
                 if (concurrent) return true
@@ -533,10 +570,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // A transaction that carries the key authorization keeps the protocol nonce. A
                 // concurrent one of another instance that carries it too then fails at its send,
                 // since the node never includes a second registration of the access key.
-                return !(await carries(request))
+                return !(await carries(prepared))
               })()
               return fn(
-                expiring ? { ...request, nonceKey: 'expiring' } : request,
+                expiring ? { ...prepared, nonceKey: 'expiring' } : prepared,
                 args,
               )
             },
@@ -1593,6 +1630,35 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
+       * Returns the account that `get` returns now, whose `signTransaction` rejects with
+       * {@link AccountChangedError} once the instance's session holds another user, or `get` returns
+       * another account. The preparation of a transaction reads it, so the account that the
+       * transaction was filled for signs it. Returns `undefined` while signed out.
+       */
+      function bind(get: () => LocalAccount | undefined) {
+        const account = get()
+        const session = context.session.get()
+        if (!account || !session) return undefined
+        const bound = {
+          ...account,
+          async signTransaction(
+            ...args: Parameters<LocalAccount['signTransaction']>
+          ) {
+            const latest = get()
+            if (
+              !Session.same(context.session.get(), session) ||
+              !latest ||
+              !Address.isEqual(latest.address, account.address)
+            )
+              throw new AccountChangedError()
+            return await account.signTransaction(...args)
+          },
+        } as LocalAccount
+        bounds.add(bound)
+        return bound
+      }
+
+      /**
        * Returns the instance's error among the causes of `error`, as `lapsedCause` does. If it is a
        * refusal of `refuse`, it starts the read of the session, since the transaction has ended.
        */
@@ -2625,32 +2691,41 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           })()
           return retry.transport(sent)
         })()
+        // The account of the instance's session on the chain, which a client without a fixed session
+        // reads at each use.
+        const session_account = () => {
+          if (renews) return current_renewing(chainId)
+          const account = current(chainId)
+          if (!account || page) return account
+          if (context.session.status.get().status !== 'signedOut')
+            return account
+          // Outside a page, no retry renews a held session that expired, so its account reads as
+          // signed out, as the status does. Viem reads the account before it wraps an action's
+          // errors, so a standalone action rejects with `Accounts.SignedOutError`. The read of the
+          // session empties it, as the refusal of a transaction does.
+          void context.session.load().catch(() => undefined)
+          return undefined
+        }
         const account = (() => {
           if (!session)
-            return Signer.live(
-              () => {
-                if (renews) return current_renewing(chainId)
-                const account = current(chainId)
-                if (!account || page) return account
-                if (context.session.status.get().status !== 'signedOut')
-                  return account
-                // Outside a page, no retry renews a held session that expired, so its account reads
-                // as signed out, as the status does. Viem reads the account before it wraps an
-                // action's errors, so a standalone action rejects with `Accounts.SignedOutError`.
-                // The read of the session empties it, as the refusal of a transaction does.
-                void context.session.load().catch(() => undefined)
-                return undefined
+            return Signer.live(session_account, {
+              // A transaction that a preparation bound signs with the account that it was filled
+              // for.
+              bound: (transaction) => {
+                const bound = (transaction as { account?: unknown } | undefined)
+                  ?.account
+                return bound && typeof bound === 'object' && bounds.has(bound)
+                  ? (bound as LocalAccount)
+                  : undefined
               },
-              {
-                // A renewal of an expired session holds no session, and `session.get` returns
-                // its result, as it does in `pending`.
-                pending: () => {
-                  const { status } = context.session.status.get()
-                  return status === 'pending' || status === 'reauthorizing'
-                },
-                stateless: DefaultStore.none(context.config.store),
+              // A renewal of an expired session holds no session, and `session.get` returns
+              // its result, as it does in `pending`.
+              pending: () => {
+                const { status } = context.session.status.get()
+                return status === 'pending' || status === 'reauthorizing'
               },
-            )
+              stateless: DefaultStore.none(context.config.store),
+            })
 
           // A fixed session signs on a backend, which holds no Tempo ID session for its owner.
           // A backend holds no instance session, so the client starts the read of the mark. Its first
@@ -2676,6 +2751,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             account,
             chain: coordinate(chain, {
               account,
+              bind: session ? undefined : () => bind(session_account),
               // The refusal matches that of the account's `signTransaction`: an expired access key
               // that this app holds rejects as `expiring` rejects it, and any other case as
               // `Signer.fromSession`'s account does.
