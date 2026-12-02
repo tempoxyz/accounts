@@ -55,8 +55,9 @@ export function complete(
   auth: Config,
   options: complete.Options = {},
 ): Promise<complete.ReturnType> {
-  // Instances that differ in their app, chain, or Tempo ID deployment each complete their own redirect.
-  const owner = `${auth.clientId}:${auth.chainId}:${Verifier.issuerOf(auth)}`
+  // Instances that differ in their app, configured chain, or Tempo ID deployment each complete their
+  // own redirect. The configured chain names the instance also after `switchChain`.
+  const owner = `${auth.clientId}:${Verifier.configuredOf(auth)}:${Verifier.issuerOf(auth)}`
   const store = DefaultStore.get(auth.store)!
   let results = completed.get(store)
   if (!results) completed.set(store, (results = new Map()))

@@ -614,6 +614,34 @@ test.describe('redirect', () => {
     })
   })
 
+  test('completes the return of a redirect after another tab selects the second chain', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    const tab = await context.newPage()
+    await tab.goto(url)
+
+    await test.step('starts the sign-in in the first tab, and selects the second chain in the second tab', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.waitForURL(`${TempoId.url}/**`)
+      await Playwright.run(tab, { name: 'Switch to the second chain' })
+      await capture('second tab', tab)
+    })
+
+    await test.step('signs in, and redeems the code at the return', async () => {
+      await Playwright.signIn(page, { code, email })
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      expect(page.url()).toBe(url)
+      await capture('returned')
+    })
+  })
+
   test('refuses a return whose redirect another tab completed, and revokes the tokens of its code', async ({
     capture,
     code,
