@@ -459,6 +459,40 @@ describe('mpp', () => {
     expect(reads.length).toMatchInlineSnapshot(`1`)
   })
 
+  test('reads the stored session once before the first charge of `fetch` of a new instance', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      getItem: (key) => {
+        if (key === name) reads.push(key)
+        return memory.getItem(key)
+      },
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const endpoint = server({ amount: '0.01' })
+    const accounts = instance({ fetch: endpoint.fetch, store })
+
+    // Nothing listens at the chain's URL, so the charge rejects at its first RPC request, after the
+    // check before the access key signs.
+    await accounts.fetch('http://mpp.test/fortune').catch(() => undefined)
+
+    expect({
+      credentials: endpoint.credentials,
+      reads: reads.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "reads": 1,
+      }
+    `)
+  })
+
   test('refuses the first request of a session manager created before the restore with Accounts.SignedOutError once another instance on the store signs out', async () => {
     const store = Store.memory()
     await store.setItem(name, {
