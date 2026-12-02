@@ -7,7 +7,7 @@
 import { PGlite } from '@electric-sql/pglite'
 import { Address, Base64, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Dpop from '../internal/Dpop.js'
@@ -883,6 +883,72 @@ describe('backend', () => {
       {
         "requests": [
           "GET /me",
+        ],
+        "result": "AbortError: This operation was aborted",
+      }
+    `)
+  })
+
+  test('rejects fetch at the abort while a refresh runs, sends no request to the API, and keeps the refresh for the next read', async () => {
+    const requests: string[] = []
+    const controller = new AbortController()
+    let release = () => {}
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      // Tempo ID answers the refresh only once the test releases it.
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        requests.push(`${request.method} ${new URL(request.url).pathname}`)
+        if (new URL(request.url).pathname !== '/oauth2/token')
+          return Promise.resolve(new Response('ok'))
+        return new Promise<Response>((resolve) => {
+          release = () =>
+            resolve(
+              Response.json({
+                access_token: 'access-token-2',
+                expires_in: 3600,
+                refresh_token: 'refresh-token-2',
+                token_type: 'Bearer',
+              }),
+            )
+        })
+      }) as typeof globalThis.fetch,
+      plugins: [backend({ store })],
+      url: 'http://127.0.0.1:9',
+    })
+    onTestFinished(() => release())
+    const { id } = await accounts.backend.save({
+      session: session({
+        expiresAt: Date.now() + 10_000,
+        expiry: 3600,
+        refreshToken: 'refresh-token',
+      }),
+    })
+
+    let result: string | undefined
+    void accounts.backend
+      .fetch({
+        id,
+        init: { signal: controller.signal },
+        url: 'https://api.example.com/me',
+      })
+      .then(
+        (response) => (result = String(response?.status)),
+        (error: Error) => (result = `${error.name}: ${error.message}`),
+      )
+    await expect.poll(() => requests.length).toBe(1)
+    controller.abort()
+    await expect.poll(() => result).toBeDefined()
+    release()
+    const read = await accounts.backend.get({ id })
+    const accessToken = read?.method === 'tempo-id' ? read.accessToken : read
+
+    expect({ accessToken, requests, result }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-2",
+        "requests": [
+          "POST /oauth2/token",
         ],
         "result": "AbortError: This operation was aborted",
       }

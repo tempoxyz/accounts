@@ -242,7 +242,8 @@ export function backend(options: backend.Options) {
          * `invalid_token` refreshes it too. New tokens send the request again, if its body reads
          * twice, such as a string or a `Blob`. A stream body, a refresh that fails or that Tempo ID
          * refuses, and a second refusal of the token that such a refresh issued return the first
-         * response. A refused refresh token ends the session.
+         * response. A refused refresh token ends the session. An abort of `init.signal` rejects at
+         * once with its reason, also during a refresh, which continues for the session's other reads.
          * @throws {Accounts.RequestError} With `invalid_dpop_proof` and status 400, if another DPoP
          *   key, or no key, binds the access token. The call sends no request. Also when a refresh
          *   fails, as `get` describes.
@@ -279,36 +280,35 @@ export function backend(options: backend.Options) {
               headers: Api.requestHeaders(init.headers, { tokenHeaders }),
               method,
             })
+          // An abort during a slow refresh or the read of a slow body rejects at once with the
+          // signal's reason, as in `session.fetch`, so a caller tells a cancellation from a refusal.
+          const signal = init.signal ?? undefined
           // The sessions sign the request with the configuration that redeemed the tokens, such as a
           // Durable Object's, whose DPoP key bound them.
-          const tokenHeaders = await sessions.headers({
-            id: parameters.id,
-            method,
-            url: url.href,
-          })
+          const tokenHeaders = await abortable(
+            () =>
+              sessions.headers({ id: parameters.id, method, url: url.href }),
+            signal,
+          )
           if (!tokenHeaders) return undefined
           const response = await send(tokenHeaders)
-          // An abort during the read of a slow body rejects at once with the signal's reason, as in
-          // `session.fetch`, so a caller tells a cancellation from a refusal.
-          const signal = init.signal ?? undefined
-          const refuses = await (signal
-            ? new Promise<boolean>((resolve, reject) => {
-                const abort = () => reject(signal.reason)
-                signal.addEventListener('abort', abort, { once: true })
-                Api.refusesToken(response)
-                  .then(resolve, reject)
-                  .finally(() => signal.removeEventListener('abort', abort))
-              })
-            : Api.refusesToken(response))
+          const refuses = await abortable(
+            () => Api.refusesToken(response),
+            signal,
+          )
           if (!refuses) return response
 
           // The API refused a token that the session still holds, so the session refreshes once. The
           // request already reached the API, so a failed refresh returns its response. Sessions that
           // ignore `refused` return the same token, and the call returns the first response.
           const refused = accessTokenOf(tokenHeaders)
-          const renewed = await sessions
-            .headers({ id: parameters.id, method, refused, url: url.href })
-            .catch(() => undefined)
+          const renewed = await abortable(
+            () =>
+              sessions
+                .headers({ id: parameters.id, method, refused, url: url.href })
+                .catch(() => undefined),
+            signal,
+          )
           if (
             !renewed ||
             accessTokenOf(renewed) === refused ||
@@ -1011,6 +1011,26 @@ function local(sessions: BackendSessions.create.ReturnType): backend.Sessions {
     take: sessions.take,
     unlink: sessions.unlink,
   }
+}
+
+/**
+ * Returns the result of `fn`, or rejects with the reason of `signal` once it aborts. An aborted
+ * `signal` calls no `fn`. The work of `fn` continues after an abort, such as a refresh that the
+ * session's other requests share.
+ */
+function abortable<value>(
+  fn: () => Promise<value>,
+  signal: AbortSignal | undefined,
+): Promise<value> {
+  if (!signal) return fn()
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise<value>((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+    fn()
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', abort))
+  })
 }
 
 /**
