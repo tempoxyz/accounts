@@ -76,7 +76,8 @@ export type Hold = {
    * rejected, such as after a timeout, since that run sends without the lock. Absent for a store
    * whose `lock` passes no check, such as `Store.redis`. On `Store.file`, a takeover runs the
    * `exclusive` callback again under a new lock file, so the callback repeats its steps before the
-   * check. Its error after a run without the lock runs the callback no second time.
+   * check, as on `Store.postgres` after another replica took the lease. Its error after a run
+   * without the lock runs the callback no second time.
    */
   check?: (() => Promise<void>) | undefined
   /**
@@ -84,6 +85,12 @@ export type Hold = {
    * as the lock file of `Store.file`. `false` for a store without one, and when it rejected before the run.
    */
   store: boolean
+  /**
+   * The rejection of the mark that a run writes to the store when the store's `lock` rejected.
+   * The holder's check then cannot detect the run, so the run sends no refresh token. Absent
+   * after a mark that succeeded, and for a run under the lock.
+   */
+  unmarked?: unknown
 }
 
 /** One refresh token rotation that the store records. */
@@ -553,12 +560,18 @@ export function create(options: create.Options): create.ReturnType {
     // the lock's holder. It marks the store first, so the holder's check throws for
     // `bypassWindow`, and the holder's refusal of the token is not final.
     const marker = `${name}:bypassed`
+    // A failed mark goes to `fn`, so a refresh sends no token that the holder's check cannot see.
+    // A sign-out still runs.
     const bypass = async () => {
       const at = Date.now()
-      await store
+      const unmarked = await store
         ?.setItem(marker, at, { expiresAt: at + bypassWindow })
-        .catch(() => undefined)
-      return await unheld()
+        .then(
+          () => undefined,
+          (error: unknown) => error ?? new Error('Store refused the mark.'),
+        )
+      if (unmarked === undefined) return await unheld()
+      return await counted({ store: false, unmarked })()
     }
     /** Runs `fn` under the store's lock, whose check also throws after a recent `bypass`. */
     const held = (check?: () => Promise<void>) =>

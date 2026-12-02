@@ -1112,4 +1112,38 @@ describe('Store.postgres', () => {
       }
     `)
   })
+  test('behavior: a hold whose check throws after another replica took the lease runs `fn` again under a new hold', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const checks: string[] = []
+
+    const result = await store.lock!('key', async (check) => {
+      // On the first run, another replica takes the lease for 200 milliseconds.
+      if (checks.length === 0)
+        await database.query(
+          `update tempo_id_store set value = json_build_object('token', 'other', 'until', (extract(epoch from clock_timestamp()) * 1000)::bigint + 200)::text where key = 'key:lock'`,
+        )
+      await check!().then(
+        () => checks.push('passed'),
+        (error: Error) => {
+          checks.push(error.name)
+          throw error
+        },
+      )
+      return 'done'
+    })
+
+    expect({ checks, result }).toMatchInlineSnapshot(`
+      {
+        "checks": [
+          "Store.LockLostError",
+          "passed",
+        ],
+        "result": "done",
+      }
+    `)
+  })
 })

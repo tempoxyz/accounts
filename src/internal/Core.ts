@@ -446,6 +446,9 @@ export function refresh(
     // Tempo ID's first refusal of the sent token.
     let refusalError: unknown
     const tokens = await (async () => {
+      // A run outside the store's lock that failed to mark the store can rotate the token unseen by
+      // the holder, whose refusal is then final. So it sends nothing.
+      if (hold.unmarked !== undefined) throw hold.unmarked
       for (const delay of retryDelays) {
         const result = await send().then(
           (tokens) => ({ tokens }),
