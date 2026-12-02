@@ -2180,7 +2180,10 @@ async function assertLimit(options: {
   // sends nothing. More than the signed limit is a limit that the chain raised.
   const sends = fee === undefined || remaining > fee
   if (held && (metadata.isRevoked || (sends && amount <= remaining))) return
-  const left = held && sends ? remaining : limit
+  // The chain holds no limit of a token that the signed limits do not name, unless `updateLimit`
+  // raised one, so none left names no limit.
+  const named = limit !== undefined || remaining > 0n
+  const left = held && sends && named ? remaining : limit
   throw new LimitError({
     amount: formatUnits(amount, 6),
     limit: left === undefined ? undefined : formatUnits(left, 6),
