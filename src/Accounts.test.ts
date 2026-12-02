@@ -1161,6 +1161,62 @@ describe('create', () => {
 })
 
 describe('pay', () => {
+  test("rejects a payment of a backend's session on the default instance outside a page with a PageRequiredError that names the `viem` plugin, before any request", async () => {
+    const requests: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const privateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
+      chainId: 4217n,
+      expiry: Math.floor(Date.now() / 1000) + 86_400,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const session = Session.from({
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 4217,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, { signature }),
+        ),
+        privateKey,
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    // The default instance holds the `dialog`, `funding`, and `mpp` plugins, and no `store`.
+    const accounts = DefaultAccounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      // Records each request, and sends it, so a request would reach the closed port.
+      fetch: (input, init) => {
+        requests.push(String(input))
+        return fetch(input, init)
+      },
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Actions.account.PageRequiredError: No browser window, and no plugin sends payments: the payment page opens only from a page. Outside a page, add the \`viem\` plugin, so the session's access key sends the payment.]`,
+    )
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test("rejects a payment within the access key's limit outside a page, on an instance without a plugin that sends it, with a PageRequiredError that names the missing plugin rather than a sign-in", async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
@@ -1227,7 +1283,7 @@ describe('pay', () => {
     expect({ message: error?.message, name: error?.name })
       .toMatchInlineSnapshot(`
         {
-          "message": "No browser window, and no plugin sends payments: the payment page opens only from a page. Outside a page, add a plugin that sends a payment with the session's access key.",
+          "message": "No browser window, and no plugin sends payments: the payment page opens only from a page. Outside a page, add the \`viem\` plugin, so the session's access key sends the payment.",
           "name": "Actions.account.PageRequiredError",
         }
       `)
