@@ -677,6 +677,47 @@ test.describe('dialog', () => {
     errors.splice(0)
   })
 
+  test('replaces a preloaded frame that failed to load, and signs in in the dialog', async ({
+    capture,
+    code,
+    email,
+    errors,
+    page,
+  }) => {
+    // The preload's page fails, as at a 503 of a proxy while the page loads. Later loads pass.
+    let loads = 0
+    await page.route(`${TempoId.url}/embed**`, (route) =>
+      loads++ === 0
+        ? route.fulfill({ body: 'Service unavailable', status: 503 })
+        : route.fallback(),
+    )
+    await page.goto(url)
+
+    await test.step('holds no frame once the preload fails', async () => {
+      await expect.poll(() => loads).toBe(1)
+      await expect(Playwright.frame(page)).toHaveCount(0)
+      await capture('failed preload')
+    })
+
+    await test.step('loads a new frame at the click, and offers no popup', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await expect(Playwright.frame(page)).toHaveCount(1)
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        {
+          state: 'fulfilled',
+          value: { email },
+        },
+      )
+      expect(loads).toBe(2)
+      await capture('signed in')
+    })
+
+    // The browser logs the load that the test refused.
+    errors.splice(0)
+  })
+
   test('rejects a sign-in in a browser without a connection at once, and offers no popup', async ({
     capture,
     context,

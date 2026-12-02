@@ -217,6 +217,9 @@ export declare namespace preload {
  * - `popup` opens Tempo ID's pages in a popup window, with `display=popup`, so they show compact
  *   screens. An access key may exceed the headless ceiling, since the approval page shows it.
  *
+ * A preloaded frame that failed to load, such as after a dropped connection, closes, and the call
+ * loads a new frame in its place.
+ *
  * The page must be on the origin of the redirect URI, since the callback reaches the page only on
  * that origin. Outside a secure context, `iframe` signs in with `popup`. A page on `http:`, such as
  * `http://localhost`, signs in with `popup` too, unless Tempo ID is on `http:` itself, such as a
@@ -659,11 +662,12 @@ async function authorize<
   // The sign-in takes the preloaded frame of the same redirect URI, and keeps it loaded for the next
   // sign-in once it settles. A frame of another redirect URI closes, and so does one that the page
   // removed, such as when a framework mounts into the body after the client preloads it, or one
-  // in a scheme that the page no longer declares.
+  // in a scheme that the page no longer declares. A frame that failed to load closes too, such as
+  // after a dropped connection at the page's load, so the sign-in loads a new frame in its place.
   const reused =
     mode === 'iframe' &&
     entry?.redirectUri === redirectUri &&
-    entry.sheet.connected()
+    entry.sheet.usable()
       ? entry.sheet
       : undefined
   if (entry) actor.send({ reuse: reused !== undefined, type: 'take' })
