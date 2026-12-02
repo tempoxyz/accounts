@@ -55,8 +55,9 @@ export function complete(
   auth: Config,
   options: complete.Options = {},
 ): Promise<complete.ReturnType> {
-  // Instances that differ in their app, chain, or Tempo ID deployment each complete their own redirect.
-  const owner = `${auth.clientId}:${auth.chainId}:${Verifier.issuerOf(auth)}`
+  // Instances that differ in their app, configured chain, or Tempo ID deployment each complete their
+  // own redirect. The configured chain names the instance also after `switchChain`.
+  const owner = `${auth.clientId}:${Verifier.configuredOf(auth)}:${Verifier.issuerOf(auth)}`
   const store = DefaultStore.get(auth.store)!
   let results = completed.get(store)
   if (!results) completed.set(store, (results = new Map()))
@@ -88,7 +89,7 @@ export function complete(
       // The tab's mark shows that the redirect is this instance's own, so a store with `takeItem`,
       // such as `Store.redis`, takes its entry in the read. Of tabs that return from one redirect at
       // once, such as a duplicated tab, only one receives it and redeems the code. The mark holds the
-      // redirect's selected chain, so an instance on another selected chain leaves the entry.
+      // configured chain of the instance that started the redirect, so another instance leaves the entry.
       if (started && store.takeItem && Verifier.owns(auth, started)) {
         const value = (await store.takeItem(key)) as Stored
         if (value != null) return { key, taken: true, value }
@@ -731,6 +732,7 @@ function finish(
       chainId: _chainId,
       challenge: challenged,
       clientId: _clientId,
+      configured: _configured,
       issuer: _issuer,
       key: earlier,
       lifetime,
@@ -739,6 +741,7 @@ function finish(
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {
+      configured?: number | undefined
       key?: 'address' | false | undefined
     }
     const kind = latest ?? earlier
@@ -938,7 +941,13 @@ export async function start(
       store.setItem(indexKey, kept, {
         expiresAt,
       }),
-      store.setItem(storeKey(pending.state), pending, { expiresAt }),
+      // The entry names the instance's configured chain, so the return completes it also after a
+      // `switchChain` in another tab.
+      store.setItem(
+        storeKey(pending.state),
+        { ...pending, configured: Verifier.configuredOf(auth) },
+        { expiresAt },
+      ),
     ])
     const failed = results.find((result) => result.status === 'rejected')
     if (failed) throw failed.reason
@@ -991,8 +1000,9 @@ function exclusive<value>(
 }
 
 /**
- * The redirect this page load returns from, for each store, app, and chain, so its code is redeemed
- * once, and only by an instance of the store, app, and chain that started it.
+ * The redirect this page load returns from, for each store, app, configured chain, and Tempo ID
+ * deployment, so its code is redeemed once, and only by an instance that started it, also after
+ * `switchChain`.
  */
 const completed = new WeakMap<
   object,
@@ -1029,10 +1039,14 @@ function outdated(auth: Config, stored: NonNullable<Stored>) {
   )
 }
 
+/**
+ * The entry of a redirect in `store`, with the configured chain of the instance that started it.
+ * An entry that an earlier version saved names no configured chain.
+ */
 type Stored =
-  | Pending.Addressed
-  | Pending.Pending
-  | Pending.WithoutAccessKey
+  | ((Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey) & {
+      configured?: number | undefined
+    })
   | null
   | undefined
 

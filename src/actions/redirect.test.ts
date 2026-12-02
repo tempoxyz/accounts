@@ -4,18 +4,26 @@
  * unreadable, a callback without the app's own access key, a pushed request without a response, and
  * the index read of `start` after its pushed request. Also the result of a redirect for another
  * party's access key, without the access key at the callback, and the lifetime of the app's own
- * access key for a granted and a shortened expiry.
+ * access key for a granted and a shortened expiry. Also the completion of `complete` for each configured
+ * chain in one store.
  * @module
  */
 import { Address, Base64, Secp256k1 } from 'ox'
 import { AccountConfig, KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import { from, RequestError } from '../Accounts.js'
+import { create, from, RequestError } from '../Accounts.js'
 import * as Pending from '../internal/Pending.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as Plugin from '../Plugin.js'
 import * as Store from '../Store.js'
-import { createUrl, handleCallback, handleResult, start } from './redirect.js'
+import {
+  complete,
+  createUrl,
+  handleCallback,
+  handleResult,
+  start,
+} from './redirect.js'
 
 const pending = Pending.from({
   accessKey: false,
@@ -26,6 +34,35 @@ const pending = Pending.from({
 
 /** The limits of each access key that a test requests, since Tempo ID's page refuses one without them. */
 const limits = [{ limit: '5', token: 'ousd' }] as const
+
+/**
+ * Returns the configuration of an instance on `chain` with `store`, after a switch to `selected`.
+ */
+async function config(options: {
+  chain: number
+  selected?: number | undefined
+  store: Store.Store
+}) {
+  let captured: Plugin.Context['config'] | undefined
+  const accounts = create({
+    chain: options.chain,
+    clientId: 'https://app.example.com',
+    plugins: [
+      Plugin.from({
+        actions: (context) => {
+          captured = context.config
+          return {}
+        },
+        id: 'capture',
+      }),
+    ],
+    store: options.store,
+    url: 'https://id.example.com',
+  })
+  if (options.selected !== undefined)
+    await accounts.switchChain({ chainId: options.selected })
+  return captured!
+}
 
 /** Returns the error that `handleResult` throws for `options`. */
 function refusal(options: Omit<handleResult.Options, 'pending'>) {
@@ -773,6 +810,30 @@ describe('handleCallback.ReturnType', () => {
       : true = true
 
     expect(optional).toBe(true)
+  })
+})
+
+describe('complete', () => {
+  test('keeps the completion of each configured chain apart in one store, also on the same selected chain, and completes each instance once', async () => {
+    const store = Store.memory()
+    // The owner started the redirect on its configured chain, and another tab selected the chain on
+    // which the other instance is configured.
+    const owner = await config({ chain: 4217, selected: 42431, store })
+    const other = await config({ chain: 42431, store })
+
+    // Outside a page, each completion rejects without a request, and stays the instance's completion.
+    const completions = [other, owner, owner].map((auth) => complete(auth))
+    await Promise.allSettled(completions)
+
+    expect({
+      apart: completions[0] !== completions[1],
+      once: completions[1] === completions[2],
+    }).toMatchInlineSnapshot(`
+      {
+        "apart": true,
+        "once": true,
+      }
+    `)
   })
 })
 
