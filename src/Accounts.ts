@@ -1239,7 +1239,7 @@ export type Accounts<
      * instance reads the stored session first, and Tempo ID only if the session holds no account.
      * A third-party client ID, such as an origin, sends no read, and the payment page picks the
      * account. So does a session that signed in without a Tempo Account on an instance with
-     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment. Once no plugin sent the payment, a session without a live access key on the payment's chain throws {@link AccessKeyRequiredError}. Examples are a sign-in with `accessKey: false`, and an access key without its private key.
+     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment. Once no plugin sent the payment, a session without a live access key on the payment's chain throws {@link AccessKeyRequiredError}. Examples are a sign-in with `accessKey: false`, and an access key without its private key. On an instance without a `store`, the message of a call without a session names `session`.
      * Call it in a click handler, with `account` for a popup on another chain than the instance's,
      * since a popup opens only before any read. Throws the
      * errors of `Actions.account.pay`, and {@link SignedOutError} without an account.
@@ -2793,9 +2793,12 @@ export function create<
             const loaded = own()
             if (loaded) return { account: loaded, chainId }
             // Outside a page, only the session's access token reads the account, so without a
-            // session the read sends no request.
+            // session the read sends no request. An instance without a store, such as a backend's,
+            // never holds one, so the error names the `session` parameter.
             if (!context.session.get() && Api.page() === undefined)
-              throw new SignedOutError()
+              throw new SignedOutError({
+                stateless: DefaultStore.none(config.store),
+              })
             // Tempo ID returns the account only to a first-party app, and the page of a
             // third-party app has no CORS grant for the read, so the payment page picks it. A
             // session that signed in without a Tempo Account reads none either, since a page's read
