@@ -12,6 +12,7 @@ import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
 import { request } from './Request.js'
 import type { Tokens } from './Tokens.js'
+import * as User from './User.js'
 
 /**
  * A headless authorization, without its access key for a sign-in without `accessKey`, and whether
@@ -71,6 +72,7 @@ export async function authorize(
               sentAt,
             })
         if (authorization.user.id !== options.userId) throw sessionChanged()
+        User.assertOrganization(authorization.user, organization)
         return authorization
       },
     })
@@ -150,6 +152,10 @@ export async function complete(
               sentAt,
             })
         if (authorization.user.id !== body.user.id) throw sessionChanged()
+        User.assertOrganization(
+          authorization.user,
+          options.request.organization,
+        )
         return authorization
       },
     })

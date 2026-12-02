@@ -334,3 +334,89 @@ describe('authorize', () => {
     `)
   })
 })
+
+describe('authorize with organization', () => {
+  /** The organization that each authorization names. */
+  const organization = 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB'
+
+  /** Returns an instance whose authorization issues an ID token with `claims`, and records each request. */
+  const instance = (claims: Record<string, unknown>) => {
+    const requests: string[] = []
+    const auth = Accounts.from({
+      account: false,
+      clientId: 'client_test',
+      fetch: (input) =>
+        Promise.resolve(
+          (() => {
+            const { pathname } = new URL(String(input))
+            requests.push(pathname)
+            if (pathname === '/oauth2/revoke') return new Response(null)
+            return Response.json({
+              tokens: {
+                access_token: 'access-token',
+                expires_in: 3600,
+                id_token: `e30.${Base64.fromString(
+                  JSON.stringify({
+                    email: 'user@example.com',
+                    sub: 'user_1',
+                    ...claims,
+                  }),
+                  { pad: false, url: true },
+                )}.signature`,
+                refresh_token: 'refresh-token',
+              },
+              type: 'tokens',
+            })
+          })(),
+        ),
+      redirectUri: 'https://app.example.com/callback',
+      url: 'https://id.example.com',
+    })
+    return { auth, requests }
+  }
+
+  test('refuses tokens of no organization, such as from a Tempo ID that ignores organization, and revokes their refresh token', async () => {
+    const { auth, requests } = instance({})
+
+    const error = await Actions.authorize(auth, {
+      check: false,
+      organization,
+    }).catch((error: unknown) => error)
+
+    expect(
+      error instanceof Accounts.RequestError && {
+        code: error.code,
+        meta: error.meta,
+        reason: error.reason,
+        requests,
+        status: error.status,
+      },
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "access_denied",
+        "meta": {
+          "organization": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+        },
+        "reason": "organization_membership_required",
+        "requests": [
+          "/v1/authorize",
+          "/oauth2/revoke",
+        ],
+        "status": 403,
+      }
+    `)
+  })
+
+  test("returns the user's organization for tokens of the named organization", async () => {
+    const { auth } = instance({ org_id: organization, org_role: 'owner' })
+
+    const result = await Actions.authorize(auth, { check: false, organization })
+
+    expect(result?.user.organization).toMatchInlineSnapshot(`
+      {
+        "id": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+        "role": "owner",
+      }
+    `)
+  })
+})

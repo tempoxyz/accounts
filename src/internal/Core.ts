@@ -205,7 +205,9 @@ async function run(
             check:
               parameters.check ?? (renewed === undefined && held === undefined),
             getFn: parameters.getFn ?? config.getFn,
-            organization: parameters.organization,
+            // A renewal keeps the organization of the expired session, unless the call names another.
+            organization:
+              parameters.organization ?? renewed?.user?.organization?.id,
             passkey: parameters.passkey,
           })
     )

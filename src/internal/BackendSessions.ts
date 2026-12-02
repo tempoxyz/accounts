@@ -1304,7 +1304,10 @@ type StoredPending = {
    * earlier release, which waits `pendingLifetime`.
    */
   lifetime?: number | undefined
-  /** The state, the PKCE verifier, and any access key's material. */
+  /**
+   * The state, the PKCE verifier, any access key's material, and the organization that the callback
+   * checks.
+   */
   pending: Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey
 }
 

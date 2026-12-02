@@ -21,6 +21,7 @@ import * as Headless from '../internal/Headless.js'
 import * as RegistrationOptions from '../internal/Registration.js'
 import { request } from '../internal/Request.js'
 import type { TempoAccount } from '../internal/TempoAccount.js'
+import * as User from '../internal/User.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 
 /**
@@ -480,11 +481,15 @@ export async function register<
             'Account mismatch: Tempo ID signed the access key for another account than the new passkey. The passkey is registered, so sign in with it.',
           status: response.status,
         })
-      // The access key's lifetime counts from the request, so the ceremonies leave it whole.
-      return Headless.withLifetime(
-        Api.authorization<ChainId<accessKey>>(signed, headless.accessKey!),
-        { lifetime: headless.lifetime },
+      const authorization = Api.authorization<ChainId<accessKey>>(
+        signed,
+        headless.accessKey!,
       )
+      User.assertOrganization(authorization.user, options.organization)
+      // The access key's lifetime counts from the request, so the ceremonies leave it whole.
+      return Headless.withLifetime(authorization, {
+        lifetime: headless.lifetime,
+      })
     },
   })
   // A proof whose witness is the hash of the challenge signed it, so the authorization carries its

@@ -15,6 +15,7 @@ import { permissions, request } from './Request.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
+import * as User from './User.js'
 
 /**
  * Authorizes a first-party app for a user already signed in to Tempo ID, from a page on a redirect
@@ -139,8 +140,8 @@ export async function authorize<
   // A refused response's refresh token is revoked, since no session holds it.
   const authorization = await Headless.revoking(auth, {
     body,
-    fn: () =>
-      resolved
+    fn: () => {
+      const authorization = resolved
         ? Api.authorization(body, {
             ...resolved,
             challenged: options.challenge !== undefined,
@@ -149,7 +150,11 @@ export async function authorize<
         : Api.withoutAccessKey(body, {
             challenged: options.challenge !== undefined,
             sentAt,
-          }),
+          })
+      // A Tempo ID that ignores `organization` issues tokens of no organization.
+      User.assertOrganization(authorization.user, options.organization)
+      return authorization
+    },
   })
   const result: Headless.Result & {
     account?: TempoAccount.TempoAccount | undefined

@@ -34,7 +34,9 @@ const maxNameSize = 1024
  * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `take`, `unlink`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
  * error, so during a rollout such a sign-in reuses the browser's Tempo ID session. It drops
- * `organization` too, so the tokens of such a sign-in name no organization.
+ * `organization` too, and its `complete` checks no organization, so the tokens of such a sign-in
+ * name no organization. An object of this release refuses the callback of a sign-in that named
+ * `organization` with tokens of another organization, or none.
  *
  * A session ID whose object name exceeds 1024 bytes, such as the value of a crafted cookie, names
  * no session. `get`, `headers`, `end`, and `take` then return without a call, and `complete`

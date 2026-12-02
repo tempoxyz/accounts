@@ -39,6 +39,11 @@ type Base = {
    * never expires, and in a redirect of an earlier version.
    */
   lifetime?: { expiry: number; seconds: number } | undefined
+  /**
+   * The organization ID that the request named, whose membership the ID token must name. Absent for
+   * a request that named none, and in a redirect of an earlier version.
+   */
+  organization?: string | undefined
   /** Where Tempo ID redirects back to. The code exchange repeats it. */
   redirectUri: string
   /** The value that the callback must echo, so a forged callback fails. */
