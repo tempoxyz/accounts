@@ -283,19 +283,23 @@ export function backend(options: backend.Options) {
           // The sessions sign the request with the configuration that redeemed the tokens, such as a
           // Durable Object's, whose DPoP key bound them. The proof holds `nonce`, or else the API's
           // last nonce.
-          const headers = (
+          const headers = async (
             options: {
               nonce?: string | undefined
               refused?: string | undefined
             } = {},
-          ) =>
-            sessions.headers({
+          ) => {
+            const tokenHeaders = await sessions.headers({
               id: parameters.id,
               method,
               nonce: options.nonce ?? nonces.get(url.origin),
               refused: options.refused,
               url: url.href,
             })
+            // An adapter can name the headers in any case, such as `DPoP`, so the call reads them
+            // in lower case.
+            return tokenHeaders && Object.fromEntries(new Headers(tokenHeaders))
+          }
           const send = async (tokenHeaders: Record<string, string>) => {
             const response = await (config.fetch ?? globalThis.fetch)(url, {
               ...init,
