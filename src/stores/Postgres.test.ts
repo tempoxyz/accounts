@@ -4,6 +4,7 @@
  */
 import { PGlite } from '@electric-sql/pglite'
 import { WebCryptoP256 } from 'ox'
+import postgres from 'postgres'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
@@ -13,6 +14,35 @@ import * as Store from '../Store.js'
 import * as Postgres from './Postgres.js'
 
 describe('Store.postgres', () => {
+  test('behavior: accepts the `postgres` client of `create.Client`, which `pnpm check:types` checks', () => {
+    // The client connects at its first query, so the test needs no server.
+    const sql = postgres()
+    onTestFinished(() => sql.end())
+
+    // The `postgres` client from the TSDoc of `create.Client`, as an app copies it.
+    const store = Postgres.create({
+      query: async (text, values) => ({
+        rows: await sql.unsafe(
+          text,
+          values as postgres.ParameterOrJSON<never>[],
+        ),
+      }),
+    })
+
+    expect(Object.keys(store).sort()).toMatchInlineSnapshot(`
+      [
+        "connect",
+        "getItem",
+        "json",
+        "lock",
+        "removeItem",
+        "setItem",
+        "takeItem",
+        "update",
+      ]
+    `)
+  })
+
   test('behavior: a write with an expiry sweeps the expired rows beside the write, in one round trip', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())
