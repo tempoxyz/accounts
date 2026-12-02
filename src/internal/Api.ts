@@ -39,6 +39,15 @@ export function authorization<chainId extends number = number>(
         'Missing key authorization in the response to a request with an access key. Sign in again.',
       status: 200,
     })
+  // The access key's account binds `account`, whose parser's error quotes it. The refusal has no
+  // `cause`, and keeps the status of the response that arrived.
+  if (!Address.validate(body.account, { strict: false }))
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        'Invalid account: the response to a request with an access key holds an account that is no address. Sign in again.',
+      status: 200,
+    })
   // A key authorization that does not parse, such as one of a newer signature type, is a fault of
   // the response. The parser's error quotes the key authorization, so the refusal has no `cause`.
   const accessKey = (() => {
