@@ -268,19 +268,18 @@ describe('backend', () => {
   })
 
   test('keeps an ended session in the index of its sid when its deletion fails, so a logout token still finds it', async () => {
-    const memory = Store.memory()
-    let failRemove = true
-    const store = Store.from({
-      getItem: (key) => memory.getItem(key),
-      lock: (key, fn) => memory.lock!(key, fn),
-      removeItem: (key) => {
-        if (failRemove && key.includes(':session:'))
-          throw new Error('removeItem failed')
-        return memory.removeItem(key)
-      },
-      setItem: (key, value, options) => memory.setItem(key, value, options),
+    // The database refuses to delete a session while the refusal is on, and writes the index of its `sid`.
+    const database = new PGlite()
+    await database.exec(
+      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) then raise exception 'refused'; end if; return old; end $$; create trigger refuse before delete on tempo_id_store for each row when (old.key like 'tempo-id:session:%') execute function refuse();",
+    )
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
     })
-    const accounts = instance({ store })
+    const sessions = BackendSessions.create(
+      Accounts.from({ clientId: 'https://app.example.com' }),
+      { store },
+    )
     const part = (value: unknown) =>
       Base64.fromString(JSON.stringify(value), { pad: false, url: true })
     const idToken = [
@@ -288,28 +287,31 @@ describe('backend', () => {
       part({ sid: 'sid_1' }),
       'signature',
     ].join('.')
-    const { id } = await accounts.backend.save({
+    const { id } = await sessions.save({
       session: { ...session({ expiry: 60 }), idToken },
     })
+    await sessions.link({ id, sid: 'sid_1' })
 
-    const error = await accounts.backend
-      .end({ id, revoke: false })
-      .catch((error: Error) => error.message)
-    const index = (await memory.getItem('tempo-id:sid:sid_1')) as {
-      entries: { id: string }[]
-    }
-    failRemove = false
-    await accounts.backend.end({ id, revoke: false, sid: 'sid_1' })
+    await database.exec('update refusal set on_ = true')
+    const failed = await sessions.end({ id, revoke: false }).then(
+      () => false,
+      () => true,
+    )
+    await database.exec('update refusal set on_ = false')
+    // A logout token closes the index of its `sid` after every update in progress, and ends each session it names.
+    const entries = await sessions.close({ sid: 'sid_1' })
+    for (const entry of entries)
+      await sessions.end({ id: entry.id, revoke: false, sid: 'sid_1' })
 
     expect({
-      ended: await accounts.backend.get({ id }),
-      error,
-      indexed: index.entries.map((entry) => entry.id).includes(id),
+      ended: await sessions.get({ id }),
+      failed,
+      found: entries.map((entry) => entry.id).includes(id),
     }).toMatchInlineSnapshot(`
       {
         "ended": undefined,
-        "error": "removeItem failed",
-        "indexed": true,
+        "failed": true,
+        "found": true,
       }
     `)
   })
