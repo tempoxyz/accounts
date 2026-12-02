@@ -5,6 +5,7 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import * as Http from 'node:http'
 import { Address, Base64, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -892,32 +893,38 @@ describe('backend', () => {
   test('rejects fetch at the abort while a refresh runs, sends no request to the API, and keeps the refresh for the next read', async () => {
     const requests: string[] = []
     const controller = new AbortController()
+    // The server answers as Tempo ID and as the API. It answers the refresh only once the test
+    // releases it.
     let release = () => {}
-    const store = Store.memory()
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (request.url !== '/oauth2/token') return response.end('ok')
+      release = () => {
+        // The test and its cleanup both release, so only the first answers.
+        if (response.headersSent) return
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token-2',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(() => {
+      release()
+      return new Promise<void>((resolve) => server.close(() => resolve()))
+    })
+    const { port } = server.address() as { port: number }
+    const url = `http://127.0.0.1:${port}`
     const accounts = Accounts.create({
       clientId: 'https://app.example.com',
-      // Tempo ID answers the refresh only once the test releases it.
-      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
-        const request = new Request(input, init)
-        requests.push(`${request.method} ${new URL(request.url).pathname}`)
-        if (new URL(request.url).pathname !== '/oauth2/token')
-          return Promise.resolve(new Response('ok'))
-        return new Promise<Response>((resolve) => {
-          release = () =>
-            resolve(
-              Response.json({
-                access_token: 'access-token-2',
-                expires_in: 3600,
-                refresh_token: 'refresh-token-2',
-                token_type: 'Bearer',
-              }),
-            )
-        })
-      }) as typeof globalThis.fetch,
-      plugins: [backend({ store })],
-      url: 'http://127.0.0.1:9',
+      plugins: [backend({ store: Store.memory() })],
+      url,
     })
-    onTestFinished(() => release())
     const { id } = await accounts.backend.save({
       session: session({
         expiresAt: Date.now() + 10_000,
@@ -931,7 +938,7 @@ describe('backend', () => {
       .fetch({
         id,
         init: { signal: controller.signal },
-        url: 'https://api.example.com/me',
+        url: `${url}/me`,
       })
       .then(
         (response) => (result = String(response?.status)),
