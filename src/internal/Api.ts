@@ -17,7 +17,7 @@ import type { User } from './User.js'
 /**
  * Builds an authorization from Tempo ID's response and the sign-in's access key: generated material, or
  * the app's `accessKey`. Throws `server_error` with status 200 for a response without the key
- * authorization, or with one that does not parse.
+ * authorization, with one that does not parse, or with an account that is no address.
  */
 export function authorization<chainId extends number = number>(
   body: Omit<Headless, 'type'>,
@@ -37,6 +37,15 @@ export function authorization<chainId extends number = number>(
       code: 'server_error',
       message:
         'Missing key authorization in the response to a request with an access key. Sign in again.',
+      status: 200,
+    })
+  // The access key's account binds `account`, whose parser's error quotes it. The refusal has no
+  // `cause`, and keeps the status of the response that arrived.
+  if (!Address.validate(body.account, { strict: false }))
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        'Invalid account: the response to a request with an access key holds an account that is no address. Sign in again.',
       status: 200,
     })
   // A key authorization that does not parse, such as one of a newer signature type, is a fault of
