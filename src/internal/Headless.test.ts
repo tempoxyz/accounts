@@ -37,9 +37,16 @@ describe('lifetime', () => {
       key_authorization: { expiry: now + 3600 },
     })
 
-    expect(lifetime?.expiry).toBe(now + 3600)
-    expect(lifetime?.seconds).toBeGreaterThanOrEqual(3599)
-    expect(lifetime?.seconds).toBeLessThanOrEqual(3600)
+    // The call reads the clock again, so a second can pass between the two reads.
+    expect({
+      expiry: lifetime && lifetime.expiry - now,
+      seconds: lifetime && lifetime.seconds >= 3599 && lifetime.seconds <= 3600,
+    }).toMatchInlineSnapshot(`
+      {
+        "expiry": 3600,
+        "seconds": true,
+      }
+    `)
   })
 })
 
@@ -69,7 +76,7 @@ describe('withLifetime', () => {
 
     const result = Headless.withLifetime(authorization, { lifetime: undefined })
 
-    expect(result).toBe(authorization)
+    expect(result === authorization).toMatchInlineSnapshot(`true`)
   })
 })
 
