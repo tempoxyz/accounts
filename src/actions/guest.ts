@@ -18,15 +18,17 @@ import {
 import { SignatureEnvelope, TokenId, TxEnvelopeTempo } from 'ox/tempo'
 import { type Client, parseUnits, TransactionReceiptNotFoundError } from 'viem'
 import { getTransactionReceipt } from 'viem/actions'
-import { Account } from 'viem/tempo'
+import type { Account } from 'viem/tempo'
 import { token as TokenActions } from 'viem/tempo/actions'
 import { type Config, RequestError, SignedOutError } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
-import * as DefaultStore from '../internal/DefaultStore.js'
+import * as GuestKey from '../internal/GuestKey.js'
 import * as Payment from '../internal/Payment.js'
 import * as Permissions from '../Permissions.js'
 import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
+
+export { account } from '../internal/GuestKey.js'
 
 /**
  * A guest payment whose outcome the call did not decide before it stopped: its transfer can still
@@ -81,64 +83,8 @@ const lifetime = 4 * 60
 /** The longest window of a transaction that Tempo ID prepares, in seconds. */
 const windowLimit = 5 * 60
 
-/**
- * The guest account's key pair, as the store keeps it: a non-extractable WebCrypto key pair in a
- * store that keeps values as they are, such as IndexedDB, or a P256 private key in a private store
- * of JSON, such as `Store.file`. No store of JSON holds a `CryptoKey`.
- */
-type Key =
-  | { keyPair: WebCryptoP256.createKeyPair.ReturnType; type: 'webCrypto' }
-  | { privateKey: Hex.Hex; publicKey: PublicKey.PublicKey; type: 'p256' }
-
 /** A P256 private key, as a private store of JSON keeps it. */
 type P256Entry = { privateKey: Hex.Hex; type: 'p256' }
-
-/**
- * Returns the Viem account of the guest session `session`, a root account whose key pair signs each
- * transaction, message, and typed data. Each signature reads the key pair from the store, so the
- * session holds no `CryptoKey`. A WebCrypto key pair signs a P256 envelope with `prehash`, since
- * WebCrypto hashes the payload with SHA-256 before it signs.
- *
- * @throws {SignedOutError} At a signature, when the store holds another key pair or none, such as
- *   after `guest.disconnect` in another tab.
- *
- * @example
- * ```ts
- * import { Actions } from 'accounts/internal'
- *
- * const account = Actions.guest.account(accounts.config, { session })
- * ```
- */
-export function account(
-  auth: Config,
-  options: account.Options,
-): Account.RootAccount {
-  const { session } = options
-  const signer = async () => {
-    const key = await read(storeOf(auth), { key: keyOf(auth) })
-    if (
-      !key ||
-      PublicKey.toHex(publicKeyOf(key)).toLowerCase() !==
-        session.publicKey.toLowerCase()
-    )
-      throw new SignedOutError()
-    return key.type === 'webCrypto'
-      ? Account.fromWebCryptoP256(key.keyPair)
-      : Account.fromP256(key.privateKey)
-  }
-  return Account.from({
-    keyType: 'p256',
-    publicKey: PublicKey.fromHex(session.publicKey),
-    sign: async (parameters) => (await signer()).sign(parameters),
-  })
-}
-
-export declare namespace account {
-  type Options = {
-    /** The guest session. */
-    session: Pick<Session.GuestSession, 'publicKey'>
-  }
-}
 
 /**
  * Returns whether the instance's session `current` is still the guest session `started`: the same
@@ -409,8 +355,8 @@ export declare namespace coverage {
  * ```
  */
 export async function disconnect(auth: Config): Promise<void> {
-  const store = storeOf(auth)
-  const key = keyOf(auth)
+  const store = GuestKey.storeOf(auth)
+  const key = GuestKey.keyOf(auth)
   // The removal waits for a creation in progress, which would otherwise save the key pair after it.
   await exclusive(store, { key }, () => store.removeItem(key))
 }
@@ -507,8 +453,12 @@ export declare namespace funding {
  * ```
  */
 export async function get(auth: Config): Promise<get.ReturnType> {
-  const key = await read(storeOf(auth), { key: keyOf(auth) })
-  return key && Address.fromPublicKey(publicKeyOf(key), { checksum: true })
+  const key = await GuestKey.read(GuestKey.storeOf(auth), {
+    key: GuestKey.keyOf(auth),
+  })
+  return (
+    key && Address.fromPublicKey(GuestKey.publicKeyOf(key), { checksum: true })
+  )
 }
 
 export declare namespace get {
@@ -1033,7 +983,7 @@ export async function pay(
   })
   held()
   const transaction = await sign(envelope, {
-    account: account(auth, { session }),
+    account: GuestKey.account(auth, { session }),
   })
 
   const { tag } = prepared
@@ -1215,7 +1165,7 @@ export async function request(
       'Invalid `checkout`: it holds a character other than a letter, a digit, `-`, or `_`, or more than 128 characters. Pass 16 random bytes as unpadded URL-safe Base64.',
     )
   const key = await load(auth)
-  const publicKey = publicKeyOf(key)
+  const publicKey = GuestKey.publicKeyOf(key)
 
   const expiresAt = Math.floor(Date.now() / 1000) + lifetime
   const message = [
@@ -1446,15 +1396,15 @@ export declare namespace retryFunding {
  * ```
  */
 export async function session(auth: Config): Promise<Session.GuestSession> {
-  const store = storeOf(auth)
+  const store = GuestKey.storeOf(auth)
   persists(store)
-  const key = keyOf(auth)
+  const key = GuestKey.keyOf(auth)
   // The key pair and the revision share one lock, so two starts never take one revision.
   const [held, revision] = await exclusive(store, { key }, async (check) => {
     const held = await create(store, { check, key })
     return [held, await advance(store, { check, key })] as const
   })
-  const publicKey = publicKeyOf(held)
+  const publicKey = GuestKey.publicKeyOf(held)
   return Session.from({
     address: Address.fromPublicKey(publicKey, { checksum: true }),
     kind: 'guest',
@@ -1631,7 +1581,9 @@ export async function transfer(
 
   held()
   const envelope = check(transaction, terms)
-  const signed = await sign(envelope, { account: account(auth, { session }) })
+  const signed = await sign(envelope, {
+    account: GuestKey.account(auth, { session }),
+  })
   held()
   return signed
 }
@@ -1645,14 +1597,6 @@ export declare namespace transfer {
     /** The transaction that the page posts. */
     transaction: unknown
   }
-}
-
-/**
- * Returns the store's entry of the guest account. A guest account belongs to one deployment and
- * app. The JSON tuple keeps the entry unique, since an origin and a client ID can both hold a colon.
- */
-function keyOf(auth: Config) {
-  return `tempo-id:guest:${JSON.stringify([new URL(auth.url).origin, auth.clientId])}`
 }
 
 /**
@@ -1695,10 +1639,10 @@ declare namespace exclusive {
  * `lock`, serialize the calls, so two tabs keep one guest account. A refused read or write throws,
  * so no new key pair replaces a stored one.
  */
-async function load(auth: Config): Promise<Key> {
-  const store = storeOf(auth)
+async function load(auth: Config): Promise<GuestKey.Key> {
+  const store = GuestKey.storeOf(auth)
   persists(store)
-  const key = keyOf(auth)
+  const key = GuestKey.keyOf(auth)
   return await exclusive(store, { key }, (check) =>
     create(store, { check, key }),
   )
@@ -1708,9 +1652,12 @@ async function load(auth: Config): Promise<Key> {
  * Returns the guest account's stored key pair, or creates and saves one. The caller holds the lock
  * of {@link exclusive}, whose `check` throws once another process took it.
  */
-async function create(store: Store, options: create.Options): Promise<Key> {
+async function create(
+  store: Store,
+  options: create.Options,
+): Promise<GuestKey.Key> {
   const { check, key } = options
-  const held = await read(store, { key })
+  const held = await GuestKey.read(store, { key })
   if (held) return held
   const value: P256Entry | WebCryptoP256.createKeyPair.ReturnType = store.json
     ? { privateKey: P256.randomPrivateKey(), type: 'p256' }
@@ -1726,16 +1673,16 @@ async function create(store: Store, options: create.Options): Promise<Key> {
         ? { result: value as unknown, value }
         : { result: current, value: current },
     )
-    return decode(stored)
+    return GuestKey.decode(stored)
   }
   // Only this process reads a `local` store, such as the `expo` preset's, and the lock spans the
   // process, so no other caller saved a key pair since the read.
   if (!store.local) {
-    const again = await read(store, { key })
+    const again = await GuestKey.read(store, { key })
     if (again) return again
   }
   await store.setItem(key, value)
-  return decode(value)
+  return GuestKey.decode(value)
 }
 
 declare namespace create {
@@ -1779,81 +1726,6 @@ function persists(store: Store) {
     throw new Error(
       'Invalid `store`: it keeps the guest account only in the page, which a page load loses with its funds. Use a store that persists, such as the default IndexedDB store.',
     )
-}
-
-/** Returns the public key of `key`. */
-function publicKeyOf(key: Key) {
-  return key.type === 'webCrypto' ? key.keyPair.publicKey : key.publicKey
-}
-
-/**
- * Returns the guest account's key pair from the store, or `undefined` without one. Throws for a
- * value that is no key pair, which the action never replaces.
- */
-async function read(
-  store: Store,
-  options: read.Options,
-): Promise<Key | undefined> {
-  const value = await store.getItem(options.key)
-  if (value === undefined || value === null) return undefined
-  return decode(value)
-}
-
-declare namespace read {
-  type Options = {
-    /** The store's entry of the guest account. */
-    key: string
-  }
-}
-
-/** Returns the key pair of a stored value. Throws for a value that is no key pair. */
-function decode(value: unknown): Key {
-  const stored = value as {
-    privateKey?: unknown
-    publicKey?: PublicKey.PublicKey | undefined
-    type?: unknown
-  }
-  if (
-    typeof CryptoKey !== 'undefined' &&
-    stored.privateKey instanceof CryptoKey &&
-    stored.publicKey !== undefined &&
-    PublicKey.validate(stored.publicKey)
-  )
-    return {
-      keyPair: stored as WebCryptoP256.createKeyPair.ReturnType,
-      type: 'webCrypto',
-    }
-  if (
-    stored.type === 'p256' &&
-    typeof stored.privateKey === 'string' &&
-    Hex.validate(stored.privateKey, { strict: true })
-  )
-    return {
-      privateKey: stored.privateKey,
-      publicKey: P256.getPublicKey({ privateKey: stored.privateKey }),
-      type: 'p256',
-    }
-  throw new Error(
-    'Invalid guest account: its entry of the store holds no key pair. Remove the entry with `guest.disconnect`, then start the guest session again.',
-  )
-}
-
-/**
- * Returns the instance's store, which keeps the guest account's key pair: a store that keeps values
- * as they are, or a private store of JSON, such as `Store.file`. Throws without one, and for a store
- * that other parties read, such as `Store.postgres`.
- */
-function storeOf(auth: Config): Store {
-  const store = DefaultStore.get(auth.store)
-  if (!store)
-    throw new Error(
-      'Missing `store`: a guest account needs a store that keeps its key pair, such as IndexedDB in a browser. Pass `store` to the instance.',
-    )
-  if (store.json && !store.private)
-    throw new TypeError(
-      'Invalid `store`: other parties read it, so it keeps no key pair of a guest account. Use IndexedDB in a browser, or `Store.file`.',
-    )
-  return store
 }
 
 /**

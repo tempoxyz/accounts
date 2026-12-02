@@ -1285,7 +1285,9 @@ export type Accounts<
      * chain otherwise throws {@link AccessKeyRequiredError} before any request. Both apply also with
      * `account`. An `account` other than
      * that access key's account throws {@link RequestError} with the reason `invalid_field` and the
-     * field `account`. With `challenge`, the call ignores `session`.
+     * field `account`. Outside a page, a payment of a `token` that the chain does not list, which no
+     * plugin sent, throws {@link RequestError} with the reason `invalid_field` and the field `token`.
+     * With `challenge`, the call ignores `session`.
      *
      * @example
      * ```ts
@@ -2833,16 +2835,21 @@ export function create<
         })
       const attempt = send(0)
       // Outside a page, no page takes a payment that no plugin sent. A session that `Session.expired`
-      // reports, such as one whose every access key expired, is signed out, as its status shows. A
-      // session without a live access key on the payment's chain needs one, as its viem client and
-      // mpp payer report. An access key without its private key, such as after a revocation, signs
-      // nothing, so it is not live.
+      // reports, such as one whose every access key expired, is signed out, as its status shows. An
+      // app's plugin can send any token, so only a payment that no plugin sent names `token`: an
+      // access key sends only a token that the chain lists, and no sign-in changes that. A session
+      // without a live access key on the payment's chain needs one, as its viem client and mpp payer
+      // report. An access key without its private key, such as after a revocation, signs nothing,
+      // so it is not live.
       const settled =
-        typeof document === 'undefined' && !fixed
+        typeof document === 'undefined'
           ? (attempt ?? Promise.resolve(undefined)).then((sent) => {
+              if (sent) return sent
               const current = context.session.get()
-              if (sent || !current) return sent
-              if (Session.expired(current)) throw new SignedOutError()
+              if (!fixed && current && Session.expired(current))
+                throw new SignedOutError()
+              Payment.token(parameters.token, { chainId })
+              if (fixed || !current) return sent
               const live = [
                 current.accessKey,
                 ...(current.accessKeys ?? []),

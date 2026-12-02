@@ -712,6 +712,7 @@ export function create(
       return Api.tokenHeaders(auth, {
         accessToken: session.accessToken,
         method: options.method,
+        nonce: options.nonce,
         url: options.url,
       })
     },
@@ -1120,6 +1121,11 @@ export declare namespace headers {
     id: string
     /** The request's method, which the DPoP proof names. */
     method: string
+    /**
+     * The API's nonce, from the `DPoP-Nonce` header of its `use_dpop_nonce` refusal (RFC 9449
+     * §9), which the DPoP proof names. Absent for an API that requires no nonce.
+     */
+    nonce?: string | undefined
     /** The request's URL, which the DPoP proof names. */
     url: string
   }
