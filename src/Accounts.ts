@@ -875,9 +875,9 @@ export type Accounts<
      *     `accessKey.expiry` has passed, two `accessKey.limits` name one token, or
      *     `accessKey.publicKey` holds no uncompressed public key. The call throws before any
      *     request, also without a Tempo ID session.
-     *   - `missing_key` with status 0: The renewal of an expired access key that the sign-in named
-     *     by its `publicKey` or as a Viem `account` finds no signer in the session. The call throws
-     *     before any request. Sign in again with the app's access key.
+     *   - `missing_key` with status 0: The renewal of an expired access key finds no signer in the
+     *     session: one that the sign-in named by its `publicKey` or as a Viem `account`, or one that
+     *     `dialog.revokeAccessKey` revoked. The call throws before any request. Sign in again.
      *   - `duplicate_scope` or `invalid_recipients` with status 0: Two `accessKey.scopes` name
      *     one call on a target, or `spenders` or a scope's `recipients` hold the zero address or
      *     a repeated address. The call throws before any request, also without a Tempo ID session.
@@ -1242,7 +1242,7 @@ export type Accounts<
      * instance reads the stored session first, and Tempo ID only if the session holds no account.
      * A third-party client ID, such as an origin, sends no read, and the payment page picks the
      * account. So does a session that signed in without a Tempo Account on an instance with
-     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment. Once no plugin sent the payment, a session without a live access key on the payment's chain throws {@link AccessKeyRequiredError}. Examples are a sign-in with `accessKey: false`, and an access key without its private key.
+     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment. Once no plugin sent the payment, a session without a live access key on the payment's chain throws {@link AccessKeyRequiredError}. Examples are a sign-in with `accessKey: false`, and an access key without its private key. On an instance without a `store`, the message of a call without a session names `session`.
      * Call it in a click handler, with `account` for a popup on another chain than the instance's,
      * since a popup opens only before any read. Throws the
      * errors of `Actions.account.pay`, and {@link SignedOutError} without an account.
@@ -1288,7 +1288,9 @@ export type Accounts<
      * chain otherwise throws {@link AccessKeyRequiredError} before any request. Both apply also with
      * `account`. An `account` other than
      * that access key's account throws {@link RequestError} with the reason `invalid_field` and the
-     * field `account`. With `challenge`, the call ignores `session`.
+     * field `account`. Outside a page, a payment of a `token` that the chain does not list, which no
+     * plugin sent, throws {@link RequestError} with the reason `invalid_field` and the field `token`.
+     * With `challenge`, the call ignores `session`.
      *
      * @example
      * ```ts
@@ -1548,7 +1550,9 @@ export type Accounts<
        *   - `rate_limited`: The request exceeded a rate limit. Retry later.
        *   - `unexpected`: An unexpected failure. Retry the request.
        * @throws {RequestError} With `server_error` and status 0, when no attempt receives a
-       *   response, such as offline. The session stays. Refresh again.
+       *   response, such as offline. The attempts wait for a response until 25 seconds after the
+       *   first, and the refresh sends no attempt more than 20 seconds after the first. The
+       *   session stays. Refresh again.
        * @throws {RequestError} With `server_error` and status 200, when the response holds no access
        *   token or no lifetime, such as a page of a proxy at `url`. The session stays.
        *
@@ -1637,7 +1641,8 @@ export type Accounts<
      *
      * Outside a page, the sign-out rejects when Tempo ID does not answer the revocation. It also
      * rejects when a refresh in progress had an attempt that received no answer, since that
-     * refresh may have rotated the token, so the sign-out does not revoke it. On a page, both
+     * refresh may have rotated the token, so the sign-out does not revoke it. A refresh waits at most 25 seconds
+     * for an answer, so a sign-out behind a stalled refresh settles. On a page, both
      * reject only when no logout runs. The session stays empty in both cases. The store keeps the
      * refresh token of a revocation without an answer, and the next `signOut` revokes it beside
      * its own. If that revocation receives no answer again, a `signOut` without a session, such as
@@ -1896,6 +1901,7 @@ export declare namespace from {
  * @throws {Error} With `connections.metadata`, for `clientAssertion`, `clientId`, or
  *   `clientSecret`, for a `connections.resource` with a query or a fragment, and for a `basePath`
  *   that does not start with `/` or sits inside `/.well-known/oauth-protected-resource`.
+ * @throws {Error} For `handler.relay` without the `relay` plugin in `plugins`.
  *
  * @example
  * ```ts
@@ -2018,6 +2024,13 @@ export function create<
       )
     ids.add(plugin.id)
   }
+
+  // Without the `relay` plugin, the handler has no relay route, so it would answer each fill of a
+  // page's `viem({ relay })` with 404.
+  if (handlerOptions.relay && !plugins.some((plugin) => plugin.id === 'relay'))
+    throw new Error(
+      'Invalid `handler.relay`: `plugins` holds no `relay` plugin, so the handler answers each relay request with 404. Add `relay()` to `plugins`, or remove `handler.relay`.',
+    )
 
   // A session belongs to one deployment, app, and configured chain, so another one never restores
   // it. The JSON tuple keeps the key unique, since an origin and a client ID can both hold a colon.
@@ -2188,6 +2201,13 @@ export function create<
     },
     store,
   })
+
+  // A page reads the stored session with the instance, beside the stored chain, so the first
+  // `session.get` or status subscription, such as at a mount, waits for no read of its own. The read
+  // sets no status, which the first load does. A failed read answers no load, so the first load reads
+  // again. `preload` never rejects.
+  if (enabled && typeof document !== 'undefined')
+    void session.preload({ retry: true })
 
   // A page reads the hint at startup, before the instance reads IndexedDB, which has no synchronous
   // read. A restore without a session, such as after an expired access key, removes it. An access
@@ -2404,7 +2424,6 @@ export function create<
 
   // The router loads at the first request, so a page's bundle holds none of it.
   let server: Promise<Handler.Handler> | undefined
-  const relaying = plugins.some((plugin) => plugin.id === 'relay')
 
   /** Refreshes the session's tokens. Overlapping calls share one request. */
   const refresh = () =>
@@ -2546,10 +2565,9 @@ export function create<
             redirectUri: config.redirectUri,
             // The relay spends the fee payer's balance, so it is served only on request. The `relay` plugin's
             // `extend` adds its route to the instance after this object.
-            relay:
-              handlerOptions.relay && relaying
-                ? () => (instance as { relay: Handler.Handler }).relay
-                : undefined,
+            relay: handlerOptions.relay
+              ? () => (instance as { relay: Handler.Handler }).relay
+              : undefined,
             // The `siwe` plugin's `extend` adds its actions to the instance after this object.
             siwe: (instance as { siwe?: BackendHandler.create.Siwe }).siwe,
           }),
@@ -2781,9 +2799,12 @@ export function create<
             const loaded = own()
             if (loaded) return { account: loaded, chainId }
             // Outside a page, only the session's access token reads the account, so without a
-            // session the read sends no request.
+            // session the read sends no request. An instance without a store, such as a backend's,
+            // never holds one, so the error names the `session` parameter.
             if (!context.session.get() && Api.page() === undefined)
-              throw new SignedOutError()
+              throw new SignedOutError({
+                stateless: DefaultStore.none(config.store),
+              })
             // Tempo ID returns the account only to a first-party app, and the page of a
             // third-party app has no CORS grant for the read, so the payment page picks it. A
             // session that signed in without a Tempo Account reads none either, since a page's read
@@ -2836,16 +2857,21 @@ export function create<
         })
       const attempt = send(0)
       // Outside a page, no page takes a payment that no plugin sent. A session that `Session.expired`
-      // reports, such as one whose every access key expired, is signed out, as its status shows. A
-      // session without a live access key on the payment's chain needs one, as its viem client and
-      // mpp payer report. An access key without its private key, such as after a revocation, signs
-      // nothing, so it is not live.
+      // reports, such as one whose every access key expired, is signed out, as its status shows. An
+      // app's plugin can send any token, so only a payment that no plugin sent names `token`: an
+      // access key sends only a token that the chain lists, and no sign-in changes that. A session
+      // without a live access key on the payment's chain needs one, as its viem client and mpp payer
+      // report. An access key without its private key, such as after a revocation, signs nothing,
+      // so it is not live.
       const settled =
-        typeof document === 'undefined' && !fixed
+        typeof document === 'undefined'
           ? (attempt ?? Promise.resolve(undefined)).then((sent) => {
+              if (sent) return sent
               const current = context.session.get()
-              if (sent || !current) return sent
-              if (Session.expired(current)) throw new SignedOutError()
+              if (!fixed && current && Session.expired(current))
+                throw new SignedOutError()
+              Payment.token(parameters.token, { chainId })
+              if (fixed || !current) return sent
               const live = [
                 current.accessKey,
                 ...(current.accessKeys ?? []),
@@ -3305,7 +3331,7 @@ export declare namespace create {
             /**
              * Whether the handler serves the `relay` plugin's route at `/relay`. The relay accepts each
              * signed-in user of the app, and spends the fee payer's balance, so it is off unless set.
-             * Defaults to `false`.
+             * Requires the `relay` plugin in `plugins`. Defaults to `false`.
              */
             relay?: boolean | undefined
           }

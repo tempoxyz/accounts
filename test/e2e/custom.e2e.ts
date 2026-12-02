@@ -58,6 +58,19 @@ function offered(page: Page) {
 }
 
 /**
+ * Returns each request that `page` sends to Tempo ID from now on, as `METHOD /path`, in order. The
+ * list grows as the requests leave.
+ */
+function record(page: Page) {
+  const requests: string[] = []
+  page.on('request', (request) => {
+    const { origin, pathname } = new URL(request.url())
+    if (origin === TempoId.url) requests.push(`${request.method()} ${pathname}`)
+  })
+  return requests
+}
+
+/**
  * Sends 2.5 OUSD from the session of the test app on `page` to a new address, and asserts that the
  * node holds the amount for it.
  */
@@ -170,6 +183,52 @@ test.describe('custom', () => {
       ).toBe(1_000_000n)
       await expect(Playwright.frame(page)).toHaveCount(0)
       await capture('authorized')
+    })
+  })
+
+  test('reads the stored session beside the stored chain at a page load, and restores it with no request', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    const session = await Playwright.signIn_custom(page, { code, email })
+    expect(session.state).toBe('fulfilled')
+
+    await test.step('starts both reads of the store before either answers', async () => {
+      // Each read of the stored chain and of the stored session, and each answer, in order, as
+      // `get <kind>` and `done <kind>`. Both reads leave at the instance's creation, before a mount.
+      await page.addInitScript(() => {
+        const reads: string[] = []
+        Object.assign(window, { reads })
+        const prototype = IDBObjectStore.prototype
+        prototype.get = new Proxy<IDBObjectStore['get']>(
+          Reflect.get(prototype, 'get'),
+          {
+            apply(get, store, args: [IDBValidKey]) {
+              const request = Reflect.apply(get, store, args)
+              const name = String(args[0])
+              if (!name.startsWith('tempo-id:session:')) return request
+              const kind = name.endsWith(':chain') ? 'chain' : 'session'
+              reads.push(`get ${kind}`)
+              request.addEventListener('success', () =>
+                reads.push(`done ${kind}`),
+              )
+              return request
+            },
+          },
+        )
+      })
+      const requests = record(page)
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      expect(
+        await page.evaluate(() => (window as { reads?: string[] }).reads),
+      ).toEqual(['get chain', 'get session', 'done chain', 'done session'])
+      expect(requests).toEqual([])
+      await capture('restored')
     })
   })
 
