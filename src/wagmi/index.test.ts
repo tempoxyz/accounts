@@ -38,6 +38,8 @@ import * as Accounts from '../Accounts.js'
 import { device } from '../plugins/device.js'
 import { dialog } from '../plugins/dialog.js'
 import { email } from '../plugins/email.js'
+import { relay } from '../plugins/relay.js'
+import { viem } from '../plugins/viem.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Plugin from '../Plugin.js'
@@ -1714,6 +1716,63 @@ describe('wagmi', () => {
       [
         "GET /v1/account Bearer access-token",
       ]
+    `)
+  })
+
+  test('sends a payment with the access key without a `viem` plugin, also after `relay`, as with one', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const cases = {
+      'relay(), wagmi()': [relay({ apiKey: 'key', verify: false }), wagmi()],
+      'viem(), wagmi()': [viem(), wagmi()],
+      'wagmi()': [wagmi()],
+    } as const
+
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, plugins]) => {
+        const store = Store.memory()
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+          {
+            state: {
+              session: Session.from({
+                accessKey: createAccessKey({ chainId: 1337, owner }),
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const accounts = Accounts.create({
+          chain: 1337,
+          clientId: 'client_1',
+          plugins,
+          store,
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.session.get()
+
+        const error = await accounts
+          .pay({
+            amount: '1',
+            to: '0x0000000000000000000000000000000000000001',
+            token: '0x20c0000000000000000000000000000000000000',
+          })
+          .then(
+            () => undefined,
+            (error: Error) => error,
+          )
+        return [name, error?.name] as const
+      }),
+    )
+
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "relay(), wagmi()": "ContractFunctionExecutionError",
+        "viem(), wagmi()": "ContractFunctionExecutionError",
+        "wagmi()": "ContractFunctionExecutionError",
+      }
     `)
   })
 
