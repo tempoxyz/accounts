@@ -430,6 +430,7 @@ export declare namespace RequestError {
     | 'sign_not_permitted'
     | 'sign_out_link_expired'
     | 'signing_key_in_use'
+    | 'sso_required'
     | 'too_many_signing_keys'
     | 'unexpected'
     | 'unknown_allowance'
@@ -889,6 +890,8 @@ export type Accounts<
      *   - `challenge_not_permitted`: The app sent a `challenge` without the `tempo-id:sign` scope.
      *   - `organization_membership_required`: The user is not a member of `organization`, which
      *     `meta.organization` names.
+     *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO, and
+     *     the session was not created through its SSO provider.
      * @throws {RequestError} With `invalid_field`, `rate_limited`, `upstream_unavailable`, or
      *   `unexpected`, when a field is missing or malformed, or a retry later may succeed.
      * @throws {RequestError} With `server_error` and status 0, when the check of the browser's
