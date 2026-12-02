@@ -712,6 +712,7 @@ export function create(
       return Api.tokenHeaders(auth, {
         accessToken: session.accessToken,
         method: options.method,
+        nonce: options.nonce,
         url: options.url,
       })
     },
@@ -1121,6 +1122,11 @@ export declare namespace headers {
     id: string
     /** The request's method, which the DPoP proof names. */
     method: string
+    /**
+     * The API's nonce, from the `DPoP-Nonce` header of its `use_dpop_nonce` refusal (RFC 9449
+     * §9), which the DPoP proof names. Absent for an API that requires no nonce.
+     */
+    nonce?: string | undefined
     /** The request's URL, which the DPoP proof names. */
     url: string
   }
@@ -1298,7 +1304,10 @@ type StoredPending = {
    * earlier release, which waits `pendingLifetime`.
    */
   lifetime?: number | undefined
-  /** The state, the PKCE verifier, and any access key's material. */
+  /**
+   * The state, the PKCE verifier, any access key's material, and the organization that the callback
+   * checks.
+   */
   pending: Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey
 }
 

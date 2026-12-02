@@ -4,18 +4,26 @@
  * unreadable, a callback without the app's own access key, a pushed request without a response, and
  * the index read of `start` after its pushed request. Also the result of a redirect for another
  * party's access key, without the access key at the callback, and the lifetime of the app's own
- * access key for a granted and a shortened expiry.
+ * access key for a granted and a shortened expiry. Also the completion of `complete` for each configured
+ * chain in one store.
  * @module
  */
 import { Address, Base64, Secp256k1 } from 'ox'
 import { AccountConfig, KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import { from, RequestError } from '../Accounts.js'
+import { create, from, RequestError } from '../Accounts.js'
 import * as Pending from '../internal/Pending.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as Plugin from '../Plugin.js'
 import * as Store from '../Store.js'
-import { createUrl, handleCallback, handleResult, start } from './redirect.js'
+import {
+  complete,
+  createUrl,
+  handleCallback,
+  handleResult,
+  start,
+} from './redirect.js'
 
 const pending = Pending.from({
   accessKey: false,
@@ -26,6 +34,35 @@ const pending = Pending.from({
 
 /** The limits of each access key that a test requests, since Tempo ID's page refuses one without them. */
 const limits = [{ limit: '5', token: 'ousd' }] as const
+
+/**
+ * Returns the configuration of an instance on `chain` with `store`, after a switch to `selected`.
+ */
+async function config(options: {
+  chain: number
+  selected?: number | undefined
+  store: Store.Store
+}) {
+  let captured: Plugin.Context['config'] | undefined
+  const accounts = create({
+    chain: options.chain,
+    clientId: 'https://app.example.com',
+    plugins: [
+      Plugin.from({
+        actions: (context) => {
+          captured = context.config
+          return {}
+        },
+        id: 'capture',
+      }),
+    ],
+    store: options.store,
+    url: 'https://id.example.com',
+  })
+  if (options.selected !== undefined)
+    await accounts.switchChain({ chainId: options.selected })
+  return captured!
+}
 
 /** Returns the error that `handleResult` throws for `options`. */
 function refusal(options: Omit<handleResult.Options, 'pending'>) {
@@ -776,6 +813,30 @@ describe('handleCallback.ReturnType', () => {
   })
 })
 
+describe('complete', () => {
+  test('keeps the completion of each configured chain apart in one store, also on the same selected chain, and completes each instance once', async () => {
+    const store = Store.memory()
+    // The owner started the redirect on its configured chain, and another tab selected the chain on
+    // which the other instance is configured.
+    const owner = await config({ chain: 4217, selected: 42431, store })
+    const other = await config({ chain: 42431, store })
+
+    // Outside a page, each completion rejects without a request, and stays the instance's completion.
+    const completions = [other, owner, owner].map((auth) => complete(auth))
+    await Promise.allSettled(completions)
+
+    expect({
+      apart: completions[0] !== completions[1],
+      once: completions[1] === completions[2],
+    }).toMatchInlineSnapshot(`
+      {
+        "apart": true,
+        "once": true,
+      }
+    `)
+  })
+})
+
 describe('createUrl', () => {
   test('throws RequestError with status 0 when the pushed request receives no response', async () => {
     // Nothing listens at the URL, so the push rejects with a network error.
@@ -935,5 +996,176 @@ describe('start', () => {
       'tempo-id:redirects',
     )) as readonly unknown[]
     expect(index.length).toMatchInlineSnapshot(`2`)
+  })
+})
+
+describe('organization', () => {
+  /** The organization that each sign-in names. */
+  const organization = 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB'
+
+  /** Returns an unsigned ID token of user_1 with `claims`. */
+  const idToken = (claims: Record<string, unknown> = {}) =>
+    `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1', ...claims }),
+      { pad: false, url: true },
+    )}.signature`
+
+  /** Returns a callback URL of `pending` with a code. */
+  const callback = () => {
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+    return url
+  }
+
+  /** Returns an instance whose token endpoint issues an ID token with `claims`, and records each request. */
+  const instance = (claims: Record<string, unknown>) => {
+    const requests: string[] = []
+    const auth = from({
+      clientId: 'https://app.example.com',
+      fetch: (input) =>
+        Promise.resolve(
+          (() => {
+            const { pathname } = new URL(String(input))
+            requests.push(pathname)
+            if (pathname === '/oauth2/revoke') return new Response(null)
+            return Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken(claims),
+              refresh_token: 'refresh-token',
+              token_type: 'Bearer',
+            })
+          })(),
+        ),
+      url: 'https://id.example.com',
+    })
+    return { auth, requests }
+  }
+
+  test('createUrl records the organization in the pending state', async () => {
+    const auth = from({
+      clientId: 'https://app.example.com',
+      url: 'https://id.example.com',
+    })
+
+    const { pending: started } = await createUrl(auth, {
+      organization,
+      redirectUri: pending.redirectUri,
+    })
+
+    expect(started.organization).toBe(organization)
+  })
+
+  test('handleCallback refuses tokens of no organization for a redirect that named one, after the sign-in, and revokes their refresh token', async () => {
+    const { auth, requests } = instance({})
+
+    const error = await handleCallback(auth, {
+      pending: { ...pending, organization },
+      url: callback(),
+    }).catch((error: unknown) => error)
+
+    expect(
+      error instanceof RequestError && {
+        code: error.code,
+        meta: error.meta,
+        reason: error.reason,
+        requests,
+        signedIn: error.signedIn,
+        status: error.status,
+      },
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "access_denied",
+        "meta": {
+          "organization": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+        },
+        "reason": "organization_membership_required",
+        "requests": [
+          "/oauth2/token",
+          "/oauth2/revoke",
+        ],
+        "signedIn": true,
+        "status": 403,
+      }
+    `)
+  })
+
+  test('handleCallback refuses tokens of another organization for a redirect that named one', async () => {
+    const { auth } = instance({
+      org_id: 'org_000000000000000000000000',
+      org_role: 'admin',
+    })
+
+    const error = await handleCallback(auth, {
+      pending: { ...pending, organization },
+      url: callback(),
+    }).catch((error: unknown) => error)
+
+    expect(error instanceof RequestError && error.reason).toBe(
+      'organization_membership_required',
+    )
+  })
+
+  test("handleCallback returns the user's organization for tokens of the organization that the redirect named", async () => {
+    const { auth, requests } = instance({
+      org_id: organization,
+      org_role: 'member',
+    })
+
+    const result = await handleCallback(auth, {
+      pending: { ...pending, organization },
+      url: callback(),
+    })
+
+    expect({
+      organization: result.user.organization,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "organization": {
+          "id": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+          "role": "member",
+        },
+        "requests": [
+          "/oauth2/token",
+        ],
+      }
+    `)
+  })
+
+  test("handleResult, which completes the dialog's sign-in in the web message mode, refuses tokens of no organization for a request that named one", () => {
+    const error = (() => {
+      try {
+        handleResult({
+          authorization: {
+            access_token: 'access-token',
+            expires_in: 3600,
+            id_token: idToken(),
+          },
+          pending: { ...pending, organization },
+          state: pending.state,
+        })
+      } catch (error) {
+        return error
+      }
+      return undefined
+    })()
+
+    expect(
+      error instanceof RequestError && {
+        code: error.code,
+        reason: error.reason,
+        signedIn: error.signedIn,
+      },
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "access_denied",
+        "reason": "organization_membership_required",
+        "signedIn": true,
+      }
+    `)
   })
 })

@@ -50,6 +50,112 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn rejects with the reason of a signal that aborted, before any request or prompt, and keeps the user signed out', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const controller = new AbortController()
+    const reason = new Error('The user left the sign-in form.')
+    controller.abort(reason)
+
+    // The ceremony follows the options request, so no request means no prompt.
+    const error = await accounts.passkey
+      .signIn({
+        accessKey: false,
+        mediation: 'conditional',
+        signal: controller.signal,
+      })
+      .catch((error: unknown) => error)
+
+    expect(error === reason).toMatchInlineSnapshot(`true`)
+    expect({
+      requests,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [],
+        "session": undefined,
+      }
+    `)
+  })
+
+  test('signIn rejects with the reason of a signal that aborts during the read of the chain, and sends no options request', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const controller = new AbortController()
+    const reason = new Error('The user left the sign-in form.')
+
+    // The call runs up to its read of the chain, so the abort follows the first check.
+    const pending = accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+    controller.abort(reason)
+    const error = await pending
+
+    expect(error === reason).toMatchInlineSnapshot(`true`)
+    expect({
+      requests,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [],
+        "session": undefined,
+      }
+    `)
+  })
+
+  test('signIn rejects with a `null` reason of a signal that aborted, as the app gave it', async () => {
+    const accounts = create()
+    const controller = new AbortController()
+    controller.abort(null)
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(`null`)
+  })
+
+  test('prepare refuses `accessKey` beside `account: false` in its types, and takes no `signal`', async () => {
+    const accounts = create()
+
+    const prepared = accounts.passkey.prepare({
+      // @ts-expect-error The parameters refuse `accessKey` beside `account: false`.
+      accessKey: { expiry: '1h' },
+      account: false,
+    })
+    // @ts-expect-error A prepared sign-in takes no `signal`.
+    accounts.passkey.prepare({ signal: new AbortController().signal })
+    const error = await prepared.signIn().catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[TypeError: Conflicting options: \`accessKey\` describes an access key for a Tempo Account, which \`account: false\` creates none of. Remove \`accessKey\`, or remove \`account\`.]`,
+    )
+  })
+
   test('prepare returns a handle whose signIn throws RequestError with status 0 when the request receives no response', async () => {
     const accounts = create()
 

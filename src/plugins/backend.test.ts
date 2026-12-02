@@ -5,7 +5,9 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
 import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Address, Base64, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -821,6 +823,198 @@ describe('backend', () => {
     `)
   })
 
+  test.for(['a store', 'an adapter'] as const)(
+    'sends the request again once with a proof of the nonce, and the next request with it at once, when the API requires a DPoP nonce, with the sessions of %s',
+    async (kind) => {
+      const dpop = await Dpop.create()
+      const accessToken = boundToken(dpop)
+      const jkt = Dpop.thumbprint(dpop)
+      const requests: string[] = []
+      // The API verifies each proof: its signature, the key that the token binds, its method, and its
+      // URL. It accepts only a proof with its current nonce (RFC 9449 §9).
+      const server = Http.createServer((request, response) => {
+        const url = `http://${request.headers.host}${request.url}`
+        jwtVerify(String(request.headers.dpop ?? ''), EmbeddedJWK, {
+          typ: 'dpop+jwt',
+        })
+          .then(async ({ payload, protectedHeader }) => {
+            const bound =
+              request.headers.authorization === `DPoP ${accessToken}` &&
+              (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+              payload.htm === request.method &&
+              payload.htu === url
+            const { nonce } = payload as { nonce?: string | undefined }
+            requests.push(
+              `${request.method} ${request.url} bound=${bound} nonce=${nonce}`,
+            )
+            if (bound && nonce === 'nonce-1') {
+              response.writeHead(200, { 'content-type': 'application/json' })
+              return response.end('{"ok":true}')
+            }
+            response.writeHead(401, {
+              'content-type': 'application/json',
+              'dpop-nonce': 'nonce-1',
+              'www-authenticate': 'DPoP error="use_dpop_nonce"',
+            })
+            response.end('{"error":"use_dpop_nonce"}')
+          })
+          .catch(() => {
+            requests.push(`${request.method} ${request.url} invalid proof`)
+            response.writeHead(401).end()
+          })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+      )
+      const { port } = server.address() as AddressInfo
+      const store = Store.memory()
+      // An adapter can name its headers in any case, such as `DPoP` and `Authorization`.
+      const adapter = () => {
+        const sessions = BackendSessions.create(
+          Accounts.from({ clientId: 'https://app.example.com', dpop }),
+          { store },
+        )
+        return {
+          ...sessions,
+          async headers(options: Parameters<typeof sessions.headers>[0]) {
+            const headers = await sessions.headers(options)
+            if (!headers) return headers
+            const { authorization, dpop: proof, ...rest } = headers
+            return {
+              ...rest,
+              ...(authorization ? { Authorization: authorization } : {}),
+              ...(proof ? { DPoP: proof } : {}),
+            }
+          },
+        }
+      }
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        dpop,
+        plugins: [
+          backend(kind === 'a store' ? { store } : { sessions: adapter }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const { id } = await accounts.backend.save({
+        session: { ...session({ expiry: 3600 }), accessToken },
+      })
+
+      const first = await accounts.backend.fetch({
+        id,
+        url: `http://127.0.0.1:${port}/me`,
+      })
+      const second = await accounts.backend.fetch({
+        id,
+        url: `http://127.0.0.1:${port}/me`,
+      })
+
+      expect({
+        requests,
+        statuses: [first?.status, second?.status],
+      }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me bound=true nonce=undefined",
+          "GET /me bound=true nonce=nonce-1",
+          "GET /me bound=true nonce=nonce-1",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+    },
+  )
+
+  test('sends each concurrent request again with a proof of the nonce of its own refusal', async () => {
+    const dpop = await Dpop.create()
+    const accessToken = boundToken(dpop)
+    const requests: string[] = []
+    // The API scopes a nonce to each path.
+    const server = Http.createServer((request, response) => {
+      const expected = `nonce${request.url?.replace('/', '-')}`
+      jwtVerify(String(request.headers.dpop ?? ''), EmbeddedJWK, {
+        typ: 'dpop+jwt',
+      })
+        .then(({ payload }) => {
+          const { nonce } = payload as { nonce?: string | undefined }
+          requests.push(`${request.method} ${request.url} nonce=${nonce}`)
+          if (nonce === expected) {
+            response.writeHead(200, { 'content-type': 'application/json' })
+            return response.end('{"ok":true}')
+          }
+          response.writeHead(401, {
+            'content-type': 'application/json',
+            'dpop-nonce': expected,
+            'www-authenticate': 'DPoP error="use_dpop_nonce"',
+          })
+          response.end('{"error":"use_dpop_nonce"}')
+        })
+        .catch(() => {
+          requests.push(`${request.method} ${request.url} invalid proof`)
+          response.writeHead(401).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    // The fetch holds both first refusals and returns them together, so the instance records both
+    // nonces before either request signs its retry.
+    const held: (() => void)[] = []
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      async fetch(input, init) {
+        const response = await globalThis.fetch(input, init)
+        if (response.status !== 401) return response
+        await new Promise<void>((resolve) => {
+          held.push(resolve)
+          if (held.length === 2) for (const release of held) release()
+        })
+        return response
+      },
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken },
+    })
+
+    const responses = await Promise.all(
+      ['a', 'b'].map((path) =>
+        accounts.backend.fetch({
+          id,
+          url: `http://127.0.0.1:${port}/${path}`,
+        }),
+      ),
+    )
+
+    expect({
+      requests: requests.toSorted(),
+      statuses: responses.map((response) => response?.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /a nonce=nonce-a",
+          "GET /a nonce=undefined",
+          "GET /b nonce=nonce-b",
+          "GET /b nonce=undefined",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('rejects a malformed URL in fetch with a TypeError that quotes none of the URL, and sends no request', async () => {
     const accounts = instance({ store: Store.memory() })
     const { id } = await accounts.backend.save({
@@ -1579,3 +1773,66 @@ function session(options: {
     user: { email: 'user@example.com', id: 'user_1' },
   })
 }
+
+describe('backend with organization', () => {
+  test('complete refuses tokens of no organization for a sign-in that named one, and revokes their refresh token', async () => {
+    const organization = 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB'
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      fetch: (input) =>
+        Promise.resolve(
+          (() => {
+            const { pathname } = new URL(String(input))
+            requests.push(pathname)
+            if (pathname === '/oauth2/revoke') return new Response(null)
+            return Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: `e30.${Base64.fromString(
+                JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+                { pad: false, url: true },
+              )}.signature`,
+              refresh_token: 'refresh-token',
+              token_type: 'Bearer',
+            })
+          })(),
+        ),
+      plugins: [backend({ store: Store.memory() })],
+      url: 'https://id.example.com',
+    })
+    const { id, url } = await accounts.backend.start({
+      accessKey: false,
+      organization,
+      par: false,
+      redirectUri,
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    const error = await accounts.backend
+      .complete({ id, url: `${redirectUri}?code=1&state=${state}` })
+      .then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+
+    expect({
+      organization: new URL(url).searchParams.get('organization'),
+      ...(error instanceof Accounts.RequestError
+        ? { code: error.code, reason: error.reason, signedIn: error.signedIn }
+        : { error: String(error) }),
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "access_denied",
+        "organization": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+        "reason": "organization_membership_required",
+        "requests": [
+          "/oauth2/token",
+          "/oauth2/revoke",
+        ],
+        "signedIn": true,
+      }
+    `)
+  })
+})

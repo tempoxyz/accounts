@@ -34,6 +34,7 @@ import {
 import * as Accounts from '../Accounts.js'
 import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
+import * as GuestKey from '../internal/GuestKey.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as SignIn from '../internal/SignIn.js'
 import { device, dialog, redirect } from '../plugins/index.js'
@@ -366,6 +367,31 @@ describe('Actions.guest.session', () => {
     expect(error).toMatchInlineSnapshot(
       `[TypeError: Invalid \`store\`: other parties read it, so it keeps no key pair of a guest account. Use IndexedDB in a browser, or \`Store.file\`.]`,
     )
+  })
+
+  test('refuses a stored P256 private key of another length, or outside the curve, with the error of an entry without a key pair', async () => {
+    const privateKeys = {
+      long: `0x${'ab'.repeat(33)}`,
+      short: `0x${'ab'.repeat(31)}`,
+      zero: `0x${'00'.repeat(32)}`,
+    }
+
+    const errors: Record<string, string> = {}
+    for (const [name, privateKey] of Object.entries(privateKeys)) {
+      const store = Store.memory()
+      const auth = config(store)
+      await store.setItem(GuestKey.keyOf(auth), { privateKey, type: 'p256' })
+      const error = await Guest.get(auth).catch((error: Error) => error)
+      errors[name] = String(error)
+    }
+
+    expect(errors).toMatchInlineSnapshot(`
+      {
+        "long": "Error: Invalid guest account: its entry of the store holds no key pair. Remove the entry with \`guest.disconnect\`, then start the guest session again.",
+        "short": "Error: Invalid guest account: its entry of the store holds no key pair. Remove the entry with \`guest.disconnect\`, then start the guest session again.",
+        "zero": "Error: Invalid guest account: its entry of the store holds no key pair. Remove the entry with \`guest.disconnect\`, then start the guest session again.",
+      }
+    `)
   })
 })
 

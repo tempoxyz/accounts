@@ -27,6 +27,7 @@
     "ioredis": "catalog:",
     "miniflare": "catalog:",
     "mppx": "catalog:",
+    "postgres": "catalog:",
     "prool": "catalog:",
     "react": "catalog:",
     "react-native-get-random-values": "catalog:",

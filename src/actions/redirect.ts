@@ -18,6 +18,7 @@ import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
+import * as User from '../internal/User.js'
 import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
 import type {
@@ -55,8 +56,9 @@ export function complete(
   auth: Config,
   options: complete.Options = {},
 ): Promise<complete.ReturnType> {
-  // Instances that differ in their app, chain, or Tempo ID deployment each complete their own redirect.
-  const owner = `${auth.clientId}:${auth.chainId}:${Verifier.issuerOf(auth)}`
+  // Instances that differ in their app, configured chain, or Tempo ID deployment each complete their
+  // own redirect. The configured chain names the instance also after `switchChain`.
+  const owner = `${auth.clientId}:${Verifier.configuredOf(auth)}:${Verifier.issuerOf(auth)}`
   const store = DefaultStore.get(auth.store)!
   let results = completed.get(store)
   if (!results) completed.set(store, (results = new Map()))
@@ -88,7 +90,7 @@ export function complete(
       // The tab's mark shows that the redirect is this instance's own, so a store with `takeItem`,
       // such as `Store.redis`, takes its entry in the read. Of tabs that return from one redirect at
       // once, such as a duplicated tab, only one receives it and redeems the code. The mark holds the
-      // redirect's selected chain, so an instance on another selected chain leaves the entry.
+      // configured chain of the instance that started the redirect, so another instance leaves the entry.
       if (started && store.takeItem && Verifier.owns(auth, started)) {
         const value = (await store.takeItem(key)) as Stored
         if (value != null) return { key, taken: true, value }
@@ -346,6 +348,9 @@ export declare namespace createUrl {
      * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
      * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
      * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+     *
+     * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+     * `organization_membership_required`.
      * Absent, the request names no organization.
      */
     organization?: string | undefined
@@ -738,72 +743,82 @@ function finish(
       chainId: _chainId,
       challenge: challenged,
       clientId: _clientId,
+      configured: _configured,
       issuer: _issuer,
       key: earlier,
       lifetime,
+      organization,
       redirectUri: _redirectUri,
       state: _state,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {
+      configured?: number | undefined
       key?: 'address' | false | undefined
     }
     const kind = latest ?? earlier
-    // `pending.accessKey` decides both the type and the runtime value of the result.
-    if (kind === false) {
-      const tokens = Api.tokens(body)
-      return {
-        ...tokens,
-        ...Api.challengeSignature(body, { challenged }),
-        user: Api.user(tokens),
+    const authorization = ((): ReturnType<typeof finish> => {
+      // `pending.accessKey` decides both the type and the runtime value of the result.
+      if (kind === false) {
+        const tokens = Api.tokens(body)
+        return {
+          ...tokens,
+          ...Api.challengeSignature(body, { challenged }),
+          user: Api.user(tokens),
+        }
       }
-    }
-    if (!body.account || !body.key_authorization)
-      throw new RequestError({
-        code: 'invalid_grant',
-        message:
-          'Missing key authorization in the token response. The code was already redeemed, or did not request an access key. Start sign-in again.',
-        signedIn: true,
-        status: 400,
-      })
-    // Another party holds an access key named by its address, so nothing here signs with it. The
-    // pending state records it, so a callback without `accessKey` still finds it.
-    if (
-      kind === 'address' ||
-      (options.accessKey && 'address' in options.accessKey)
-    ) {
-      const tokens = Api.tokens(body)
-      return {
-        ...tokens,
-        ...Api.challengeSignature(body, { challenged }),
-        accessKey: AccessKey.from({
+      if (!body.account || !body.key_authorization)
+        throw new RequestError({
+          code: 'invalid_grant',
+          message:
+            'Missing key authorization in the token response. The code was already redeemed, or did not request an access key. Start sign-in again.',
+          signedIn: true,
+          status: 400,
+        })
+      // Another party holds an access key named by its address, so nothing here signs with it. The
+      // pending state records it, so a callback without `accessKey` still finds it.
+      if (
+        kind === 'address' ||
+        (options.accessKey && 'address' in options.accessKey)
+      ) {
+        const tokens = Api.tokens(body)
+        return {
+          ...tokens,
+          ...Api.challengeSignature(body, { challenged }),
+          accessKey: AccessKey.from({
+            account: body.account,
+            keyAuthorization: body.key_authorization,
+          }),
+          user: Api.user(tokens),
+        }
+      }
+      const authorization = Api.authorization(
+        {
           account: body.account,
-          keyAuthorization: body.key_authorization,
-        }),
-        user: Api.user(tokens),
+          ...(body.challenge_signature
+            ? { challenge_signature: body.challenge_signature }
+            : {}),
+          key_authorization: body.key_authorization,
+          tokens: body,
+        },
+        { challenged, material, signer: AccessKey.own(options.accessKey) },
+      )
+      // An earlier expiry means that Tempo ID shortened the request, so the lifetime counts from the
+      // granted expiry, as for a sign-in that recorded none.
+      const granted = KeyAuthorization.fromRpc(
+        authorization.accessKey.keyAuthorization,
+      ).expiry
+      if (!lifetime || !granted || granted < lifetime.expiry)
+        return authorization
+      return {
+        ...authorization,
+        accessKey: { ...authorization.accessKey, lifetime: lifetime.seconds },
       }
-    }
-    const authorization = Api.authorization(
-      {
-        account: body.account,
-        ...(body.challenge_signature
-          ? { challenge_signature: body.challenge_signature }
-          : {}),
-        key_authorization: body.key_authorization,
-        tokens: body,
-      },
-      { challenged, material, signer: AccessKey.own(options.accessKey) },
-    )
-    // An earlier expiry means that Tempo ID shortened the request, so the lifetime counts from the
-    // granted expiry, as for a sign-in that recorded none.
-    const granted = KeyAuthorization.fromRpc(
-      authorization.accessKey.keyAuthorization,
-    ).expiry
-    if (!lifetime || !granted || granted < lifetime.expiry) return authorization
-    return {
-      ...authorization,
-      accessKey: { ...authorization.accessKey, lifetime: lifetime.seconds },
-    }
+    })()
+    // A Tempo ID that ignores `organization`, such as an earlier deployment, issues tokens of no
+    // organization, so the sign-in fails, as Tempo ID refuses a user who is not a member.
+    User.assertOrganization(authorization.user, organization)
+    return authorization
   } catch (error) {
     // A fault of the app's own access key, such as a callback without its `accessKey`, is no fault of
     // the token response, and every such callback repeats it. Its error passes as it is, and names
@@ -945,7 +960,13 @@ export async function start(
       store.setItem(indexKey, kept, {
         expiresAt,
       }),
-      store.setItem(storeKey(pending.state), pending, { expiresAt }),
+      // The entry names the instance's configured chain, so the return completes it also after a
+      // `switchChain` in another tab.
+      store.setItem(
+        storeKey(pending.state),
+        { ...pending, configured: Verifier.configuredOf(auth) },
+        { expiresAt },
+      ),
     ])
     const failed = results.find((result) => result.status === 'rejected')
     if (failed) throw failed.reason
@@ -1000,8 +1021,9 @@ function exclusive<value>(
 }
 
 /**
- * The redirect this page load returns from, for each store, app, and chain, so its code is redeemed
- * once, and only by an instance of the store, app, and chain that started it.
+ * The redirect this page load returns from, for each store, app, configured chain, and Tempo ID
+ * deployment, so its code is redeemed once, and only by an instance that started it, also after
+ * `switchChain`.
  */
 const completed = new WeakMap<
   object,
@@ -1038,10 +1060,14 @@ function outdated(auth: Config, stored: NonNullable<Stored>) {
   )
 }
 
+/**
+ * The entry of a redirect in `store`, with the configured chain of the instance that started it.
+ * An entry that an earlier version saved names no configured chain.
+ */
 type Stored =
-  | Pending.Addressed
-  | Pending.Pending
-  | Pending.WithoutAccessKey
+  | ((Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey) & {
+      configured?: number | undefined
+    })
   | null
   | undefined
 

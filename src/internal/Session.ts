@@ -2041,12 +2041,17 @@ export function create(options: create.Options): create.ReturnType {
     move(chainId) {
       actor?.send({ chainId, type: 'renewing.move' })
     },
-    async preload() {
+    async preload(options = {}) {
       if (!actor || !writes) return
       if (hydrating === unclaimed) hydrating = undefined
       const attempt = startHydrate(actor, writes)
       await attempt.catch(() => {
-        unclaimed = attempt
+        // A read that no caller waits for, such as at the instance's creation, answers no load.
+        if (!options.retry) {
+          unclaimed = attempt
+          return
+        }
+        if (hydrating === attempt) hydrating = undefined
       })
     },
     reload,
@@ -2588,7 +2593,10 @@ export declare namespace create {
      * reads. The next `load` takes its result, a failure too, and a later `load` reads again. Never
      * rejects.
      */
-    preload: () => Promise<void>
+    preload: (options?: {
+      /** Whether a failed read answers no `load`, so the next `load` reads again. Defaults to `false`. */
+      retry?: boolean | undefined
+    }) => Promise<void>
     /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an

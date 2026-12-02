@@ -1636,6 +1636,85 @@ function settled(accounts: { lock: Plugin.Context['session']['exclusive'] }) {
   return accounts.lock(() => Promise.resolve())
 }
 
+describe('renewal with organization', () => {
+  /** The organization of the expired session. */
+  const organization = 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB'
+
+  /** Returns an instance whose store holds an expired session of `organization`, and the body of each authorization. */
+  async function instance() {
+    const memory = Store.memory()
+    const bodies: { organization?: string | undefined }[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: (input, init) => {
+        if (new URL(String(input)).pathname === '/v1/authorize')
+          bodies.push(JSON.parse(String(init?.body)))
+        return globalThis.fetch(input, init)
+      },
+      redirectUri: 'https://app.example/',
+      store: memory,
+      url: 'https://id.invalid',
+    })
+    await memory.setItem(
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+      {
+        state: {
+          session: await expired({
+            accessToken: 'a',
+            expiresIn: -1000,
+            user: {
+              email: 'user@example.com',
+              id: 'user_1',
+              organization: { id: organization, role: 'member' },
+            },
+          }),
+        },
+        version: 0,
+      },
+    )
+    return { accounts, bodies }
+  }
+
+  test('sends the organization of the expired session in the renewal of `session.get` with `reauthorize`', async () => {
+    const { accounts, bodies } = await instance()
+
+    await accounts.session.get({ reauthorize: true }).catch(() => undefined)
+
+    expect(bodies.map((body) => body.organization)).toMatchInlineSnapshot(`
+      [
+        "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+      ]
+    `)
+  })
+
+  test('sends the organization of the expired session in the renewal of `authorize` without parameters', async () => {
+    const { accounts, bodies } = await instance()
+
+    await accounts.authorize().catch(() => undefined)
+
+    expect(bodies.map((body) => body.organization)).toMatchInlineSnapshot(`
+      [
+        "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+      ]
+    `)
+  })
+
+  test("sends the organization that `authorize` names in place of the expired session's", async () => {
+    const { accounts, bodies } = await instance()
+
+    await accounts
+      .authorize({ organization: 'org_000000000000000000000000' })
+      .catch(() => undefined)
+
+    expect(bodies.map((body) => body.organization)).toMatchInlineSnapshot(`
+      [
+        "org_000000000000000000000000",
+      ]
+    `)
+  })
+})
+
 /** Returns an unsigned access token with `claims`, which only its decode reads. */
 function token(claims: Record<string, unknown>) {
   const encode = (value: unknown) =>
@@ -1647,7 +1726,7 @@ async function expired(options: {
   accessToken: string
   chainId?: number | undefined
   expiresIn: number
-  user?: { email: string; id: string } | undefined
+  user?: Session.Session['user'] | undefined
   valid?: boolean | undefined
 }) {
   const privateKey =

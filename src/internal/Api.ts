@@ -326,6 +326,14 @@ export async function clientAuthentication(
 /** Milliseconds that a sign-out's logout waits for its response, so a stalled request settles. */
 export const logoutTimeout = 10_000
 
+/**
+ * Milliseconds after the first attempt's fetch until which each attempt of the session's refresh
+ * waits for its response, so a stalled request settles, and the refresh releases the session's lock,
+ * which a sign-out waits for. Within the 30 seconds in which a rotated token returns the same tokens,
+ * a slow answer still arrives.
+ */
+export const refreshTimeout = 25_000
+
 /** Milliseconds that a revocation waits for a response, so a stalled request settles. */
 export const revokeTimeout = 10_000
 
@@ -792,17 +800,31 @@ export async function token(
 /**
  * Exchanges a refresh token for new tokens with one request to the token endpoint, and sends no
  * retry. A refresh without a response, such as offline, throws `Accounts.RequestError` with status 0.
+ * An attempt still without a response at the deadline that `sent` returns throws the same.
  */
 export async function refresh(
   auth: Accounts.Config,
   options: refresh.Options,
 ): Promise<Tokens> {
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
+  // at the fetch, after the client assertion and the DPoP proof, so a slow signer never aborts the
+  // request before it is sent. It covers the response's body too, so a response whose body stalls
+  // settles. An aborted attempt has no response, as one that rejects.
+  const { sent } = options
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
   // Only a fetch that rejects is a refresh without a response. A fault before it, such as in the
   // client assertion or the DPoP proof, keeps its own error.
   const config = {
     ...auth,
-    fetch: ((input, init) =>
-      (auth.fetch ?? globalThis.fetch)(input, init).catch((error: unknown) => {
+    fetch: ((input, init) => {
+      const timeout = sent?.()
+      if (timeout !== undefined)
+        timer = setTimeout(() => controller.abort(), timeout)
+      return (auth.fetch ?? globalThis.fetch)(input, {
+        ...init,
+        signal: controller.signal,
+      }).catch((error: unknown) => {
         throw new RequestError({
           cause: error,
           code: 'server_error',
@@ -810,20 +832,32 @@ export async function refresh(
             'The refresh received no response. Check the connection, and refresh again.',
           status: 0,
         })
-      })) satisfies typeof globalThis.fetch,
+      })
+    }) satisfies typeof globalThis.fetch,
   }
-  return tokens(
-    await token(config, {
-      grant_type: 'refresh_token',
-      refresh_token: options.refreshToken,
-    }),
-  )
+  try {
+    return tokens(
+      await token(config, {
+        grant_type: 'refresh_token',
+        refresh_token: options.refreshToken,
+      }),
+    )
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 export declare namespace refresh {
   type Options = {
     /** The latest refresh token. */
     refreshToken: string
+    /**
+     * Called when the fetch starts, after the client assertion and the DPoP proof. Returns the
+     * milliseconds that the attempt waits for its response, or `undefined` for no deadline. If it
+     * throws, the refresh sends no request, and rejects with its error. Only a caller that resends an
+     * unanswered attempt sets a deadline, such as a refresh of the instance's session.
+     */
+    sent?: (() => number | undefined) | undefined
   }
 }
 

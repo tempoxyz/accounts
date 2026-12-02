@@ -290,6 +290,7 @@ export async function signIn<
     accessKey: prepared.accessKey,
     authorize: prepared.authorize,
     body,
+    lifetime: prepared.lifetime,
     request: options,
     sentAt,
   })

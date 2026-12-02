@@ -397,6 +397,9 @@ export declare namespace tempoId {
      * @throws {ChainNotConfiguredError} With `chainId`, for a chain outside the config's `chains`.
      * @throws {Accounts.SupersededError} When a sign-out ends the session that the sign-in set, or
      *   overtakes the read of the Tempo Account, before `connect` returns. wagmi stays disconnected.
+     *   A sign-in in another tab that closes the dialog throws nothing: `connect` connects that
+     *   tab's session. A call whose `accessKey` names permissions throws, since that session can
+     *   lack the access key.
      * @throws {SignInIncompleteError} When the sign-in set no session: a redirect that left the
      *   page, a dismissed browser, or the email step of a passkey. After a redirect, wagmi's
      *   `reconnect` connects on the page that the browser returns to.
@@ -477,7 +480,8 @@ export declare namespace tempoId {
  * [wagmi](https://wagmi.sh) config whose one connector is the instance itself. The config holds
  * Tempo's chains and the instance's chain, each from the options of the `viem` plugin, with the
  * instance's chain first. Without a `viem` plugin in `plugins`, it adds the Viem client itself, as
- * `viem()` does, so the instance holds `accounts.viem` and its actions. An app that needs other
+ * `viem()` does, so the instance holds `accounts.viem` and its actions, and `accounts.pay` sends
+ * with the session's access key. An app that needs other
  * options of the client, such as a `feeToken`, passes `viem({ … })` beside it. `@wagmi/core` is an
  * optional peer dependency of `accounts`, so an app with wagmi installs it beside the package.
  *
@@ -512,12 +516,16 @@ export declare namespace tempoId {
 export function wagmi(options: wagmi.Options = {}) {
   // The sign-out hooks of each instance's connectors, one for each config that the plugin creates.
   const signOuts = new WeakMap<Plugin.Context, Set<() => void>>()
+  // The `viem` plugin that the plugin adds to each instance without one. Its `pay` hook sends the
+  // instance's payments with the access key, as the hook of a `viem` plugin in `plugins` does.
+  const viems = new WeakMap<Plugin.Context, ReturnType<typeof viem>>()
 
   return Plugin.from({
     extend(instance: Accounts.Accounts, context: Plugin.Context) {
       // The instance's `viem` plugin, or one of the plugin's own, whose members the plugin adds.
       const held = (instance as unknown as { viem?: viem.Namespace }).viem
       const added = held ? undefined : viem()
+      if (added) viems.set(context, added)
       const client = held ?? (added!.actions!(context) as viem.Namespace)
       const { chains, transport } = client[
         settings as never
@@ -596,6 +604,8 @@ export function wagmi(options: wagmi.Options = {}) {
       afterSignOut(context) {
         for (const fn of signOuts.get(context) ?? []) fn()
       },
+      pay: (context, payment) =>
+        viems.get(context)?.hooks?.pay?.(context, payment),
     },
     id: 'wagmi',
   })
@@ -887,12 +897,21 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         const signIns = InternalSession.machines.signIns(
           instance.session.actor.getSnapshot(),
         )
-        if (signIn)
-          await signIn(instance as tempoId.Instance<plugins>, { accessKey })
-        else
-          await (instance as unknown as Record<string, SignInFn>)[
-            fallback!
-          ]!.signIn({ accessKey })
+        await (
+          signIn
+            ? signIn(instance as tempoId.Instance<plugins>, { accessKey })
+            : (instance as unknown as Record<string, SignInFn>)[
+                fallback!
+              ]!.signIn({ accessKey })
+        ).catch(async (error: unknown) => {
+          // Another tab's sign-in closes the dialog, and the instance holds that session, so the
+          // read below connects it. That session can lack the access key that the call requests,
+          // so a call with its own `accessKey` rejects.
+          if (!(error instanceof Accounts.SupersededError)) throw error
+          if (accessKey !== undefined && accessKey !== false) throw error
+          const next = await instance.session.get()
+          if (!next || next === current) throw error
+        })
         // A sign-in that returned without a session, such as at the email step of a passkey, leaves
         // the held session as it was, so only a new session completes it. A sign-out that ended the
         // sign-in's session overtakes it, as a sign-out during the account read does.

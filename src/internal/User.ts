@@ -2,6 +2,8 @@
  * The signed-in user, and the organization that the sign-in named.
  * @module
  */
+import { RequestError } from '../Accounts.js'
+
 /** The signed-in user. */
 export type User = {
   /** The user's verified email address. */
@@ -56,4 +58,27 @@ export function organization(
   if (typeof id !== 'string') return undefined
   if (!roles.some((entry) => entry === role)) return undefined
   return { id, role: role as Organization['role'] }
+}
+
+/**
+ * Throws the refusal of a sign-in that named `organization` when `user` holds another organization,
+ * or none. A Tempo ID or a backend that ignores `organization` issues such tokens. Returns without
+ * `organization`.
+ *
+ * @throws {RequestError} With `access_denied` and the reason `organization_membership_required`.
+ *   Its `meta.organization` names `organization`.
+ */
+export function assertOrganization(
+  user: Pick<User, 'organization'>,
+  organization: string | undefined,
+): void {
+  if (organization === undefined) return
+  if (user.organization?.id === organization) return
+  throw new RequestError({
+    code: 'access_denied',
+    message: `Organization membership required: the tokens name no membership of ${organization}. Sign in as a member of the organization, or leave out \`organization\`.`,
+    meta: { organization },
+    reason: 'organization_membership_required',
+    status: 403,
+  })
 }

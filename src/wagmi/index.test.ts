@@ -1,6 +1,6 @@
 /**
- * Tests of the wagmi connector's chain, the access token of the wagmi plugin's account read, and
- * of the connector's machine of `disconnect` calls.
+ * Tests of the wagmi connector's chain, the access token of the wagmi plugin's account read, the
+ * initial load of a wagmi app, and of the connector's machine of `disconnect` calls.
  * @module
  */
 import {
@@ -30,6 +30,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { sendTransaction, signTransaction } from 'viem/actions'
 import { Actions } from 'viem/tempo'
 import { tempo, tempoDevnet, tempoModerato } from 'viem/tempo/chains'
+import { rolldown } from 'vite/rolldown'
 import { describe, expect, test } from 'vite-plus/test'
 import { createActor, getNextSnapshot, initialTransition } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
@@ -37,6 +38,8 @@ import * as Accounts from '../Accounts.js'
 import { device } from '../plugins/device.js'
 import { dialog } from '../plugins/dialog.js'
 import { email } from '../plugins/email.js'
+import { relay } from '../plugins/relay.js'
+import { viem } from '../plugins/viem.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Plugin from '../Plugin.js'
@@ -1712,6 +1715,123 @@ describe('wagmi', () => {
     expect(requests).toMatchInlineSnapshot(`
       [
         "GET /v1/account Bearer access-token",
+      ]
+    `)
+  })
+
+  test('sends a payment with the access key without a `viem` plugin, also after `relay`, as with one', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const cases = {
+      'relay(), wagmi()': [relay({ apiKey: 'key', verify: false }), wagmi()],
+      'viem(), wagmi()': [viem(), wagmi()],
+      'wagmi()': [wagmi()],
+    } as const
+
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, plugins]) => {
+        const store = Store.memory()
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+          {
+            state: {
+              session: Session.from({
+                accessKey: createAccessKey({ chainId: 1337, owner }),
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const accounts = Accounts.create({
+          chain: 1337,
+          clientId: 'client_1',
+          plugins,
+          store,
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.session.get()
+
+        const error = await accounts
+          .pay({
+            amount: '1',
+            to: '0x0000000000000000000000000000000000000001',
+            token: '0x20c0000000000000000000000000000000000000',
+          })
+          .then(
+            () => undefined,
+            (error: Error) => error,
+          )
+        return [name, error?.name] as const
+      }),
+    )
+
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "relay(), wagmi()": "ContractFunctionExecutionError",
+        "viem(), wagmi()": "ContractFunctionExecutionError",
+        "wagmi()": "ContractFunctionExecutionError",
+      }
+    `)
+  })
+
+  test('keeps the actions of guest sessions out of the initial load of an app that builds its wagmi config from the instance', async () => {
+    const source = (path: string) =>
+      JSON.stringify(Path.join(import.meta.dirname, '..', path))
+    const build = await rolldown({
+      external: ['react', 'react/jsx-runtime'],
+      input: 'entry',
+      onLog: () => undefined,
+      platform: 'browser',
+      plugins: [
+        {
+          load: (id) =>
+            id === 'entry'
+              ? [
+                  `import { create } from ${source('internal/DefaultAccounts.ts')}`,
+                  `import { viem } from ${source('plugins/viem.ts')}`,
+                  `import { wagmi } from ${source('wagmi/index.ts')}`,
+                  "export const accounts = create({ accessKey: () => ({ expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }), chain: 'testnet', plugins: [viem(), wagmi()] })",
+                ].join('\n')
+              : undefined,
+          name: 'entry',
+          resolveId: (id) => (id === 'entry' ? id : undefined),
+        },
+      ],
+    })
+    const output = await build.generate({ format: 'esm' })
+    await build.close()
+
+    // The initial load is the entry chunk and each chunk that it imports statically.
+    const chunks = new Map(
+      output.output.flatMap((chunk) =>
+        chunk.type === 'chunk' ? [[chunk.fileName, chunk] as const] : [],
+      ),
+    )
+    const initial = new Set<string>()
+    const pending = [...chunks.values()]
+      .filter((chunk) => chunk.isEntry)
+      .map((chunk) => chunk.fileName)
+    while (pending.length > 0) {
+      const file = pending.pop()!
+      if (initial.has(file)) continue
+      initial.add(file)
+      pending.push(...(chunks.get(file)?.imports ?? []))
+    }
+    const actions = [...initial]
+      .flatMap((file) => Object.entries(chunks.get(file)!.modules))
+      .filter(([, module]) => module.renderedLength > 0)
+      .map(([path]) =>
+        Path.relative(Path.join(import.meta.dirname, '..'), path),
+      )
+      .filter((path) => path.startsWith('actions/'))
+      .sort()
+
+    expect(actions).toMatchInlineSnapshot(`
+      [
+        "actions/account.ts",
+        "actions/funding.ts",
       ]
     `)
   })

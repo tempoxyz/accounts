@@ -168,16 +168,17 @@ async function run(
       : undefined
 
   // The app's own access key, which the sign-in named by its public key or as a Viem account, leaves
-  // no material in the session, which keeps neither its public key nor its signer. Its renewal
-  // could only request a new access key in its place, which the app does not hold, so it refuses
-  // before any request, and the page signs in again with the app's access key.
+  // no material in the session, which keeps neither its public key nor its signer. A revoked access
+  // key keeps none either. Its renewal could only request a new access key in its place, which the
+  // app does not hold, or which the user revoked, so it refuses before any request, and the page
+  // signs in again.
   const foreign =
     derived && !AccessKey.held(renewing)
       ? new RequestError({
           code: 'invalid_request',
           field: 'accessKey',
           message:
-            "Renewal refused: the expired access key is the app's own, whose signer the session does not keep. Sign in again with the app's `accessKey`.",
+            "Renewal refused: the session keeps no signer of the expired access key, such as the app's own or a revoked one. Sign in again, with the app's `accessKey` for the app's own.",
           reason: 'missing_key',
           status: 0,
         })
@@ -204,7 +205,9 @@ async function run(
             check:
               parameters.check ?? (renewed === undefined && held === undefined),
             getFn: parameters.getFn ?? config.getFn,
-            organization: parameters.organization,
+            // A renewal keeps the organization of the expired session, unless the call names another.
+            organization:
+              parameters.organization ?? renewed?.user?.organization?.id,
             passkey: parameters.passkey,
           })
     )
@@ -435,7 +438,35 @@ export function refresh(
     // rotate the same token at once, and Tempo ID refuses it until that rotation returns. After the first
     // refusal, the refresh sends the same token again once, unless the store holds other tokens
     // already. An attempt after an unanswered one also retries a refusal.
-    const send = () => Api.refresh(context.config, { refreshToken })
+    // When the first attempt's fetch started, after its client assertion and DPoP proof. Absent, no
+    // attempt reached the network, so no rotation can have started.
+    let firstSentAt: number | undefined
+    // The refusal of a resend whose fetch would start past the replay window, which sends nothing.
+    // The client assertion and the DPoP proof of a resend can take long, so the check runs at the
+    // fetch.
+    const late = new Error('The replay window of the refresh passed.')
+    // The attempts share a deadline, since the loop resends an unanswered one within the replay window.
+    const send = () =>
+      Api.refresh(context.config, {
+        refreshToken,
+        sent() {
+          if (
+            firstSentAt !== undefined &&
+            Date.now() - firstSentAt > replayWindow
+          )
+            throw late
+          firstSentAt ??= Date.now()
+          // Every attempt waits until one deadline after the first, so a slow answer still arrives,
+          // and an attempt that the deadline aborts leaves no time for a resend.
+          return firstSentAt + Api.refreshTimeout - Date.now()
+        },
+      })
+    // The error of the last attempt that reached the network, which a late resend ends with.
+    let lastError: unknown
+    // The error of the last attempt without an answer. The replay window guards only a rotation that
+    // such an attempt may have started, so a resend that the window blocks ends with it, and the
+    // session stays, also after a refusal.
+    let lastUnanswered: unknown
 
     // Without Tempo ID's answer, it may have rotated the token. For 30 seconds after a rotation,
     // the rotated token returns the same tokens, so retries within that time recover them. After
@@ -460,6 +491,10 @@ export function refresh(
           (error: unknown) => ({ error }),
         )
         if ('tokens' in result) return result.tokens
+        if (result.error === late)
+          throw lastUnanswered ?? refusalError ?? lastError
+        lastError = result.error
+        if (unanswered(result.error)) lastUnanswered = result.error
         // A server error carries no answer, also with `invalid_grant`, so it never counts as a refusal.
         const refusal =
           !unanswered(result.error) &&
@@ -478,6 +513,15 @@ export function refresh(
           refusalError = result.error
         }
         const end = () => refusalError ?? result.error
+        // A send that waited for its deadline can pass the window, so a later send could read as a
+        // reuse of a token that the first attempt rotated. The window guards only that unconfirmed
+        // rotation, so the refresh ends with the unanswered error, as a late resend does.
+        if (
+          !refusal &&
+          firstSentAt !== undefined &&
+          Date.now() + delay - firstSentAt > replayWindow
+        )
+          throw result.error
         // A wait that ends past the resend window ends the refresh now, with no send after it.
         if (
           refusedAt !== undefined &&
@@ -500,6 +544,13 @@ export function refresh(
           // token returns the same tokens. A later send reads as a reuse, which revokes every token.
           if (Date.now() - refusedAt > resendWindow) throw end()
         }
+        // A process that paused during the wait can pass the replay window too.
+        if (
+          !refusal &&
+          firstSentAt !== undefined &&
+          Date.now() - firstSentAt > replayWindow
+        )
+          throw result.error
         if (refusal) refused = true
       }
       throw new Error('Unreachable.')
@@ -579,6 +630,13 @@ const retryDelays = [1_000, 3_000, 6_000, undefined] as const
  * within the 30 seconds in which a rotated token returns the same tokens.
  */
 const resendWindow = 10_000
+
+/**
+ * The most milliseconds after the first attempt's fetch in which a refresh sends the token again
+ * after an attempt without a response, so the retries stay within the 30 seconds in which a rotated
+ * token returns the same tokens.
+ */
+const replayWindow = 20_000
 
 /**
  * Returns whether a request failed without Tempo ID's answer: a network error, or a server error. A

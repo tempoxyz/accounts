@@ -21,6 +21,7 @@ import * as Headless from '../internal/Headless.js'
 import * as RegistrationOptions from '../internal/Registration.js'
 import { request } from '../internal/Request.js'
 import type { TempoAccount } from '../internal/TempoAccount.js'
+import * as User from '../internal/User.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 
 /**
@@ -480,7 +481,15 @@ export async function register<
             'Account mismatch: Tempo ID signed the access key for another account than the new passkey. The passkey is registered, so sign in with it.',
           status: response.status,
         })
-      return Api.authorization<ChainId<accessKey>>(signed, headless.accessKey!)
+      const authorization = Api.authorization<ChainId<accessKey>>(
+        signed,
+        headless.accessKey!,
+      )
+      User.assertOrganization(authorization.user, options.organization)
+      // The access key's lifetime counts from the request, so the ceremonies leave it whole.
+      return Headless.withLifetime(authorization, {
+        lifetime: headless.lifetime,
+      })
     },
   })
   // A proof whose witness is the hash of the challenge signed it, so the authorization carries its
@@ -922,6 +931,8 @@ type Prepared = {
   authorize: Awaited<ReturnType<typeof Headless.prepare>>['authorize']
   /** When a sign-in stops using the options, in milliseconds since the epoch. */
   expiresAt: number
+  /** The lifetime of the access key that the options authorize, from their request. */
+  lifetime: Headless.lifetime.ReturnType
   /** The options of the WebAuthn ceremony, with Tempo ID's challenge. */
   options: Types.CredentialRequestOptions
   /** The request options, which the authorization reads once the passkey verifies. */
@@ -937,7 +948,7 @@ async function requestOptions(
 ): Promise<Prepared> {
   const { credentialId, mediation } = options
   // The options carry the authorization request, so the challenge is its access key's digest.
-  const [{ accessKey, authorize }, select] = await Promise.all([
+  const [{ accessKey, authorize, lifetime }, select] = await Promise.all([
     Headless.prepare(auth, options),
     options.select,
   ])
@@ -965,6 +976,7 @@ async function requestOptions(
     accessKey,
     authorize,
     expiresAt: requestedAt + preparedLifetime,
+    lifetime,
     options: Authentication.deserializeOptions(requested.options),
     request: options,
   }
@@ -1015,6 +1027,7 @@ async function verify(auth: Config, options: verify.Options) {
     accessKey: prepared.accessKey,
     authorize: prepared.authorize,
     body,
+    lifetime: prepared.lifetime,
     request: prepared.request,
     sentAt,
   })
