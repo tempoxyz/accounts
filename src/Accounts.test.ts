@@ -4973,6 +4973,76 @@ describe('session.refresh', () => {
     `)
   }, 40_000)
 
+  test('keeps the session when the replay window ends the retries of an unanswered attempt after a refusal', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    let firstSentAt: number | undefined
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientAssertion: () => Promise.resolve('client-assertion'),
+      clientId: 'https://app.example.com',
+      async fetch(input) {
+        firstSentAt ??= Date.now()
+        requests.push(new URL(String(input)).pathname)
+        // Tempo ID refuses the second attempt while it rotates.
+        if (requests.length === 2)
+          return Response.json(
+            {
+              error: 'invalid_grant',
+              error_description: 'invalid refresh token',
+            },
+            { status: 400 },
+          )
+        // The third attempt fails 15 seconds after the first fetch, so its retry passes the replay
+        // window.
+        if (requests.length === 3)
+          await new Promise((resolve) =>
+            setTimeout(resolve, firstSentAt! + 15_000 - Date.now()),
+          )
+        throw new TypeError('fetch failed')
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: unknown) => error)
+
+    expect({
+      error,
+      requests,
+      session: (await accounts.session.get())?.refreshToken,
+      status: (error as Accounts.RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.RequestError: The refresh received no response. Check the connection, and refresh again.],
+        "requests": [
+          "/oauth2/token",
+          "/oauth2/token",
+          "/oauth2/token",
+        ],
+        "session": "refresh-token",
+        "status": 0,
+      }
+    `)
+  }, 40_000)
+
   test('refreshes under the Web Lock alone when the lock of a shared store rejects before the run', async () => {
     const memory = Store.memory()
     const name =

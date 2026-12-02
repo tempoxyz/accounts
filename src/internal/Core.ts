@@ -503,13 +503,14 @@ export function refresh(
         }
         const end = () => refusalError ?? result.error
         // A send that waited for its deadline can pass the window, so a later send could read as a
-        // reuse of a token that the first attempt rotated.
+        // reuse of a token that the first attempt rotated. The window guards only that unconfirmed
+        // rotation, so the refresh ends with the unanswered error, as a late resend does.
         if (
           !refusal &&
           firstSentAt !== undefined &&
           Date.now() + delay - firstSentAt > replayWindow
         )
-          throw end()
+          throw result.error
         // A wait that ends past the resend window ends the refresh now, with no send after it.
         if (
           refusedAt !== undefined &&
@@ -538,7 +539,7 @@ export function refresh(
           firstSentAt !== undefined &&
           Date.now() - firstSentAt > replayWindow
         )
-          throw end()
+          throw result.error
         if (refusal) refused = true
       }
       throw new Error('Unreachable.')
