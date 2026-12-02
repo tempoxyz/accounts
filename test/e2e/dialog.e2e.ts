@@ -603,6 +603,191 @@ test.describe('dialog', () => {
     })
   })
 
+  for (const [variant, pageUrl] of [
+    ['dialog()', url],
+    ['the default dialog', `${url}?default=1`],
+  ] as const)
+    test(`closes a pending sign-in when another tab signs in, with ${variant}`, async ({
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      const other = await context.newPage()
+      await Promise.all([page.goto(pageUrl), other.goto(pageUrl)])
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      // The tokens of the other tab's sign-in serve both tabs, so the page requests or revokes none.
+      const requests: string[] = []
+      page.on('request', (request) => {
+        const { origin, pathname } = new URL(request.url())
+        if (origin === TempoId.url && pathname.startsWith('/oauth2/'))
+          requests.push(`${request.method()} ${pathname}`)
+      })
+
+      await test.step('opens a sign-in, and signs in in another tab', async () => {
+        await Playwright.start(page, { name: 'Sign in' })
+        await Playwright.dialog(page)
+        await Playwright.start(other, { name: 'Sign in' })
+        await Playwright.signIn(await Playwright.dialog(other), { code, email })
+
+        expect(
+          (await Playwright.outcome(other, { name: 'Sign in' })).value,
+        ).toMatchObject({ email })
+        await capture('signed in in the other tab', other)
+      })
+
+      await test.step('ends the pending sign-in, and shows the other tab’s session', async () => {
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({
+          state: 'rejected',
+          value: { name: 'Accounts.SupersededError' },
+        })
+        await Playwright.uncovered(page)
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await expect(page.locator('#email')).toHaveText(email)
+        expect(requests).toEqual([])
+        await capture('signed in')
+      })
+    })
+
+  test('keeps a pending sign-in open at a refresh of the session', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await Web.enter_dialog(page, { capture, code, email, fund: false })
+
+    await test.step('refreshes the session while the next sign-in waits for the user', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      const target = await Playwright.dialog(page)
+      // The open dialog covers the page's controls, so the click is the page's own.
+      await page
+        .getByRole('button', { exact: true, name: 'Refresh' })
+        .dispatchEvent('click')
+      expect((await Playwright.outcome(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
+      )
+      await Playwright.approve(target)
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'fulfilled', value: { email } },
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed in again')
+    })
+  })
+
+  test('keeps a sign-in that started during a restore open at a refresh of the restored session', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await Web.enter_dialog(page, { capture, code, email, fund: false })
+    // The restore reads the browser's session at Tempo ID, which waits here until the sign-in shows.
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await page.route(`${TempoId.url}/v1/auth/session*`, async (route) => {
+      await held
+      await route.continue()
+    })
+
+    await test.step('opens a sign-in while the page restores the session', async () => {
+      // The memory store holds no session at a page load, so the page restores Tempo ID's session.
+      const restoring = page.waitForRequest((request) =>
+        request.url().startsWith(`${TempoId.url}/v1/auth/session`),
+      )
+      await page.goto(`${url}?reauthorize=1&store=memory`)
+      await restoring
+      await Playwright.start(page, { name: 'Sign in' })
+      const target = await Playwright.dialog(page)
+      release()
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('restored')
+
+      // The open dialog covers the page's controls, so the click is the page's own.
+      await page
+        .getByRole('button', { exact: true, name: 'Refresh' })
+        .dispatchEvent('click')
+      expect((await Playwright.outcome(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
+      )
+      await Playwright.approve(target)
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'fulfilled', value: { email } },
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed in again')
+    })
+  })
+
+  test('keeps a sign-in that started before the store’s first read open at a refresh of the stored session', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await Web.enter_dialog(page, { capture, code, email, fund: false })
+    // The page's store answers its first read only after the spec releases it, so the sign-in
+    // starts before the page holds the stored session. With `reauthorize=0`, no authorization runs
+    // at that load.
+    await page.addInitScript((origin) => {
+      if (window.location.origin !== origin) return
+      let release = () => {}
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      Object.assign(window, { releaseStore: release })
+      const open = indexedDB.open.bind(indexedDB)
+      indexedDB.open = (...parameters) => {
+        const request = open(...parameters)
+        Object.defineProperty(request, 'onsuccess', {
+          set(listener: (event: Event) => void) {
+            request.addEventListener('success', (event) => {
+              void released.then(() => listener.call(request, event))
+            })
+          },
+        })
+        return request
+      }
+    }, Apps.web.url)
+
+    await test.step('opens a sign-in before the store’s first read, and refreshes the session', async () => {
+      await page.goto(`${url}?reauthorize=0`)
+      await expect(page.locator('#status')).toHaveText('pending')
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.evaluate(() =>
+        (window as unknown as { releaseStore: () => void }).releaseStore(),
+      )
+      const target = await Playwright.dialog(page)
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('loaded')
+
+      // The open dialog covers the page's controls, so the click is the page's own.
+      await page
+        .getByRole('button', { exact: true, name: 'Refresh' })
+        .dispatchEvent('click')
+      expect((await Playwright.outcome(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
+      )
+      await Playwright.approve(target)
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'fulfilled', value: { email } },
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed in again')
+    })
+  })
+
   test('shows the dialog as a bottom sheet on a narrow screen', async ({
     capture,
     code,
