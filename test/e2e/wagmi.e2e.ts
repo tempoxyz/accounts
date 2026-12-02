@@ -3,7 +3,7 @@
  * the `tempoId` connector, which signs in through the dialog at wagmi's `connect`, a transfer with
  * the hook of `wagmi/tempo`, a message that the access key signs, the connection after a reload, the
  * disconnection, a dialog that the user closes, a switch to a second chain of the config, and the
- * config of the `wagmi` plugin over the app's own instance.
+ * config of the `wagmi` plugin over the app's own instance, also its stored connection after a reload.
  * @module
  */
 import type { Page } from '@playwright/test'
@@ -442,6 +442,39 @@ test.describe('wagmi', () => {
           await Chain.transfers({ hash: transfer.value.transactionHash }),
         ).toContainEqual({ amount: 2_000_000n, from: account, to: recipient })
         await capture('sent')
+      })
+
+      await test.step('shows the stored connection from the first render after a reload, with no request to Tempo ID', async () => {
+        const requests: string[] = []
+        page.on('request', (request) => {
+          const url = new URL(request.url())
+          if (url.origin === new URL(TempoId.url).origin)
+            requests.push(url.pathname)
+        })
+        // Records each status that the page renders, from its first render.
+        await page.addInitScript(() => {
+          const statuses: string[] = []
+          Object.assign(window, { statuses })
+          new MutationObserver(() => {
+            const text = document.querySelector('#status')?.textContent
+            if (text && statuses.at(-1) !== text) statuses.push(text)
+          }).observe(document, {
+            characterData: true,
+            childList: true,
+            subtree: true,
+          })
+        })
+        await page.reload()
+
+        await expect(status(page)).toHaveText('connected')
+        await expect(page.locator('#account')).toHaveText(account)
+        expect(
+          await page.evaluate(
+            () => (window as unknown as { statuses: string[] }).statuses,
+          ),
+        ).toEqual(['reconnecting', 'connected'])
+        expect(requests).toEqual([])
+        await capture('connected after a reload')
       })
 
       await test.step('signs out with the instance’s own action, which disconnects wagmi', async () => {
