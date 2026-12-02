@@ -903,6 +903,90 @@ describe('backend', () => {
     `)
   })
 
+  test('sends each concurrent request again with a proof of the nonce of its own refusal', async () => {
+    const dpop = await Dpop.create()
+    const accessToken = boundToken(dpop)
+    const requests: string[] = []
+    // The API scopes a nonce to each path.
+    const server = Http.createServer((request, response) => {
+      const expected = `nonce${request.url?.replace('/', '-')}`
+      jwtVerify(String(request.headers.dpop ?? ''), EmbeddedJWK, {
+        typ: 'dpop+jwt',
+      })
+        .then(({ payload }) => {
+          const { nonce } = payload as { nonce?: string | undefined }
+          requests.push(`${request.method} ${request.url} nonce=${nonce}`)
+          if (nonce === expected) {
+            response.writeHead(200, { 'content-type': 'application/json' })
+            return response.end('{"ok":true}')
+          }
+          response.writeHead(401, {
+            'content-type': 'application/json',
+            'dpop-nonce': expected,
+            'www-authenticate': 'DPoP error="use_dpop_nonce"',
+          })
+          response.end('{"error":"use_dpop_nonce"}')
+        })
+        .catch(() => {
+          requests.push(`${request.method} ${request.url} invalid proof`)
+          response.writeHead(401).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    // The fetch holds both first refusals and returns them together, so the instance records both
+    // nonces before either request signs its retry.
+    const held: (() => void)[] = []
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      async fetch(input, init) {
+        const response = await globalThis.fetch(input, init)
+        if (response.status !== 401) return response
+        await new Promise<void>((resolve) => {
+          held.push(resolve)
+          if (held.length === 2) for (const release of held) release()
+        })
+        return response
+      },
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken },
+    })
+
+    const responses = await Promise.all(
+      ['a', 'b'].map((path) =>
+        accounts.backend.fetch({
+          id,
+          url: `http://127.0.0.1:${port}/${path}`,
+        }),
+      ),
+    )
+
+    expect({
+      requests: requests.toSorted(),
+      statuses: responses.map((response) => response?.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /a nonce=nonce-a",
+          "GET /a nonce=undefined",
+          "GET /b nonce=nonce-b",
+          "GET /b nonce=undefined",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('rejects a malformed URL in fetch with a TypeError that quotes none of the URL, and sends no request', async () => {
     const accounts = instance({ store: Store.memory() })
     const { id } = await accounts.backend.save({
