@@ -1014,18 +1014,26 @@ function local(sessions: BackendSessions.create.ReturnType): backend.Sessions {
 }
 
 /**
- * Returns the result of `fn`, or rejects with the reason of `signal` once it aborts. An aborted
- * `signal` calls no `fn`. The work of `fn` continues after an abort, such as a refresh that the
- * session's other requests share.
+ * Returns the result of `fn`, or rejects with the reason of `signal` once it aborts, or with an
+ * `AbortError` for a signal without a reason. An aborted `signal` calls no `fn`. The work of
+ * `fn` continues after an abort, such as a refresh that the session's other requests share.
  */
 function abortable<value>(
   fn: () => Promise<value>,
   signal: AbortSignal | undefined,
 ): Promise<value> {
   if (!signal) return fn()
-  if (signal.aborted) return Promise.reject(signal.reason)
+  // React Native's `AbortSignal` holds no `reason`, and its `fetch` rejects an abort with an
+  // `AbortError`, so the call rejects with one too.
+  const reason = () =>
+    signal.reason !== undefined
+      ? signal.reason
+      : Object.assign(new Error('The operation was aborted.'), {
+          name: 'AbortError',
+        })
+  if (signal.aborted) return Promise.reject(reason())
   return new Promise<value>((resolve, reject) => {
-    const abort = () => reject(signal.reason)
+    const abort = () => reject(reason())
     signal.addEventListener('abort', abort, { once: true })
     fn()
       .then(resolve, reject)

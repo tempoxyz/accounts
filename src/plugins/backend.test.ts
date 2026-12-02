@@ -934,6 +934,8 @@ describe('backend', () => {
     })
 
     let result: string | undefined
+    // The test polls `result` rather than await the call, so on a call that waits for the refresh
+    // it fails at the poll, and does not hang until the test's timeout.
     void accounts.backend
       .fetch({
         id,
