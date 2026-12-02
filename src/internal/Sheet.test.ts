@@ -190,6 +190,20 @@ describe('machines.sheet', () => {
     ])
   })
 
+  test('holds why the frame failed: a page that asks for a popup, or a frame that failed to load', () => {
+    const loading = start().actor
+    const loaded = start().actor
+
+    const before = machines.failure(loading.getSnapshot())
+    loading.send({ activated: false, reason: 'unavailable', type: 'fallback' })
+    loaded.send({ resources: false, trusted: true, type: 'embed.loaded' })
+    loaded.send({ activated: false, type: 'embed.popup' })
+
+    expect(before).toBeUndefined()
+    expect(machines.failure(loading.getSnapshot())).toBe('unavailable')
+    expect(machines.failure(loaded.getSnapshot())).toBe('popup')
+  })
+
   test("opens a method's offered popup with the method at Continue", () => {
     const { actor, effects } = start()
 

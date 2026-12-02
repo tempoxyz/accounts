@@ -662,12 +662,17 @@ async function authorize<
   // The sign-in takes the preloaded frame of the same redirect URI, and keeps it loaded for the next
   // sign-in once it settles. A frame of another redirect URI closes, and so does one that the page
   // removed, such as when a framework mounts into the body after the client preloads it, or one
-  // in a scheme that the page no longer declares. A frame that failed to load closes too, such as
+  // in a scheme that the page no longer declares. A frame that failed to load closes once, such as
   // after a dropped connection at the page's load, so the sign-in loads a new frame in its place.
+  // A page whose frames always fail to load, such as one whose CSP refuses Tempo ID, keeps each
+  // later failed frame, so the dialog offers the popup at the click.
+  const retry = entry?.sheet.failure() === 'unavailable' && !reloads.has(auth)
+  if (retry) reloads.add(auth)
   const reused =
     mode === 'iframe' &&
     entry?.redirectUri === redirectUri &&
-    entry.sheet.usable()
+    entry.sheet.connected() &&
+    !retry
       ? entry.sheet
       : undefined
   if (entry) actor.send({ reuse: reused !== undefined, type: 'take' })
@@ -1408,6 +1413,9 @@ const slots = new WeakMap<Config, machines.dialog.Actor>()
 
 /** The trust that each instance's last frame reported before a sign-in took it. */
 const reports = new WeakMap<Config, boolean>()
+
+/** The instances whose sign-in replaced a preloaded frame that failed to load, which none does again. */
+const reloads = new WeakSet<Config>()
 
 /** Returns the instance's dialog, which the instance's first `preload` or `signIn` creates. */
 function slot(auth: Config) {

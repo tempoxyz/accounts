@@ -532,6 +532,7 @@ export function create(options: create.Options): create.ReturnType {
       actor.send({ animate: animate(), type: 'close' })
     },
     connected: () => dialog.isConnected && scheme() === colorScheme,
+    failure: () => machines.failure(actor.getSnapshot()),
     hide() {
       if (machines.failed(actor.getSnapshot())) return false
       actor.send({ animate: animate(), type: 'hide' })
@@ -607,6 +608,12 @@ export declare namespace create {
      * its scheme.
      */
     connected: () => boolean
+    /**
+     * Returns why the dialog offers a popup in place of its frame: `popup` if the page asked for a
+     * popup, or `unavailable` if the frame failed to load. Returns `undefined` if the frame has not
+     * failed.
+     */
+    failure: () => 'popup' | 'unavailable' | undefined
     /**
      * Hides the dialog, after its exit, and keeps its frame loaded, which takes the next `show`'s
      * request. Returns `false`, and changes nothing, for a dialog that offers a popup in place of its
@@ -1363,6 +1370,10 @@ export namespace machines {
       conceal: () => {},
       /** Posts the end of the current request to the page. `Sheet.ts` provides it. */
       end: () => {},
+      /** Holds why the frame failed, on `fallback`. */
+      fault: assign(({ event }) =>
+        event.type === 'fallback' ? { failure: event.reason } : {},
+      ),
       /** Raises `fallback` for `params.reason`, with the method and the gesture of an `embed.popup`. */
       fail: raise(({ event }, params: { reason: 'popup' | 'unavailable' }) => ({
         activated: event.type === 'embed.popup' && event.activated,
@@ -1486,6 +1497,7 @@ export namespace machines {
       challenge: undefined,
       current: undefined,
       ended: [],
+      failure: undefined,
       request: undefined,
       resources: undefined,
       trusted: undefined,
@@ -1654,12 +1666,12 @@ export namespace machines {
                   'embed.loaded': { actions: 'trust' },
                   fallback: [
                     {
-                      actions: ['hold', 'offer'],
+                      actions: ['fault', 'hold', 'offer'],
                       guard: and(['automatic', 'ready']),
                       target: 'failed.popup',
                     },
                     {
-                      actions: ['hold', 'offer'],
+                      actions: ['fault', 'hold', 'offer'],
                       target: 'failed',
                     },
                   ],
@@ -1677,7 +1689,7 @@ export namespace machines {
                     { actions: 'trust', target: 'loaded' },
                   ],
                   fallback: {
-                    actions: 'offer',
+                    actions: ['fault', 'offer'],
                     target: 'failed',
                   },
                 },
@@ -1759,6 +1771,11 @@ export namespace machines {
        * after the user closed the dialog while Tempo ID redeemed its code. Empty before any hide.
        */
       ended: readonly string[]
+      /**
+       * Why the frame offers a popup in place of the sign-in: the page asked for a popup, or the frame
+       * failed to load. Absent while the frame has not failed.
+       */
+      failure: 'popup' | 'unavailable' | undefined
       /** The authorization request that the page has not received yet, until the page loads. */
       request: string | undefined
       /**
@@ -1934,6 +1951,11 @@ export namespace machines {
   /** Returns whether the dialog offers a popup in place of its frame, which then takes no request. */
   export function failed(snapshot: machines.sheet.Snapshot) {
     return snapshot.matches({ open: { frame: 'failed' } })
+  }
+
+  /** Returns why the dialog offers a popup in place of its frame, or `undefined` if the frame has not failed. */
+  export function failure(snapshot: machines.sheet.Snapshot) {
+    return failed(snapshot) ? snapshot.context.failure : undefined
   }
 
   /**
