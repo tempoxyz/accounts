@@ -221,7 +221,9 @@ export function backend(options: backend.Options) {
          * Revokes the session's refresh token at Tempo ID's `POST /oauth2/revoke`, then deletes the
          * session. A refresh or a `complete` in progress finishes first, so `end` revokes the token
          * that it stored. A SIWE session holds no refresh token, so `end` deletes it without a
-         * request. With `revoke: false`, `end` deletes the session without a request. Use it for a
+         * request. With `store`, `end` also removes the session ID from the index of its `sid`, so a
+         * session without an expiry leaves no entry. With `revoke: false`, `end` deletes the session
+         * without a request. Use it for a
          * session that Tempo ID ended, such as one that a
          * [logout token](https://github.com/tempoxyz/id/blob/main/docs/authentication.md#back-channel-logout)
          * names.

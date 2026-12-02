@@ -230,6 +230,34 @@ describe('backend', () => {
     ])
   })
 
+  test('removes an ended session from the index of its sid, and the index with its last session', async () => {
+    const store = Store.memory()
+    const accounts = instance({ store })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const first = await accounts.backend.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+    const second = await accounts.backend.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+
+    await accounts.backend.end({ id: first.id, revoke: false })
+    const index = (await store.getItem('tempo-id:sid:sid_1')) as {
+      entries: { id: string }[]
+    }
+    await accounts.backend.end({ id: second.id, revoke: false })
+    const removed = await store.getItem('tempo-id:sid:sid_1')
+
+    expect(index.entries.map((entry) => entry.id)).toEqual([second.id])
+    expect(removed).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('ends a session with sid only while the session names that sid, so a session that replaced it under its ID stays', async () => {
     const accounts = instance({ store: Store.memory() })
     const part = (value: unknown) =>

@@ -656,11 +656,28 @@ export function create(
             !revoked.has(refreshToken)
           )
             await Api.revoke(auth, { refreshToken })
+          // The index of the session's `sid` drops its ID beside the deletion, so it holds only live
+          // sessions, also of a session without an expiry. An end of a logout token names `sid`, and
+          // `logout` drops its IDs itself. A failed write keeps the entry, which a logout token ends.
+          const unlinked =
+            stored && 'sid' in stored && stored.sid && options.sid === undefined
+              ? updateIndex(stored.sid, (index) => ({
+                  index: {
+                    ...index,
+                    entries: index.entries.filter(
+                      (entry) =>
+                        entry.id !== id ||
+                        issuedAfter(entry.issuedAt, storedIssuedAt),
+                    ),
+                  },
+                  result: undefined,
+                })).catch(() => undefined)
+              : undefined
           // A second revocation of the token counts as a reuse. A failed deletion therefore writes an
           // ended marker in place of the session: no tokens, no access key, already expired, and dropped by
           // the store within `pendingLifetime`. A read or a retry finds nothing to send. Only when the
           // store refuses that write too does the token stay in `revoked`, so no call sends it again.
-          await store
+          const removed = store
             .removeItem(sessionKey(id))
             .catch(async (error: unknown) => {
               if (refreshToken) {
@@ -678,6 +695,7 @@ export function create(
               }
               throw error
             })
+          await Promise.all([removed, unlinked])
           if (refreshToken) revoked.delete(refreshToken)
         })().finally(() => {
           ending.delete(id)
