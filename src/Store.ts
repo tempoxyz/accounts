@@ -53,8 +53,8 @@ export type Store = {
    * Native, and for a store that is not `local`, such as `Store.redis` that processes share, whose
    * Web Locks span one process only. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, and the store of `accounts/expo` set it. Absent, each instance
    * orders only its own writes and refreshes. A lock that a stale holder can lose, such as the lock
-   * file of `Store.file`, passes `fn` a `check`, which throws once another process took the lock
-   * over, so the holder writes nothing after it.
+   * file of `Store.file` or the lease of `Store.postgres`, passes `fn` a `check`, which throws once
+   * another process took the lock over, so the holder writes nothing after it.
    */
   lock?:
     | (<result>(

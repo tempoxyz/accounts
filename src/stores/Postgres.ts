@@ -8,6 +8,17 @@ import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 import * as Redis from './Redis.js'
 
+/** Thrown by the check of a hold of `lock` after the hold lost its lease, such as to another replica. */
+class LockLostError extends Error {
+  override readonly name = 'Store.LockLostError'
+
+  constructor() {
+    super(
+      'Lost lock: the lease of the hold expired, or another replica took it. Run the step again under a new hold.',
+    )
+  }
+}
+
 /**
  * Returns a store in a Postgres table. If a query finds no table (`42P01`), the store creates the
  * table and an index on `expires_at`, and runs the query again, so a store on a table that exists
@@ -23,7 +34,9 @@ import * as Redis from './Redis.js'
  * index of a `sid` without losing each other's sessions, in a read and a write. `lock` holds a
  * row with a 30-second lease on the database's clock, and renews the lease each 10 seconds while the
  * hold runs, until the lease ends 120 seconds after the hold starts. So replicas that share the
- * table refresh a session's token once, also when the refresh outlasts the lease. A crashed
+ * table refresh a session's token once, also when the refresh outlasts the lease. `lock` passes
+ * `fn` a check, which reads the lease in one query, and throws once the hold lost it. A refusal of
+ * a refresh token under a hold whose check passes is final, so the refresh sends no retry. A crashed
  * holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds. The instances on
  * one table hear each other's saved changes in memory through `connect`, also through another store
  * of the same `client`, so a sign-out empties the session of every such instance in the process at
@@ -190,8 +203,19 @@ export function create(
           },
         }),
       ).start()
+      // The check reads the lease on the database's clock. A lease that ended never returns to the
+      // hold, since a renewal extends only a live lease and a new hold writes its own token. So a
+      // check that passes shows that no other replica held the lock since the hold started, and a
+      // refresh that Tempo ID refuses under it sends no retry.
+      const check = async () => {
+        const { rows } = await query(
+          `select 1 from ${table} where key = $1 and value::json->>'token' = $2 and (value::json->>'until')::bigint > ${now}`,
+          [name, token],
+        )
+        if (rows.length === 0) throw new LockLostError()
+      }
       try {
-        return await fn()
+        return await fn(check)
       } finally {
         renewal.send({ type: 'hold.end' })
         // A failed release leaves the lease, which expires within `lease`.

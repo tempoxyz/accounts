@@ -1527,10 +1527,10 @@ export type Accounts<
        *     earlier. Sign in again. This code carries no `reason`. In a browser, the lock
        *     serializes the refreshes of the store across every tab, so the first refusal throws.
        *     So does a lock in a process on a store of that process alone, such as `Store.memory`,
-       *     also without Web Locks, as in React Native. So does the lock file of `Store.file`. It
-       *     spans every process on the file, while the refresh still holds it. A rotation of the
-       *     token without an answer, or a recent refresh of another process without the lock file,
-       *     keeps the retry. Elsewhere, such as on `Store.redis`, whose lease passes no check,
+       *     also without Web Locks, as in React Native. So do the lock file of `Store.file` and
+       *     the lease of `Store.postgres`. Each spans every process on the store, while the refresh
+       *     still holds it. A rotation of the token without an answer, or a recent refresh of
+       *     another process without the lock, keeps the retry. Elsewhere, such as on `Store.redis`, whose lease passes no check,
        *     another process on the store can rotate the same refresh token at once. Tempo ID then
        *     refuses the token until that rotation returns. After the first
        *     `invalid_grant`, the refresh reads the store again. If the store holds other tokens,
