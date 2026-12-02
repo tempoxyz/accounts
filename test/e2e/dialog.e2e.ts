@@ -697,12 +697,12 @@ test.describe('dialog', () => {
       await route.continue()
     })
 
-    await test.step('opens a sign-in while another app’s page restores the session', async () => {
-      // The store of the other app holds no session, so its page restores Tempo ID's session.
+    await test.step('opens a sign-in while the page restores the session', async () => {
+      // The memory store holds no session at a page load, so the page restores Tempo ID's session.
       const restoring = page.waitForRequest((request) =>
         request.url().startsWith(`${TempoId.url}/v1/auth/session`),
       )
-      await page.goto(`${url}?clientId=${Apps.web.clientIdShortLived}`)
+      await page.goto(`${url}?reauthorize=1&store=memory`)
       await restoring
       await Playwright.start(page, { name: 'Sign in' })
       const target = await Playwright.dialog(page)
