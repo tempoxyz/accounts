@@ -459,36 +459,91 @@ describe('mpp', () => {
     expect(reads.length).toMatchInlineSnapshot(`1`)
   })
 
-  test('reads the stored session once before the first charge of `fetch` of a new instance', async () => {
-    const memory = Store.memory()
-    const reads: string[] = []
-    const store = Store.from({
-      ...memory,
-      getItem: (key) => {
-        if (key === name) reads.push(key)
-        return memory.getItem(key)
-      },
+  test('refuses the first charge of `fetch` of a new instance with Accounts.SignedOutError, before the access key signs, once another instance on the store signs out during the wait for its 402', async () => {
+    const store = Store.memory()
+    const endpoint = server()
+    // Another process on the same entries, whose messages never reach the first instance.
+    const second = instance({
+      store: Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
     })
     await store.setItem(name, {
       state: { session: session({ expiry: 3600 }) },
       version: 0,
     })
-    const endpoint = server({ amount: '0.01' })
-    const accounts = instance({ fetch: endpoint.fetch, store })
+    await second.session.get()
+    // The sign-out lands after the first instance loaded its session and sent its request.
+    const first = instance({
+      fetch: async (input, init) => {
+        if (endpoint.credentials.length === 0)
+          await second.signOut().catch(() => undefined)
+        return endpoint.fetch(input, init)
+      },
+      store,
+    })
 
-    // Nothing listens at the chain's URL, so the charge rejects at its first RPC request, after the
-    // check before the access key signs.
-    await accounts.fetch('http://mpp.test/fortune').catch(() => undefined)
+    const error = await first
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({ credentials: endpoint.credentials, error }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test('refuses a later charge of `fetch` of a new instance with Accounts.SignedOutError, before the access key signs, once another instance on the store signs out after a first request that the endpoint served without a charge', async () => {
+    const store = Store.memory()
+    const endpoint = server()
+    const second = instance({
+      store: Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await second.session.get()
+    // The endpoint serves the first request free, so no charge of it reads the store.
+    const statuses: number[] = []
+    const first = instance({
+      fetch: async (input, init) => {
+        if (statuses.length === 0) return new Response('free')
+        return endpoint.fetch(input, init)
+      },
+      store,
+    })
+    statuses.push((await first.fetch('http://mpp.test/proof')).status)
+
+    // Nothing listens at Tempo ID's URL, so the revocation fails, but the sign-out empties the store.
+    await second.signOut().catch(() => undefined)
+    const error = await first
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
 
     expect({
       credentials: endpoint.credentials,
-      reads: reads.length,
+      error,
+      statuses,
     }).toMatchInlineSnapshot(`
       {
         "credentials": [
           false,
         ],
-        "reads": 1,
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "statuses": [
+          200,
+        ],
       }
     `)
   })

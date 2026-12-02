@@ -817,11 +817,6 @@ export function mpp(options: mpp.Options = {}) {
         signing: {
           balance?: boolean | undefined
           check?: (() => void) | undefined
-          /**
-           * Returns `true` once if the caller read the store just before, so the first check
-           * before a signature reads it no more. Absent, each check reads the store.
-           */
-          fresh?: (() => boolean) | undefined
           page?: boolean | undefined
           signal?: AbortSignal | undefined
         } = {},
@@ -908,7 +903,7 @@ export function mpp(options: mpp.Options = {}) {
             subscribe: undefined,
             turn: registrations.turn,
             verify: async (options) => {
-              if (reads && !signing.fresh?.())
+              if (reads)
                 await Retry.abortable(
                   context.session.reload().catch(() => undefined),
                   { signal: options.signal },
@@ -973,7 +968,7 @@ export function mpp(options: mpp.Options = {}) {
         )
         // Another instance on the store, such as another process of a server, signs out without a
         // message to this one, so a charge of the instance's session reads the store before the
-        // access key signs, except the first charge after a load that read it. A failed read, such as a store's timeout, keeps the held session, as
+        // access key signs. A failed read, such as a store's timeout, keeps the held session, as
         // the core actions' reloads do. A browser's tabs receive each sign-out as a message, whose
         // handler also runs the plugins' hooks, so a tab reads nothing.
         const held = overrides.session ? undefined : context.session.get()
@@ -1009,7 +1004,7 @@ export function mpp(options: mpp.Options = {}) {
           signal?: AbortSignal | undefined
         }) => {
           if (AccessKey.expired(accessKey)) throw new Accounts.SignedOutError()
-          if (reads && !signing.fresh?.())
+          if (reads)
             await Retry.abortable(
               context.session.reload().catch(() => undefined),
               { signal: options.signal },
@@ -1205,14 +1200,8 @@ export function mpp(options: mpp.Options = {}) {
           // instance reads its stored session only at `load`, so a payment loads it first, as the
           // core actions do.
           fetch: async (input, init) => {
-            // A session in memory before the load, such as after an earlier payment, returns
-            // without a store read, so the first charge reads the store. Otherwise the load's read
-            // holds the store's latest copy, and the first charge reads it no more.
-            let fresh = false
-            if (!overrides.session && !overrides.account) {
-              fresh = !context.session.get()
+            if (!overrides.session && !overrides.account)
               await context.session.load()
-            }
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
               return payer(overrides)
@@ -1239,12 +1228,6 @@ export function mpp(options: mpp.Options = {}) {
               try {
                 return await payer(overrides, {
                   balance,
-                  // Only the first check after the load skips its store read, also across a retry.
-                  fresh: () => {
-                    const value = fresh
-                    fresh = false
-                    return value
-                  },
                   page: true,
                   signal: signalOf(input, init),
                 }).fetch(input, tracked)
@@ -1759,9 +1742,8 @@ export declare namespace mpp {
      * each charge offer on another chain, and pays the first offer on the access key's chain. A 402
      * response without such an offer rejects before the access key signs. Without a fixed
      * `session`, it loads the instance's stored session first, and, outside a browser, reads the
-     * store again before the access key signs a charge. If the load read the store, the first
-     * charge reads it no more, so a new instance reads its session once. A browser's tabs receive
-     * each sign-out as a message. If the session ends while the request waits for its 402 challenge, the access key
+     * store again before the access key signs a charge. A browser's tabs receive each sign-out as a
+     * message. If the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs
      * out and signs the same user in again before this one reads the store, such as at the message
      * of the sign-out, the change counts as a renewal, as for `session`.
