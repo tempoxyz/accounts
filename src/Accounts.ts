@@ -1239,7 +1239,7 @@ export type Accounts<
      * instance reads the stored session first, and Tempo ID only if the session holds no account.
      * A third-party client ID, such as an origin, sends no read, and the payment page picks the
      * account. So does a session that signed in without a Tempo Account on an instance with
-     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment.
+     * `account: false`, so the read creates no account. Outside a page, a call without a session throws {@link SignedOutError} before any request. So does a call with a session that `Session.expired` reports, such as one whose every access key expired, once no plugin sent the payment. Once no plugin sent the payment, a session without a live access key on the payment's chain throws {@link AccessKeyRequiredError}. Examples are a sign-in with `accessKey: false`, and an access key without its private key.
      * Call it in a click handler, with `account` for a popup on another chain than the instance's,
      * since a popup opens only before any read. Throws the
      * errors of `Actions.account.pay`, and {@link SignedOutError} without an account.
@@ -2840,13 +2840,27 @@ export function create<
         })
       const attempt = send(0)
       // Outside a page, no page takes a payment that no plugin sent. A session that `Session.expired`
-      // reports, such as one whose every access key expired, is signed out, as its status shows.
+      // reports, such as one whose every access key expired, is signed out, as its status shows. A
+      // session without a live access key on the payment's chain needs one, as its viem client and
+      // mpp payer report. An access key without its private key, such as after a revocation, signs
+      // nothing, so it is not live.
       const settled =
         typeof document === 'undefined' && !fixed
           ? (attempt ?? Promise.resolve(undefined)).then((sent) => {
               const current = context.session.get()
-              if (!sent && current && Session.expired(current))
-                throw new SignedOutError()
+              if (sent || !current) return sent
+              if (Session.expired(current)) throw new SignedOutError()
+              const live = [
+                current.accessKey,
+                ...(current.accessKeys ?? []),
+              ].some(
+                (entry) =>
+                  entry &&
+                  Number(entry.chainId) === chainId &&
+                  AccessKey_internal.held(entry) &&
+                  !AccessKey_internal.expired(entry),
+              )
+              if (!live) throw new AccessKeyRequiredError()
               return sent
             })
           : attempt
