@@ -92,7 +92,7 @@ export class PageRequiredError extends Error {
         if (!options.payment)
           return 'No browser window: the approval page opens in a frame or a popup only from a page. Open it through a redirect instead.'
         if (options.sender === false)
-          return "No browser window, and no plugin sends payments: the payment page opens only from a page. Outside a page, add a plugin that sends a payment with the session's access key."
+          return "No browser window, and no plugin sends payments: the payment page opens only from a page. Outside a page, add the `viem` plugin, so the session's access key sends the payment."
         return "No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, within its limits and before its expiry, so a payment above them needs a sign-in for an access key that holds it."
       })(),
       options.cause === undefined ? undefined : { cause: options.cause },
