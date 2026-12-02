@@ -17,7 +17,7 @@ import type { User } from './User.js'
 /**
  * Builds an authorization from Tempo ID's response and the sign-in's access key: generated material, or
  * the app's `accessKey`. Throws `server_error` with status 200 for a response without the key
- * authorization, or with one that does not parse.
+ * authorization, with one that does not parse, or with an account that is no address.
  */
 export function authorization<chainId extends number = number>(
   body: Omit<Headless, 'type'>,
