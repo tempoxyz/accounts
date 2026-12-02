@@ -25,7 +25,7 @@ declare global {
 }
 
 /** The session of each session ID, in the object's storage. */
-export const SESSIONS = AccountsObject.sessions(() => ({}))
+export const SESSIONS = AccountsObject.sessions()
 
 /** The instance. Without a registration, the page's origin is its client ID. */
 const accounts = Accounts.create({

@@ -206,7 +206,7 @@ export class Merchant extends DurableObject {
 }
 
 /** The session of each session ID, in the object's storage. */
-export const SESSIONS = AccountsCloudflare.DurableObject.sessions(() => ({}))
+export const SESSIONS = AccountsCloudflare.DurableObject.sessions()
 
 /**
  * The instance of the sessions, on Tempo testnet. Without a registration, the app's origin is its
