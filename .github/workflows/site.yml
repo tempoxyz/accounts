@@ -62,7 +62,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Install dependencies
-        uses: ./.github/actions/install-dependencies # zizmor: ignore[self-repository]
+        uses: ./.github/actions/install-dependencies # zizmor: ignore[self-repository] This action runs from the checked-out pull request head.
 
       - name: Build site
         run: pnpm --dir site build

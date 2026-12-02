@@ -18,6 +18,6 @@ jobs:
       id-token: write
       packages: read
       pull-requests: write
-    uses: ./.github/workflows/verify.yml # zizmor: ignore[self-repository]
+    uses: $/.github/workflows/verify.yml
 
 permissions: {}
