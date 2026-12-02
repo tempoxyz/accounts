@@ -307,6 +307,7 @@ export function dialog<const options extends dialog.Options = {}>(
             ...(source?.guest ? { guest: true } : {}),
             loginHint: page.loginHint,
             mode: page.mode ?? (popup ? 'popup' : 'iframe'),
+            organization: page.organization,
             resource: page.resource,
             // Each ID token needs `openid` and `email`, so the call's scopes add to the instance's,
             // as the device grant's do.
@@ -1109,6 +1110,13 @@ export declare namespace dialog {
        * `http:` keeps the frame only for a Tempo ID on `http:`, such as a local one.
        */
       mode?: 'iframe' | 'popup' | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member fails with `access_denied` and no `reason`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * The [registered resources](https://github.com/tempoxyz/id/blob/main/docs/resources.md)
        * (RFC 8707) that the tokens are for, such as `https://mercator.sh/mcp`. Each access token

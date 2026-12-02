@@ -437,6 +437,7 @@ export function passkey(options: passkey.Options = {}) {
                 challenge: parameters.challenge,
                 credentialId: parameters.credentialId,
                 mediation: parameters.mediation,
+                organization: parameters.organization,
                 select: selecting,
               }),
             )
@@ -552,6 +553,8 @@ export function passkey(options: passkey.Options = {}) {
          *     scopes, which the chain has not registered. Send a new access key.
          *   - `challenge_not_permitted`: The app sent a `challenge` without the `tempo-id:sign`
          *     scope.
+         *   - `organization_membership_required`: The user is not a member of `organization`,
+         *     which `meta.organization` names.
          * @throws {Accounts.RequestError} With `invalid_field`, `rate_limited`,
          *   `upstream_unavailable`, or `unexpected`, when a field is missing or malformed, such as
          *   a padded `credentialId`, or a retry later may succeed.
@@ -596,6 +599,7 @@ export function passkey(options: passkey.Options = {}) {
             credentialId: parameters.credentialId,
             getFn: ceremony(change),
             mediation: parameters.mediation,
+            organization: parameters.organization,
             select: selecting,
           }).catch(change.fail)
           return finish(change, result, account)
@@ -757,6 +761,13 @@ export declare namespace passkey {
       credentialId?: readonly string[] | string | undefined
       /** The browser's mediation, such as `conditional` for autofill. Defaults to its own. */
       mediation?: 'conditional' | 'optional' | 'required' | 'silent' | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * Whether the browser offers every passkey of the relying party, such as to switch accounts.
        * Defaults to `true` after a `signOut` without `everywhere` and before the next sign-in,

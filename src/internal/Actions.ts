@@ -113,6 +113,7 @@ export async function authorize<
           accessKey && { ...accessKey, account: resolved.signer },
         account: options.account,
         challenge: options.challenge,
+        organization: options.organization,
       }),
       // Without an access key, the chain names where the response lists the user's accounts. An
       // instance with `account: false` reads none, so the request asks for none.
@@ -210,6 +211,13 @@ export declare namespace authorize {
     check?: boolean | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+     * Absent, the request names no organization.
+     */
+    organization?: string | undefined
     /**
      * Whether a passkey that owns the account signs the access key or the challenge on the page, with
      * `getFn` or `navigator.credentials.get`. The ceremony prompts the user, so the call needs a click.

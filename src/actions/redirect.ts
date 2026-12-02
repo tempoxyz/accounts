@@ -343,6 +343,13 @@ export declare namespace createUrl {
      */
     loginHint?: string | undefined
     /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+     * Absent, the request names no organization.
+     */
+    organization?: string | undefined
+    /**
      * `login` requests a new sign-in of a user whom the browser holds signed in, with the email field
      * filled. Absent, Tempo ID reuses the browser's session.
      */
@@ -969,6 +976,8 @@ export declare namespace start {
     funding?: Funding.Funding | undefined
     /** The address that Tempo ID's sign-in page fills in its email field, as `login_hint`. */
     loginHint?: string | undefined
+    /** The organization ID whose member signs in, as `createUrl` takes it. Absent, none. */
+    organization?: string | undefined
     /** The registered resources that the tokens are for. Defaults to the instance's `resource`. */
     resource?: Config['resource']
   }

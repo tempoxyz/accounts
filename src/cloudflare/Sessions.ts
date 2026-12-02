@@ -33,7 +33,8 @@ const maxNameSize = 1024
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
  * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `take`, `unlink`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
- * error, so during a rollout such a sign-in reuses the browser's Tempo ID session.
+ * error, so during a rollout such a sign-in reuses the browser's Tempo ID session. It drops
+ * `organization` too, so the tokens of such a sign-in name no organization.
  *
  * A session ID whose object name exceeds 1024 bytes, such as the value of a crafted cookie, names
  * no session. `get`, `headers`, `end`, and `take` then return without a call, and `complete`

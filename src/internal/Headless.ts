@@ -34,7 +34,7 @@ export async function authorize(
   auth: Config,
   options: authorize.Options,
 ): Promise<Result> {
-  const { accessKey, challenge, getFn } = options
+  const { accessKey, challenge, getFn, organization } = options
   // The user is signed in already, so every failure from here on, access key generation included, is marked.
   try {
     const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
@@ -52,6 +52,7 @@ export async function authorize(
         accessKey: resolved &&
           accessKey && { ...accessKey, account: resolved.signer },
         challenge,
+        organization,
       }),
     })
     const body = await Api.json<Api.Headless>(response)
@@ -97,6 +98,11 @@ export declare namespace authorize {
     challenge?: string | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
+     * scope. Absent, the request names no organization.
+     */
+    organization?: string | undefined
     /** The user that the sign-in verified. */
     userId: string
   }
@@ -210,6 +216,7 @@ export async function prepare(auth: Config, options: prepare.Options) {
       accessKey: resolved &&
         accessKey && { ...accessKey, account: resolved.signer },
       challenge: options.challenge,
+      organization: options.organization,
     }),
   }
 }

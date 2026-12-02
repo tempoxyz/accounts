@@ -564,6 +564,41 @@ describe('user', () => {
       }
     `)
   })
+  test('reads the organization of an ID token from org_id and org_role, and none without them', () => {
+    const idToken = (claims: Record<string, unknown>) =>
+      `header.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.signature`
+    const tokens = (claims: Record<string, unknown>) => ({
+      accessToken: 'access-token',
+      expiresAt: 0,
+      idToken: idToken({ email: 'user@example.com', sub: 'user_1', ...claims }),
+      refreshToken: 'refresh-token',
+    })
+
+    const users = [
+      Api.user(
+        tokens({ org_id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB', org_role: 'member' }),
+      ),
+      Api.user(tokens({})),
+    ]
+
+    expect(users).toMatchInlineSnapshot(`
+      [
+        {
+          "email": "user@example.com",
+          "id": "user_1",
+          "organization": {
+            "id": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+            "role": "member",
+          },
+        },
+        {
+          "email": "user@example.com",
+          "id": "user_1",
+        },
+      ]
+    `)
+  })
+
   test('throws server_error for an ID token whose claims parse to no user', () => {
     const tokens = {
       accessToken: 'access-token',

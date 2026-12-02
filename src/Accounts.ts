@@ -401,6 +401,7 @@ export declare namespace RequestError {
     | 'missing_key'
     | 'missing_permissions'
     | 'not_configurable'
+    | 'organization_membership_required'
     | 'origin_required'
     | 'owner_exists'
     | 'owner_unavailable'
@@ -886,6 +887,8 @@ export type Accounts<
      *   - `access_key_pending`: The access key has a key authorization with other limits or
      *     scopes, which the chain has not registered. Send a new access key.
      *   - `challenge_not_permitted`: The app sent a `challenge` without the `tempo-id:sign` scope.
+     *   - `organization_membership_required`: The user is not a member of `organization`, which
+     *     `meta.organization` names.
      * @throws {RequestError} With `invalid_field`, `rate_limited`, `upstream_unavailable`, or
      *   `unexpected`, when a field is missing or malformed, or a retry later may succeed.
      * @throws {RequestError} With `server_error` and status 0, when the check of the browser's

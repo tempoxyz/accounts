@@ -14,6 +14,7 @@ import { Address, Base64, Bytes, Hash } from 'ox'
 import { type Config, RequestError } from './Accounts.js'
 import * as Dpop from './internal/Dpop.js'
 import * as KeySet from './internal/KeySet.js'
+import * as User from './internal/User.js'
 
 /**
  * Thrown by `verifyHash`, `verifyMessage`, and `verifyTypedData` of the `viem` plugin, and by
@@ -193,16 +194,24 @@ export function create(
               boundTo,
               dpop: verifyOptions.dpop,
             })
+      const { amr } = payload
+      const authenticationMethods =
+        Array.isArray(amr) && amr.every((entry) => typeof entry === 'string')
+          ? (amr as readonly string[])
+          : undefined
+      const organization = User.organization(payload)
       return {
         accessKeys: accessKeys(payload.access_keys),
         accounts: accounts(payload),
         apiAccessKeys: accessKeys(payload.api_access_keys),
+        ...(authenticationMethods ? { authenticationMethods } : {}),
         boundTo,
         clientId: payload.client_id,
         compliance: compliance(payload.compliance),
         expiresAt: payload.exp! * 1000,
         issuedAt:
           typeof payload.iat === 'number' ? payload.iat * 1000 : undefined,
+        ...(organization ? { organization } : {}),
         proof: accepted,
         scope:
           typeof payload.scope === 'string'
@@ -384,6 +393,12 @@ export declare namespace create {
      */
     apiAccessKeys: readonly AccessKey[]
     /**
+     * How the user signed in to Tempo ID, from `amr` (RFC 8176): `['otp']` for an emailed code,
+     * `['hwk', 'user']` for a passkey, and `['fed']` for Google or an employee sign-in. Absent for a
+     * token without the claim, such as one of a Tempo ID session that started before Tempo ID issued it.
+     */
+    authenticationMethods?: readonly string[] | undefined
+    /**
      * The thumbprint of the DPoP key that the token is bound to, from `cnf.jkt`, whose proof
      * `verify` checked. Absent for a Bearer token.
      */
@@ -401,6 +416,12 @@ export declare namespace create {
     expiresAt: number
     /** When Tempo ID issued the token, in milliseconds. Absent for a token without `iat`. */
     issuedAt: number | undefined
+    /**
+     * The organization that the authorization request named as `organization`, and the user's role
+     * in it, from `org_id` and `org_role`. Absent for a token of a sign-in that named no
+     * organization.
+     */
+    organization?: User.Organization | undefined
     /**
      * The DPoP proof that `verify` checked, absent for a Bearer token. `verify` accepts a proof
      * again within its window, so an API refuses a repeated `id` once per request, in a store that

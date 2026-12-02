@@ -331,6 +331,43 @@ export const accounts = Accounts.create({
 
 :::
 
+### Sign in to an organization
+
+<SourceLink name="signIn.organization" path="src/plugins/dialog.ts">`organization`</SourceLink> names an organization, by its ID. Tempo ID signs in only a member of it, and refuses any other user with `access_denied`. After the sign-in, the session's <SourceLink name="User.organization" path="src/internal/User.ts">`user.organization`</SourceLink> holds the organization's ID and the user's role, such as `{ id: 'org_4Fq2…', role: 'admin' }`.
+
+:::code-group
+
+```tsx [SignIn.tsx]
+import { accounts } from './tempo.config.js'
+
+export function SignIn() {
+  return (
+    <button
+      onClick={() =>
+        accounts.dialog.signIn({
+          organization: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB', // [!code hl]
+        })
+      }
+      type="button"
+    >
+      Sign in with Tempo
+    </button>
+  )
+}
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { react } from 'accounts/react'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  plugins: [react()],
+})
+```
+
+:::
+
 ### Sign in in a popup
 
 <SourceLink name="signIn.funding.mode" path="src/plugins/dialog.ts">`mode: 'popup'`</SourceLink> shows the sign-in in a popup window, with no frame. The plugin's <SourceLink name="dialog.mode" path="src/plugins/dialog.ts">`mode`</SourceLink> sets it for every sign-in, and loads no frame ahead.

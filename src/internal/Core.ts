@@ -70,6 +70,13 @@ export declare namespace authorize {
     /** Runs the ceremony of a passkey that owns the account, in place of `navigator.credentials.get`. */
     getFn?: Actions.authorize.Options['getFn']
     /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+     * Absent, the request names no organization.
+     */
+    organization?: string | undefined
+    /**
      * Whether a passkey that owns the account signs the access key on the page, so a call with
      * `true` runs from a click. Defaults to `false`.
      */
@@ -197,6 +204,7 @@ async function run(
             check:
               parameters.check ?? (renewed === undefined && held === undefined),
             getFn: parameters.getFn ?? config.getFn,
+            organization: parameters.organization,
             passkey: parameters.passkey,
           })
     )
@@ -713,6 +721,12 @@ function holds(session: Session.Session, parameters: authorize.Options) {
   if (parameters.challenge !== undefined) return false
   if (parameters.accessKey !== undefined) return false
   if (parameters.passkey) return false
+  // A session of another organization, or of none, holds no claims of the requested one.
+  if (
+    parameters.organization !== undefined &&
+    session.user?.organization?.id !== parameters.organization
+  )
+    return false
   if (parameters.account === undefined) return true
   const { account } = parameters
   return [

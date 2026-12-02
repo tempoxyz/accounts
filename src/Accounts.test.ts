@@ -2298,6 +2298,7 @@ describe('RequestError', () => {
       'missing_key',
       'missing_permissions',
       'not_configurable',
+      'organization_membership_required',
       'origin_required',
       'owner_exists',
       'owner_unavailable',

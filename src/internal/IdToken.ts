@@ -6,6 +6,7 @@
 import { errors, jwtVerify } from 'jose'
 import { type Config, RequestError } from '../Accounts.js'
 import * as KeySet from './KeySet.js'
+import * as User from './User.js'
 
 /**
  * The jose errors that refuse the token itself. Every other failure, such as a key set that cannot be
@@ -113,8 +114,15 @@ export function create(
         audiences.some((entry) => !clientIds.includes(entry))
       )
         return undefined
+      const { amr } = payload
+      const authenticationMethods =
+        Array.isArray(amr) && amr.every((entry) => typeof entry === 'string')
+          ? (amr as readonly string[])
+          : undefined
+      const organization = User.organization(payload)
 
       return {
+        ...(authenticationMethods ? { authenticationMethods } : {}),
         authTime:
           typeof payload.auth_time === 'number'
             ? payload.auth_time * 1000
@@ -124,6 +132,7 @@ export function create(
         emailVerified: payload.email_verified,
         expiresAt: payload.exp! * 1000,
         issuedAt: payload.iat! * 1000,
+        ...(organization ? { organization } : {}),
         sessionId: payload.sid,
         userId: payload.sub,
       }
@@ -179,6 +188,12 @@ export declare namespace create {
   /** A verified ID token's claims. */
   type Token = {
     /**
+     * How the user signed in to Tempo ID, from `amr` (RFC 8176): `['otp']` for an emailed code,
+     * `['hwk', 'user']` for a passkey, and `['fed']` for Google or an employee sign-in. Absent for a
+     * token without the claim, such as one of a Tempo ID session that started before Tempo ID issued it.
+     */
+    authenticationMethods?: readonly string[] | undefined
+    /**
      * When the user signed in to Tempo ID, from `auth_time`, in milliseconds since the Unix epoch.
      * Absent when the token holds no `auth_time`.
      */
@@ -193,6 +208,11 @@ export declare namespace create {
     expiresAt: number
     /** When Tempo ID issued the token, from `iat`, in milliseconds since the Unix epoch. */
     issuedAt: number
+    /**
+     * The organization that the authorization request named as `organization`, and the user's role
+     * in it, from `org_id` and `org_role`. Absent for a sign-in that named no organization.
+     */
+    organization?: User.Organization | undefined
     /**
      * The Tempo ID session of the sign-in, from `sid`, which the app's logout tokens name. Absent
      * for an app without a registered logout.

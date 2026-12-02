@@ -85,6 +85,65 @@ describe('create', () => {
     `)
   })
 
+  test('verify returns the organization and the authentication methods of a token that holds them, and leaves out malformed ones', async () => {
+    const keys = await issuer()
+    const verifier = IdToken.create(
+      Accounts.from({ clientId: 'client_allowed', fetch: keys.fetch, url }),
+    )
+    const cases = {
+      'malformed claims': { amr: 'otp', org_id: 7, org_role: 'admin' },
+      'unknown role': {
+        org_id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB',
+        org_role: 'guest',
+      },
+      'with organization': {
+        amr: ['hwk', 'user'],
+        org_id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB',
+        org_role: 'admin',
+      },
+    } satisfies Record<string, Parameters<typeof keys.sign>[0]>
+
+    const results = Object.fromEntries(
+      await Promise.all(
+        Object.entries(cases).map(async ([name, overrides]) => {
+          const token = await verifier.verify({
+            idToken: await keys.sign(overrides),
+          })
+          return [
+            name,
+            {
+              authenticationMethods: token?.authenticationMethods,
+              organization: token?.organization,
+            },
+          ]
+        }),
+      ),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "malformed claims": {
+          "authenticationMethods": undefined,
+          "organization": undefined,
+        },
+        "unknown role": {
+          "authenticationMethods": undefined,
+          "organization": undefined,
+        },
+        "with organization": {
+          "authenticationMethods": [
+            "hwk",
+            "user",
+          ],
+          "organization": {
+            "id": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+            "role": "admin",
+          },
+        },
+      }
+    `)
+  })
+
   test('verify throws `Accounts.RequestError` with status 0 when the key set cannot be fetched', async () => {
     const keys = await issuer()
     const verifier = IdToken.create(
@@ -129,9 +188,12 @@ async function issuer() {
      * verifier admits unless `overrides` changes it. An `undefined` override removes the claim.
      */
     sign: (overrides: {
+      amr?: unknown
       aud?: string | string[]
       email?: undefined
       exp?: number
+      org_id?: unknown
+      org_role?: unknown
       sid?: string
       typ?: number | string
     }) => {
