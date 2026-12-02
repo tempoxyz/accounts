@@ -284,11 +284,19 @@ export function dialog<const options extends dialog.Options = {}>(
         }
         // An authorization of the instance that runs as the sign-in starts, such as a restore at a
         // page load, can set a session. That session closes no dialog that the user opened during
-        // it, and a later refresh of it closes none either. Without an authorization, the read
-        // settles in a microtask.
-        void context.session.settled().then(() => {
-          entry.held = { session: context.session.get(), status: 'settled' }
-        })
+        // it, and a later refresh of it closes none either. The first read of the store is no
+        // authorization, so the entry reads the session through `load`, which waits for that read.
+        // An expired session that the next authorization renews holds the same user.
+        void (async () => {
+          await context.session.settled()
+          const session = await context.session
+            .load()
+            .catch(() => context.session.get())
+          entry.held = {
+            session: session ?? context.session.renewing(),
+            status: 'settled',
+          }
+        })()
         const entries = pending.get(context.config) ?? new Set()
         pending.set(context.config, entries.add(entry))
         try {
@@ -851,7 +859,8 @@ type Entry = {
   controller: AbortController
   /**
    * The session that the instance held once the authorizations that ran as the sign-in started
-   * settled, with `undefined` for none. `restoring` until then, when no sign-in closes the dialog.
+   * settled and the store loaded, with `undefined` for none. `restoring` until then, when no
+   * sign-in closes the dialog.
    */
   held:
     | { status: 'restoring' }

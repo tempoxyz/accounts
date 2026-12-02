@@ -728,6 +728,66 @@ test.describe('dialog', () => {
     })
   })
 
+  test('keeps a sign-in that started before the store’s first read open at a refresh of the stored session', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await Web.enter_dialog(page, { capture, code, email, fund: false })
+    // The page's store answers its first read only after the spec releases it, so the sign-in
+    // starts before the page holds the stored session. With `reauthorize=0`, no authorization runs
+    // at that load.
+    await page.addInitScript((origin) => {
+      if (window.location.origin !== origin) return
+      let release = () => {}
+      const released = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      Object.assign(window, { releaseStore: release })
+      const open = indexedDB.open.bind(indexedDB)
+      indexedDB.open = (...parameters) => {
+        const request = open(...parameters)
+        Object.defineProperty(request, 'onsuccess', {
+          set(listener: (event: Event) => void) {
+            request.addEventListener('success', (event) => {
+              void released.then(() => listener.call(request, event))
+            })
+          },
+        })
+        return request
+      }
+    }, Apps.web.url)
+
+    await test.step('opens a sign-in before the store’s first read, and refreshes the session', async () => {
+      await page.goto(`${url}?reauthorize=0`)
+      await expect(page.locator('#status')).toHaveText('pending')
+      await Playwright.start(page, { name: 'Sign in' })
+      await page.evaluate(() =>
+        (window as unknown as { releaseStore: () => void }).releaseStore(),
+      )
+      const target = await Playwright.dialog(page)
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('loaded')
+
+      // The open dialog covers the page's controls, so the click is the page's own.
+      await page
+        .getByRole('button', { exact: true, name: 'Refresh' })
+        .dispatchEvent('click')
+      expect((await Playwright.outcome(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
+      )
+      await Playwright.approve(target)
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'fulfilled', value: { email } },
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed in again')
+    })
+  })
+
   test('shows the dialog as a bottom sheet on a narrow screen', async ({
     capture,
     code,
