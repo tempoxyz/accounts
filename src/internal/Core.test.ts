@@ -1461,6 +1461,67 @@ describe('refresh', () => {
       `)
     },
   )
+  test(
+    'sends one attempt from each instance that waited for the lock, while another instance retried the same token without an answer',
+    { timeout: 30_000 },
+    async () => {
+      const memory = Store.memory()
+      const name =
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+      const requests: string[] = []
+      // Each instance creates its own store, as the instances of one app on a shared store do.
+      const create = (label: string) =>
+        Accounts.create({
+          chain: 42431,
+          clientId: 'https://app.example.com',
+          // The device is offline, so no attempt receives an answer.
+          fetch: ((input: string) => {
+            requests.push(`${label} ${new URL(input).pathname}`)
+            return Promise.reject(new TypeError('Network request failed'))
+          }) as typeof globalThis.fetch,
+          store: memory,
+          url: 'http://127.0.0.1:9',
+        })
+      await memory.setItem(name, {
+        state: {
+          session: await expired({
+            accessToken: 'old',
+            expiresIn: 60_000,
+            valid: true,
+          }),
+        },
+        version: 0,
+      })
+      const first = create('first')
+      const second = create('second')
+      await Promise.all([first.session.get(), second.session.get()])
+
+      const errors = await Promise.all(
+        [first, second].map((accounts) =>
+          accounts.session.refresh().then(
+            () => undefined,
+            (error: Accounts.RequestError) => `${error.code} ${error.status}`,
+          ),
+        ),
+      )
+
+      expect({ errors, requests }).toMatchInlineSnapshot(`
+        {
+          "errors": [
+            "server_error 0",
+            "server_error 0",
+          ],
+          "requests": [
+            "first /oauth2/token",
+            "first /oauth2/token",
+            "first /oauth2/token",
+            "first /oauth2/token",
+            "second /oauth2/token",
+          ],
+        }
+      `)
+    },
+  )
 })
 
 describe('signIn', () => {
