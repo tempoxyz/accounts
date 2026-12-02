@@ -54,6 +54,29 @@ describe('Permissions.resolve', () => {
     `)
   })
 
+  test('throws InvalidLimitError for a limit that is a number, such as one from JavaScript or JSON', () => {
+    // The type refuses a number, but an app without types, or one that parses JSON, passes one.
+    const limits = [5, 0.5] as unknown as readonly `${number}`[]
+
+    const errors = limits.map((limit) => {
+      try {
+        return Permissions.resolve(
+          { expiry: '1d', limits: [{ limit, token: 'ousd' }] },
+          { chainId: 42431 },
+        )
+      } catch (error) {
+        return error
+      }
+    })
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        [Permissions.InvalidLimitError: Invalid limit 5: a limit is a decimal string or a bigint, not a number. Pass the limit as a string, such as "10", or in base units as a bigint.],
+        [Permissions.InvalidLimitError: Invalid limit 0.5: a limit is a decimal string or a bigint, not a number. Pass the limit as a string, such as "10", or in base units as a bigint.],
+      ]
+    `)
+  })
+
   test('returns a fee allowance of each stablecoin, apart from the limits, for limits that name none', () => {
     const resolved = Permissions.resolve(machine, { chainId: 4217 })
 
