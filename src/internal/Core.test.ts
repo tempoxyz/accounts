@@ -1474,11 +1474,11 @@ describe('refresh', () => {
         Accounts.create({
           chain: 42431,
           clientId: 'https://app.example.com',
-          // The device is offline, so no attempt receives an answer.
-          fetch: ((input: string) => {
-            requests.push(`${label} ${new URL(input).pathname}`)
-            return Promise.reject(new TypeError('Network request failed'))
-          }) as typeof globalThis.fetch,
+          // Nothing listens on the discard port, so no attempt receives an answer.
+          fetch: (input, init) => {
+            requests.push(`${label} ${new URL(String(input)).pathname}`)
+            return globalThis.fetch(input, init)
+          },
           store: memory,
           url: 'http://127.0.0.1:9',
         })
