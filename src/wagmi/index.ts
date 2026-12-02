@@ -546,6 +546,8 @@ export function wagmi(options: wagmi.Options = {}) {
         },
         defaultSignIn,
         eager: true,
+        // The default config and each config of overrides hold a connector over the instance.
+        reads: new WeakMap(),
       })
 
       /** Returns a new config with `overrides` over the plugin's options. */
@@ -617,10 +619,10 @@ export declare namespace wagmi {
   type Members = {
     /**
      * The default config, which a call configures. The plugin creates the default config with the
-     * instance, so wagmi's storage hydrates it before a provider mounts in a later task, and the
-     * provider shows the stored connection at once, as `reconnecting`. Each read returns the same
-     * config. A call without overrides returns the default config. A call with overrides returns a
-     * new config, whose connector is a new connector over the same instance.
+     * instance. wagmi's storage then hydrates it before a provider mounts in a later task.
+     *
+     * Each read returns the same config. A call without overrides returns the default config. A call
+     * with overrides returns a new config, whose connector is a new connector over the same instance.
      *
      * @example
      * ```ts
@@ -797,6 +799,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
   defaultSignIn: string | undefined
   /** Whether the instance exists already, so the connector reads it at setup, also on a server. */
   eager?: boolean | undefined
+  /**
+   * The account read in progress of each session without an address, which every connector over
+   * the instance awaits, so the connectors of several configs share one request. Defaults to the
+   * connector's own.
+   */
+  reads?: WeakMap<Session.Any, Promise<Session.Any>> | undefined
 }): CreateConnectorFn<tempoId.Provider, tempoId.Properties<plugins>> {
   const { defaultSignIn } = source
 
@@ -825,7 +833,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     let context: Plugin.Context | undefined
     let instance: Base | undefined
     // The account read in progress of each session without an address, which every caller awaits.
-    const reads = new WeakMap<Session.Any, Promise<Session.Any>>()
+    const reads =
+      source.reads ?? new WeakMap<Session.Any, Promise<Session.Any>>()
     // The clients that {@link ownAccount} returns, for each client of the instance.
     const owned = new WeakMap<object, object>()
     // The sign-outs of `disconnect` in progress. The session empties at once, but wagmi's connection

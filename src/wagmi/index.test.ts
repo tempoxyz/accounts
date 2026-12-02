@@ -1716,6 +1716,50 @@ describe('wagmi', () => {
     `)
   })
 
+  test('reads the Tempo Account of a session without an access key once, also with a config of overrides beside the default config', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        requests.push(`${request.method} ${new URL(request.url).pathname}`)
+        return Promise.resolve(
+          Response.json({ error: 'temporarily_unavailable' }, { status: 503 }),
+        )
+      }) as typeof globalThis.fetch,
+      plugins: [wagmi()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const config = accounts.wagmi({ syncConnectedChain: false })
+
+    await reconnect(config)
+    await config.connectors[0]!.connect().catch(() => undefined)
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "GET /v1/account",
+        "GET /v1/account",
+        "GET /v1/account",
+      ]
+    `)
+  })
+
   test("shows wagmi's stored connection at the mount of a provider in a later task, on a local chain", async () => {
     const owner = Secp256k1.randomPrivateKey()
     const account = Address.fromPublicKey(
