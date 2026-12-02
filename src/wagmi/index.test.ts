@@ -1,6 +1,6 @@
 /**
- * Tests of the wagmi connector's chain, the access token of the wagmi plugin's account read, and
- * of the connector's machine of `disconnect` calls.
+ * Tests of the wagmi connector's chain, the access token of the wagmi plugin's account read, the
+ * initial load of a wagmi app, and of the connector's machine of `disconnect` calls.
  * @module
  */
 import {
@@ -30,6 +30,7 @@ import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { sendTransaction, signTransaction } from 'viem/actions'
 import { Actions } from 'viem/tempo'
 import { tempo, tempoDevnet, tempoModerato } from 'viem/tempo/chains'
+import { rolldown } from 'vite/rolldown'
 import { describe, expect, test } from 'vite-plus/test'
 import { createActor, getNextSnapshot, initialTransition } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
@@ -1712,6 +1713,66 @@ describe('wagmi', () => {
     expect(requests).toMatchInlineSnapshot(`
       [
         "GET /v1/account Bearer access-token",
+      ]
+    `)
+  })
+
+  test('keeps the actions of guest sessions out of the initial load of an app that builds its wagmi config from the instance', async () => {
+    const source = (path: string) =>
+      JSON.stringify(Path.join(import.meta.dirname, '..', path))
+    const build = await rolldown({
+      external: ['react', 'react/jsx-runtime'],
+      input: 'entry',
+      onLog: () => undefined,
+      platform: 'browser',
+      plugins: [
+        {
+          load: (id) =>
+            id === 'entry'
+              ? [
+                  `import { create } from ${source('internal/DefaultAccounts.ts')}`,
+                  `import { viem } from ${source('plugins/viem.ts')}`,
+                  `import { wagmi } from ${source('wagmi/index.ts')}`,
+                  "export const accounts = create({ accessKey: () => ({ expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }), chain: 'testnet', plugins: [viem(), wagmi()] })",
+                ].join('\n')
+              : undefined,
+          name: 'entry',
+          resolveId: (id) => (id === 'entry' ? id : undefined),
+        },
+      ],
+    })
+    const output = await build.generate({ format: 'esm' })
+    await build.close()
+
+    // The initial load is the entry chunk and each chunk that it imports statically.
+    const chunks = new Map(
+      output.output.flatMap((chunk) =>
+        chunk.type === 'chunk' ? [[chunk.fileName, chunk] as const] : [],
+      ),
+    )
+    const initial = new Set<string>()
+    const pending = [...chunks.values()]
+      .filter((chunk) => chunk.isEntry)
+      .map((chunk) => chunk.fileName)
+    while (pending.length > 0) {
+      const file = pending.pop()!
+      if (initial.has(file)) continue
+      initial.add(file)
+      pending.push(...(chunks.get(file)?.imports ?? []))
+    }
+    const actions = [...initial]
+      .flatMap((file) => Object.entries(chunks.get(file)!.modules))
+      .filter(([, module]) => module.renderedLength > 0)
+      .map(([path]) =>
+        Path.relative(Path.join(import.meta.dirname, '..'), path),
+      )
+      .filter((path) => path.startsWith('actions/'))
+      .sort()
+
+    expect(actions).toMatchInlineSnapshot(`
+      [
+        "actions/account.ts",
+        "actions/funding.ts",
       ]
     `)
   })
