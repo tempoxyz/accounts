@@ -258,6 +258,53 @@ describe('backend', () => {
     expect(removed).toMatchInlineSnapshot(`undefined`)
   })
 
+  test('keeps an ended session in the index of its sid when its deletion fails, so a logout token still finds it', async () => {
+    const memory = Store.memory()
+    let failRemove = true
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      lock: (key, fn) => memory.lock!(key, fn),
+      removeItem: (key) => {
+        if (failRemove && key.includes(':session:'))
+          throw new Error('removeItem failed')
+        return memory.removeItem(key)
+      },
+      setItem: (key, value, options) => memory.setItem(key, value, options),
+    })
+    const accounts = instance({ store })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+
+    const error = await accounts.backend
+      .end({ id, revoke: false })
+      .catch((error: Error) => error.message)
+    const index = (await memory.getItem('tempo-id:sid:sid_1')) as {
+      entries: { id: string }[]
+    }
+    failRemove = false
+    await accounts.backend.end({ id, revoke: false, sid: 'sid_1' })
+
+    expect({
+      ended: await accounts.backend.get({ id }),
+      error,
+      indexed: index.entries.map((entry) => entry.id).includes(id),
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": undefined,
+        "error": "removeItem failed",
+        "indexed": true,
+      }
+    `)
+  })
+
   test('ends a session with sid only while the session names that sid, so a session that replaced it under its ID stays', async () => {
     const accounts = instance({ store: Store.memory() })
     const part = (value: unknown) =>
