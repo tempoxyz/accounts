@@ -452,6 +452,10 @@ export function refresh(
       })
     // The error of the last attempt that reached the network, which a late resend ends with.
     let lastError: unknown
+    // The error of the last attempt without an answer. The replay window guards only a rotation that
+    // such an attempt may have started, so a resend that the window blocks ends with it, and the
+    // session stays, also after a refusal.
+    let lastUnanswered: unknown
 
     // Without Tempo ID's answer, it may have rotated the token. For 30 seconds after a rotation,
     // the rotated token returns the same tokens, so retries within that time recover them. After
@@ -476,8 +480,10 @@ export function refresh(
           (error: unknown) => ({ error }),
         )
         if ('tokens' in result) return result.tokens
-        if (result.error === late) throw refusalError ?? lastError
+        if (result.error === late)
+          throw lastUnanswered ?? refusalError ?? lastError
         lastError = result.error
+        if (unanswered(result.error)) lastUnanswered = result.error
         // A server error carries no answer, also with `invalid_grant`, so it never counts as a refusal.
         const refusal =
           !unanswered(result.error) &&
