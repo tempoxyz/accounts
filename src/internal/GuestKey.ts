@@ -87,12 +87,19 @@ export function decode(value: unknown): Key {
     stored.type === 'p256' &&
     typeof stored.privateKey === 'string' &&
     Hex.validate(stored.privateKey, { strict: true })
-  )
-    return {
-      privateKey: stored.privateKey,
-      publicKey: P256.getPublicKey({ privateKey: stored.privateKey }),
-      type: 'p256',
-    }
+  ) {
+    const { privateKey } = stored
+    // A private key of another length than 32 bytes, or outside the curve's order, is no key pair.
+    // The curve's own error names no fix, so the error of the entry replaces it.
+    const publicKey = (() => {
+      try {
+        return P256.getPublicKey({ privateKey })
+      } catch {
+        return undefined
+      }
+    })()
+    if (publicKey) return { privateKey, publicKey, type: 'p256' }
+  }
   throw new Error(
     'Invalid guest account: its entry of the store holds no key pair. Remove the entry with `guest.disconnect`, then start the guest session again.',
   )
