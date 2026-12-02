@@ -49,7 +49,7 @@ jobs:
       # cached.
       - name: Install dependencies
         if: steps.version.outputs.version != ''
-        uses: ./.github/actions/install-dependencies # zizmor: ignore[self-repository]
+        uses: $/.github/actions/install-dependencies
         with:
           skip-cache: 'true'
 
