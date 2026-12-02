@@ -680,6 +680,54 @@ test.describe('dialog', () => {
     })
   })
 
+  test('keeps a sign-in that started during a restore open at a refresh of the restored session', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await Web.enter_dialog(page, { capture, code, email, fund: false })
+    // The restore reads the browser's session at Tempo ID, which waits here until the sign-in shows.
+    let release = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await page.route(`${TempoId.url}/v1/auth/session*`, async (route) => {
+      await held
+      await route.continue()
+    })
+
+    await test.step('opens a sign-in while another app’s page restores the session', async () => {
+      // The store of the other app holds no session, so its page restores Tempo ID's session.
+      const restoring = page.waitForRequest((request) =>
+        request.url().startsWith(`${TempoId.url}/v1/auth/session`),
+      )
+      await page.goto(`${url}?clientId=${Apps.web.clientIdShortLived}`)
+      await restoring
+      await Playwright.start(page, { name: 'Sign in' })
+      const target = await Playwright.dialog(page)
+      release()
+
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('restored')
+
+      // The open dialog covers the page's controls, so the click is the page's own.
+      await page
+        .getByRole('button', { exact: true, name: 'Refresh' })
+        .dispatchEvent('click')
+      expect((await Playwright.outcome(page, { name: 'Refresh' })).state).toBe(
+        'fulfilled',
+      )
+      await Playwright.approve(target)
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        { state: 'fulfilled', value: { email } },
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await capture('signed in again')
+    })
+  })
+
   test('shows the dialog as a bottom sheet on a narrow screen', async ({
     capture,
     code,

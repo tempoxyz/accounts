@@ -398,7 +398,8 @@ export declare namespace tempoId {
      * @throws {Accounts.SupersededError} When a sign-out ends the session that the sign-in set, or
      *   overtakes the read of the Tempo Account, before `connect` returns. wagmi stays disconnected.
      *   A sign-in in another tab that closes the dialog throws nothing: `connect` connects that
-     *   tab's session.
+     *   tab's session. A call whose `accessKey` names permissions throws, since that session can
+     *   lack the access key.
      * @throws {SignInIncompleteError} When the sign-in set no session: a redirect that left the
      *   page, a dismissed browser, or the email step of a passkey. After a redirect, wagmi's
      *   `reconnect` connects on the page that the browser returns to.
@@ -885,8 +886,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
               ]!.signIn({ accessKey })
         ).catch(async (error: unknown) => {
           // Another tab's sign-in closes the dialog, and the instance holds that session, so the
-          // read below connects it.
+          // read below connects it. That session can lack the access key that the call requests,
+          // so a call with its own `accessKey` rejects.
           if (!(error instanceof Accounts.SupersededError)) throw error
+          if (accessKey !== undefined && accessKey !== false) throw error
           const next = await instance.session.get()
           if (!next || next === current) throw error
         })

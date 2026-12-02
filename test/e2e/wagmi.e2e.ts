@@ -299,6 +299,47 @@ test.describe('wagmi', () => {
       })
     })
 
+    test('rejects a `connect` with its own access key when another tab’s sign-in closes the dialog', async ({
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      const other = await context.newPage()
+      const wagmi = Web.url({ path: Apps.web.paths.wagmi })
+      await Promise.all([page.goto(wagmi), other.goto(wagmi)])
+      await expect(status(page)).toHaveText('disconnected')
+
+      await test.step('opens the dialog at a `connect` with an access key, and connects in another tab', async () => {
+        await Playwright.start(page, { name: 'Connect with an access key' })
+        await Playwright.dialog(page)
+        await Playwright.start(other, { name: 'Connect' })
+        await Playwright.signIn(await Playwright.dialog(other), {
+          code,
+          email,
+        })
+
+        expect(
+          (await Playwright.outcome(other, { name: 'Connect' })).state,
+        ).toBe('fulfilled')
+        await capture('connected in the other tab', other)
+      })
+
+      await test.step('closes the dialog, and rejects, since the other tab’s access key differs', async () => {
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Connect with an access key',
+          }),
+        ).toMatchObject({
+          state: 'rejected',
+          value: { name: 'Accounts.SupersededError' },
+        })
+        await Playwright.uncovered(page)
+        await capture('rejected')
+      })
+    })
+
     test('switches to a second chain of the config, and sends OUSD there with a new access key', async ({
       capture,
       code,
