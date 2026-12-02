@@ -277,7 +277,26 @@ export function dialog<const options extends dialog.Options = {}>(
         // its dialog once that sign-out completes, before the user approves a sign-in that the commit
         // would discard.
         const controller = new AbortController()
-        const entry = { controller, overtaken: change.overtaken }
+        const entry: Entry = {
+          controller,
+          held: { status: 'restoring' },
+          overtaken: change.overtaken,
+        }
+        // An authorization of the instance that runs as the sign-in starts, such as a restore at a
+        // page load, can set a session. That session closes no dialog that the user opened during
+        // it, and a later refresh of it closes none either. The first read of the store is no
+        // authorization, so the entry reads the session through `load`, which waits for that read.
+        // An expired session that the next authorization renews holds the same user.
+        void (async () => {
+          await context.session.settled()
+          const session = await context.session
+            .load()
+            .catch(() => context.session.get())
+          entry.held = {
+            session: session ?? context.session.renewing(),
+            status: 'settled',
+          }
+        })()
         const entries = pending.get(context.config) ?? new Set()
         pending.set(context.config, entries.add(entry))
         try {
@@ -619,8 +638,10 @@ export function dialog<const options extends dialog.Options = {}>(
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending. A sign-out here or in another tab rejects the sign-in once
          *   the sign-out completes, after its revocation and logout requests, and closes its dialog
-         *   or its popup. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot close
-         *   the popup, but the instance redeems no approval from it.
+         *   or its popup. A sign-in in another tab, or another sign-in of the instance, that sets a
+         *   session while the dialog waits for the user closes the dialog too, and the instance
+         *   keeps that session. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot
+         *   close the popup, but the instance redeems no approval from it.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -799,6 +820,20 @@ export function dialog<const options extends dialog.Options = {}>(
       return {}
     },
     hooks: {
+      // A sign-in in another tab sets the session that a pending sign-in would replace, so it closes
+      // that sign-in's dialog, as a sign-out does. Only a session of another user than the one that
+      // the instance held once the sign-in's start settled closes it. A refresh, a `switchChain`
+      // update, or an account switch that started once `session` was set keeps the user, so the
+      // dialog stays. The instance's own sign-in runs this hook after its approval arrived, when the
+      // abort ends nothing.
+      afterSignIn(context, session) {
+        for (const entry of pending.get(context.config) ?? [])
+          if (
+            entry.held.status === 'settled' &&
+            !Session.same(entry.held.session, session)
+          )
+            entry.controller.abort(new Accounts.SupersededError())
+      },
       // Another tab's sign-out runs only this hook.
       afterSignOut(context) {
         abort(context)
@@ -822,6 +857,14 @@ export function dialog<const options extends dialog.Options = {}>(
 type Entry = {
   /** Aborts the sign-in, and closes its dialog or its popup. */
   controller: AbortController
+  /**
+   * The session that the instance held once the authorizations that ran as the sign-in started
+   * settled and the store loaded, with `undefined` for none. `restoring` until then, when no
+   * sign-in closes the dialog.
+   */
+  held:
+    | { status: 'restoring' }
+    | { session: Session.Any | undefined; status: 'settled' }
   /** Returns whether a change that overtakes the sign-in completed. */
   overtaken: () => boolean
 }
