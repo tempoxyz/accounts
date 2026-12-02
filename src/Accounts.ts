@@ -1285,7 +1285,9 @@ export type Accounts<
      * chain otherwise throws {@link AccessKeyRequiredError} before any request. Both apply also with
      * `account`. An `account` other than
      * that access key's account throws {@link RequestError} with the reason `invalid_field` and the
-     * field `account`. With `challenge`, the call ignores `session`.
+     * field `account`. Outside a page, a `token` that the chain does not list throws
+     * {@link RequestError} with the reason `invalid_field` and the field `token`, before any send.
+     * With `challenge`, the call ignores `session`.
      *
      * @example
      * ```ts
@@ -2804,6 +2806,10 @@ export function create<
         })
       const { account, chainId } = resolved
       if (!account) throw new SignedOutError()
+      // Outside a page, only an access key sends the payment, and only of a token that the chain
+      // lists. A sign-in for another access key sends no other token, so the call names `token`.
+      if (typeof document === 'undefined')
+        Payment.token(parameters.token, { chainId })
 
       const payment = { ...parameters, account, chainId, memo, session: fixed }
       /**
