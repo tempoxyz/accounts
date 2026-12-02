@@ -1161,6 +1161,34 @@ describe('create', () => {
 })
 
 describe('pay', () => {
+  test('rejects a payment of an instance without a store outside a browser with Accounts.SignedOutError that names the `session` parameter, before any request', async () => {
+    const requests: string[] = []
+    const accounts = DefaultAccounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      // Records each request, and sends it, so a request would reach the closed port.
+      fetch: (input, init) => {
+        requests.push(String(input))
+        return fetch(input, init)
+      },
+      plugins: [viem()],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The instance keeps no session without a \`store\` outside a browser. Pass the sign-in's session as \`session\`, or create the instance with a \`store\`.]`,
+    )
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test("rejects a payment of a backend's session on the default instance outside a page with a PageRequiredError that names the `viem` plugin, before any request", async () => {
     const requests: string[] = []
     const owner = Secp256k1.randomPrivateKey()
