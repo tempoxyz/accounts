@@ -1146,4 +1146,56 @@ describe('Store.postgres', () => {
       }
     `)
   })
+
+  test('behavior: sends no refresh token when the database refuses the lock, and the mark of the run outside it', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // No Tempo ID listens at the URL, so a sent refresh fails with a network error.
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    // A trigger refuses the rows of the lock and of the mark of a run outside it, and keeps every
+    // other write, such as the record of the sent token.
+    await database.exec(`
+      create function refuse() returns trigger language plpgsql as $$ begin
+        if new.key like '%:lock' or new.key like '%:bypassed' then raise exception 'Refused row.'; end if;
+        return new;
+      end $$;
+      create trigger refuse before insert or update on tempo_id_store for each row execute function refuse();
+    `)
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Error) => error.message)
+
+    expect({
+      error,
+      refreshToken: (await accounts.session.get())?.refreshToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Refused row.",
+        "refreshToken": "refresh-token",
+      }
+    `)
+  })
 })

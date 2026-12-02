@@ -4617,54 +4617,6 @@ describe('session.refresh', () => {
       `)
   })
 
-  test('sends no refresh token when the lock of a shared store rejects, and the store refuses the mark of the run', async () => {
-    const memory = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
-    await memory.setItem(name, {
-      state: {
-        session: Session.from({
-          accessToken: 'access-token',
-          expiresAt: Date.now() + 3_600_000,
-          refreshToken: 'refresh-token',
-          user: { email: 'user@example.com', id: 'user_1' },
-        }),
-      },
-      version: 0,
-    })
-    // The lock and the mark of a run outside it both reject, as on a database that refuses writes
-    // for a moment. No Tempo ID listens at the URL, so a sent refresh fails with a network error.
-    const accounts = Accounts.create({
-      chain: 1337,
-      clientId: 'https://app.example.com',
-      store: Store.from({
-        getItem: (key) => memory.getItem(key),
-        lock: () => Promise.reject(new Error('Lock refused.')),
-        removeItem: (key) => memory.removeItem(key),
-        setItem: (key, value) =>
-          key.endsWith(':bypassed')
-            ? Promise.reject(new Error('Mark refused.'))
-            : memory.setItem(key, value),
-      }),
-      url: 'http://127.0.0.1:9',
-    })
-    await accounts.session.get()
-
-    const error = await accounts.session
-      .refresh()
-      .catch((error: Error) => error.message)
-
-    expect({
-      error,
-      refreshToken: (await accounts.session.get())?.refreshToken,
-    }).toMatchInlineSnapshot(`
-      {
-        "error": "Mark refused.",
-        "refreshToken": "refresh-token",
-      }
-    `)
-  })
-
   test('sends one refresh for two instances on `Store.memory` in a runtime without Web Locks, such as React Native', async () => {
     // The program runs in Node without `navigator`, so no Web Lock serializes the refreshes, as in
     // React Native. `fetch` records each request, and answers the refresh with new tokens.
