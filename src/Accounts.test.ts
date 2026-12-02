@@ -1562,6 +1562,66 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test("sends a payment of a token that the chain does not list through an app's plugin outside a page", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890124'
+    const accessKey = Account.fromSecp256k1(privateKey, { access: owner })
+    const tokens: string[] = []
+    // An app's own plugin sends its own token, which the chain does not list.
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            pay: async (_context, payment) => {
+              tokens.push(payment.token)
+              return { transaction: `0x${'ab'.repeat(32)}` }
+            },
+          },
+          id: 'app',
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: {
+        account: owner.address,
+        chainId: 42431,
+        keyAuthorization: KeyAuthorization.toRpc(
+          await owner.signKeyAuthorization(accessKey, {
+            chainId: 42431n,
+            expiry: Math.floor(Date.now() / 1000) + 86_400,
+          }),
+        ),
+        privateKey,
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const result = await accounts.pay({
+      amount: '1',
+      session,
+      to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+      token: '0x1111111111111111111111111111111111111111',
+    })
+
+    expect(result.transaction).toMatchInlineSnapshot(
+      `"0xabababababababababababababababababababababababababababababababab"`,
+    )
+    expect(tokens).toMatchInlineSnapshot(`
+      [
+        "0x1111111111111111111111111111111111111111",
+      ]
+    `)
+  })
+
   test('throws SignedOutError without a session outside a page, and sends no request', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({

@@ -1285,8 +1285,8 @@ export type Accounts<
      * chain otherwise throws {@link AccessKeyRequiredError} before any request. Both apply also with
      * `account`. An `account` other than
      * that access key's account throws {@link RequestError} with the reason `invalid_field` and the
-     * field `account`. Outside a page, a `token` that the chain does not list throws
-     * {@link RequestError} with the reason `invalid_field` and the field `token`, before any send.
+     * field `account`. Outside a page, a payment of a `token` that the chain does not list, which no
+     * plugin sent, throws {@link RequestError} with the reason `invalid_field` and the field `token`.
      * With `challenge`, the call ignores `session`.
      *
      * @example
@@ -2806,10 +2806,6 @@ export function create<
         })
       const { account, chainId } = resolved
       if (!account) throw new SignedOutError()
-      // Outside a page, only an access key sends the payment, and only of a token that the chain
-      // lists. A sign-in for another access key sends no other token, so the call names `token`.
-      if (typeof document === 'undefined')
-        Payment.token(parameters.token, { chainId })
 
       const payment = { ...parameters, account, chainId, memo, session: fixed }
       /**
@@ -2839,13 +2835,17 @@ export function create<
         })
       const attempt = send(0)
       // Outside a page, no page takes a payment that no plugin sent. A session that `Session.expired`
-      // reports, such as one whose every access key expired, is signed out, as its status shows.
+      // reports, such as one whose every access key expired, is signed out, as its status shows. An
+      // app's plugin can send any token, so only a payment that no plugin sent names `token`: an
+      // access key sends only a token that the chain lists, and no sign-in changes that.
       const settled =
-        typeof document === 'undefined' && !fixed
+        typeof document === 'undefined'
           ? (attempt ?? Promise.resolve(undefined)).then((sent) => {
+              if (sent) return sent
               const current = context.session.get()
-              if (!sent && current && Session.expired(current))
+              if (!fixed && current && Session.expired(current))
                 throw new SignedOutError()
+              Payment.token(parameters.token, { chainId })
               return sent
             })
           : attempt
