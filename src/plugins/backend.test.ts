@@ -254,8 +254,17 @@ describe('backend', () => {
     await accounts.backend.end({ id: second.id, revoke: false })
     const removed = await store.getItem('tempo-id:sid:sid_1')
 
-    expect(index.entries.map((entry) => entry.id)).toEqual([second.id])
-    expect(removed).toMatchInlineSnapshot(`undefined`)
+    expect({
+      index: index.entries.map((entry) => entry.id === second.id),
+      removed,
+    }).toMatchInlineSnapshot(`
+      {
+        "index": [
+          true,
+        ],
+        "removed": undefined,
+      }
+    `)
   })
 
   test('keeps an ended session in the index of its sid when its deletion fails, so a logout token still finds it', async () => {

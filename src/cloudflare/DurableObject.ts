@@ -491,7 +491,8 @@ export function sessions<env>(
               scope: configured.scope ?? scope,
               url: configured.url ?? tempoIdUrl,
             }).config,
-            { store: this.#store },
+            // Each index lives in its own object, so `end` in a session object has none to update.
+            { indexes: false, store: this.#store },
           ),
         }
       })().catch((error: unknown) => {

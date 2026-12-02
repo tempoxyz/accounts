@@ -103,7 +103,7 @@ export function create(
   auth: Config,
   options: create.Options,
 ): create.ReturnType {
-  const { shared = false, store } = options
+  const { indexes = true, shared = false, store } = options
 
   // The `complete` call in progress for each session ID, so a second callback redeems no code, and
   // `end` awaits it before it deletes the session.
@@ -683,6 +683,7 @@ export function create(
           // `logout` drops its IDs itself. A failed deletion keeps the entry, so a logout token still
           // finds the session, and a failed write keeps it too, which a logout token ends.
           if (
+            indexes &&
             stored &&
             'sid' in stored &&
             stored.sid &&
@@ -901,6 +902,12 @@ export function create(
 
 export declare namespace create {
   type Options = {
+    /**
+     * Whether `store` holds the index of each Tempo ID session `sid`, from which `end` drops the
+     * session's ID. Defaults to `true`. A Durable Object's session object passes `false`, since
+     * each index lives in another object.
+     */
+    indexes?: boolean | undefined
     /**
      * Whether other processes can share `store` and refresh a session at the same time. If so, a
      * refresh that Tempo ID refuses with `invalid_grant` goes once more after one second, which
