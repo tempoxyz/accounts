@@ -316,6 +316,52 @@ describe('backend', () => {
     `)
   })
 
+  test('rejects an end whose write of the index fails after the session is gone, and a logout token still finds its entry', async () => {
+    // The database refuses every write of the index of a `sid` while the refusal is on.
+    const database = new PGlite()
+    await database.exec(
+      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) and (case when tg_op = 'DELETE' then old.key else new.key end) like 'tempo-id:sid:%' then raise exception 'refused'; end if; if tg_op = 'DELETE' then return old; end if; return new; end $$; create trigger refuse before insert or update or delete on tempo_id_store for each row execute function refuse();",
+    )
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const sessions = BackendSessions.create(
+      Accounts.from({ clientId: 'https://app.example.com' }),
+      { store },
+    )
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const { id } = await sessions.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+    await sessions.link({ id, sid: 'sid_1' })
+
+    await database.exec('update refusal set on_ = true')
+    const failed = await sessions.end({ id, revoke: false }).then(
+      () => false,
+      () => true,
+    )
+    await database.exec('update refusal set on_ = false')
+    const entries = await sessions.close({ sid: 'sid_1' })
+
+    expect({
+      ended: await sessions.get({ id }),
+      failed,
+      found: entries.map((entry) => entry.id).includes(id),
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": undefined,
+        "failed": true,
+        "found": true,
+      }
+    `)
+  })
+
   test('ends a session with sid only while the session names that sid, so a session that replaced it under its ID stays', async () => {
     const accounts = instance({ store: Store.memory() })
     const part = (value: unknown) =>

@@ -678,10 +678,13 @@ export function create(
               }
               throw error
             })
+          // The session is gone, so no call sends its refresh token again.
+          if (refreshToken) revoked.delete(refreshToken)
           // Once the session is gone, the index of its `sid` drops its ID, so it holds only live
           // sessions, also of a session without an expiry. An end of a logout token names `sid`, and
           // `logout` drops its IDs itself. A failed deletion keeps the entry, so a logout token still
-          // finds the session, and a failed write keeps it too, which a logout token ends.
+          // finds the session. A failed write of the index rejects the end after the session is gone:
+          // the entry stays until a logout token of the `sid` drops it.
           if (
             indexes &&
             stored &&
@@ -699,8 +702,7 @@ export function create(
                 ),
               },
               result: undefined,
-            })).catch(() => undefined)
-          if (refreshToken) revoked.delete(refreshToken)
+            }))
         })().finally(() => {
           ending.delete(id)
           endingIssuedAt.delete(id)
