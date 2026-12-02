@@ -1000,8 +1000,9 @@ function exclusive<value>(
 }
 
 /**
- * The redirect this page load returns from, for each store, app, and chain, so its code is redeemed
- * once, and only by an instance of the store, app, and chain that started it.
+ * The redirect this page load returns from, for each store, app, configured chain, and Tempo ID
+ * deployment, so its code is redeemed once, and only by an instance that started it, also after
+ * `switchChain`.
  */
 const completed = new WeakMap<
   object,
