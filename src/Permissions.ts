@@ -44,14 +44,17 @@ export class InvalidDurationError extends Error {
 /**
  * Thrown by {@link resolve}, and by each sign-in, for a decimal `limit` that holds no plain decimal
  * number, such as one in exponent notation: `'1e-7'`, which `String(0.0000001)` returns. Pass the
- * limit without an exponent, or in base units as a bigint.
+ * limit without an exponent, or in base units as a bigint. Also thrown for a `limit` that is a
+ * number, such as from an app without types. Pass the limit as a string.
  */
 export class InvalidLimitError extends Error {
   override readonly name = 'Permissions.InvalidLimitError'
 
-  constructor(options: { limit: string }) {
+  constructor(options: { limit: number | string }) {
     super(
-      `Invalid limit "${options.limit}": a decimal limit holds only digits and one ".", such as "10" or "0.5". Pass the limit without an exponent, or in base units as a bigint.`,
+      typeof options.limit === 'number'
+        ? `Invalid limit ${options.limit}: a limit is a decimal string or a bigint, not a number. Pass the limit as a string, such as "10", or in base units as a bigint.`
+        : `Invalid limit "${options.limit}": a decimal limit holds only digits and one ".", such as "10" or "0.5". Pass the limit without an exponent, or in base units as a bigint.`,
     )
   }
 }
@@ -416,6 +419,9 @@ export function resolve(
     const token = listing({ chainId, token: entry.token })
     const limit = (() => {
       if (typeof entry.limit === 'bigint') return entry.limit
+      // An app without types can pass a number, which no string method reads.
+      if (typeof entry.limit !== 'string')
+        throw new InvalidLimitError({ limit: entry.limit })
       if (!token.decimals)
         throw new DecimalsUnknownError({ token: entry.token })
       // `String(amount)` writes a small or a large number in exponent notation, which the type
