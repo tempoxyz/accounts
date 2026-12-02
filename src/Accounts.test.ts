@@ -4421,6 +4421,127 @@ describe('session.refresh', () => {
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   }, 20_000)
 
+  test('sends the first attempt after a slow client assertion, and retries it within the replay window of its fetch', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    let assertions = 0
+    const accounts = Accounts.create({
+      chain: 1337,
+      // The first assertion takes 20 seconds, longer than an attempt's deadline and the replay window.
+      async clientAssertion() {
+        assertions += 1
+        if (assertions === 1)
+          await new Promise((resolve) => setTimeout(resolve, 20_000))
+        return 'client-assertion'
+      },
+      clientId: 'https://app.example.com',
+      fetch(input) {
+        const { pathname } = new URL(String(input))
+        requests.push(pathname)
+        // The first attempt meets a network error, and the retry receives the tokens.
+        if (requests.length === 1)
+          return Promise.reject(new TypeError('fetch failed'))
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const session = await accounts.session.refresh()
+
+    expect({ refreshToken: session?.refreshToken, requests })
+      .toMatchInlineSnapshot(`
+        {
+          "refreshToken": "refresh-token-1",
+          "requests": [
+            "/oauth2/token",
+            "/oauth2/token",
+          ],
+        }
+      `)
+  }, 40_000)
+
+  test('sends no retry whose slow client assertion ends past the replay window of the first fetch', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    let firstSentAt: number | undefined
+    const accounts = Accounts.create({
+      chain: 1337,
+      // The retry's assertion ends 20.5 seconds after the first fetch, past the replay window.
+      async clientAssertion() {
+        const sentAt = firstSentAt
+        if (sentAt !== undefined)
+          await new Promise((resolve) =>
+            setTimeout(resolve, sentAt + 20_500 - Date.now()),
+          )
+        return 'client-assertion'
+      },
+      clientId: 'https://app.example.com',
+      fetch(input) {
+        firstSentAt ??= Date.now()
+        requests.push(new URL(String(input)).pathname)
+        return Promise.reject(new TypeError('fetch failed'))
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: unknown) => error)
+
+    expect({
+      error,
+      requests,
+      status: (error as Accounts.RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.RequestError: The refresh received no response. Check the connection, and refresh again.],
+        "requests": [
+          "/oauth2/token",
+        ],
+        "status": 0,
+      }
+    `)
+  }, 40_000)
+
   test('refreshes under the Web Lock alone when the lock of a shared store rejects before the run', async () => {
     const memory = Store.memory()
     const name =
