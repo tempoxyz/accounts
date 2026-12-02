@@ -23,8 +23,9 @@ describe('machines.dialog', () => {
             : []),
           { type: 'replace' as const },
           { type: 'start' as const },
-          { reuse: true, type: 'take' as const },
-          { reuse: false, type: 'take' as const },
+          { reload: false, reuse: true, type: 'take' as const },
+          { reload: false, reuse: false, type: 'take' as const },
+          { reload: true, reuse: false, type: 'take' as const },
           {
             call: snapshot.context.call ?? 0,
             kept: undefined,
@@ -42,6 +43,7 @@ describe('machines.dialog', () => {
             snapshot.value,
             snapshot.context.entry?.redirectUri,
             snapshot.context.queued?.redirectUri,
+            snapshot.context.reloaded,
           ]),
       })
 
@@ -162,9 +164,9 @@ describe('machines.dialog', () => {
 
       actor.send({ entry: entry('a'), type: 'preload' })
       actor.send({ entry: entry('b'), type: 'preload' })
-      actor.send({ reuse: false, type: 'take' })
+      actor.send({ reload: false, reuse: false, type: 'take' })
       actor.send({ entry: entry('c'), type: 'preload' })
-      actor.send({ reuse: true, type: 'take' })
+      actor.send({ reload: false, reuse: true, type: 'take' })
       actor.send({ entry: entry('d'), type: 'preload' })
       actor.send({ type: 'discard' })
 
@@ -196,6 +198,20 @@ describe('machines.dialog', () => {
         call: 'idle',
         frame: 'preloaded',
       })
+    })
+    test('holds that a sign-in replaced a frame that failed to load, which a later take keeps', () => {
+      const actor = createActor(machines.dialog).start()
+      actor.send({ entry: entry('a'), type: 'preload' })
+      const before = machines.reloaded(actor.getSnapshot())
+
+      actor.send({ reload: true, reuse: false, type: 'take' })
+      const replaced = machines.reloaded(actor.getSnapshot())
+      actor.send({ entry: entry('b'), type: 'preload' })
+      actor.send({ reload: false, reuse: false, type: 'take' })
+
+      expect(before).toBe(false)
+      expect(replaced).toBe(true)
+      expect(machines.reloaded(actor.getSnapshot())).toBe(true)
     })
   })
 

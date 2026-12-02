@@ -666,16 +666,17 @@ async function authorize<
   // after a dropped connection at the page's load, so the sign-in loads a new frame in its place.
   // A page whose frames always fail to load, such as one whose CSP refuses Tempo ID, keeps each
   // later failed frame, so the dialog offers the popup at the click.
-  const retry = entry?.sheet.failure() === 'unavailable' && !reloads.has(auth)
-  if (retry) reloads.add(auth)
+  const reload =
+    entry?.sheet.failure() === 'unavailable' &&
+    !machines.reloaded(actor.getSnapshot())
   const reused =
     mode === 'iframe' &&
     entry?.redirectUri === redirectUri &&
     entry.sheet.connected() &&
-    !retry
+    !reload
       ? entry.sheet
       : undefined
-  if (entry) actor.send({ reuse: reused !== undefined, type: 'take' })
+  if (entry) actor.send({ reload, reuse: reused !== undefined, type: 'take' })
 
   const store = items(auth)
   let broadcast: BroadcastChannel | undefined
@@ -1414,9 +1415,6 @@ const slots = new WeakMap<Config, machines.dialog.Actor>()
 /** The trust that each instance's last frame reported before a sign-in took it. */
 const reports = new WeakMap<Config, boolean>()
 
-/** The instances whose sign-in replaced a preloaded frame that failed to load, which none does again. */
-const reloads = new WeakSet<Config>()
-
 /** Returns the instance's dialog, which the instance's first `preload` or `signIn` creates. */
 function slot(auth: Config) {
   const existing = slots.get(auth)
@@ -1522,8 +1520,14 @@ export namespace machines {
         call: context.calls + 1,
         calls: context.calls + 1,
       })),
-      /** Releases the preloaded frame, which a sign-in owns or closed. */
-      take: assign({ entry: undefined }),
+      /**
+       * Releases the preloaded frame, which a sign-in owns or closed, and holds whether a sign-in
+       * closed a frame that failed to load.
+       */
+      take: assign(({ context, event }) => ({
+        entry: undefined,
+        reloaded: context.reloaded || (event.type === 'take' && event.reload),
+      })),
     },
     guards: {
       /** Whether the sign-in that ended kept its frame loaded for the next one. */
@@ -1540,7 +1544,13 @@ export namespace machines {
       events: {} as machines.dialog.Event,
     },
   }).createMachine({
-    context: { call: undefined, calls: 0, entry: undefined, queued: undefined },
+    context: {
+      call: undefined,
+      calls: 0,
+      entry: undefined,
+      queued: undefined,
+      reloaded: false,
+    },
     id: 'dialog',
     states: {
       call: {
@@ -1615,6 +1625,11 @@ export namespace machines {
       entry: Entry | undefined
       /** The options of a preload that waits for the sign-in that holds the dialog, if any. */
       queued: Entry['options'] | undefined
+      /**
+       * Whether a sign-in closed a preloaded frame that failed to load, to load a new one in its
+       * place. No later sign-in does so again.
+       */
+      reloaded: boolean
     }
 
     /** An event of the machine. */
@@ -1652,6 +1667,8 @@ export namespace machines {
           type: 'start'
         }
       | {
+          /** Whether the sign-in closes the frame because it failed to load, to load a new one. */
+          reload: boolean
           /** Whether the sign-in shows the preloaded frame, which it then owns, or closes it. */
           reuse: boolean
           /** A sign-in takes the preloaded frame. */
@@ -1715,6 +1732,11 @@ export namespace machines {
   /** Returns whether a sign-in holds the dialog, so a preload waits for it. */
   export function running(snapshot: machines.dialog.Snapshot) {
     return snapshot.matches({ call: 'running' })
+  }
+
+  /** Returns whether a sign-in replaced a preloaded frame that failed to load, which none does again. */
+  export function reloaded(snapshot: machines.dialog.Snapshot) {
+    return snapshot.context.reloaded
   }
 
   /** Returns the preloaded frame, or `undefined` without one. */
