@@ -223,7 +223,8 @@ export declare namespace connections {
  * promise of it, once in each object and never at module scope, and throws for an app that the
  * Worker does not serve. The object passes `clientId` itself. The object's first call awaits a
  * promise, and concurrent calls share it. A rejected promise leaves no configuration, so the next
- * call reads it again.
+ * call reads it again. Without `config`, the object uses the `url` and `scope` of the Worker's
+ * instance, and no client authentication, as for an app whose origin is its client ID.
  *
  * A DPoP key binds the session's tokens only if the object holds the same DPoP key at each
  * refresh. The object can lose its memory at any time, so `config` imports a stored DPoP key,
@@ -298,7 +299,7 @@ export function sessions<env>(
   config: (
     env: env,
     options: { clientId: string },
-  ) => sessions.Config | Promise<sessions.Config>,
+  ) => sessions.Config | Promise<sessions.Config> = () => ({}),
 ): sessions.Class<env> {
   return class Sessions extends Workers.DurableObject<env> {
     /** The object's storage, which holds its session and its redirect in progress. */
