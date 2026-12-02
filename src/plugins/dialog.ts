@@ -225,6 +225,53 @@ export function dialog<const options extends dialog.Options = {}>(
         throw new Accounts.SignedOutError()
       }
       /**
+       * Drops the private key of the session's access key that an approval revoked, and keeps the
+       * access key as data, as `accessKey.revoke` of the `viem` plugin does. So the next transaction
+       * sends the node nothing that it refuses, and the store keeps no private key that signs
+       * nothing. The access key keeps its `lifetime`, so no renewal requests a longer one. After its
+       * expiry, the renewal refuses it with `missing_key`, since the session keeps no signer of it.
+       * The access key of another account or chain, such as one that the app's server holds, changes
+       * no session.
+       */
+      const drop = async (revoked: {
+        accessKey: string
+        account: string
+        chainId: number
+      }) => {
+        // A call that names its access key in full reads no session before the revocation, so the
+        // stored session can still be loading.
+        const session = context.session.get() ?? (await context.session.load())
+        // A guest session holds no access key.
+        if (!session || Session.guest(session)) return
+        const strip = <entry extends Session.Any['accessKey']>(
+          entry: entry,
+        ) => {
+          if (
+            !entry ||
+            Number(entry.chainId) !== revoked.chainId ||
+            entry.account.toLowerCase() !== revoked.account.toLowerCase() ||
+            entry.keyAuthorization.keyId.toLowerCase() !==
+              revoked.accessKey.toLowerCase()
+          )
+            return entry
+          const { keyPair: _keyPair, privateKey: _privateKey, ...data } = entry
+          return data as entry
+        }
+        const accessKeys = session.accessKeys?.map(strip)
+        const next = {
+          ...session,
+          accessKey: strip(session.accessKey),
+          ...(accessKeys ? { accessKeys } : {}),
+        }
+        if (
+          next.accessKey === session.accessKey &&
+          accessKeys?.every((entry, i) => entry === session.accessKeys![i]) !==
+            false
+        )
+          return
+        await context.session.change({ update: true }).commit(next)
+      }
+      /**
        * Returns the stored session, which no call has read yet, for an approval that does not name its
        * access key, account, and chain. A call with a loaded session never awaits it, so it opens its popup
        * within the click.
@@ -436,7 +483,9 @@ export function dialog<const options extends dialog.Options = {}>(
          * the chain held revoked already. Defaults to the session's access key, and takes
          * `accessKey`, `account`, and `chainId` for another of the app's access keys, such as one
          * that the app's server holds. Call it in a click handler, since a popup opens only within
-         * the gesture. The instance's session stays as it is.
+         * the gesture. If the session holds the revoked access key, the call drops its private key
+         * and keeps it as data, as `accessKey.revoke` of the `viem` plugin does. On a page, a later
+         * transfer then opens Tempo ID's payment page, and sends the node no transaction first.
          *
          * It runs `Actions.account.revokeAccessKey` with `mode: 'iframe'` or `mode: 'popup'`. A
          * frame without a Tempo ID session, or one that the app's page covers, offers a popup,
@@ -461,6 +510,9 @@ export function dialog<const options extends dialog.Options = {}>(
          *   page.
          * @throws {DOMException} With the name `AbortError`, when the user closes the dialog or the
          *   popup.
+         * @throws {Error} The store's error, when the save of the session fails after the
+         *   revocation. The chain holds the access key revoked, so a second call returns `null`,
+         *   and drops the private key.
          *
          * @example
          * ```ts
@@ -475,16 +527,21 @@ export function dialog<const options extends dialog.Options = {}>(
         // runs at once up to its first `await`.
         revokeAccessKey: async (
           parameters: dialog.revokeAccessKey.Parameters = {},
-        ): Promise<dialog.revokeAccessKey.ReturnType> =>
-          AccountActions.revokeAccessKey(config, {
-            ...target(
-              context.session.get() ?? (await sessionOf(parameters)),
-              parameters,
-            ),
+        ): Promise<dialog.revokeAccessKey.ReturnType> => {
+          const revoked = target(
+            context.session.get() ?? (await sessionOf(parameters)),
+            parameters,
+          )
+
+          const result = await AccountActions.revokeAccessKey(config, {
+            ...revoked,
             mode: modeOf(parameters.mode),
             redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
             signal: parameters.signal,
-          }),
+          })
+          await drop(revoked)
+          return result
+        },
         /**
          * Returns the session that the page shows, for a page that restores a returning user's
          * session on load. With `backend`, it is the session that the backend's
