@@ -161,16 +161,17 @@ async function run(
       : undefined
 
   // The app's own access key, which the sign-in named by its public key or as a Viem account, leaves
-  // no material in the session, which keeps neither its public key nor its signer. Its renewal
-  // could only request a new access key in its place, which the app does not hold, so it refuses
-  // before any request, and the page signs in again with the app's access key.
+  // no material in the session, which keeps neither its public key nor its signer. A revoked access
+  // key keeps none either. Its renewal could only request a new access key in its place, which the
+  // app does not hold, or which the user revoked, so it refuses before any request, and the page
+  // signs in again.
   const foreign =
     derived && !AccessKey.held(renewing)
       ? new RequestError({
           code: 'invalid_request',
           field: 'accessKey',
           message:
-            "Renewal refused: the expired access key is the app's own, whose signer the session does not keep. Sign in again with the app's `accessKey`.",
+            "Renewal refused: the session keeps no signer of the expired access key, such as the app's own or a revoked one. Sign in again, with the app's `accessKey` for the app's own.",
           reason: 'missing_key',
           status: 0,
         })

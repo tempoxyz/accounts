@@ -874,9 +874,9 @@ export type Accounts<
      *     `accessKey.expiry` has passed, two `accessKey.limits` name one token, or
      *     `accessKey.publicKey` holds no uncompressed public key. The call throws before any
      *     request, also without a Tempo ID session.
-     *   - `missing_key` with status 0: The renewal of an expired access key that the sign-in named
-     *     by its `publicKey` or as a Viem `account` finds no signer in the session. The call throws
-     *     before any request. Sign in again with the app's access key.
+     *   - `missing_key` with status 0: The renewal of an expired access key finds no signer in the
+     *     session: one that the sign-in named by its `publicKey` or as a Viem `account`, or one that
+     *     `dialog.revokeAccessKey` revoked. The call throws before any request. Sign in again.
      *   - `duplicate_scope` or `invalid_recipients` with status 0: Two `accessKey.scopes` name
      *     one call on a target, or `spenders` or a scope's `recipients` hold the zero address or
      *     a repeated address. The call throws before any request, also without a Tempo ID session.
