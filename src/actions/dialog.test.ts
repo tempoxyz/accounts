@@ -23,9 +23,10 @@ describe('machines.dialog', () => {
             : []),
           { type: 'replace' as const },
           { type: 'start' as const },
-          { reload: false, reuse: true, type: 'take' as const },
-          { reload: false, reuse: false, type: 'take' as const },
-          { reload: true, reuse: false, type: 'take' as const },
+          { failed: false, fits: true, type: 'take' as const },
+          { failed: false, fits: false, type: 'take' as const },
+          { failed: true, fits: true, type: 'take' as const },
+          { failed: true, fits: false, type: 'take' as const },
           {
             call: snapshot.context.call ?? 0,
             kept: undefined,
@@ -164,9 +165,9 @@ describe('machines.dialog', () => {
 
       actor.send({ entry: entry('a'), type: 'preload' })
       actor.send({ entry: entry('b'), type: 'preload' })
-      actor.send({ reload: false, reuse: false, type: 'take' })
+      actor.send({ failed: false, fits: false, type: 'take' })
       actor.send({ entry: entry('c'), type: 'preload' })
-      actor.send({ reload: false, reuse: true, type: 'take' })
+      actor.send({ failed: false, fits: true, type: 'take' })
       actor.send({ entry: entry('d'), type: 'preload' })
       actor.send({ type: 'discard' })
 
@@ -199,19 +200,29 @@ describe('machines.dialog', () => {
         frame: 'preloaded',
       })
     })
-    test('holds that a sign-in replaced a frame that failed to load, which a later take keeps', () => {
-      const actor = createActor(machines.dialog).start()
+    test('replaces the first frame that failed to load, and shows each later failed frame', () => {
+      const closed: (string | undefined)[] = []
+      const taken: boolean[] = []
+      const actor = createActor(
+        machines.dialog.provide({
+          actions: {
+            close: ({ context }) => closed.push(context.entry?.redirectUri),
+          },
+        }),
+      ).start()
+      actor.on('taken', (event) => taken.push(event.reuse))
+
       actor.send({ entry: entry('a'), type: 'preload' })
-      const before = machines.reloaded(actor.getSnapshot())
-
-      actor.send({ reload: true, reuse: false, type: 'take' })
-      const replaced = machines.reloaded(actor.getSnapshot())
+      actor.send({ failed: true, fits: true, type: 'take' })
+      const reloaded = machines.reloaded(actor.getSnapshot())
       actor.send({ entry: entry('b'), type: 'preload' })
-      actor.send({ reload: false, reuse: false, type: 'take' })
+      actor.send({ failed: true, fits: true, type: 'take' })
+      actor.send({ entry: entry('c'), type: 'preload' })
+      actor.send({ failed: true, fits: false, type: 'take' })
 
-      expect(before).toBe(false)
-      expect(replaced).toBe(true)
-      expect(machines.reloaded(actor.getSnapshot())).toBe(true)
+      expect(reloaded).toBe(true)
+      expect(closed).toEqual(['a', 'c'])
+      expect(taken).toEqual([false, true, false])
     })
   })
 

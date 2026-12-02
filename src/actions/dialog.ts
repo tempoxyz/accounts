@@ -666,17 +666,22 @@ async function authorize<
   // after a dropped connection at the page's load, so the sign-in loads a new frame in its place.
   // A page whose frames always fail to load, such as one whose CSP refuses Tempo ID, keeps each
   // later failed frame, so the dialog offers the popup at the click.
-  const reload =
-    entry?.sheet.failure() === 'unavailable' &&
-    !machines.reloaded(actor.getSnapshot())
-  const reused =
-    mode === 'iframe' &&
-    entry?.redirectUri === redirectUri &&
-    entry.sheet.connected() &&
-    !reload
-      ? entry.sheet
-      : undefined
-  if (entry) actor.send({ reload, reuse: reused !== undefined, type: 'take' })
+  // The machine decides, and emits `taken` synchronously within `send`.
+  let reused: Sheet.create.ReturnType | undefined
+  if (entry) {
+    const subscription = actor.on('taken', (event) => {
+      if (event.reuse) reused = entry.sheet
+    })
+    actor.send({
+      failed: entry.sheet.failure() === 'unavailable',
+      fits:
+        mode === 'iframe' &&
+        entry.redirectUri === redirectUri &&
+        entry.sheet.connected(),
+      type: 'take',
+    })
+    subscription.unsubscribe()
+  }
 
   const store = items(auth)
   let broadcast: BroadcastChannel | undefined
@@ -1520,13 +1525,14 @@ export namespace machines {
         call: context.calls + 1,
         calls: context.calls + 1,
       })),
-      /**
-       * Releases the preloaded frame, which a sign-in owns or closed, and holds whether a sign-in
-       * closed a frame that failed to load.
-       */
-      take: assign(({ context, event }) => ({
-        entry: undefined,
-        reloaded: context.reloaded || (event.type === 'take' && event.reload),
+      /** Holds that a sign-in replaced a frame that failed to load, which none does again. */
+      reload: assign({ reloaded: true }),
+      /** Releases the preloaded frame, which a sign-in owns or closed. */
+      take: assign({ entry: undefined }),
+      /** Emits `taken`, with whether the sign-in shows the preloaded frame. */
+      taken: emit((_, params: { reuse: boolean }) => ({
+        reuse: params.reuse,
+        type: 'taken' as const,
       })),
     },
     guards: {
@@ -1535,8 +1541,14 @@ export namespace machines {
       /** Whether the sign-in that ended still holds the dialog. */
       owned: ({ context, event }) =>
         event.type === 'end' && event.call === context.call,
+      /**
+       * Whether the sign-in closes a frame that failed to load, to load a new one in its place. A
+       * sign-in does so once, so a page whose frames always fail offers the popup at later clicks.
+       */
+      reload: ({ context, event }) =>
+        event.type === 'take' && event.failed && !context.reloaded,
       /** Whether the sign-in shows the preloaded frame. */
-      reuse: ({ event }) => event.type === 'take' && event.reuse,
+      reuse: ({ event }) => event.type === 'take' && event.fits,
     },
     types: {
       context: {} as machines.dialog.Context,
@@ -1589,8 +1601,29 @@ export namespace machines {
                 target: 'preloaded',
               },
               take: [
-                { actions: 'take', guard: 'reuse', target: 'empty' },
-                { actions: ['close', 'take'], target: 'empty' },
+                {
+                  actions: [
+                    'close',
+                    'reload',
+                    'take',
+                    { params: { reuse: false }, type: 'taken' },
+                  ],
+                  guard: 'reload',
+                  target: 'empty',
+                },
+                {
+                  actions: ['take', { params: { reuse: true }, type: 'taken' }],
+                  guard: 'reuse',
+                  target: 'empty',
+                },
+                {
+                  actions: [
+                    'close',
+                    'take',
+                    { params: { reuse: false }, type: 'taken' },
+                  ],
+                  target: 'empty',
+                },
               ],
             },
           },
@@ -1667,21 +1700,28 @@ export namespace machines {
           type: 'start'
         }
       | {
-          /** Whether the sign-in closes the frame because it failed to load, to load a new one. */
-          reload: boolean
-          /** Whether the sign-in shows the preloaded frame, which it then owns, or closes it. */
-          reuse: boolean
-          /** A sign-in takes the preloaded frame. */
+          /** Whether the preloaded frame failed to load, as opposed to a page that asked for a popup. */
+          failed: boolean
+          /** Whether the frame can show the sign-in: its redirect URI, its scheme, and the page hold it. */
+          fits: boolean
+          /** A sign-in takes the preloaded frame, which it then shows and owns, or closes. */
           type: 'take'
         }
 
     /** An event that the machine emits. */
-    export type Emitted = {
-      /** The token of the sign-in that the next one replaced. */
-      call: number
-      /** A later sign-in replaced the sign-in of `call`, which rejects. */
-      type: 'replaced'
-    }
+    export type Emitted =
+      | {
+          /** The token of the sign-in that the next one replaced. */
+          call: number
+          /** A later sign-in replaced the sign-in of `call`, which rejects. */
+          type: 'replaced'
+        }
+      | {
+          /** Whether the sign-in shows the preloaded frame, or closed it. */
+          reuse: boolean
+          /** A sign-in took the preloaded frame. */
+          type: 'taken'
+        }
 
     /** A running instance of {@link machine}. */
     export type Actor = XStateActor<typeof dialog>
