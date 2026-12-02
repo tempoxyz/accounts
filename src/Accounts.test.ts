@@ -1577,9 +1577,11 @@ describe('pay', () => {
       plugins: [
         Plugin.from({
           hooks: {
-            pay: async (_context, payment) => {
+            pay: (_context, payment) => {
               tokens.push(payment.token)
-              return { transaction: `0x${'ab'.repeat(32)}` }
+              return Promise.resolve({
+                transaction: `0x${'ab'.repeat(32)}` as const,
+              })
             },
           },
           id: 'app',
