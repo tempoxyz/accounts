@@ -562,21 +562,23 @@ export function wagmi(options: wagmi.Options = {}) {
         })
       }
 
-      // A read of a member goes to the default config, built on first use, so a page's provider
-      // and its actions share one config. A call returns a new config with its overrides.
-      let config: wagmi.Config | undefined
-      const get = () => (config ??= create())
+      // A read of a member goes to the default config, so a page's provider and its actions share
+      // one config. A call returns a new config with its overrides. wagmi's storage hydrates the
+      // config asynchronously, and a provider that mounts in the task of the config's creation
+      // reconnects before it, without the stored connection. The plugin creates the default config
+      // with the instance, so a provider that mounts in a later task shows the stored connection.
+      const config = create()
       const call = (overrides?: wagmi.Overrides) =>
-        overrides ? create(overrides) : get()
+        overrides ? create(overrides) : config
       const namespace = new Proxy(call, {
         apply: (_, __, args: [wagmi.Overrides?]) => call(args[0]),
-        get: (_, key) => Reflect.get(get(), key),
+        get: (_, key) => Reflect.get(config, key),
         getOwnPropertyDescriptor(_, key) {
-          const descriptor = Reflect.getOwnPropertyDescriptor(get(), key)
+          const descriptor = Reflect.getOwnPropertyDescriptor(config, key)
           return descriptor && { ...descriptor, configurable: true }
         },
-        has: (_, key) => Reflect.has(get(), key),
-        ownKeys: () => Reflect.ownKeys(get()),
+        has: (_, key) => Reflect.has(config, key),
+        ownKeys: () => Reflect.ownKeys(config),
       }) as unknown as wagmi.Namespace
       const members = { wagmi: namespace } as wagmi.Members
       if (!added) return members
@@ -614,10 +616,11 @@ export declare namespace wagmi {
    */
   type Members = {
     /**
-     * The default config, which a call configures. The plugin creates the default config at its
-     * first read, and each read returns the same config. A call without overrides returns the
-     * default config. A call with overrides returns a new config, whose connector is a new
-     * connector over the same instance.
+     * The default config, which a call configures. The plugin creates the default config with the
+     * instance, so wagmi's storage hydrates it before a provider mounts in a later task, and the
+     * provider shows the stored connection at once, as `reconnecting`. Each read returns the same
+     * config. A call without overrides returns the default config. A call with overrides returns a
+     * new config, whose connector is a new connector over the same instance.
      *
      * @example
      * ```ts

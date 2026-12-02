@@ -11,6 +11,7 @@ import {
   getConnection,
   getWalletClient,
   http,
+  hydrate,
   mock,
   reconnect,
   sendCalls,
@@ -1712,6 +1713,111 @@ describe('wagmi', () => {
       [
         "GET /v1/account Bearer access-token",
       ]
+    `)
+  })
+
+  test("shows wagmi's stored connection at the mount of a provider in a later task, on a local chain", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const account = Address.fromPublicKey(
+      Secp256k1.getPublicKey({ privateKey: owner }),
+    )
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({ chainId: 1337, owner }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // wagmi's storage of the page's earlier load, which held the connection.
+    const items = new Map([
+      ['wagmi.recentConnectorId', '"tempoId"'],
+      [
+        'wagmi.store',
+        JSON.stringify({
+          state: {
+            chainId: 1337,
+            connections: {
+              __type: 'Map',
+              value: [
+                [
+                  'uid_1',
+                  {
+                    accounts: [account],
+                    chainId: 1337,
+                    connector: {
+                      id: 'tempoId',
+                      name: 'Tempo ID',
+                      type: 'tempoId',
+                      uid: 'uid_1',
+                    },
+                  },
+                ],
+              ],
+            },
+            current: 'uid_1',
+          },
+          version: 3,
+        }),
+      ],
+    ])
+    const reads: string[] = []
+    const storage = createStorage({
+      storage: {
+        getItem(key) {
+          reads.push(key)
+          return items.get(key) ?? null
+        },
+        removeItem(key) {
+          items.delete(key)
+        },
+        setItem(key, value) {
+          items.set(key, value)
+        },
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [wagmi({ storage })],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    // A page renders its provider in a later task than the module that creates the instance.
+    await expect.poll(() => reads).toContain('wagmi.store')
+
+    const config = accounts.wagmi
+    const statuses: string[] = []
+    config.subscribe(
+      (state) => state.status,
+      (status) => statuses.push(status),
+    )
+    // As `WagmiProvider` does at its mount, which renders the connection before the mount settles.
+    const mount = hydrate(config, { reconnectOnMount: true }).onMount()
+    const mounted = getConnection(config)
+    await mount
+    await expect.poll(() => getConnection(config).status).toBe('connected')
+
+    expect({
+      address: mounted.address === account,
+      status: mounted.status,
+      statuses,
+    }).toMatchInlineSnapshot(`
+      {
+        "address": true,
+        "status": "reconnecting",
+        "statuses": [
+          "reconnecting",
+          "connected",
+        ],
+      }
     `)
   })
 })
