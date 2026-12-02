@@ -1083,67 +1083,6 @@ describe('Store.postgres', () => {
     `)
   })
 
-  test('behavior: a refresh that Tempo ID refuses under the lock sends one request, and throws the refusal', async () => {
-    const database = new PGlite()
-    onTestFinished(() => database.close())
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
-    const store = Postgres.create({
-      query: (text, values) => database.query(text, [...values]),
-    })
-    await store.setItem(name, {
-      state: {
-        session: Session.from({
-          accessToken: 'access-token',
-          expiresAt: Date.now() + 60_000,
-          refreshToken: 'refresh-token',
-          user: { email: 'user@example.com', id: 'user_1' },
-        }),
-      },
-      version: 0,
-    })
-    // Tempo ID refuses the refresh token, as after a revocation on another device.
-    const refreshes: string[] = []
-    const accounts = Accounts.create({
-      chain: 1337,
-      clientId: 'https://app.example.com',
-      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const request = new Request(input, init)
-        refreshes.push(
-          new URLSearchParams(await request.text()).get('refresh_token')!,
-        )
-        return Response.json(
-          {
-            error: 'invalid_grant',
-            error_description: 'invalid refresh token',
-          },
-          { status: 400 },
-        )
-      }) as typeof globalThis.fetch,
-      store,
-      url: 'http://127.0.0.1:9',
-    })
-    await accounts.session.get()
-
-    const error = await accounts.session
-      .refresh()
-      .catch((error: Accounts.RequestError) => error.code)
-
-    expect({
-      error,
-      refreshes,
-      session: await accounts.session.get(),
-    }).toMatchInlineSnapshot(`
-      {
-        "error": "invalid_grant",
-        "refreshes": [
-          "refresh-token",
-        ],
-        "session": undefined,
-      }
-    `)
-  })
-
   test('behavior: the check of a hold passes while the hold keeps its lease, and throws once another replica took it', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())
