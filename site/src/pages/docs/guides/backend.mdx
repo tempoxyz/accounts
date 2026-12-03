@@ -404,6 +404,47 @@ export const accounts = Accounts.create({
 
 :::
 
+### Skip the login page
+
+An app that keeps a login page can send a user with a Tempo ID session straight past it. On the login page, `handler.authenticate` runs in `silent` mode with `returnTo`. A browser with a Tempo ID session returns signed in to `returnTo`, with no page on the way. Any other browser returns to the login page, signed out.
+
+```ts [server.ts]
+app.get('/login', async (c) => {
+  // [!code hl:start]
+  const result = await accounts.handler.authenticate(c.req.raw, {
+    mode: 'silent',
+    returnTo: '/dashboard',
+  })
+  // [!code hl:end]
+  if (result.type === 'response') return result.response
+  if (result.type === 'session') return c.redirect('/dashboard')
+  return c.html(loginPage)
+})
+```
+
+A `returnTo` on another origin returns to `/`.
+
+### Seal sign-ins in a cookie
+
+With `secret`, the plugin seals each redirect sign-in without an access key into its pending cookie, with AES-256-GCM. The start then writes nothing to the store, so the first redirect does no I/O. The callback redeems the code with the instance's own client credentials, and saves the session in the store.
+
+```ts [tempo.config.ts]
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  clientId: process.env.APP_URL,
+  clientSecret: process.env.CLIENT_SECRET,
+  plugins: [
+    backend({
+      // [!code hl]
+      secret: process.env.AUTH_SECRET, // openssl rand -base64 32
+      sessions: Sessions.durableObject(env.SESSIONS),
+    }),
+  ],
+})
+```
+
+A sign-in with an access key keeps its state in the store, since it holds the access key's private key. A new secret ends the sign-ins in progress.
+
 ### Write sign-in routes
 
 An app with its own paths or cookie names calls the plugin's actions in place of <SourceLink name="handler" path="src/Accounts.ts">`accounts.handler`</SourceLink>, and sets the cookie itself.

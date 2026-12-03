@@ -342,6 +342,20 @@ export const accounts = Accounts.create({
 })
 ```
 
+### Sign in silently
+
+With `prompt: 'none'`, <SourceLink name="redirect.signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> signs in only a browser that holds a Tempo ID session, and shows no Tempo ID page. A browser without one returns to the page, and `session.get()` restores no session and throws no error. A tab tries at most once an hour, so a page can call it at each load.
+
+```ts [main.ts]
+import { accounts } from './tempo.config.js'
+
+const session = await accounts.session.get()
+// [!code hl]
+if (!session) await accounts.redirect.signIn({ prompt: 'none' })
+```
+
+A silent sign-in requests no access key, and takes no `accessKey`, `challenge`, or `funding`. With `open`, a sign-out before it returns `undefined` without a request, since the system browser keeps its Tempo ID session.
+
 ### Return to another page
 
 Tempo ID returns only to a redirect URI that matches one of the app's exactly. For another URI, it shows an error page.
