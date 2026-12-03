@@ -171,33 +171,34 @@ export async function signIn<
     const sentAt = Date.now()
     // The sign-in authorizes in the same request, after the code signed the user in. `accessKey`
     // decides both the type and the runtime value of the result.
+    const response = await Api.post(offline, '/v1/auth/code/verify', {
+      // The sign-in carries the authorization, whose code Tempo ID redeems in the same request.
+      headers: await Headless.redemption(auth),
+      json: {
+        code,
+        email,
+        ...(options.registration ? { registration: true } : {}),
+        ...((options.account ?? auth.account) === false
+          ? { tempo: false }
+          : withChain && chain !== undefined
+            ? { account: { chain } }
+            : {}),
+        ...(link
+          ? { link: { assertion, id: link } }
+          : {
+              continue: {
+                authorize: prepared.authorize,
+                // A passkey that owns the account signs the access key on this page, in place of a redirect.
+                ...(Headless.steps(prepared.authorize, { getFn })
+                  ? { passkey: true }
+                  : {}),
+                type: 'authorize',
+              },
+            }),
+      },
+    })
     const body = await Headless.read<Body>(
-      await Api.post(offline, '/v1/auth/code/verify', {
-        // The sign-in carries the authorization, whose code Tempo ID redeems in the same request.
-        headers: await Headless.redemption(auth),
-        json: {
-          code,
-          email,
-          ...(options.registration ? { registration: true } : {}),
-          ...((options.account ?? auth.account) === false
-            ? { tempo: false }
-            : withChain && chain !== undefined
-              ? { account: { chain } }
-              : {}),
-          ...(link
-            ? { link: { assertion, id: link } }
-            : {
-                continue: {
-                  authorize: prepared.authorize,
-                  // A passkey that owns the account signs the access key on this page, in place of a redirect.
-                  ...(Headless.steps(prepared.authorize, { getFn })
-                    ? { passkey: true }
-                    : {}),
-                  type: 'authorize',
-                },
-              }),
-        },
-      }),
+      response,
       // A refusal of a redirect URI that the app never passed names it.
       {
         redirectUri:
@@ -205,7 +206,24 @@ export async function signIn<
             ? prepared.authorize.redirect_uri
             : undefined,
       },
-    )
+    ).catch((error: unknown) => {
+      // A success response spent the code, so a retry with the code is refused, also where its body
+      // does not arrive.
+      if (
+        !response.ok ||
+        !(error instanceof RequestError) ||
+        error.status !== 0
+      )
+        throw error
+      return Api.signedIn(
+        new RequestError({
+          code: error.code,
+          message:
+            'The sign-in response ended before its body arrived, so the code is spent. Check the connection, then request a new code.',
+          status: 0,
+        }),
+      )
+    })
     return { body, sentAt }
   }
   // Tempo ID refuses a chain that it does not list before it spends the code, so the sign-in runs

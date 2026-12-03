@@ -296,7 +296,8 @@ export function email(options: email.Options = {}) {
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. Before the code verifies, `signedIn` is `false`
          *   and the session does not change. The request may have spent the code, so if Tempo ID
-         *   refuses it with `invalid_code`, request a new code.
+         *   refuses it with `invalid_code`, request a new code. If the body of the sign-in's success
+         *   response does not arrive, `signedIn` is `true`, and the code is spent.
          * @throws {Error} Named `AbortError`, when the user closes the prompt of the passkey that
          *   `link` names, or lets it time out. The code stays valid.
          * @throws {Authentication.SignFailedError} From `ox/webauthn`, when that ceremony fails
