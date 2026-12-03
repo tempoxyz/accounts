@@ -499,8 +499,20 @@ export function refresh(
           (error: unknown) => ({ error }),
         )
         if ('tokens' in result) return result.tokens
+        // A window that another context's unanswered attempt started guards the rotation that the
+        // attempt may have started, so the refresh ends as unanswered, and the session stays.
         if (result.error === late)
-          throw lastUnanswered ?? refusalError ?? lastError
+          throw (
+            lastUnanswered ??
+            (earlier === undefined
+              ? (refusalError ?? lastError)
+              : new RequestError({
+                  code: 'temporarily_unavailable',
+                  message:
+                    'No answer to an earlier send of the refresh token within its replay window. Retry later.',
+                  status: 0,
+                }))
+          )
         lastError = result.error
         if (unanswered(result.error)) lastUnanswered = result.error
         // A server error carries no answer, also with `invalid_grant`, so it never counts as a refusal.

@@ -5252,6 +5252,83 @@ describe('session.refresh', () => {
     `)
   }, 30_000)
 
+  test("keeps the session of an instance whose resend of a refused refresh token the replay window of another instance's unanswered sends blocks", async () => {
+    // Tempo ID answers none of the first instance's four sends, as during an outage. It refuses the
+    // second instance's send near the end of the replay window, while the first rotation can still
+    // return.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      if (sends.length <= 4)
+        return setTimeout(() => {
+          response.writeHead(503, { 'content-type': 'application/json' })
+          response.end('{"error":"temporarily_unavailable"}')
+        }, 100)
+      setTimeout(
+        () => {
+          response.writeHead(400, { 'content-type': 'application/json' })
+          response.end('{"error":"invalid_grant"}')
+        },
+        sends[0]! + 19_300 - Date.now(),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const create = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://tabs.example.com',
+        store,
+        url,
+      })
+    const instances = [create(), create()]
+
+    const errors = await Promise.all(
+      instances.map((accounts) =>
+        accounts.session
+          .accessToken()
+          .catch((error: Accounts.RequestError) => error.code),
+      ),
+    ).finally(() => server.close())
+
+    expect({
+      errors,
+      sends: sends.length,
+      statuses: instances.map(
+        (accounts) => accounts.session.status.get().status,
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "temporarily_unavailable",
+          "temporarily_unavailable",
+        ],
+        "sends": 5,
+        "statuses": [
+          "signedIn",
+          "signedIn",
+        ],
+      }
+    `)
+  }, 40_000)
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
