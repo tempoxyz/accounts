@@ -343,7 +343,7 @@ export const accounts = Accounts.create({
 
 :::
 
-The endpoint takes the payment credential in `Payment-Authorization` with mppx's `requiresAuth: true`, so the paid request carries both. An endpoint without it takes the credential in `Authorization`, so its paid request carries no identity.
+The endpoint takes the payment credential in `Payment-Authorization` with mppx's `requiresAuth: true`, so the paid request carries both. An endpoint without it takes the credential in `Authorization`, so its paid request carries no identity. If the endpoint refuses the access token with `invalid_token`, the tokens refresh once, and an unpaid request goes again with the new access token.
 
 For a DPoP token, each request carries a new proof of the instance's <SourceLink name="Config.dpop" path="src/Accounts.ts">`dpop`</SourceLink> key. A Bearer token, such as one that the store saved before the app set its <SourceLink name="Config.dpop" path="src/Accounts.ts">`dpop`</SourceLink> key, goes with the Bearer scheme and no proof.
 

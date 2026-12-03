@@ -821,6 +821,32 @@ export function mpp(options: mpp.Options = {}) {
             if (accessToken === undefined) return request
             return from(accessToken).prove(request, attempt)
           },
+          // The endpoint refused a live access token, such as one that expired at the endpoint
+          // first. One refresh separates that case from a Tempo ID session that ended elsewhere, as
+          // `session.fetch` does. mppx resends an unpaid request once, and never a paid one.
+          async retry(response, { request }) {
+            if (!(await Api.refusesToken(response))) return undefined
+            const sent = request.headers.get('Authorization')?.split(' ')[1]
+            const started = context.session.get()
+            if (!sent || !started?.refreshToken || ended()) return undefined
+            const subject = Session.subject(started)
+            // If another call replaced the refused token already, the resend sends its token. A
+            // refused refresh token ends the session, and the call returns the first response.
+            if (started.accessToken === sent) {
+              const failed = await instance.session.refresh().then(
+                () => false,
+                () => true,
+              )
+              if (failed) return undefined
+            }
+            // The resend never sends the token of another user that signed in during the refresh.
+            const latest = context.session.get()
+            if (!latest || ended() || Session.subject(latest) !== subject)
+              return undefined
+            if (!latest.accessToken || latest.accessToken === sent)
+              return undefined
+            return {}
+          },
         } satisfies ReturnType<typeof TempoId.Client.prover>
       }
 
@@ -1562,7 +1588,9 @@ export declare namespace mpp {
      * the access token, with a new proof of the instance's `dpop` key for a DPoP token, and the ID
      * token, which names the user's email address, until it expires. A token refresh may return no
      * ID token, and once the earlier one expires the requests carry none until the next sign-in, so
-     * an endpoint that requires the email can refuse a long session. A paid request to an endpoint
+     * an endpoint that requires the email can refuse a long session. If an endpoint refuses the
+     * live access token with `invalid_token`, as `session.fetch` reads it, the tokens refresh once,
+     * and an unpaid request goes again with the new access token. A paid request to an endpoint
      * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
      * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
      * identity.
