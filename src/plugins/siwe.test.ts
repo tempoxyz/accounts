@@ -190,6 +190,31 @@ describe('siwe.complete', () => {
     )
   })
 
+  test("throws at the creation of an instance for `accessTokens.clientIds` without the app's own client ID, also for a string that contains it", () => {
+    const error = (clientIds: readonly string[]) => {
+      try {
+        instance({ accessTokens: { clientIds } })
+        return undefined
+      } catch (error) {
+        return (error as Error).message
+      }
+    }
+
+    expect({
+      other: error(['https://other.example']),
+      own: error([origin]),
+      ownBesideOther: error(['https://other.example', origin]),
+      string: error(`${origin}/other` as never),
+    }).toMatchInlineSnapshot(`
+      {
+        "other": "Invalid \`accessTokens.clientIds\`: the client IDs do not name the app's own, https://app.example.com. Add it to \`clientIds\`.",
+        "own": undefined,
+        "ownBesideOther": undefined,
+        "string": "Invalid \`accessTokens.clientIds\`: the client IDs do not name the app's own, https://app.example.com. Add it to \`clientIds\`.",
+      }
+    `)
+  })
+
   test('stores the SIWE session of the account that signs a message of an unknown account', async () => {
     const { accounts } = instance()
     const account = privateKeyToAccount(generatePrivateKey())

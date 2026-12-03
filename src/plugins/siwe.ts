@@ -207,7 +207,8 @@ const webAuthnLimit = 1 + 2048
  *   B-->>P: { session }, Set-Cookie: __Host-tempo-id.sid
  * ```
  * @throws {Error} When `plugins` lacks the `backend` plugin, at `Accounts.create`.
- * @throws {Error} When `accessTokens.clientIds` is `'any'`.
+ * @throws {Error} When `accessTokens.clientIds` is `'any'`, or does not name the instance's
+ *   `clientId`, at `Accounts.create`.
  * @throws {Error} When neither `origin`, `redirectUri`, nor `clientId` names an `http` or `https`
  *   origin, at `Accounts.create`.
  *
@@ -347,6 +348,19 @@ function server(options: siwe.Options) {
           "Missing `origin`: neither `redirectUri` nor `clientId` is an `http` or `https` URL that names the app's origin. Pass the app's public origin as `origin`.",
         )
       })()
+      // A sign-in with an access key proves this app only with a token of its own client ID, so the
+      // client IDs that the verifier accepts name it.
+      const clientIds = options.accessTokens?.clientIds ?? [
+        instance.config.clientId,
+      ]
+      // A string is no list, and its `includes` would match a part of a client ID.
+      if (
+        typeof clientIds === 'string' ||
+        !clientIds.includes(instance.config.clientId)
+      )
+        throw new Error(
+          `Invalid \`accessTokens.clientIds\`: the client IDs do not name the app's own, ${instance.config.clientId}. Add it to \`clientIds\`.`,
+        )
       const sessions = held[BackendOperations.key] as backend.Operations
       // The instance's `viem` plugin, or one of the plugin's own, resolves each chain and transport.
       const client =
@@ -680,10 +694,10 @@ function server(options: siwe.Options) {
               import('../AccessToken.js'),
               import('../Challenge.js'),
             ])
-            accessTokens ??= AccessToken.create(
-              instance.config,
-              options.accessTokens,
-            )
+            accessTokens ??= AccessToken.create(instance.config, {
+              ...options.accessTokens,
+              clientIds,
+            })
             const token = await AccessToken.verifyRequest(accessTokens, {
               request,
             })
@@ -802,8 +816,8 @@ export declare namespace siwe {
      * The options of `AccessToken.create` for the access tokens that prove a sign-in with an access
      * key, which signs a key authorization in place of the message, such as `clientIds` for
      * several apps, or `issuer` for a `url` that reaches Tempo ID at an internal address. Defaults
-     * to the instance's client ID and URL. `clientIds: 'any'` throws, since another app's token
-     * proves no sign-in for this app.
+     * to the instance's client ID and URL. `clientIds: 'any'`, and `clientIds` without the
+     * instance's client ID, throw, since another app's token proves no sign-in for this app.
      */
     accessTokens?: AccessTokenModule.create.Options | undefined
     /**
