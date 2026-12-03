@@ -153,6 +153,46 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: alarm deletes every expired entry in one call to the storage, and keeps the alarm of the live one', async () => {
+    const { result } = await run([
+      'const deletes = []',
+      'const storage = this.ctx.storage',
+      'const counted = DurableObjectStore.create({',
+      '  delete: (keys) => (deletes.push(keys.length), storage.delete(keys)),',
+      '  get: (key) => storage.get(key),',
+      '  getAlarm: () => storage.getAlarm(),',
+      '  list: (options) => storage.list(options),',
+      '  put: (key, value) => storage.put(key, value),',
+      '  setAlarm: (time) => storage.setAlarm(time),',
+      '})',
+      'const expiresAt = Date.now() - 1',
+      // The entries are written without an alarm, so only this call of `alarm` deletes them.
+      "for (const key of ['a', 'b', 'c']) {",
+      "  await storage.put('value:' + key, { expiresAt, value: key })",
+      "  await storage.put('expires:' + key, expiresAt)",
+      '}',
+      'const live = Date.now() + 3_600_000',
+      "await storage.put('value:live', { expiresAt: live, value: 'live' })",
+      "await storage.put('expires:live', live)",
+      'await counted.alarm()',
+      'const keys = [...(await storage.list()).keys()]',
+      'return Response.json({ alarm: (await storage.getAlarm()) === live, deletes, keys })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+        "deletes": [
+          6,
+        ],
+        "keys": [
+          "expires:live",
+          "value:live",
+        ],
+      }
+    `)
+  }, 30_000)
+
   test('behavior: takeItem returns a value to one of concurrent calls, and no expired value', async () => {
     const { result } = await run([
       "await store.setItem('challenge', 'value')",

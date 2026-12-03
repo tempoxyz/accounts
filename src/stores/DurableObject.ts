@@ -68,19 +68,27 @@ export function create(storage: create.Storage): create.ReturnType {
     async alarm() {
       const expiries = await storage.list<number>({ prefix: expiryPrefix })
       const now = Date.now()
+      const expired: string[] = []
       let next: number | undefined
       for (const [name, expiresAt] of expiries) {
         if (expiresAt <= now) {
-          await storage.delete([
-            name,
-            `${valuePrefix}${name.slice(expiryPrefix.length)}`,
-          ])
+          expired.push(name, `${valuePrefix}${name.slice(expiryPrefix.length)}`)
           continue
         }
         if (next === undefined || expiresAt < next) next = expiresAt
       }
       // An alarm can fire more than once, so it deletes only expired entries, and sets the next one.
-      if (next !== undefined) await storage.setAlarm(next)
+      // The deletions and the next alarm are independent, so they run together.
+      await Promise.all([
+        ...Array.from(
+          { length: Math.ceil(expired.length / deleteLimit) },
+          (_, index) =>
+            storage.delete(
+              expired.slice(index * deleteLimit, (index + 1) * deleteLimit),
+            ),
+        ),
+        next === undefined ? undefined : storage.setAlarm(next),
+      ])
     },
     // The instances in the object hear each other's saved changes through it. A Worker with a
     // compatibility date before 2025-05-05 has no `WeakRef`, so its instances read sign-outs from
@@ -153,14 +161,18 @@ export declare namespace create {
   /** A {@link Store.Store} with `alarm` and `takeItem`. */
   type ReturnType = Store.Store & {
     /**
-     * Deletes the expired entries, and sets the alarm for the earliest expiry left. An alarm can
-     * fire more than once, so a second call deletes nothing new.
+     * Deletes the expired entries, and sets the alarm for the earliest expiry left. One call to the
+     * storage deletes up to 64 expired entries. An alarm can fire more than once, so a second call
+     * deletes nothing new.
      */
     alarm: () => Promise<void>
     /** Reads the value at `key` and deletes it in one step. Of concurrent calls, one receives it. */
     takeItem: (key: string) => Promise<unknown>
   }
 }
+
+/** The most keys that one `delete` of a Durable Object's storage takes. */
+const deleteLimit = 128
 
 /**
  * The key prefixes of each entry's expiry and value in a Durable Object's storage. Every key of the
