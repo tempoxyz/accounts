@@ -1324,12 +1324,36 @@ export type Accounts<
      *   })
      * ```
      */
-    pay: <
+    pay: (<
       const parameters extends AccountActions.pay.Parameters &
         Pick<Payment.Payment, 'session'>,
     >(
       parameters: parameters,
-    ) => Promise<AccountActions.pay.ReturnType<parameters> & PayAuth<plugins>>
+    ) => Promise<
+      AccountActions.pay.ReturnType<parameters> & PayAuth<plugins>
+    >) & {
+      /**
+       * Loads the payment page of a later `pay` in a hidden dialog's frame, so `pay` shows the
+       * payment at once, with its quote, and no skeleton. Call it once the app knows the payment,
+       * such as when its payment form opens, and again when the payment changes. It takes the
+       * parameters of `pay`, except `attempt`, `challenge`, `session`, and `signal`, and resolves
+       * once the frame starts to load. It never rejects.
+       *
+       * The next `pay` of the same payment takes the frame. Without `account`, the frame pays from
+       * the session's account on the payment's chain, and without either it loads nothing. A
+       * plugin's send, such as the `viem` plugin's, runs first, and the frame shows only if it sends
+       * nothing. It loads nothing where `Actions.account.pay_preload` loads nothing. A sign-out
+       * closes the frame.
+       *
+       * @example
+       * ```ts
+       * const payment = { account, amount: '5', to, token: 'ousd' }
+       * await accounts.pay.preload(payment)
+       * button.onclick = () => accounts.pay(payment)
+       * ```
+       */
+      preload: (parameters: AccountActions.pay_preload.Options) => Promise<void>
+    }
     /** The session of the instance's user. */
     session: {
       /**
@@ -2069,6 +2093,8 @@ export function create<
         await plugin.hooks?.afterSignIn?.(context, session)
     },
     async onSignOut() {
+      // The preloaded payment frame shows the payment of the session that loaded it.
+      AccountActions.pay_discard(config)
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
     // The revocation ends the app's session, and keeps the user's Tempo ID session unless `logout`.
@@ -3255,6 +3281,7 @@ export function create<
     // call ends no session.
     if (options.everywhere && ClientId.thirdParty(config.clientId))
       throw new EverywhereNotAllowedError()
+    AccountActions.pay_discard(config)
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
     const before = (async () => {
@@ -3271,6 +3298,26 @@ export function create<
     await before
     for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
   }
+
+  // `pay.preload` loads the frame that the next `pay` of the payment takes.
+  Object.assign(instance.pay as object, {
+    async preload(parameters: AccountActions.pay_preload.Options) {
+      // Only the session's account on the instance's chain names the account without a read, as
+      // `pay` names it.
+      const chainId = parameters.chainId ?? chain.get()
+      const account =
+        parameters.account ??
+        (chainId === chain.get()
+          ? context.session.get()?.account?.address
+          : undefined)
+      if (!account) return
+      await AccountActions.pay_preload(config, {
+        ...parameters,
+        account,
+        chainId,
+      })
+    },
+  })
 
   for (const plugin of plugins) {
     if (!plugin.extend) continue

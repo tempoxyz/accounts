@@ -340,6 +340,50 @@ test.describe('pay', () => {
     })
   })
 
+  test('loads the payment page in a hidden frame with `pay.preload`, which the next `pay` of the payment shows with no second load', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    const key = await Web.enter_dialog(page, { capture, code, email })
+    const before = await balance(key.account)
+    const urls: URL[] = []
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      if (request.isNavigationRequest() && url.pathname === '/embed/pay')
+        urls.push(url)
+    })
+
+    await test.step('loads the payment page once, and shows no dialog', async () => {
+      expect(
+        await Playwright.run(page, {
+          name: 'Preload the payment of 150 OUSD',
+          timeout,
+        }),
+      ).toMatchObject({ state: 'fulfilled' })
+
+      await expect.poll(() => urls.length).toBe(1)
+      expect(urls[0]?.searchParams.get('amount')).toBe('150')
+      await Playwright.uncovered(page)
+      await capture('preloaded')
+    })
+
+    await test.step('shows the loaded frame at `pay`, once the access key sends nothing', async () => {
+      await Playwright.start(page, { name: 'Pay 150 OUSD' })
+      const payment = await Playwright.payment(await Playwright.dialog(page))
+      await capture('payment page')
+      expect(urls).toHaveLength(1)
+      await payment.reject.click()
+
+      expect(await paid(page, 'Pay 150 OUSD')).toMatchObject({
+        state: 'rejected',
+        value: { code: 'access_denied', name: 'Accounts.RequestError' },
+      })
+      expect(await balance(key.account)).toBe(before)
+    })
+  })
+
   test('rejects a payment that the user rejects on the payment page, or closes, and sends nothing', async ({
     capture,
     code,
