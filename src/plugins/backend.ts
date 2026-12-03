@@ -10,6 +10,7 @@ import type * as Accounts from '../Accounts.js'
 import {
   GuestSessionError,
   LocalSessionError,
+  PendingNotFoundError,
   RequestError,
 } from '../Accounts.js'
 import * as AccessToken from '../AccessToken.js'
@@ -20,11 +21,24 @@ import * as Api from '../internal/Api.js'
 import * as BackendCookie from '../internal/BackendCookie.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
+import { authorizeUrl } from '../internal/Request.js'
+import * as Seal from '../internal/Seal.js'
 import * as LogoutToken from '../LogoutToken.js'
 import * as SignIn from '../internal/SignIn.js'
+import type * as Pending from '../internal/Pending.js'
 import * as Plugin from '../Plugin.js'
 import * as Session_ from '../Session.js'
 import type { Store } from '../Store.js'
+
+/** A redirect sign-in in progress, as `start` seals it with `secret`. */
+type Sealed = {
+  /** When the sign-in started, in milliseconds. */
+  createdAt: number
+  /** How long the sign-in lasts, in milliseconds. */
+  lifetime: number
+  /** The sign-in's PKCE verifier, `state`, and redirect URI. */
+  pending: Pending.WithoutAccessKey
+}
 
 /**
  * Returns the plugin of a backend's sessions: one for each of its users, under an opaque session ID
@@ -92,6 +106,11 @@ import type { Store } from '../Store.js'
  * ```
  */
 export function backend(options: backend.Options) {
+  const { secret } = options
+  if (secret !== undefined && secret.length < Seal.minLength)
+    throw new TypeError(
+      `Invalid \`secret\`: it holds ${secret.length} characters, below ${Seal.minLength}. Use at least ${Seal.minLength} random characters, such as from \`openssl rand -base64 32\`.`,
+    )
   return Plugin.from({
     actions: (context) => {
       const { config } = context
@@ -167,7 +186,11 @@ export function backend(options: backend.Options) {
         complete: (
           parameters: backend.complete.Parameters,
         ): Promise<backend.Session.TempoId> =>
-          redeem({ id: parameters.id, url: parameters.url }),
+          redeem({
+            id: parameters.id,
+            sealed: parameters.sealed,
+            url: parameters.url,
+          }),
         /**
          * Ends the connection of the app and the session's user at
          * `POST /v1/connection/disconnect`, with the session's access token, after a refresh if
@@ -533,14 +556,54 @@ export function backend(options: backend.Options) {
          */
         start(
           parameters: backend.start.Parameters = {},
-        ): Promise<{ id: string; url: string }> {
-          const accessKey = SignIn.accessKey(context, parameters.accessKey)
+        ): Promise<backend.start.ReturnType> {
+          // A request with an access key needs the approval page, which `prompt=none` forbids, so the
+          // default access key gives way, and an explicit one fails before any I/O.
+          const silent = parameters.prompt === 'none'
+          const accessKey = SignIn.accessKey(
+            context,
+            silent ? (parameters.accessKey ?? false) : parameters.accessKey,
+          )
           const id = parameters.id ?? newId()
           try {
+            if (silent && accessKey)
+              throw new Error(
+                'Invalid `accessKey`: `prompt: "none"` shows no approval page, so it requests no access key. Remove `accessKey`, or remove `prompt`.',
+              )
             BackendSessions.checkId(id)
           } catch (error) {
             return Promise.reject(error)
           }
+          // With `secret`, a sign-in without an access key seals its state into the pending cookie,
+          // so the start writes nothing to the store. An access key's private key stays in the store.
+          if (secret && !accessKey)
+            return (async () => {
+              const { pending, url } = await authorizeUrl(config, {
+                display: parameters.display,
+                funding: parameters.funding,
+                // No backend sign-in starts a guest session, so none offers one.
+                guest: false,
+                loginHint: parameters.loginHint,
+                par: parameters.par,
+                prompt: parameters.prompt,
+                redirectUri: parameters.redirectUri ?? config.redirectUri,
+                resource: parameters.resource ?? config.resource,
+              })
+              // A redirect lasts as long as the store keeps one: 10 minutes, or 20 with a funding page.
+              const lifetime = (parameters.funding ? 20 : 10) * 60 * 1000
+              // The value binds the app and the session ID, so another app with the same secret, or
+              // another session, opens nothing.
+              const sealed = await Seal.seal(
+                { createdAt: Date.now(), lifetime, pending },
+                { context: `${config.clientId} ${id}`, secret },
+              )
+              return {
+                id,
+                ...(parameters.prompt ? { prompt: parameters.prompt } : {}),
+                sealed,
+                url,
+              }
+            })()
           // A Durable Object builds a configuration of its own, without the instance's chain and
           // redirect URI, so the request names both.
           return sessions.start({
@@ -593,8 +656,10 @@ export function backend(options: backend.Options) {
       async function redeem(
         parameters: Parameters<backend.Operations['complete']>[0],
       ) {
-        const { id, replace, url } = parameters
-        const session = await sessions.complete({ id, url })
+        const { id, replace, sealed, url } = parameters
+        const session = sealed
+          ? await unseal({ id, sealed, url })
+          : await sessions.complete({ id, url })
         await Promise.all([
           session.sid
             ? link({
@@ -607,6 +672,28 @@ export function backend(options: backend.Options) {
           replace?.(),
         ])
         return session
+      }
+
+      /**
+       * Redeems the callback `url` of a sealed start under the session ID `id`, and saves its
+       * session. A value that `secret` did not seal for `id`, or that expired, names no sign-in.
+       */
+      async function unseal(parameters: {
+        id: string
+        sealed: string
+        url: string
+      }) {
+        const { id, url } = parameters
+        const opened = secret
+          ? ((await Seal.open(parameters.sealed, {
+              context: `${config.clientId} ${id}`,
+              secret,
+            })) as Sealed | undefined)
+          : undefined
+        if (!opened || opened.createdAt + opened.lifetime <= Date.now())
+          throw new PendingNotFoundError()
+        // The sessions redeem the code in the same order with a sign-out as a stored sign-in's.
+        return sessions.complete({ id, pending: opened.pending, url })
       }
 
       /** Returns when Tempo ID issued the session's tokens, from its access token, or `undefined`. */
@@ -833,12 +920,30 @@ export declare namespace backend {
      * instance's own app, and the origin of the instance's `url` as the issuer.
      */
     logoutToken?: LogoutToken.create.Options | undefined
+    /**
+     * The secret that seals each redirect sign-in without an access key into its pending cookie, at
+     * least 32 random characters. The start then writes nothing to the store. The callback passes
+     * the opened state to the sessions, which redeem the code with their own client credentials,
+     * such as the configuration of `DurableObject.sessions`, and redeem each sign-in once. A
+     * sign-in with an access key keeps its state in the store, since it holds the access key's
+     * private key. A new secret ends the sign-ins in progress. Absent, every sign-in keeps its
+     * state in the store.
+     */
+    secret?: string | undefined
   }
 
   /** The operations of the sessions, with the session ID that each takes. */
   type Sessions = {
-    /** Redeems the callback of the session's redirect, and stores the session. */
-    complete: (options: complete.Parameters) => Promise<Session.TempoId>
+    /**
+     * Redeems the callback of the session's redirect, and stores the session. With `secret`, a
+     * sealed sign-in passes its opened state as `pending`, in place of the store's.
+     */
+    complete: (
+      options: Omit<complete.Parameters, 'sealed'> & {
+        /** The opened state of a sealed sign-in. Absent, the store holds the sign-in in progress. */
+        pending?: Pending.WithoutAccessKey | undefined
+      },
+    ) => Promise<Session.TempoId>
     /** Revokes the session's refresh token, then deletes the session, or only deletes it. */
     end: (options: end.Parameters) => Promise<void>
     /** Returns the session, after a refresh if necessary, or `undefined` without one. */
@@ -880,7 +985,7 @@ export declare namespace backend {
     /** Starts the session's redirect sign-in, and returns the URL of Tempo ID's page. */
     start: (
       options: BackendSessions.start.Options & { id: string },
-    ) => Promise<{ id: string; url: string }>
+    ) => Promise<backend.start.ReturnType>
     /**
      * The store that every process of the app shares, which holds the `viem` plugin's marks of
      * registered access keys, also when the instance has a `store`. Absent, the marks live in the
@@ -930,6 +1035,11 @@ export declare namespace backend {
     type Parameters = {
       /** The session ID that `start` returned. */
       id: string
+      /**
+       * The sealed state that `start` returned with `secret`. Absent, the store holds the sign-in in
+       * progress.
+       */
+      sealed?: string | undefined
       /** The callback URL that Tempo ID redirected to. */
       url: string
     }
@@ -1027,9 +1137,12 @@ export declare namespace backend {
       /**
        * `login` requests a new sign-in of a user whom the browser holds signed in, as OpenID
        * Connect's `prompt=login`, such as to sign in to another account. Absent, Tempo ID reuses
-       * a session that the browser holds.
+       * a session that the browser holds. `none` shows no Tempo ID page, as OpenID Connect's
+       * `prompt=none`: a browser without a Tempo ID session returns `login_required` to the
+       * callback. A request with an access key needs the approval page, so `none` requests none
+       * by default, and rejects an explicit `accessKey`.
        */
-      prompt?: 'login' | undefined
+      prompt?: 'login' | 'none' | undefined
       /** Where Tempo ID redirects back to. Defaults to the instance's `redirectUri`. */
       redirectUri?: string | undefined
       /**
@@ -1042,6 +1155,14 @@ export declare namespace backend {
        * Defaults to the instance's `resource`, or else Tempo ID's origin.
        */
       resource?: Accounts.Config['resource']
+    }
+
+    type ReturnType = BackendSessions.start.ReturnType & {
+      /**
+       * With `secret`, the sign-in's state, sealed for a cookie, for a sign-in without an access key.
+       * The store then holds nothing of the sign-in. Absent, the store holds it.
+       */
+      sealed?: string | undefined
     }
   }
 }

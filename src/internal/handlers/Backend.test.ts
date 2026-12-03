@@ -11,12 +11,14 @@ import { parseSiweMessage } from 'viem/siwe'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../../Accounts.js'
 import { backend } from '../../plugins/backend.js'
+import { relay } from '../../plugins/relay.js'
 import { siwe } from '../../plugins/siwe.js'
 import { viem } from '../../plugins/viem.js'
 import * as Session from '../../Session.js'
 import * as Store from '../../Store.js'
 import * as Api from '../Api.js'
 import * as BackendCookie from '../BackendCookie.js'
+import * as BackendSessions from '../BackendSessions.js'
 import * as Backend from './Backend.js'
 
 const origin = 'https://app.example.com'
@@ -221,6 +223,7 @@ describe('fetch', () => {
         "__Host-tempo-id.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "__Host-tempo-id.pending=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "__Host-tempo-id.return=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.failed=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300",
       ]
     `)
   })
@@ -315,7 +318,9 @@ describe('fetch', () => {
       status: foreign.status,
     }).toMatchInlineSnapshot(`
       {
-        "cookies": [],
+        "cookies": [
+          "__Host-tempo-id.failed=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300",
+        ],
         "location": null,
         "status": 200,
       }
@@ -370,14 +375,18 @@ describe('fetch', () => {
     expect(results).toMatchInlineSnapshot(`
       [
         {
-          "cookies": [],
+          "cookies": [
+            "__Host-tempo-id.failed",
+          ],
           "locations": [
             "302 /a?error=access_denied",
             "302 /b?error=access_denied",
           ],
         },
         {
-          "cookies": [],
+          "cookies": [
+            "__Host-tempo-id.failed",
+          ],
           "locations": [
             "302 /b?error=access_denied",
             "302 /a?error=access_denied",
@@ -451,11 +460,14 @@ describe('fetch', () => {
       ),
     }).toMatchInlineSnapshot(`
       {
-        "cookies": [],
+        "cookies": [
+          "__Host-tempo-id.failed",
+        ],
         "kept": [
           "__Host-tempo-id.pending",
           "__Host-tempo-id.return",
           "__Host-tempo-id.pending.<id>",
+          "__Host-tempo-id.failed",
         ],
         "locations": [
           "302 /a?error=access_denied",
@@ -501,7 +513,7 @@ describe('fetch', () => {
         ),
     }).toMatchInlineSnapshot(`
       {
-        "cookie": "",
+        "cookie": "__Host-tempo-id.failed=1",
         "locations": [
           "302 /a?error=access_denied",
           "302 /b?error=access_denied",
@@ -962,7 +974,11 @@ describe('fetch', () => {
         "no-referrer",
       ]
     `)
-    expect(response.headers.getSetCookie()).toMatchInlineSnapshot(`[]`)
+    expect(response.headers.getSetCookie()).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-id.failed=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300",
+      ]
+    `)
     expect(await response.text()).toContain(
       "new BroadcastChannel('tempo-id:dialog:' + state)",
     )
@@ -1662,6 +1678,7 @@ describe('fetch', () => {
     expect(response.headers.getSetCookie()).toMatchInlineSnapshot(`
       [
         "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
       ]
     `)
     expect(await accounts.backend.get({ id })).toMatchInlineSnapshot(
@@ -1794,6 +1811,7 @@ describe('fetch', () => {
     expect(response.headers.getSetCookie()).toMatchInlineSnapshot(`
       [
         "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
       ]
     `)
   })
@@ -2632,6 +2650,694 @@ describe('session.get', () => {
   })
 })
 
+describe('authenticate', () => {
+  const page = `${origin}/notes?tab=1`
+  const navigate = {
+    accept: 'text/html',
+    'sec-fetch-dest': 'document',
+    'sec-fetch-mode': 'navigate',
+  }
+
+  test('returns the session that the cookie names', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+
+    const result = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: { ...navigate, cookie: `__Host-tempo-id.sid=${id}` },
+      }),
+    )
+
+    expect(
+      result.type === 'session' &&
+        result.session.method === 'tempo-id' &&
+        result.session.user,
+    ).toMatchInlineSnapshot(`
+      {
+        "email": "user@example.com",
+        "id": "user_1",
+      }
+    `)
+  })
+
+  test('redirects a navigation without a session to Tempo ID, with no access key and no prompt, back to the page', async () => {
+    const accounts = instance({ accessKey: { expiry: 3600 } })
+
+    const result = await accounts.handler.authenticate(
+      new Request(page, { headers: navigate }),
+    )
+    const response = result.type === 'response' ? result.response : undefined
+    const location = new URL(response!.headers.get('location')!)
+
+    expect(response!.status).toMatchInlineSnapshot(`302`)
+    expect(location.origin + location.pathname).toMatchInlineSnapshot(
+      `"http://127.0.0.1:9/oauth2/authorize"`,
+    )
+    expect(
+      ['key_authorization', 'prompt', 'request_uri'].map((name) =>
+        location.searchParams.get(name),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        null,
+        null,
+        null,
+      ]
+    `)
+    expect(
+      response!.headers.getSetCookie().map(masked)[0],
+    ).toMatchInlineSnapshot(
+      `"__Host-tempo-id.pending.<id>=<start>:%2Fnotes%3Ftab%3D1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600"`,
+    )
+  })
+
+  test('pushes the request with par, or with an access key of an app that pushes, and without both does not', async () => {
+    const accounts = Accounts.create({
+      clientId: origin,
+      clientSecret: 'secret',
+      handler: { basePath: '/accounts' },
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = await Promise.all(
+      [{}, { par: true }, { accessKey: { expiry: 3600 } }].map((options) =>
+        accounts.handler
+          .authenticate(new Request(page, { headers: navigate }), options)
+          .then(
+            (result) =>
+              result.type === 'response' &&
+              `${result.response.status} ${new URL(result.response.headers.get('location') ?? 'http://127.0.0.1:9/no-location').pathname}`,
+            (error: unknown) => (error as Error).name,
+          ),
+      ),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "302 /oauth2/authorize",
+        "503 /no-location",
+        "Accounts.RequestError",
+      ]
+    `)
+  })
+
+  test('answers 401 to a request that is no navigation, such as a fetch or a frame, and sets no cookie', async () => {
+    const accounts = instance()
+
+    const responses = await Promise.all(
+      [
+        { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors' },
+        { 'sec-fetch-dest': 'iframe', 'sec-fetch-mode': 'navigate' },
+        { accept: 'application/json' },
+      ].map(async (headers) => {
+        const result = await accounts.handler.authenticate(
+          new Request(page, { headers }),
+        )
+        return result.type === 'response' ? result.response : undefined
+      }),
+    )
+
+    expect(
+      await Promise.all(
+        responses.map(async (response) => [
+          response!.status,
+          (await response!.json()) as unknown,
+          response!.headers.getSetCookie(),
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          401,
+          {
+            "error": "login_required",
+            "error_description": "Missing session: the request names no session of the app. Sign in, then send the request again.",
+          },
+          [],
+        ],
+        [
+          401,
+          {
+            "error": "login_required",
+            "error_description": "Missing session: the request names no session of the app. Sign in, then send the request again.",
+          },
+          [],
+        ],
+        [
+          401,
+          {
+            "error": "login_required",
+            "error_description": "Missing session: the request names no session of the app. Sign in, then send the request again.",
+          },
+          [],
+        ],
+      ]
+    `)
+  })
+
+  test('answers a page that a refused sign-in returned to with a 401 page, and redirects from an error that no refusal set, unless the browser sends no cookie', async () => {
+    const accounts = instance()
+    const start = await accounts.handler.authenticate(
+      new Request(page, { headers: navigate }),
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const callback = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+        { headers: { cookie: cookies(started!) } },
+      ),
+    )
+
+    const returned = await accounts.handler.authenticate(
+      new Request(`${origin}${callback.headers.get('location')}`, {
+        headers: { ...navigate, cookie: cookies(started!, callback) },
+      }),
+    )
+    const typed = await accounts.handler.authenticate(
+      new Request(`${page}&error=access_denied`, {
+        headers: { ...navigate, cookie: 'theme=dark' },
+      }),
+    )
+    const cookieless = await accounts.handler.authenticate(
+      new Request(`${page}&error=invalid_request`, { headers: navigate }),
+    )
+    const foreign = await accounts.handler.authenticate(
+      new Request(`${origin}//evil.example/?error=x`, { headers: navigate }),
+    )
+
+    expect([
+      callback.headers.get('location'),
+      returned.type === 'response' && [
+        returned.response.status,
+        await returned.response.text(),
+      ],
+      typed.type === 'response' && typed.response.status,
+      cookieless.type === 'response' && cookieless.response.status,
+      foreign.type === 'response' &&
+        (await foreign.response.text()).match(/href="([^"]*)"/)?.[1],
+    ]).toMatchInlineSnapshot(`
+      [
+        "/notes?tab=1&error=access_denied",
+        [
+          401,
+          "<!doctype html><meta charset="utf-8"><title>Sign-in</title><p>The sign-in did not finish.</p><p><a href="/notes?tab=1">Sign in again</a></p>",
+        ],
+        302,
+        401,
+        "/",
+      ]
+    `)
+  })
+
+  test("passes the handler's own routes and a request with an Authorization header, so the route reads its session", async () => {
+    const accounts = Accounts.create({
+      clientId: origin,
+      handler: { basePath: '/accounts', relay: true },
+      plugins: [
+        backend({ store: Store.memory() }),
+        relay({ apiKey: 'tempo:sk:test', verify: false }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = await Promise.all(
+      [
+        new Request(`${origin}/accounts/auth/callback?code=code&state=state`, {
+          headers: navigate,
+        }),
+        new Request(`${origin}/accounts/auth/login`, { headers: navigate }),
+        new Request(`${origin}/accounts/relay`, {
+          headers: { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors' },
+          method: 'OPTIONS',
+        }),
+        new Request(page, {
+          headers: {
+            authorization: 'Bearer token',
+            'sec-fetch-dest': 'empty',
+            'sec-fetch-mode': 'cors',
+          },
+        }),
+      ].map((request) => accounts.handler.authenticate(request)),
+    )
+
+    expect(results.map((result) => result.type)).toMatchInlineSnapshot(`
+      [
+        "signedOut",
+        "signedOut",
+        "signedOut",
+        "signedOut",
+      ]
+    `)
+  })
+
+  test('asks for prompt=login after a sign-out from the app in authenticate, and not in GET /login, which a user starts', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    const logout = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: { cookie: `__Host-tempo-id.sid=${id}`, origin },
+        method: 'POST',
+      }),
+    )
+
+    const result = await accounts.handler.authenticate(
+      new Request(page, { headers: { ...navigate, cookie: cookies(logout) } }),
+    )
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login`, {
+        headers: { cookie: cookies(logout) },
+      }),
+    )
+    const silent = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: {
+          ...navigate,
+          cookie: `${cookies(logout)}; tempo-id-signed-in=1`,
+        },
+      }),
+      { mode: 'silent' },
+    )
+
+    expect(
+      [result.type === 'response' ? result.response : undefined, login].map(
+        (response) =>
+          new URL(response!.headers.get('location')!).searchParams.get(
+            'prompt',
+          ),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        "login",
+        null,
+      ]
+    `)
+    expect(silent).toMatchInlineSnapshot(`
+      {
+        "type": "signedOut",
+      }
+    `)
+  })
+
+  test('silent: renders signed out without a hint cookie, and redirects with prompt=none and no access key with one', async () => {
+    const accounts = instance({ accessKey: { expiry: 3600 } })
+
+    const [without, signedIn, account, unhinted] = await Promise.all(
+      [
+        { cookie: '', hint: true },
+        { cookie: 'tempo-id-signed-in=1', hint: true },
+        {
+          cookie: 'tempo-id-account=0x0000000000000000000000000000000000000001',
+          hint: true,
+        },
+        { cookie: '', hint: false },
+      ].map((entry) =>
+        accounts.handler.authenticate(
+          new Request(page, { headers: { ...navigate, cookie: entry.cookie } }),
+          { hint: entry.hint, mode: 'silent' },
+        ),
+      ),
+    )
+
+    expect(without).toMatchInlineSnapshot(`
+      {
+        "type": "signedOut",
+      }
+    `)
+    expect(
+      [signedIn, account, unhinted].map((result) => {
+        const response =
+          result?.type === 'response' ? result.response : undefined
+        const location = new URL(response!.headers.get('location')!)
+        return [
+          location.searchParams.get('prompt'),
+          location.searchParams.get('key_authorization'),
+          masked(response!.headers.getSetCookie()[0]!),
+        ]
+      }),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "none",
+          null,
+          "__Host-tempo-id.pending.<id>=<start>~:%2Fnotes%3Ftab%3D1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        ],
+        [
+          "none",
+          null,
+          "__Host-tempo-id.pending.<id>=<start>~:%2Fnotes%3Ftab%3D1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        ],
+        [
+          "none",
+          null,
+          "__Host-tempo-id.pending.<id>=<start>~:%2Fnotes%3Ftab%3D1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        ],
+      ]
+    `)
+  })
+
+  test('silent: a callback with login_required returns to the page without error, and the browser stays checked', async () => {
+    const accounts = instance()
+    const start = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+      }),
+      { mode: 'silent' },
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+
+    const callback = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=login_required&state=${state}`,
+        { headers: { cookie: cookies(started!) } },
+      ),
+    )
+    const again = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: {
+          ...navigate,
+          cookie: `${cookies(started!, callback)}; tempo-id-signed-in=1`,
+        },
+      }),
+      { mode: 'silent' },
+    )
+
+    expect(callback.headers.get('location')).toMatchInlineSnapshot(
+      `"/notes?tab=1"`,
+    )
+    expect(
+      callback.headers
+        .getSetCookie()
+        .filter((cookie) => cookie.startsWith('__Host-tempo-id.checked')),
+    ).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-id.checked=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600",
+      ]
+    `)
+    expect(again).toMatchInlineSnapshot(`
+      {
+        "type": "signedOut",
+      }
+    `)
+  })
+
+  test('silent: a callback with another refusal, such as server_error, returns to the page without error, and checks the browser for a minute, so it does not loop', async () => {
+    const accounts = instance()
+    const start = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+      }),
+      { mode: 'silent' },
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+
+    const callback = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=server_error&state=${state}`,
+        { headers: { cookie: cookies(started!) } },
+      ),
+    )
+
+    const again = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: {
+          ...navigate,
+          cookie: `${cookies(started!, callback)}; tempo-id-signed-in=1`,
+        },
+      }),
+      { mode: 'silent' },
+    )
+
+    expect([
+      callback.headers.get('location'),
+      callback.headers
+        .getSetCookie()
+        .filter((cookie) =>
+          /^__Host-tempo-id\.(checked|failed)=1/.test(cookie),
+        ),
+      again.type,
+    ]).toMatchInlineSnapshot(`
+      [
+        "/notes?tab=1",
+        [
+          "__Host-tempo-id.checked=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60",
+        ],
+        "signedOut",
+      ]
+    `)
+  })
+
+  test('silent: renders a page signed out when a store of an earlier release drops prompt=none, and redirects for a custom store that names it only in its URL', async () => {
+    /** Returns the result of a silent `authenticate` on a store whose `start` returns only `id` and `url`. */
+    async function silent(options: { drop: boolean }) {
+      const accounts = Accounts.create({
+        clientId: origin,
+        handler: { basePath: '/accounts' },
+        plugins: [
+          backend({
+            sessions: () => {
+              const sessions = BackendSessions.create(
+                Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
+                { store: Store.memory() },
+              )
+              // An object of an earlier release builds the request without `prompt`. A custom
+              // store keeps it in the URL. Neither returns it.
+              return {
+                ...sessions,
+                async start(parameters) {
+                  const { prompt, ...rest } = parameters ?? {}
+                  const { id, url } = await sessions.start(
+                    options.drop ? rest : { ...rest, prompt },
+                  )
+                  return { id, url }
+                },
+              }
+            },
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+        }),
+        { mode: 'silent' },
+      )
+      return result.type === 'response'
+        ? new URL(result.response.headers.get('location')!).searchParams.get(
+            'prompt',
+          )
+        : result.type
+    }
+
+    const results = [
+      await silent({ drop: true }),
+      await silent({ drop: false }),
+    ]
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "signedOut",
+        "none",
+      ]
+    `)
+  })
+
+  test('secret: seals the sign-in into its cookie, writes nothing to the store, redeems a refusal through it, and redeems nothing with a changed cookie', async () => {
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [
+        backend({ secret: 'a-secret-of-at-least-32-characters!', store }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const start = await accounts.handler.authenticate(
+      new Request(page, { headers: navigate }),
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const pending = started!.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith('__Host-tempo-id.pending.'))!
+    const id = pending.slice(
+      '__Host-tempo-id.pending.'.length,
+      pending.indexOf('='),
+    )
+    // The last base64url character may hold only padding bits, so the change takes the one before it.
+    const changed = cookies(started!).replace(/.(?=.(?:;|$))/, (character) =>
+      character === 'A' ? 'B' : 'A',
+    )
+
+    const callback = (cookie: string) =>
+      accounts.handler.fetch(
+        new Request(
+          `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+          { headers: { cookie } },
+        ),
+      )
+    const tampered = await callback(changed)
+    const refused = await callback(cookies(started!))
+
+    expect({
+      parts: pending.split(';')[0]!.split(':').length,
+      refused: refused.headers.get('location'),
+      stored: await store.getItem(`tempo-id:pending:${id}`),
+      tampered: tampered.headers.get('location') ?? tampered.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "parts": 4,
+        "refused": "/notes?tab=1&error=access_denied",
+        "stored": undefined,
+        "tampered": 200,
+      }
+    `)
+  })
+
+  test('secret: refuses a secret below 32 characters', () => {
+    const error = (() => {
+      try {
+        backend({ secret: 'short', store: Store.memory() })
+        return undefined
+      } catch (error) {
+        return String(error)
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `"TypeError: Invalid \`secret\`: it holds 5 characters, below 32. Use at least 32 random characters, such as from \`openssl rand -base64 32\`."`,
+    )
+  })
+
+  test('returnTo: a sign-in returns to returnTo, a refused silent sign-in to the page, and a path on another origin to /', async () => {
+    const accounts = instance()
+    const login = `${origin}/login`
+    async function refuse(
+      options: Backend.authenticate.Options & { error: string },
+    ) {
+      const { error, ...rest } = options
+      const start = await accounts.handler.authenticate(
+        new Request(login, {
+          headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+        }),
+        rest,
+      )
+      const started = start.type === 'response' ? start.response : undefined
+      const state = new URL(started!.headers.get('location')!).searchParams.get(
+        'state',
+      )
+      const callback = await accounts.handler.fetch(
+        new Request(
+          `${origin}/accounts/auth/callback?error=${error}&state=${state}`,
+          { headers: { cookie: cookies(started!) } },
+        ),
+      )
+      return callback.headers.get('location')
+    }
+
+    const locations = [
+      await refuse({ error: 'access_denied', returnTo: '/dashboard' }),
+      await refuse({
+        error: 'login_required',
+        mode: 'silent',
+        returnTo: '/dashboard',
+      }),
+      await refuse({
+        error: 'access_denied',
+        returnTo: 'https://evil.example/dashboard',
+      }),
+    ]
+
+    expect(locations).toMatchInlineSnapshot(`
+      [
+        "/dashboard?error=access_denied",
+        "/login",
+        "/?error=access_denied",
+      ]
+    `)
+  })
+
+  test('returnTo: a refused silent sign-in of a page with a long query returns to /, and its cookie fits', async () => {
+    const accounts = instance()
+    const start = await accounts.handler.authenticate(
+      new Request(`${origin}/login?data=${'a'.repeat(5000)}`, {
+        headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+      }),
+      { mode: 'silent', returnTo: '/dashboard' },
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const pending = started!.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith('__Host-tempo-id.pending.'))!
+
+    const callback = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=login_required&state=${state}`,
+        { headers: { cookie: cookies(started!) } },
+      ),
+    )
+
+    expect({
+      fits: pending.split(';')[0]!.length < 4096,
+      location: callback.headers.get('location'),
+    }).toMatchInlineSnapshot(`
+      {
+        "fits": true,
+        "location": "/",
+      }
+    `)
+  })
+
+  test('a callback with login_required of a sign-in that GET /login started still returns error', async () => {
+    const accounts = instance()
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
+    )
+    const state = new URL(login.headers.get('location')!).searchParams.get(
+      'state',
+    )
+
+    const callback = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=login_required&state=${state}`,
+        { headers: { cookie: cookies(login) } },
+      ),
+    )
+
+    expect(callback.headers.get('location')).toMatchInlineSnapshot(
+      `"/notes?error=login_required"`,
+    )
+  })
+
+  test('throws without the backend plugin', async () => {
+    const accounts = Accounts.create({
+      clientId: origin,
+      url: 'http://127.0.0.1:9',
+    })
+
+    await expect(
+      accounts.handler.authenticate(new Request(page, { headers: navigate })),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Missing plugin: \`handler.authenticate\` needs the \`backend\` plugin. Add \`backend()\` to \`plugins\`.]`,
+    )
+  })
+})
+
 /** Returns the `Cookie` header that a browser sends after `response`'s `Set-Cookie` headers. */
 /** Returns the `Cookie` header of a browser that received the cookies of `responses` in order. */
 function cookies(...responses: readonly Response[]) {
@@ -2651,7 +3357,7 @@ function cookies(...responses: readonly Response[]) {
 function masked(cookie: string) {
   return cookie
     .replace(
-      /^(__Host-tempo-id\.pending\.)[\w-]+=([0-9a-z]+(?=[!:]))?/,
+      /^(__Host-tempo-id\.pending\.)[\w-]+=([0-9a-z]+(?=[!~:]))?/,
       (_, prefix: string, start?: string) =>
         `${prefix}<id>=${start ? '<start>' : ''}`,
     )
