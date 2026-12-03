@@ -2,7 +2,7 @@
  * Tests the examples as a copy of each installs: the workspace installs the versions that the mobile
  * example's `package.json` names, so CI type-checks what an app installs, and Metro loads its
  * configuration. Each Worker example bundles only the plugins that it names. The CLI example keeps a
- * returning user's session.
+ * returning user's session. The MCP example starts in workerd.
  * @module
  */
 import * as ChildProcess from 'node:child_process'
@@ -12,8 +12,9 @@ import * as Os from 'node:os'
 import * as Path from 'node:path'
 import * as Esbuild from 'esbuild'
 import { Address, Secp256k1 } from 'ox'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { KeyAuthorization } from 'ox/tempo'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Session from '../src/Session.js'
 import * as Store from '../src/Store.js'
 
@@ -122,6 +123,61 @@ describe('examples/cli', () => {
       }
     `)
   }, 20_000)
+})
+
+describe('examples/mcp', () => {
+  test('starts in workerd, and serves the protected resource metadata', async () => {
+    // Wrangler bundles a Worker in one file, with the conditions of workerd.
+    const { outputFiles } = await Esbuild.build({
+      bundle: true,
+      conditions: ['src', 'workerd', 'worker', 'browser'],
+      entryPoints: [Path.join(examples, 'mcp/server.ts')],
+      external: ['node:*'],
+      format: 'esm',
+      logLevel: 'silent',
+      mainFields: ['browser', 'module', 'main'],
+      outfile: 'worker.js',
+      platform: 'neutral',
+      write: false,
+    })
+    const miniflare = new Miniflare(
+      convertV4MiniflareOptions({
+        bindings: {
+          // mppx refuses a secret of fewer than 32 bytes.
+          MPP_SECRET_KEY: 'a'.repeat(32),
+          RECIPIENT: '0x000000000000000000000000000000000000dEaD',
+          RESOURCE: 'https://mcp.example.com/mcp',
+        },
+        compatibilityDate: '2026-10-01',
+        compatibilityFlags: ['nodejs_compat'],
+        modules: true,
+        script: outputFiles![0]!.text,
+      }),
+    )
+    onTestFinished(() => miniflare.dispose())
+
+    const response = await miniflare.dispatchFetch(
+      'https://mcp.example.com/.well-known/oauth-protected-resource/mcp',
+    )
+
+    expect(await response.json()).toMatchInlineSnapshot(`
+      {
+        "authorization_servers": [
+          "https://id.tempo.xyz",
+        ],
+        "bearer_methods_supported": [
+          "header",
+        ],
+        "resource": "https://mcp.example.com/mcp",
+        "resource_name": "Tempo ID example MCP server",
+        "scopes_supported": [
+          "openid",
+          "email",
+          "offline_access",
+        ],
+      }
+    `)
+  }, 60_000)
 })
 
 describe('examples/mobile', () => {
