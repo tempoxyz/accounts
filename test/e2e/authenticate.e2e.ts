@@ -121,6 +121,7 @@ test.describe('authenticate', () => {
       expect(requests.filter((value) => value.startsWith(TempoId.url))).toEqual(
         [],
       )
+      await capture('signed out after a reload')
     })
 
     await enter(page, { capture, code, email })
@@ -152,12 +153,14 @@ test.describe('authenticate', () => {
       )
 
       expect(status).toBe(204)
+      await capture('signed out of the app')
     })
 
     await test.step('renders the silent page signed out, though Tempo ID holds a session', async () => {
       await page.goto(silentUrl)
 
       await expect(page.locator('#session')).toHaveText('Signed out')
+      await capture('silent page signed out after the sign-out')
     })
 
     await test.step('shows Tempo ID’s sign-in page for the page that requires a session', async () => {
