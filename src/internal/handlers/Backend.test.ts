@@ -18,6 +18,7 @@ import * as Session from '../../Session.js'
 import * as Store from '../../Store.js'
 import * as Api from '../Api.js'
 import * as BackendCookie from '../BackendCookie.js'
+import * as BackendSessions from '../BackendSessions.js'
 import * as Backend from './Backend.js'
 
 const origin = 'https://app.example.com'
@@ -3092,6 +3093,213 @@ describe('authenticate', () => {
         ],
         "signedOut",
       ]
+    `)
+  })
+
+  test('silent: renders a page signed out when a store of an earlier release drops prompt=none, and redirects for a custom store that names it only in its URL', async () => {
+    /** Returns the result of a silent `authenticate` on a store whose `start` returns only `id` and `url`. */
+    async function silent(options: { drop: boolean }) {
+      const accounts = Accounts.create({
+        clientId: origin,
+        handler: { basePath: '/accounts' },
+        plugins: [
+          backend({
+            sessions: () => {
+              const sessions = BackendSessions.create(
+                Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
+                { store: Store.memory() },
+              )
+              // An object of an earlier release builds the request without `prompt`. A custom
+              // store keeps it in the URL. Neither returns it.
+              return {
+                ...sessions,
+                async start(parameters) {
+                  const { prompt, ...rest } = parameters ?? {}
+                  const { id, url } = await sessions.start(
+                    options.drop ? rest : { ...rest, prompt },
+                  )
+                  return { id, url }
+                },
+              }
+            },
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+        }),
+        { mode: 'silent' },
+      )
+      return result.type === 'response'
+        ? new URL(result.response.headers.get('location')!).searchParams.get(
+            'prompt',
+          )
+        : result.type
+    }
+
+    const results = [
+      await silent({ drop: true }),
+      await silent({ drop: false }),
+    ]
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "signedOut",
+        "none",
+      ]
+    `)
+  })
+
+  test('secret: seals the sign-in into its cookie, writes nothing to the store, redeems a refusal through it, and redeems nothing with a changed cookie', async () => {
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [
+        backend({ secret: 'a-secret-of-at-least-32-characters!', store }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const start = await accounts.handler.authenticate(
+      new Request(page, { headers: navigate }),
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const pending = started!.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith('__Host-tempo-id.pending.'))!
+    const id = pending.slice(
+      '__Host-tempo-id.pending.'.length,
+      pending.indexOf('='),
+    )
+    // The last base64url character may hold only padding bits, so the change takes the one before it.
+    const changed = cookies(started!).replace(/.(?=.(?:;|$))/, (character) =>
+      character === 'A' ? 'B' : 'A',
+    )
+
+    const callback = (cookie: string) =>
+      accounts.handler.fetch(
+        new Request(
+          `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+          { headers: { cookie } },
+        ),
+      )
+    const tampered = await callback(changed)
+    const refused = await callback(cookies(started!))
+
+    expect({
+      parts: pending.split(';')[0]!.split(':').length,
+      refused: refused.headers.get('location'),
+      stored: await store.getItem(`tempo-id:pending:${id}`),
+      tampered: tampered.headers.get('location') ?? tampered.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "parts": 4,
+        "refused": "/notes?tab=1&error=access_denied",
+        "stored": undefined,
+        "tampered": 200,
+      }
+    `)
+  })
+
+  test('secret: refuses a secret below 32 characters', () => {
+    const error = (() => {
+      try {
+        backend({ secret: 'short', store: Store.memory() })
+        return undefined
+      } catch (error) {
+        return String(error)
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `"TypeError: Invalid \`secret\`: it holds 5 characters, below 32. Use at least 32 random characters, such as from \`openssl rand -base64 32\`."`,
+    )
+  })
+
+  test('returnTo: a sign-in returns to returnTo, a refused silent sign-in to the page, and a path on another origin to /', async () => {
+    const accounts = instance()
+    const login = `${origin}/login`
+    async function refuse(
+      options: Backend.authenticate.Options & { error: string },
+    ) {
+      const { error, ...rest } = options
+      const start = await accounts.handler.authenticate(
+        new Request(login, {
+          headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+        }),
+        rest,
+      )
+      const started = start.type === 'response' ? start.response : undefined
+      const state = new URL(started!.headers.get('location')!).searchParams.get(
+        'state',
+      )
+      const callback = await accounts.handler.fetch(
+        new Request(
+          `${origin}/accounts/auth/callback?error=${error}&state=${state}`,
+          { headers: { cookie: cookies(started!) } },
+        ),
+      )
+      return callback.headers.get('location')
+    }
+
+    const locations = [
+      await refuse({ error: 'access_denied', returnTo: '/dashboard' }),
+      await refuse({
+        error: 'login_required',
+        mode: 'silent',
+        returnTo: '/dashboard',
+      }),
+      await refuse({
+        error: 'access_denied',
+        returnTo: 'https://evil.example/dashboard',
+      }),
+    ]
+
+    expect(locations).toMatchInlineSnapshot(`
+      [
+        "/dashboard?error=access_denied",
+        "/login",
+        "/?error=access_denied",
+      ]
+    `)
+  })
+
+  test('returnTo: a refused silent sign-in of a page with a long query returns to /, and its cookie fits', async () => {
+    const accounts = instance()
+    const start = await accounts.handler.authenticate(
+      new Request(`${origin}/login?data=${'a'.repeat(5000)}`, {
+        headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+      }),
+      { mode: 'silent', returnTo: '/dashboard' },
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const pending = started!.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith('__Host-tempo-id.pending.'))!
+
+    const callback = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=login_required&state=${state}`,
+        { headers: { cookie: cookies(started!) } },
+      ),
+    )
+
+    expect({
+      fits: pending.split(';')[0]!.length < 4096,
+      location: callback.headers.get('location'),
+    }).toMatchInlineSnapshot(`
+      {
+        "fits": true,
+        "location": "/",
+      }
     `)
   })
 
