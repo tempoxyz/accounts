@@ -2881,6 +2881,12 @@ function create(options: {
           let credential: string | undefined
           // The charge of the call, which a spent limit's refusal names.
           let current: ReturnType<typeof charged>
+          // mppx creates the credential without the call's signal, so the access key reads it before
+          // each signature, and an abort during the charge's preparation signs and sends nothing.
+          const signal = options?.signal
+          const signer = signal
+            ? checked(account, { check: () => signal.throwIfAborted() })
+            : undefined
           // mppx replaces the `callTool` of the client that it wraps, so it wraps a copy of the
           // method, and the app's client stays unchanged.
           const paid = McpClient.wrap(
@@ -2890,7 +2896,17 @@ function create(options: {
                 ...method,
                 createCredential: async (
                   parameters: Parameters<typeof method.createCredential>[0],
-                ) => (credential = await method.createCredential(parameters)),
+                ) => {
+                  signal?.throwIfAborted()
+                  return (credential = await method.createCredential(
+                    signer
+                      ? {
+                          ...parameters,
+                          context: { ...parameters.context, account: signer },
+                        }
+                      : parameters,
+                  ))
+                },
               })),
               // A tool offers only charges, which the payer's order takes as for `fetch`, so an empty
               // order pays nothing.
@@ -2912,6 +2928,8 @@ function create(options: {
               },
             })
             .catch(async (error: unknown) => {
+              // Viem wraps the reason of an abort before a signature in its own error.
+              if (signal?.aborted) throw signal.reason
               throw (
                 (await spent(error, { charge: current, mark: false })) ??
                 refusal(error)
