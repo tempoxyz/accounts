@@ -3034,6 +3034,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           return retry.wrap(extended, {
             enabled: () => false,
             fix: () => Promise.resolve(),
+            // A prepared request that an app sends holds the account that its preparation bound.
+            follows: isBound,
             signal: undefined,
             skip: internal,
             snapshot: () => undefined,

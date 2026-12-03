@@ -169,8 +169,20 @@ describe('viem', () => {
     await other.dialog.signIn()
     await expect.poll(() => name(accounts.viem.account.address)).toBe('y')
     const stale = await send(request)
+    // The user prepares a transaction, then signs out before the send.
+    const ended = await accounts.viem.prepareTransactionRequest({
+      calls,
+      feeToken,
+    })
+    await other.signOut()
+    await expect
+      .poll(() => accounts.session.status.get().status)
+      .toBe('signedOut')
+    const signedOut = await accounts.viem
+      .sendTransaction(ended as never)
+      .catch((error: unknown) => (error as Error).name)
 
-    expect({ changed, control, fills, prepared, sent, stale })
+    expect({ changed, control, fills, prepared, sent, signedOut, stale })
       .toMatchInlineSnapshot(`
         {
           "changed": "Plugins.viem.AccountChangedError",
@@ -182,6 +194,7 @@ describe('viem', () => {
             "y",
             "y",
             "x",
+            "y",
           ],
           "prepared": "sent",
           "sent": [
@@ -198,6 +211,7 @@ describe('viem', () => {
               "signer": "y",
             },
           ],
+          "signedOut": "Accounts.SignedOutError",
           "stale": "Plugins.viem.AccountChangedError",
         }
       `)
