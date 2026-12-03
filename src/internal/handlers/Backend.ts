@@ -80,6 +80,9 @@ const pendingMaxAge = 10 * 60
 /** How long a silent sign-in that found no Tempo ID session keeps the browser checked, in seconds. */
 const checkedMaxAge = 60 * 60
 
+/** How long a refused sign-in keeps `authenticate` from redirecting from its page, in seconds. */
+const failedMaxAge = 5 * 60
+
 /** The lifetime of a session cookie whose session has no expiry, in seconds: 400 days, a browser's limit. */
 const sessionMaxAge = 400 * 24 * 60 * 60
 
@@ -130,11 +133,11 @@ const relayScript = `(() => {
  * | Route | Serves |
  * | --- | --- |
  * | `POST /backchannel-logout` | Verifies the logout token that Tempo ID posts at the end of a Tempo ID session, ends each session of its `sid` that Tempo ID issued no later than the token, without a revocation, and answers 200. Answers 413 to a body above 64 KiB |
- * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` query parameter, and `prompt=login`, to `backend.start`. Sends `prompt=login` after a sign-out from the app too |
+ * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` query parameter, and `prompt=login`, to `backend.start` |
  * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
  * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo` |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB |
- * | `POST /logout` | Ends the session, deletes its cookie, and sets `__Host-tempo-id.signed-out`, so the next sign-in asks for `prompt=login` |
+ * | `POST /logout` | Ends the session, deletes its cookie, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
  * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended |
  * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }` |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
@@ -213,9 +216,7 @@ export function create(options: create.Options): create.ReturnType {
    * query parameter, as in `GET /login?returnTo=/notes`, names the app's path to return to after
    * the callback. `loginHint` fills the email field of Tempo ID's sign-in page, and `prompt=login`
    * requests a new sign-in, as `GET /login?prompt=login` does for a switch to another account. The
-   * route drops any other `prompt`. After a sign-out from the app, the route sends `prompt=login`
-   * until the next sign-in, since the browser keeps its Tempo ID session. A refusal of Tempo ID
-   * answers with its error body and status, or 503
+   * route drops any other `prompt`. A refusal of Tempo ID answers with its error body and status, or 503
    * `temporarily_unavailable` for a push without a response, a 429, a 5xx, or a response below 400
    * without a valid body. It sets no cookie and redirects nowhere, so a page that sends a
    * signed-out user to this route does not loop. A fault of the instance, such as an expired
@@ -225,10 +226,7 @@ export function create(options: create.Options): create.ReturnType {
     const url = new URL(request.url)
     return redirect(request, {
       loginHint: url.searchParams.get('loginHint') || undefined,
-      prompt:
-        url.searchParams.get('prompt') === 'login' || signedOut(request)
-          ? 'login'
-          : undefined,
+      prompt: url.searchParams.get('prompt') === 'login' ? 'login' : undefined,
       returnTo: url.searchParams.get('returnTo'),
     })
   }
@@ -242,7 +240,7 @@ export function create(options: create.Options): create.ReturnType {
     options: {
       accessKey?: backend.start.Parameters['accessKey']
       loginHint?: string | undefined
-      par?: false | undefined
+      par?: boolean | undefined
       prompt?: 'login' | 'none' | undefined
       returnTo: string | null
       silent?: true | undefined
@@ -291,7 +289,17 @@ export function create(options: create.Options): create.ReturnType {
     request: Request,
     options: authenticate.Options = {},
   ): Promise<authenticate.ReturnType> {
-    const { accessKey = false, hint = true, mode = 'required' } = options
+    const {
+      accessKey = false,
+      hint = true,
+      mode = 'required',
+      par = accessKey ? undefined : false,
+    } = options
+
+    const url = new URL(request.url)
+    // The handler's own routes, such as `GET /callback`, run without a session. A redirect from them
+    // would start a new sign-in before the callback redeems its code, so they pass.
+    if (Object.hasOwn(routes, url.pathname)) return { type: 'signedOut' }
 
     const id = BackendCookie.get(request, {
       name: BackendCookie.names.session,
@@ -321,10 +329,13 @@ export function create(options: create.Options): create.ReturnType {
             type: 'response',
           }
 
-    const url = new URL(request.url)
     const returnPath = `${url.pathname}${url.search}`
-    // A failed sign-in returns to the page with `error`, so a page never redirects again from it.
-    const failed = url.searchParams.has('error')
+    // A refused sign-in returns to the page with `error` and marks the browser, so a page never
+    // redirects again from it. An `error` without the mark, such as one in a typed URL, counts not.
+    const failed =
+      url.searchParams.has('error') &&
+      BackendCookie.get(request, { name: BackendCookie.names.failed }) !==
+        undefined
     if (mode === 'silent') {
       if (
         !navigation(request) ||
@@ -350,6 +361,10 @@ export function create(options: create.Options): create.ReturnType {
         : { type: 'signedOut' }
     }
 
+    // A request with its own credentials, such as a bearer access token, reaches the route, which
+    // reads it with `session.get(request)`.
+    if (!navigation(request) && request.headers.has('authorization'))
+      return { type: 'signedOut' }
     if (!navigation(request))
       return {
         response: Response.json(
@@ -366,7 +381,7 @@ export function create(options: create.Options): create.ReturnType {
     return {
       response: await redirect(request, {
         accessKey,
-        par: false,
+        par,
         prompt: signedOut(request) ? 'login' : undefined,
         returnTo: returnPath,
       }),
@@ -460,6 +475,14 @@ export function create(options: create.Options): create.ReturnType {
           error: result.refusal.code,
           origin: url.origin,
           reason: result.refusal.reason,
+        }),
+      )
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({
+          maxAge: failedMaxAge,
+          name: BackendCookie.names.failed,
+          value: '1',
         }),
       )
       return new Response(null, { headers, status: 302 })
@@ -813,6 +836,8 @@ export function create(options: create.Options): create.ReturnType {
       )
     await replace(request, { id: session.id })
     headers.append('set-cookie', sessionCookie(session))
+    for (const cookie of signedInCookies(request))
+      headers.append('set-cookie', cookie)
     return Response.json({ session: pageSession(session) }, { headers })
   }
 
@@ -1052,7 +1077,9 @@ export function create(options: create.Options): create.ReturnType {
  * | The cookie names a live session | `session` | `session` |
  * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
- * | A page that a failed sign-in returned to, with `error` | `signedOut` | `signedOut` |
+ * | Any other request with an `Authorization` header, such as a bearer access token | `signedOut` | `signedOut` |
+ * | A request to the handler's own routes, such as `GET /callback` | `signedOut` | `signedOut` |
+ * | A page that a refused sign-in returned to, with `error`, in the next 5 minutes | `signedOut` | `signedOut` |
  * | After a sign-out from the app | `response`: a 302 to Tempo ID with `prompt=login` | `signedOut` |
  */
 export declare namespace authenticate {
@@ -1074,6 +1101,12 @@ export declare namespace authenticate {
      * a Tempo ID session, and shows no Tempo ID page. Defaults to `required`.
      */
     mode?: 'required' | 'silent' | undefined
+    /**
+     * Whether a `required` sign-in goes to `POST /oauth2/par` first. An app that requires pushed
+     * requests sets `true`. Defaults to `false` without `accessKey`, which saves a round, and to
+     * the instance's `par` with one. A `silent` sign-in is never pushed.
+     */
+    par?: boolean | undefined
   }
 
   /**
@@ -1603,11 +1636,15 @@ function navigation(request: Request) {
 }
 
 /**
- * Returns the `Set-Cookie` values that delete the marks of a sign-out and of a silent check, which a
- * sign-in ends. A request without them receives none.
+ * Returns the `Set-Cookie` values that delete the marks of a sign-out, of a refused sign-in, and of a
+ * silent check, which a sign-in ends. A request without them receives none.
  */
 function signedInCookies(request: Request) {
-  return [BackendCookie.names.checked, BackendCookie.names.signedOut]
+  return [
+    BackendCookie.names.checked,
+    BackendCookie.names.failed,
+    BackendCookie.names.signedOut,
+  ]
     .filter((name) => BackendCookie.get(request, { name }) !== undefined)
     .map((name) => BackendCookie.serialize({ name }))
 }

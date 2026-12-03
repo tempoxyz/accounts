@@ -2619,7 +2619,7 @@ export function create<
     handler: {
       async authenticate(
         request: Request,
-        options?: BackendHandler.authenticate.Options,
+        options: BackendHandler.authenticate.Options = {},
       ) {
         const { authenticate } = await serve()
         // Only the `backend` plugin's sessions and callback route serve it.
@@ -3617,8 +3617,11 @@ export type AccountsHandler = Handler.Handler & {
    * A browser that holds a Tempo ID session of a first-party app returns at once with a
    * code, through `GET /auth/callback`, and shows no Tempo ID page. Any other browser signs
    * in on Tempo ID's page. Any other request without a session receives a 401
-   * `login_required`, never a redirect. A page that a failed sign-in returned to, with
-   * `error`, returns `signedOut`, so the browser never loops.
+   * `login_required`, never a redirect. A page that a refused sign-in returned to, with
+   * `error`, returns `signedOut` for 5 minutes, so the browser never loops. An `error` that
+   * no refused sign-in set, such as one in a typed URL, still receives the redirect. A request
+   * with an `Authorization` header, and a request to the handler's own routes, return
+   * `signedOut`, so the route itself reads the session.
    *
    * With `mode: 'silent'`, a navigation without a session goes to Tempo ID with
    * `prompt=none` only if a hint cookie of Tempo ID shows a likely session. A browser without
@@ -3629,8 +3632,8 @@ export type AccountsHandler = Handler.Handler & {
    * sign-in, `required` sends `prompt=login`, and `silent` returns `signedOut`.
    *
    * The sign-in requests no access key by default, since an access key opens the approval
-   * page. The redirect is never pushed, so an app that requires pushed requests sends
-   * the browser to `GET /auth/login` instead.
+   * page. Without an access key, the redirect is not pushed, which saves a round. With one,
+   * it follows the instance's `par`. An app that requires pushed requests passes `par: true`.
    *
    * @throws {Error} Without the `backend` plugin.
    *

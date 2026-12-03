@@ -221,6 +221,7 @@ describe('fetch', () => {
         "__Host-tempo-id.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "__Host-tempo-id.pending=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "__Host-tempo-id.return=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.failed=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300",
       ]
     `)
   })
@@ -370,14 +371,18 @@ describe('fetch', () => {
     expect(results).toMatchInlineSnapshot(`
       [
         {
-          "cookies": [],
+          "cookies": [
+            "__Host-tempo-id.failed",
+          ],
           "locations": [
             "302 /a?error=access_denied",
             "302 /b?error=access_denied",
           ],
         },
         {
-          "cookies": [],
+          "cookies": [
+            "__Host-tempo-id.failed",
+          ],
           "locations": [
             "302 /b?error=access_denied",
             "302 /a?error=access_denied",
@@ -451,11 +456,14 @@ describe('fetch', () => {
       ),
     }).toMatchInlineSnapshot(`
       {
-        "cookies": [],
+        "cookies": [
+          "__Host-tempo-id.failed",
+        ],
         "kept": [
           "__Host-tempo-id.pending",
           "__Host-tempo-id.return",
           "__Host-tempo-id.pending.<id>",
+          "__Host-tempo-id.failed",
         ],
         "locations": [
           "302 /a?error=access_denied",
@@ -501,7 +509,7 @@ describe('fetch', () => {
         ),
     }).toMatchInlineSnapshot(`
       {
-        "cookie": "",
+        "cookie": "__Host-tempo-id.failed=1",
         "locations": [
           "302 /a?error=access_denied",
           "302 /b?error=access_denied",
@@ -2695,6 +2703,37 @@ describe('authenticate', () => {
     )
   })
 
+  test('pushes the request with par, or with an access key of an app that pushes, and without both does not', async () => {
+    const accounts = Accounts.create({
+      clientId: origin,
+      clientSecret: 'secret',
+      handler: { basePath: '/accounts' },
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = await Promise.all(
+      [{}, { par: true }, { accessKey: { expiry: 3600 } }].map((options) =>
+        accounts.handler
+          .authenticate(new Request(page, { headers: navigate }), options)
+          .then(
+            (result) =>
+              result.type === 'response' &&
+              `${result.response.status} ${new URL(result.response.headers.get('location') ?? 'http://127.0.0.1:9/no-location').pathname}`,
+            (error: unknown) => (error as Error).name,
+          ),
+      ),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "302 /oauth2/authorize",
+        "503 /no-location",
+        "Accounts.RequestError",
+      ]
+    `)
+  })
+
   test('answers 401 to a request that is no navigation, such as a fetch or a frame, and sets no cookie', async () => {
     const accounts = instance()
 
@@ -2749,21 +2788,73 @@ describe('authenticate', () => {
     `)
   })
 
-  test('renders a page that a failed sign-in returned to signed out, so the browser does not loop', async () => {
+  test('renders a page that a refused sign-in returned to signed out, and redirects from an error that no refusal set', async () => {
     const accounts = instance()
+    const start = await accounts.handler.authenticate(
+      new Request(page, { headers: navigate }),
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const callback = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+        { headers: { cookie: cookies(started!) } },
+      ),
+    )
 
-    const result = await accounts.handler.authenticate(
+    const returned = await accounts.handler.authenticate(
+      new Request(`${origin}${callback.headers.get('location')}`, {
+        headers: { ...navigate, cookie: cookies(started!, callback) },
+      }),
+    )
+    const typed = await accounts.handler.authenticate(
       new Request(`${page}&error=access_denied`, { headers: navigate }),
     )
 
-    expect(result).toMatchInlineSnapshot(`
-      {
-        "type": "signedOut",
-      }
+    expect([
+      callback.headers.get('location'),
+      returned.type,
+      typed.type === 'response' && typed.response.status,
+    ]).toMatchInlineSnapshot(`
+      [
+        "/notes?tab=1&error=access_denied",
+        "signedOut",
+        302,
+      ]
     `)
   })
 
-  test('asks for prompt=login after a sign-out from the app, in authenticate and GET /login, until the next sign-in', async () => {
+  test("passes the handler's own routes and a request with an Authorization header, so the route reads its session", async () => {
+    const accounts = instance()
+
+    const results = await Promise.all(
+      [
+        new Request(`${origin}/accounts/auth/callback?code=code&state=state`, {
+          headers: navigate,
+        }),
+        new Request(`${origin}/accounts/auth/login`, { headers: navigate }),
+        new Request(page, {
+          headers: {
+            authorization: 'Bearer token',
+            'sec-fetch-dest': 'empty',
+            'sec-fetch-mode': 'cors',
+          },
+        }),
+      ].map((request) => accounts.handler.authenticate(request)),
+    )
+
+    expect(results.map((result) => result.type)).toMatchInlineSnapshot(`
+      [
+        "signedOut",
+        "signedOut",
+        "signedOut",
+      ]
+    `)
+  })
+
+  test('asks for prompt=login after a sign-out from the app in authenticate, and not in GET /login, which a user starts', async () => {
     const accounts = instance()
     const { id } = await accounts.backend.save({ session: session() })
     const logout = await accounts.handler.fetch(
@@ -2801,7 +2892,7 @@ describe('authenticate', () => {
     ).toMatchInlineSnapshot(`
       [
         "login",
-        "login",
+        null,
       ]
     `)
     expect(silent).toMatchInlineSnapshot(`
