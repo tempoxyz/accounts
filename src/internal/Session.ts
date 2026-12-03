@@ -977,9 +977,10 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Revokes the refresh token of `session`, whose access key expired, under the lock, unless another
-   * context revoked it or rotated it. It ends no Tempo ID session. A revocation without an answer
-   * enters the unanswered entry, or the instance's retained tokens when the store refuses the entry,
-   * so the next sign-out sends it again.
+   * context revoked it or rotated it. It saves no session, so another tab's sign-out applies at
+   * once beside it. It ends no Tempo ID session. A revocation without an answer enters the
+   * unanswered entry, or the instance's retained tokens when the store refuses the entry, so the
+   * next sign-out sends it again.
    */
   async function revokeExpired(
     session: Session.Any,
@@ -987,30 +988,34 @@ export function create(options: create.Options): create.ReturnType {
   ) {
     const { refreshToken } = session
     if (!refreshToken) return
-    await exclusive(async () => {
-      // A refresh that took the lock after the empty write rotated the token, and saved its
-      // successor. A revocation of a rotated token counts as a reuse, which revokes the app's tokens
-      // on the user's other devices, so a later `load` ends the successor instead. No store ever held
-      // an unsaved session, so no refresh rotated its token.
-      const [stored, digests] = await Promise.all([read(), revoked.read()])
-      if (
-        !options.unsaved &&
-        stored?.refreshToken &&
-        stored.refreshToken !== refreshToken
-      )
-        return
-      if (revoked.has(digests, session)) return
-      // The store no longer holds the session, so only the unanswered entry keeps a token whose
-      // revocation received no answer, such as on a device that is offline. The next sign-out sends it again.
-      const failed = await signOut(session, {
-        logout: false,
-        onRevoked: () => revoked.write(digests, [refreshToken]),
-      }).then(
-        () => false,
-        () => true,
-      )
-      if (failed) await retain(refreshToken, { logouts: obtainedLogouts })
-    }).catch(() => undefined)
+    await exclusive(
+      async () => {
+        // A refresh that took the lock after the empty write rotated the token, and saved its
+        // successor. A revocation of a rotated token counts as a reuse, which revokes the app's
+        // tokens on the user's other devices, so a later `load` ends the successor instead. No
+        // store ever held an unsaved session, so no refresh rotated its token.
+        const [stored, digests] = await Promise.all([read(), revoked.read()])
+        if (
+          !options.unsaved &&
+          stored?.refreshToken &&
+          stored.refreshToken !== refreshToken
+        )
+          return
+        if (revoked.has(digests, session)) return
+        // The store no longer holds the session, so only the unanswered entry keeps a token whose
+        // revocation received no answer, such as on a device that is offline. The next sign-out
+        // sends it again.
+        const failed = await signOut(session, {
+          logout: false,
+          onRevoked: () => revoked.write(digests, [refreshToken]),
+        }).then(
+          () => false,
+          () => true,
+        )
+        if (failed) await retain(refreshToken, { logouts: obtainedLogouts })
+      },
+      { counted: false },
+    ).catch(() => undefined)
   }
 
   /**
