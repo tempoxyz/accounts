@@ -424,6 +424,12 @@ app.get('/login', async (c) => {
 
 A `returnTo` on another origin returns to `/`.
 
+### Follow a switch of account
+
+If the browser signs in to Tempo ID as another user, the app follows on the next page load. The `tempo-id-signed-in` cookie names the browser's Tempo ID session, and each sign-in saves it. If it changes, <SourceLink name="authenticate" path="src/Accounts.ts">`handler.authenticate`</SourceLink> checks the session with `prompt=none`, in either mode, and needs no code of the app.
+
+Another user's session replaces the app's. The same user keeps the app's session, with its access keys, as does a check that Tempo ID refuses. An app on another site receives no cookie, so no check runs.
+
 ### Seal sign-ins in a cookie
 
 With `secret`, the plugin seals each redirect sign-in without an access key into its pending cookie, with AES-256-GCM. The start then writes nothing to the store. The callback passes the sign-in to the sessions, which redeem the code with their own client credentials. With `Sessions.durableObject`, the object's configuration holds them.

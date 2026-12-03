@@ -343,8 +343,33 @@ export function create(options: create.Options): create.ReturnType {
           throw error
         })
       : undefined
-    if (read && !(read instanceof RequestError))
-      return { session: read, type: 'session' }
+    const page = `${url.pathname}${url.search}`
+    if (read && !(read instanceof RequestError)) {
+      // A presence mark that differs from the one that the app saw shows that the browser switched
+      // to another Tempo ID session, such as another user's. A silent sign-in then follows that
+      // session. The start saves the mark, so a refused or abandoned check never repeats for it.
+      const presence = BackendCookie.get(request, {
+        name: BackendCookie.hints[0],
+      })
+      if (
+        read.method !== 'tempo-id' ||
+        !navigation(request) ||
+        presence === undefined ||
+        presence ===
+          BackendCookie.get(request, { name: BackendCookie.names.presence })
+      )
+        return { session: read, type: 'session' }
+      const response = await redirect(request, {
+        accessKey: false,
+        par: false,
+        prompt: 'none',
+        returnTo: page,
+        silent: true,
+      })
+      if (response.status !== 302) return { session: read, type: 'session' }
+      response.headers.append('set-cookie', presenceCookie(presence))
+      return { response, type: 'response' }
+    }
     // A refusal that can pass at the next request keeps the session, so a page that requires one
     // answers 503, and signs nobody in again over it.
     if (
@@ -362,7 +387,6 @@ export function create(options: create.Options): create.ReturnType {
             type: 'response',
           }
 
-    const page = `${url.pathname}${url.search}`
     const returnPath =
       options.returnTo === undefined
         ? page
@@ -478,10 +502,16 @@ export function create(options: create.Options): create.ReturnType {
     const redirects = entries.filter((entry) => !entry.dialog)
     if (redirects.length === 0) return relay()
 
-    const { match, stale } = await redeem(request, {
-      entries: redirects,
-      url: request.url,
+    // A silent sign-in over a session compares the two users, so the read runs beside the redemption.
+    const previous = BackendCookie.get(request, {
+      name: BackendCookie.names.session,
     })
+    const [held, { match, stale }] = await Promise.all([
+      previous && redirects.some((entry) => entry.silent)
+        ? backend.get({ id: previous }).catch(() => undefined)
+        : undefined,
+      redeem(request, { entries: redirects, url: request.url }),
+    ])
     // Another `state` names a sign-in that this browser's redirect did not start, such as a signed
     // message's in the dialog's popup. The check runs before the pending sign-in is spent. The
     // sign-ins that the store no longer holds leave the cookie, so they keep no slot from a live one.
@@ -553,6 +583,21 @@ export function create(options: create.Options): create.ReturnType {
       return new Response(null, { headers, status: 302 })
     }
 
+    // A silent sign-in of the session's own user keeps the session, with its access keys, and ends
+    // the new one. Another user's session replaces it, as any other sign-in replaces a session.
+    if (entry.silent) {
+      if (
+        held?.method === 'tempo-id' &&
+        held.user.id === result.session.user.id
+      ) {
+        await backend.end({ id: result.id }).catch(() => undefined)
+        headers.set('location', path)
+        for (const cookie of signedInCookies(request))
+          headers.append('set-cookie', cookie)
+        return new Response(null, { headers, status: 302 })
+      }
+      await replace(request, { id: result.id })
+    }
     headers.set('location', path)
     headers.append('set-cookie', sessionCookie(result.session))
     for (const cookie of signedInCookies(request))
@@ -642,6 +687,7 @@ export function create(options: create.Options): create.ReturnType {
         result: await complete(request, {
           id: entry.id,
           sealed: entry.sealed,
+          silent: entry.silent,
           url,
         }),
       })),
@@ -672,12 +718,18 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Redeems `url` for the pending session ID `id`, and deletes the session that the cookie named
-   * before, without a revocation, beside the index write of the new session's `sid`. Returns the
+   * before, without a revocation, beside the index write of the new session's `sid`. A silent
+   * sign-in deletes nothing, since its callback compares the users first. Returns the
    * session ID and the session, the refusal, or `stale` for a sign-in that the store no longer holds.
    */
   async function complete(
     request: Request,
-    options: { id: string; sealed?: string | undefined; url: string },
+    options: {
+      id: string
+      sealed?: string | undefined
+      silent?: true | undefined
+      url: string
+    },
   ): Promise<Completion> {
     const { id } = options
 
@@ -685,7 +737,10 @@ export function create(options: create.Options): create.ReturnType {
       try {
         return await operations.complete({
           id,
-          replace: () => replace(request, { id }),
+          // The callback of a silent sign-in decides whether the new session replaces the old one.
+          ...(options.silent
+            ? {}
+            : { replace: () => replace(request, { id }) }),
           sealed: options.sealed,
           url: options.url,
         })
@@ -1145,12 +1200,19 @@ export function create(options: create.Options): create.ReturnType {
  * | Request | `required` | `silent` |
  * | --- | --- | --- |
  * | The cookie names a live session | `session` | `session` |
+ * | A navigation with a live session of Tempo ID, after the browser switched Tempo ID sessions | `response`: a 302 to Tempo ID with `prompt=none` | The same |
  * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
  * | Any other request with an `Authorization` header, such as a bearer access token | `signedOut` | `signedOut` |
  * | A request to the handler's own routes, such as `GET /callback` | `signedOut` | `signedOut` |
  * | A page that a refused sign-in returned to, with `error`, in the next 5 minutes, or with any `error` without a cookie | `response`: a 401 page that links to a new sign-in | `signedOut` |
  * | After a sign-out from the app | `response`: a 302 to Tempo ID with `prompt=login` | `signedOut` |
+ *
+ * Tempo ID's presence mark (`tempo-id-signed-in`) holds a digest of the browser's Tempo ID session.
+ * Each sign-in saves it in `__Host-tempo-id.presence`. If the two differ, the browser switched Tempo
+ * ID sessions, so the silent sign-in checks who is signed in. Another user's session replaces the
+ * app's. The same user keeps the app's session, with its access keys. A refused check keeps it too.
+ * Without the presence mark, as for an app on another domain, no check runs.
  */
 export declare namespace authenticate {
   type Options = {
@@ -1777,18 +1839,31 @@ function navigation(request: Request) {
   )
 }
 
+/** Returns the `Set-Cookie` value that saves Tempo ID's presence mark `value` as the app's. */
+function presenceCookie(value: string) {
+  return BackendCookie.serialize({
+    maxAge: sessionMaxAge,
+    name: BackendCookie.names.presence,
+    value,
+  })
+}
+
 /**
- * Returns the `Set-Cookie` values that delete the marks of a sign-out, of a refused sign-in, and of a
- * silent check, which a sign-in ends. A request without them receives none.
+ * Returns the `Set-Cookie` values of a sign-in: the deletions of the marks of a sign-out, of a
+ * refused sign-in, and of a silent check, which a sign-in ends, and the save of Tempo ID's presence
+ * mark as the app's, or its deletion without one. A request without a mark to change receives none.
  */
 function signedInCookies(request: Request) {
-  return [
+  const presence = BackendCookie.get(request, { name: BackendCookie.hints[0] })
+  const marks = [
     BackendCookie.names.checked,
     BackendCookie.names.failed,
     BackendCookie.names.signedOut,
+    ...(presence === undefined ? [BackendCookie.names.presence] : []),
   ]
     .filter((name) => BackendCookie.get(request, { name }) !== undefined)
     .map((name) => BackendCookie.serialize({ name }))
+  return presence === undefined ? marks : [...marks, presenceCookie(presence)]
 }
 
 /** Returns whether the browser signed out of the app since its last sign-in. */
