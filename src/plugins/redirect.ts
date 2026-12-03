@@ -217,6 +217,9 @@ export function redirect(options: redirect.Options = {}) {
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
+         *   - With `open`, with `invalid_client`, when the code exchange's client authentication
+         *     fails, such as for a rotated `clientSecret`. Check `clientSecret` or
+         *     `clientAssertion`.
          *   - For a refusal of the token response after the code exchange, such as one without a
          *     key authorization, after it revokes the response's refresh token, which no session
          *     holds. Without `open`, `session.get()` on the callback's page revokes it too.
