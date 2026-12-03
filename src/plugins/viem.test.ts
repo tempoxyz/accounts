@@ -34,6 +34,189 @@ import { device } from './device.js'
 import { machines, viem } from './viem.js'
 
 describe('viem', () => {
+  test('rejects a transaction with AccountChangedError when the session changes to another account during its fill', async () => {
+    const store = Store.memory()
+    const owners = {
+      x: Secp256k1.randomPrivateKey(),
+      y: Secp256k1.randomPrivateKey(),
+    }
+    const names = new Map(
+      Object.entries(owners).map(([name, owner]) => [
+        TempoViem.Account.fromSecp256k1(owner).address.toLowerCase(),
+        name,
+      ]),
+    )
+    const name = (address: unknown) =>
+      names.get(String(address).toLowerCase()) ?? String(address)
+    const fills: string[] = []
+    const sent: { nonce: string; signer: string }[] = []
+    // What the node runs while it holds the next fill.
+    let during: (() => Promise<void>) | undefined
+    const transport = custom({
+      async request(args: { method: string; params?: unknown }) {
+        const [first] = (args.params ?? []) as readonly unknown[]
+        if (args.method === 'eth_chainId') return '0xa5bf'
+        if (args.method === 'eth_fillTransaction') {
+          const request = first as Record<string, unknown>
+          fills.push(name(request.from))
+          const hook = during
+          during = undefined
+          await hook?.()
+          return {
+            raw: '0x',
+            tx: {
+              ...request,
+              chainId: '0xa5bf',
+              gas: '0x186a0',
+              maxFeePerGas: '0x3b9aca00',
+              maxPriorityFeePerGas: '0x1',
+              nonce: request.nonce ?? '0x7',
+              nonceKey: request.nonceKey ?? '0x0',
+              type: '0x76',
+            },
+          }
+        }
+        if (
+          args.method === 'eth_sendRawTransaction' ||
+          args.method === 'eth_sendRawTransactionSync'
+        ) {
+          const envelope = TxEnvelopeTempo.deserialize(
+            first as TxEnvelopeTempo.Serialized,
+          )
+          const signature = envelope.signature as
+            | { userAddress?: string | undefined }
+            | undefined
+          sent.push({
+            nonce: String(envelope.nonce),
+            signer: name(signature?.userAddress),
+          })
+          const hash = `0x${'11'.repeat(32)}`
+          if (args.method === 'eth_sendRawTransaction') return hash
+          // The receipt of the first transaction, which registers the access key.
+          return {
+            blockHash: `0x${'22'.repeat(32)}`,
+            blockNumber: '0x1',
+            contractAddress: null,
+            cumulativeGasUsed: '0x5208',
+            effectiveGasPrice: '0x1',
+            from: signature?.userAddress,
+            gasUsed: '0x5208',
+            logs: [],
+            logsBloom: `0x${'00'.repeat(256)}`,
+            status: '0x1',
+            to: '0x00000000000000000000000000000000000000aa',
+            transactionHash: hash,
+            transactionIndex: '0x0',
+            type: '0x76',
+          }
+        }
+        throw new Error(`Unexpected request: ${args.method}`)
+      },
+    })
+    const create = (owner: `0x${string}`) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          dialog({ privateKey: owner }),
+          viem({ retry: false, transport }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create(owners.x)
+    const other = create(owners.y)
+    const calls = [
+      { data: '0x', to: '0x00000000000000000000000000000000000000aa' },
+    ] as const
+    const feeToken = '0x20c0000000000000000000000000000000000001'
+    const send = (request: object = { calls, feeToken }) =>
+      accounts.viem.sendTransaction(request as never).then(
+        () => 'sent',
+        (error: unknown) => {
+          const cause = (error as BaseError).walk?.(
+            (entry) =>
+              (entry as Error).name === 'Plugins.viem.AccountChangedError',
+          )
+          return ((cause ?? error) as Error).name
+        },
+      )
+    await accounts.dialog.signIn()
+    // The first transaction registers the access key, so no later fill carries its authorization.
+    await accounts.viem.sendTransactionSync({ calls, feeToken })
+
+    const control = await send()
+    // Another instance on the same store signs in another user, whose session this instance adopts
+    // while the node holds the fill.
+    during = async () => {
+      await other.dialog.signIn()
+      await expect.poll(() => name(accounts.viem.account.address)).toBe('y')
+    }
+    const changed = await send()
+    // An app prepares a transaction, then sends the prepared request, which holds the account that
+    // the preparation bound.
+    const prepared = await send(
+      await accounts.viem.prepareTransactionRequest({ calls, feeToken }),
+    )
+    // The earlier user signs in again and prepares a transaction, then the session changes to the
+    // other user before the send.
+    await accounts.dialog.signIn()
+    await expect.poll(() => name(accounts.viem.account.address)).toBe('x')
+    const request = await accounts.viem.prepareTransactionRequest({
+      calls,
+      feeToken,
+    })
+    await other.dialog.signIn()
+    await expect.poll(() => name(accounts.viem.account.address)).toBe('y')
+    const stale = await send(request)
+    // The user prepares a transaction, then signs out before the send.
+    const ended = await accounts.viem.prepareTransactionRequest({
+      calls,
+      feeToken,
+    })
+    await other.signOut()
+    await expect
+      .poll(() => accounts.session.status.get().status)
+      .toBe('signedOut')
+    const signedOut = await accounts.viem
+      .sendTransaction(ended as never)
+      .catch((error: unknown) => (error as Error).name)
+
+    expect({ changed, control, fills, prepared, sent, signedOut, stale })
+      .toMatchInlineSnapshot(`
+        {
+          "changed": "Plugins.viem.AccountChangedError",
+          "control": "sent",
+          "fills": [
+            "x",
+            "x",
+            "x",
+            "y",
+            "y",
+            "x",
+            "y",
+          ],
+          "prepared": "sent",
+          "sent": [
+            {
+              "nonce": "7",
+              "signer": "x",
+            },
+            {
+              "nonce": "7",
+              "signer": "x",
+            },
+            {
+              "nonce": "7",
+              "signer": "y",
+            },
+          ],
+          "signedOut": "Accounts.SignedOutError",
+          "stale": "Plugins.viem.AccountChangedError",
+        }
+      `)
+  })
+
   test('rejects a retry with RetryAccountError, and starts no device grant, when the session changes to another user before the fix reads it', async () => {
     const store = Store.memory()
     const token = '0x20c0000000000000000000000000000000000001'
