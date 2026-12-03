@@ -55,6 +55,10 @@ const lifetime = 24 * 60 * 60 * 1000
 /** The price of one fortune, in OUSD, and in its base units. */
 const price = { amount: '0.001', units: parseUnits('0.001', 6) } as const
 
+/** The message of the refusal of a channel of an MPP session by a self-managed route. */
+const mppChannel =
+  'An MPP session holds the channel. Pay and close it through the MPP route.'
+
 /** The fortunes that the routes serve. */
 const fortunes = [
   'A voucher in time saves nine transactions.',
@@ -100,7 +104,7 @@ export function fetch(request: Request): Promise<Response> | Response {
  * Serves a fortune for a voucher of a self-managed channel. The voucher pays the price above the
  * highest voucher that the payee holds, within the deposit of the channel. The route reads the
  * chain only for a voucher above the deposit that it knows, such as the first one, or the first
- * after a top-up.
+ * after a top-up. A channel of an MPP session pays only through the MPP route.
  */
 async function pay(request: Request): Promise<Response> {
   const voucher = parse(await request.json().catch(() => undefined))
@@ -128,7 +132,12 @@ async function pay(request: Request): Promise<Response> {
     )
 
   const store = Store.create({ prefix: 'sessions:channel:' })
-  const entry = (await store.getItem(channelId)) as Entry | undefined
+  const [stored, session] = await Promise.all([
+    store.getItem(channelId),
+    metered(channelId),
+  ])
+  if (session) return refuse(409, 'mpp_channel', mppChannel)
+  const entry = stored as Entry | undefined
   const spent = entry?.cumulativeAmount ?? 0n
   if (cumulativeAmount < spent + price.units)
     return refuse(
@@ -166,7 +175,8 @@ async function pay(request: Request): Promise<Response> {
 /**
  * Closes a self-managed channel. The payee captures the highest voucher that it holds, and the
  * chain returns the rest of the deposit to the payer. A channel without a voucher returns its
- * whole deposit.
+ * whole deposit. A channel of an MPP session closes only with a `close` credential of the session,
+ * since the record of its spend is the session's.
  */
 async function close(request: Request): Promise<Response> {
   const body = (await request.json().catch(() => undefined)) as
@@ -190,7 +200,12 @@ async function close(request: Request): Promise<Response> {
 
   const channelId = Channel.computeId(voucher.channel, { chainId: chain.id })
   const store = Store.create({ prefix: 'sessions:channel:' })
-  const entry = (await store.getItem(channelId)) as Entry | undefined
+  const [stored, session] = await Promise.all([
+    store.getItem(channelId),
+    metered(channelId),
+  ])
+  if (session) return refuse(409, 'mpp_channel', mppChannel)
+  const entry = stored as Entry | undefined
   const { channel, cumulativeAmount, signature } = entry ?? voucher
 
   try {
@@ -264,6 +279,16 @@ async function meter(request: Request): Promise<Response> {
   })(request)
   if (result.status === 402) return result.challenge
   return result.withReceipt(Response.json({ fortune: fortune() }))
+}
+
+/**
+ * Returns whether the MPP route holds a session of the channel `channelId`. Both demos name the same
+ * payee, so a channel of an MPP session passes the checks of the self-managed routes too.
+ */
+async function metered(channelId: Hex) {
+  const channels = Store.create({ prefix: 'sessions:mpp:' })
+  // mppx keys each channel by its lowercase ID.
+  return (await channels.getItem(channelId.toLowerCase())) !== undefined
 }
 
 /** Returns a client of the payee, which reads the chain and sends each close. */
