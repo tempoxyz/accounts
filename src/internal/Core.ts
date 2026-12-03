@@ -838,6 +838,7 @@ function interactiveRefusal(error: unknown) {
 /** The reasons of a refusal that only an interactive sign-in resolves, which `getSession` returns as no session. */
 const interactive = new Set<RequestError.Reason>([
   // `rejected` also covers an app's registration or scope, which no sign-in resolves, so it throws.
+  'sso_required',
   'upgrade_required',
   'webauthn_required',
 ])

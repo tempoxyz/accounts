@@ -1715,6 +1715,48 @@ describe('renewal with organization', () => {
   })
 })
 
+describe('getSession with an SSO organization', () => {
+  test('returns no session for a renewal of `session.get` with `reauthorize` that Tempo ID refuses with `sso_required`', async () => {
+    const memory = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: (input, init) => {
+        if (new URL(String(input)).pathname !== '/v1/authorize')
+          return globalThis.fetch(input, init)
+        return Promise.resolve(
+          Response.json(
+            {
+              error: 'access_denied',
+              error_description:
+                'SSO required: the organization signs in only through its identity provider. Sign in through it.',
+              meta: { organization: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB' },
+              reason: 'sso_required',
+            },
+            { status: 403 },
+          ),
+        )
+      },
+      redirectUri: 'https://app.example/',
+      store: memory,
+      url: 'https://id.invalid',
+    })
+    await memory.setItem(
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+      {
+        state: {
+          session: await expired({ accessToken: 'a', expiresIn: -1000 }),
+        },
+        version: 0,
+      },
+    )
+
+    const session = await accounts.session.get({ reauthorize: true })
+
+    expect(session).toBeUndefined()
+  })
+})
+
 /** Returns an unsigned access token with `claims`, which only its decode reads. */
 function token(claims: Record<string, unknown>) {
   const encode = (value: unknown) =>

@@ -1481,7 +1481,7 @@ export type Accounts<
        * function can call `authorize` itself to read it.
        *
        * With `true` or an object, a refusal that only an interactive sign-in resolves
-       * (`upgrade_required` or `webauthn_required`) returns `undefined`, so the page shows its
+       * (`sso_required`, `upgrade_required`, or `webauthn_required`) returns `undefined`, so the page shows its
        * sign-in. A third-party client ID, such as an origin, also returns `undefined`, with no
        * authorization request, since it signs in only on an approval page. So does an instance
        * outside a browser without `redirectUri`, such as a CLI's. Tempo ID accepts no redirect URI
