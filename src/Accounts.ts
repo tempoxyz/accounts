@@ -1452,8 +1452,10 @@ export type Accounts<
        * each API origin, so later requests send it in their first proof.
        *
        * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
-       * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
-       * body whose `error` is `invalid_token` refreshes them too. Examples are an access token
+       * refreshes the tokens once. If another refresh replaced the refused access token, such
+       * as one that started beside the request, the call sends its tokens, and rotates the refresh
+       * token no more. Without a readable challenge that holds an `error`, a JSON body whose
+       * `error` is `invalid_token` refreshes them too. Examples are an access token
        * that expired at the API first, or a Tempo ID session that ended elsewhere.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
@@ -2971,9 +2973,12 @@ export function create<
         const current = context.session.get()
         if (!current?.refreshToken) return response
         if (current.accessToken === token) {
-          // A refused refresh token ends the session, and the call returns the first response.
+          // A refused refresh token ends the session, and the call returns the first response. A
+          // refresh that started beside the request, such as for an access token that expires
+          // within 30 seconds, can hold new tokens before the instance does. The refresh under the
+          // lock then reads them, and rotates the refresh token no more.
           const failed = await until(
-            refresh().then(
+            Core.refresh(context, { refusedToken: token }).then(
               () => false,
               () => true,
             ),

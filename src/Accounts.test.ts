@@ -3275,6 +3275,101 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('rotates the refresh token once when the API refuses an access token whose refresh started beside the request', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    const requests: string[] = []
+    let rotations = 0
+    // After the response of the refresh, its read of the stored session waits, as a read of
+    // IndexedDB can, until the refresh after the refusal waits for the session's lock.
+    let reading: () => void = () => {}
+    const read = new Promise<void>((resolve) => (reading = resolve))
+    let release: () => void = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    const store = Store.from({
+      async getItem(key) {
+        if (key === name && rotations === 1) {
+          reading()
+          await released
+        }
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          rotations += 1
+          requests.push(`${request.method} ${pathname}`)
+          return Response.json({
+            access_token: `access-token-${rotations}`,
+            expires_in: 300,
+            refresh_token: `refresh-token-${rotations}`,
+            token_type: 'Bearer',
+          })
+        }
+        const authorization = request.headers.get('authorization')
+        requests.push(`${request.method} ${pathname} ${authorization}`)
+        if (authorization !== 'Bearer access-token')
+          return Response.json({ ok: true })
+        // The refusal arrives after the response of the refresh, before the instance holds its
+        // tokens. The access token expired at the API first, such as with a device clock that runs
+        // slow.
+        await read
+        return Response.json(
+          { error: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          // The access token expires within 30 seconds, so its refresh runs beside the request.
+          expiresAt: Date.now() + 20_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const pending = accounts.session.fetch({
+      init: { body: 'note', method: 'POST' },
+      url: 'https://api.example.com/notes',
+    })
+    await read
+    await expect
+      .poll(async () => (await navigator.locks.query()).pending?.length)
+      .toBe(1)
+    release()
+    const response = await pending
+
+    expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes Bearer access-token",
+          "POST /oauth2/token",
+          "POST /notes Bearer access-token-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
   test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.
