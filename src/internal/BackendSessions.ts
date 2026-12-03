@@ -528,7 +528,9 @@ export function create(
               expiresAt: now + pendingLifetime + fundingLifetime,
             })
           }
-          await (store.lock ? store.lock(key, record) : record())
+          // A refusal, such as `login_required`, holds no code to send again, so it writes nothing.
+          if (Callback.url(url).searchParams.has('code'))
+            await (store.lock ? store.lock(key, record) : record())
           return redeem(options.pending)
         }
         const pending = (await store.getItem(pendingKey(id))) as

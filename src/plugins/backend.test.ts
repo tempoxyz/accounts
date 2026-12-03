@@ -1414,7 +1414,7 @@ describe('backend', () => {
           .complete({
             id,
             sealed,
-            url: `https://app.example.com/callback?error=access_denied&state=${state}`,
+            url: `https://app.example.com/callback?code=1&state=${state}`,
           })
           .then(
             () => undefined,
@@ -1430,7 +1430,7 @@ describe('backend', () => {
         "errors": [
           [
             "Accounts.RequestError",
-            "access_denied",
+            "server_error",
           ],
           [
             "Accounts.PendingNotFoundError",
