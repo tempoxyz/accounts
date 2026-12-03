@@ -852,7 +852,7 @@ declare namespace scoped {
  * as a dismissed prompt, so it is not one. Tempo ID's own `webauthn_required`, sent before any
  * ceremony, has no cause.
  */
-export function interactiveRefusal(error: unknown) {
+function interactiveRefusal(error: unknown) {
   // A session or an instance with `resource` authorizes only on a page, so its refusal leaves the
   // visitor signed out too.
   if (

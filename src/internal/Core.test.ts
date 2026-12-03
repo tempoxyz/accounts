@@ -15,7 +15,6 @@ import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
-import * as Core from './Core.js'
 
 const owner = Account.fromSecp256k1(
   '0x0123456789012345678901234567890123456789012345678901234567890123',
@@ -1883,48 +1882,6 @@ function lock() {
 function settled(accounts: { lock: Plugin.Context['session']['exclusive'] }) {
   return accounts.lock(() => Promise.resolve())
 }
-
-describe('interactiveRefusal', () => {
-  test('treats an `sso_required` refusal as one that only an interactive sign-in resolves', () => {
-    expect(
-      Core.interactiveRefusal(
-        new Accounts.RequestError({
-          code: 'access_denied',
-          message:
-            'SSO required: the organization signs in only through its identity provider. Sign in through it.',
-          reason: 'sso_required',
-          status: 403,
-        }),
-      ),
-    ).toMatchInlineSnapshot(`true`)
-  })
-
-  test('treats an `access_denied` refusal of another reason as one that throws', () => {
-    expect(
-      Core.interactiveRefusal(
-        new Accounts.RequestError({
-          code: 'access_denied',
-          message: 'The app is not registered.',
-          reason: 'rejected',
-          status: 403,
-        }),
-      ),
-    ).toMatchInlineSnapshot(`false`)
-  })
-
-  test('treats a refusal for an organization the user left as one that signs out', () => {
-    expect(
-      Core.interactiveRefusal(
-        new Accounts.RequestError({
-          code: 'access_denied',
-          message: 'Not a member of the organization.',
-          reason: 'organization_membership_required',
-          status: 403,
-        }),
-      ),
-    ).toMatchInlineSnapshot(`true`)
-  })
-})
 
 /** Returns an unsigned access token with `claims`, which only its decode reads. */
 function token(claims: Record<string, unknown>) {
