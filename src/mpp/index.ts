@@ -451,8 +451,9 @@ export function mpp(options: mpp.Options = {}) {
         retry,
         transport,
       } = namespace[settings as never] as unknown as viem.Settings
-      // A client without an account reads the chain and broadcasts. The access key signs.
-      const clients = new Map<number, Client<Transport, Chain>>()
+      // A client without an account reads the chain and broadcasts. The access key signs. The
+      // clients of a fixed session, whose relay route receives no access token, have keys of their own.
+      const clients = new Map<string, Client<Transport, Chain>>()
       // The payers of each access key, one for each setting of the charges.
       const payers = new WeakMap<AccessKey.AccessKey, Map<string, mpp.Payer>>()
       // The node's refusal of a charge of each access key that the chain holds revoked, with the
@@ -477,10 +478,21 @@ export function mpp(options: mpp.Options = {}) {
           ends++
       })
 
-      /** Returns the client of the chain of `chainId`, which the viem plugin resolves. */
-      function getClient(parameters: { chainId?: number | undefined } = {}) {
+      /**
+       * Returns the client of the chain of `chainId`, which the viem plugin resolves. With `token:
+       * false`, the relay route receives no access token of the instance's session. Defaults to
+       * `true`.
+       */
+      function getClient(
+        parameters: {
+          chainId?: number | undefined
+          token?: boolean | undefined
+        } = {},
+      ) {
+        const { token = true } = parameters
         const chainId = parameters.chainId ?? instance.config.chainId
-        const existing = clients.get(chainId)
+        const key = `${chainId}:${token}`
+        const existing = clients.get(key)
         if (existing) return existing
         const chain = chainOf(chainId)
         if (!chain)
@@ -494,10 +506,10 @@ export function mpp(options: mpp.Options = {}) {
         const client = createClient({
           chain,
           transport: retry.transport(
-            registrations.watch(transport(chainId), chainId),
+            registrations.watch(transport(chainId, { token }), chainId),
           ),
         }).extend(() => ({ getChainId: () => Promise.resolve(chain.id) }))
-        clients.set(chainId, client)
+        clients.set(key, client)
         return client
       }
 
@@ -1067,6 +1079,12 @@ export function mpp(options: mpp.Options = {}) {
           const enabled = retries(overrides, chainId)
           return enabled !== false && enabled.limit !== false
         })()
+        // A fixed session's client sends no access token of the instance's session to the relay
+        // route, as the viem plugin's client of a fixed session does.
+        const getClient_payer = overrides.session
+          ? (parameters: { chainId?: number | undefined }) =>
+              getClient({ ...parameters, token: false })
+          : getClient
         // The payment page pays a charge outside the access key's limits.
         const remote = paged
           ? (transfer: Charge.Transfer) =>
@@ -1093,7 +1111,7 @@ export function mpp(options: mpp.Options = {}) {
               chainId,
               fees,
               fetch,
-              getClient,
+              getClient: getClient_payer,
               identity,
               landed: registrations.landed,
               limits,
@@ -1134,7 +1152,7 @@ export function mpp(options: mpp.Options = {}) {
             chainId,
             fees,
             fetch,
-            getClient,
+            getClient: getClient_payer,
             identity,
             landed: registrations.landed,
             limits,
@@ -2863,6 +2881,12 @@ function create(options: {
           let credential: string | undefined
           // The charge of the call, which a spent limit's refusal names.
           let current: ReturnType<typeof charged>
+          // mppx creates the credential without the call's signal, so the access key reads it before
+          // each signature, and an abort during the charge's preparation signs and sends nothing.
+          const signal = options?.signal
+          const signer = signal
+            ? checked(account, { check: () => signal.throwIfAborted() })
+            : undefined
           // mppx replaces the `callTool` of the client that it wraps, so it wraps a copy of the
           // method, and the app's client stays unchanged.
           const paid = McpClient.wrap(
@@ -2872,7 +2896,17 @@ function create(options: {
                 ...method,
                 createCredential: async (
                   parameters: Parameters<typeof method.createCredential>[0],
-                ) => (credential = await method.createCredential(parameters)),
+                ) => {
+                  signal?.throwIfAborted()
+                  return (credential = await method.createCredential(
+                    signer
+                      ? {
+                          ...parameters,
+                          context: { ...parameters.context, account: signer },
+                        }
+                      : parameters,
+                  ))
+                },
               })),
               // A tool offers only charges, which the payer's order takes as for `fetch`, so an empty
               // order pays nothing.
@@ -2894,6 +2928,8 @@ function create(options: {
               },
             })
             .catch(async (error: unknown) => {
+              // Viem wraps the reason of an abort before a signature in its own error.
+              if (signal?.aborted) throw signal.reason
               throw (
                 (await spent(error, { charge: current, mark: false })) ??
                 refusal(error)
