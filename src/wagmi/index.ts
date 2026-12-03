@@ -1299,10 +1299,13 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             return undefined
           }
         })()
+        // A string that is no address, such as a message in the address's position, is no account
+        // of the session either.
         if (
           typeof address === 'string' &&
           current &&
-          Address.isEqual(address as Address.Address, current)
+          Address.validate(address, { strict: false }) &&
+          Address.isEqual(address, current)
         )
           return client
         throw new Provider.UnauthorizedError({
