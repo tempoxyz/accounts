@@ -69,7 +69,9 @@ async function run(
   return (await response.json()) as unknown
 }
 
-describe('Sessions.durableObject', () => {
+// Each test bundles a Worker and starts workerd for it, several at once, which outlasts the default
+// timeout on a loaded machine.
+describe('Sessions.durableObject', { timeout: 30_000 }, () => {
   test('behavior: refuses an `id` of `start` and `save` that is no session ID before it reaches an object', async () => {
     const result = await run([
       "const ids = ['a b', 'a'.repeat(2000)]",
