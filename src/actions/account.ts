@@ -756,8 +756,7 @@ export async function pay_preload(
   const url = approvalUrl(auth, { path: '/embed/pay', query })
   const held = payPreloads.get(auth)
   // A call for the same payment while its frame loads waits for that load.
-  if (held?.url === url && held.sheet?.usable() !== false)
-    return await held.ready
+  if (held && payReusable(held, { url })) return await held.ready
   held?.sheet?.close()
   // The dialog's module loads from a chunk of its own, so the entry holds no dialog until it loads. A
   // later `preload` or `pay` that replaces the entry meanwhile closes nothing, and this one then
@@ -809,11 +808,27 @@ export declare namespace pay_preload {
 
 /**
  * Closes the payment frame that {@link pay_preload} loaded for the instance, if any, such as at a
- * sign-out.
+ * sign-out, so no later {@link pay} shows the page of the ended session. `Accounts.create` calls it
+ * after each sign-out.
+ *
+ * @example
+ * ```ts
+ * await Actions.signOut(auth)
+ * Actions.account.pay_discard(auth)
+ * ```
  */
 export function pay_discard(auth: Config): void {
   payPreloads.get(auth)?.sheet?.close()
   payPreloads.delete(auth)
+}
+
+/**
+ * Returns whether a preloaded payment frame shows the page at `url` and stays usable. A frame whose
+ * dialog module still loads counts as usable, so a second preload waits for it, and `pay` loads its
+ * own frame.
+ */
+function payReusable(preload: PayPreload, options: { url: string }): boolean {
+  return preload.url === options.url && preload.sheet?.usable() !== false
 }
 
 /**
@@ -2244,9 +2259,7 @@ async function approve<held = never>(
     // A preloaded frame of the same page has loaded the payment and its quote, so it shows at once.
     // It needs no cover, since its dialog shows only once `hold` sends nothing, as a covered one does.
     const reused =
-      !challenge &&
-      preloaded?.url === toUrl('frame') &&
-      preloaded.sheet?.usable()
+      !challenge && preloaded && payReusable(preloaded, { url: toUrl('frame') })
         ? preloaded.sheet
         : undefined
     if (!reused) preloaded?.sheet?.close()

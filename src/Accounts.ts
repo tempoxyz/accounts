@@ -1336,10 +1336,11 @@ export type Accounts<
        * Loads the payment page of a later `pay` in a hidden dialog's frame, so `pay` shows the
        * payment at once, with its quote, and no skeleton. Call it once the app knows the payment,
        * such as when its payment form opens, and again when the payment changes. It takes the
-       * parameters of `pay`, except `attempt`, `challenge`, `session`, and `signal`, and resolves
-       * once the frame starts to load. It never rejects.
+       * parameters of `pay`, except `attempt`, `challenge`, `session`, and `signal`. It resolves
+       * once the frame starts to load, with the preloaded payment, whose `pay` sends it. It never
+       * rejects.
        *
-       * The next `pay` of the same payment takes the frame. Without `account`, the frame pays from
+       * The preloaded payment's `pay`, or the next `pay` of the same payment, takes the frame. Without `account`, the frame pays from
        * the session's account on the payment's chain, and without either it loads nothing. A
        * plugin's send, such as the `viem` plugin's, runs first, and the frame shows only if it sends
        * nothing. It loads nothing where `Actions.account.pay_preload` loads nothing. A sign-out
@@ -1347,12 +1348,28 @@ export type Accounts<
        *
        * @example
        * ```ts
-       * const payment = { account, amount: '5', to, token: 'ousd' }
-       * await accounts.pay.preload(payment)
-       * button.onclick = () => accounts.pay(payment)
+       * const payment = await accounts.pay.preload({
+       *   amount: '5',
+       *   to: '0x0000000000000000000000000000000000000001',
+       *   token: 'ousd',
+       * })
+       * button.onclick = () => payment.pay()
        * ```
        */
-      preload: (parameters: AccountActions.pay_preload.Options) => Promise<void>
+      preload: <const parameters extends AccountActions.pay_preload.Options>(
+        parameters: parameters,
+      ) => Promise<{
+        /**
+         * Sends the preloaded payment, as `pay` with the parameters of `preload` sends it. It takes
+         * `attempt` and `signal` of `pay`. A call shows the preloaded frame, or loads its own if
+         * another payment or a sign-out closed it.
+         */
+        pay: (
+          options?: Pick<AccountActions.pay.Parameters, 'attempt' | 'signal'>,
+        ) => Promise<
+          AccountActions.pay.ReturnType<parameters> & PayAuth<plugins>
+        >
+      }>
     }
     /** The session of the instance's user. */
     session: {
@@ -3302,6 +3319,22 @@ export function create<
   // `pay.preload` loads the frame that the next `pay` of the payment takes.
   Object.assign(instance.pay as object, {
     async preload(parameters: AccountActions.pay_preload.Options) {
+      const preloaded = {
+        pay: (
+          options: Pick<
+            AccountActions.pay.Parameters,
+            'attempt' | 'signal'
+          > = {},
+        ) =>
+          (
+            instance.pay as (
+              parameters: AccountActions.pay.Parameters,
+            ) => Promise<unknown>
+          )({
+            ...parameters,
+            ...options,
+          }),
+      }
       // The session's account, or its access key on the payment's chain, names the account without a
       // read, as `pay` names it.
       const chainId = parameters.chainId ?? chain.get()
@@ -3314,12 +3347,13 @@ export function create<
               (entry) => entry && Number(entry.chainId) === chainId,
             )?.account)
           : undefined)
-      if (!account) return
+      if (!account) return preloaded
       await AccountActions.pay_preload(config, {
         ...parameters,
         account,
         chainId,
       })
+      return preloaded
     },
   })
 

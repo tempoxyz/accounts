@@ -340,7 +340,7 @@ test.describe('pay', () => {
     })
   })
 
-  test('loads the payment page in a hidden frame with `pay.preload`, which the next `pay` of the payment shows with no second load', async ({
+  test("loads the payment page in a hidden frame with `pay.preload`, whose returned payment's `pay` shows with no second load", async ({
     capture,
     code,
     email,
@@ -369,14 +369,14 @@ test.describe('pay', () => {
       await capture('preloaded')
     })
 
-    await test.step('shows the loaded frame at `pay`, once the access key sends nothing', async () => {
-      await Playwright.start(page, { name: 'Pay 150 OUSD' })
+    await test.step("shows the loaded frame at the preloaded payment's `pay`, once the access key sends nothing", async () => {
+      await Playwright.start(page, { name: 'Pay the preloaded payment' })
       const payment = await Playwright.payment(await Playwright.dialog(page))
       await capture('payment page')
       expect(urls).toHaveLength(1)
       await payment.reject.click()
 
-      expect(await paid(page, 'Pay 150 OUSD')).toMatchObject({
+      expect(await paid(page, 'Pay the preloaded payment')).toMatchObject({
         state: 'rejected',
         value: { code: 'access_denied', name: 'Accounts.RequestError' },
       })
