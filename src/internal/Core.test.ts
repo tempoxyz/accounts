@@ -14,6 +14,7 @@ import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as AccessKey from './AccessKey.js'
+import * as Core from './Core.js'
 
 const owner = Account.fromSecp256k1(
   '0x0123456789012345678901234567890123456789012345678901234567890123',
@@ -1729,45 +1730,32 @@ describe('renewal with organization', () => {
   })
 })
 
-describe('getSession with an SSO organization', () => {
-  test('returns no session for a renewal of `session.get` with `reauthorize` that Tempo ID refuses with `sso_required`', async () => {
-    const memory = Store.memory()
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'tempo-example-web',
-      fetch: (input, init) => {
-        if (new URL(String(input)).pathname !== '/v1/authorize')
-          return globalThis.fetch(input, init)
-        return Promise.resolve(
-          Response.json(
-            {
-              error: 'access_denied',
-              error_description:
-                'SSO required: the organization signs in only through its identity provider. Sign in through it.',
-              meta: { organization: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB' },
-              reason: 'sso_required',
-            },
-            { status: 403 },
-          ),
-        )
-      },
-      redirectUri: 'https://app.example/',
-      store: memory,
-      url: 'https://id.invalid',
-    })
-    await memory.setItem(
-      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
-      {
-        state: {
-          session: await expired({ accessToken: 'a', expiresIn: -1000 }),
-        },
-        version: 0,
-      },
-    )
+describe('interactiveRefusal', () => {
+  test('treats an `sso_required` refusal as one that only an interactive sign-in resolves', () => {
+    expect(
+      Core.interactiveRefusal(
+        new Accounts.RequestError({
+          code: 'access_denied',
+          message:
+            'SSO required: the organization signs in only through its identity provider. Sign in through it.',
+          reason: 'sso_required',
+          status: 403,
+        }),
+      ),
+    ).toMatchInlineSnapshot(`true`)
+  })
 
-    const session = await accounts.session.get({ reauthorize: true })
-
-    expect(session).toBeUndefined()
+  test('treats an `access_denied` refusal of another reason as one that throws', () => {
+    expect(
+      Core.interactiveRefusal(
+        new Accounts.RequestError({
+          code: 'access_denied',
+          message: 'Not a member of the organization.',
+          reason: 'organization_membership_required',
+          status: 403,
+        }),
+      ),
+    ).toMatchInlineSnapshot(`false`)
   })
 })
 
