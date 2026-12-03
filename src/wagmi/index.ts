@@ -49,6 +49,7 @@ import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
+import * as InternalCore from '../internal/Core.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
 import * as InternalSession from '../internal/Session.js'
 import type * as SignIn from '../internal/SignIn.js'
@@ -382,7 +383,9 @@ export declare namespace tempoId {
      *
      * The read of the Tempo Account, for a session without an access key, sends the session's
      * access token. If the access token expires within 5 seconds, the read waits for the refresh
-     * of `session.accessToken`.
+     * of `session.accessToken`. If Tempo ID refuses the live access token, the read refreshes the
+     * tokens once, and reads again with the new access token. A refused refresh token ends the
+     * session, and the read throws the refusal of the access token.
      *
      * @throws {AccountUnavailableError} When the session holds no access key, and Tempo ID returned
      *   no Tempo Account for the app. A third-party client ID, such as an origin, sends no read, so
@@ -1591,7 +1594,30 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (!accessToken) throw new Accounts.SupersededError()
       // The account belongs to the chain of the read, which a switch can leave during it.
       const chainId = getInstance().chain.get()
-      const account = await getInstance().account.get({ accessToken, chainId })
+      const read = await getInstance()
+        .account.get({ accessToken, chainId })
+        .then(
+          (account) => ({ account }),
+          async (error: unknown) => {
+            // Tempo ID refuses a live access token when the user's Tempo ID session ended elsewhere,
+            // or the device clock is slow. One refresh tells the cases apart, as `account.get`
+            // does. The refreshed session reads its own account, which the subscriber starts.
+            if (
+              !(error instanceof Accounts.RequestError) ||
+              error.reason !== 'invalid_token'
+            )
+              throw error
+            if (context!.session.get() !== held || !held.refreshToken)
+              throw error
+            // A refused refresh token ends the session, and the read throws its own refusal.
+            await InternalCore.refresh(context!).catch(() => undefined)
+            const latest = context!.session.get()
+            if (!latest || latest === held) throw error
+            return { session: latest }
+          },
+        )
+      if ('session' in read) return withAccount(read.session)
+      const { account } = read
       if (!account) return held
       // The account commits under the lock that a refresh takes, onto the session that the
       // instance holds then, so it never overtakes a refresh's tokens. Another sign-in's session

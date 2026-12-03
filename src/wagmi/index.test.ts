@@ -29,7 +29,12 @@ import { custom, MethodNotSupportedRpcError } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { sendTransaction, signTransaction } from 'viem/actions'
 import { Actions } from 'viem/tempo'
-import { tempo, tempoDevnet, tempoModerato } from 'viem/tempo/chains'
+import {
+  tempo,
+  tempoDevnet,
+  tempoLocalnet,
+  tempoModerato,
+} from 'viem/tempo/chains'
 import { rolldown } from 'vite/rolldown'
 import { describe, expect, test } from 'vite-plus/test'
 import { createActor, getNextSnapshot, initialTransition } from 'xstate'
@@ -1666,6 +1671,104 @@ describe('tempoId', () => {
       }
     `)
   }, 10_000)
+
+  test('refreshes once when Tempo ID refuses the live access token of the Tempo Account read at `connect`, on a local chain', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // A slow device clock, or a Tempo ID session that ended elsewhere, makes Tempo ID refuse the
+    // live access token, and the refresh token issues new tokens.
+    const address = '0x000000000000000000000000000000000000dEaD'
+    const requests: string[] = []
+    const config = createConfig({
+      chains: [tempoLocalnet],
+      connectors: [
+        tempoId({
+          clientId: 'client_1',
+          fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+            const request = new Request(input, init)
+            const { pathname } = new URL(request.url)
+            requests.push(
+              `${request.method} ${pathname} ${request.headers.get('authorization') ?? ''}`.trim(),
+            )
+            if (pathname === '/oauth2/token')
+              return Promise.resolve(
+                Response.json({
+                  access_token: 'access-token-new',
+                  expires_in: 3600,
+                  refresh_token: 'refresh-token-new',
+                  token_type: 'Bearer',
+                }),
+              )
+            if (request.headers.get('authorization') === 'Bearer access-token')
+              return Promise.resolve(
+                Response.json(
+                  { error: 'invalid_token', reason: 'invalid_token' },
+                  {
+                    headers: {
+                      'www-authenticate': 'Bearer error="invalid_token"',
+                    },
+                    status: 401,
+                  },
+                ),
+              )
+            return Promise.resolve(
+              Response.json({
+                id: 'user_1',
+                tempo: [
+                  {
+                    address,
+                    config: {
+                      owners: [{ owner: address, type: 'privy', weight: 1 }],
+                      salt: '0x00',
+                      threshold: 1,
+                      version: '0x0',
+                    },
+                    realm: { id: 'default', name: 'Tempo' },
+                  },
+                ],
+              }),
+            )
+          }) as typeof globalThis.fetch,
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempoLocalnet.id]: http() },
+    })
+
+    const result = await config.connectors[0]!.connect().catch(
+      (error: unknown) => error,
+    )
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /v1/account Bearer access-token",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-new",
+        ],
+        "result": {
+          "accounts": [
+            "0x000000000000000000000000000000000000dEaD",
+          ],
+          "chainId": 1337,
+        },
+      }
+    `)
+  })
 })
 
 describe('wagmi', () => {
