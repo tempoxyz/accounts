@@ -2901,6 +2901,37 @@ describe('create', () => {
     `)
   })
 
+  test("overtakes a restore at another instance's sign-in of the same user for another Tempo Account", async () => {
+    const store = Store.memory()
+    const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
+    const session = (address: `0x${string}`) =>
+      Session.from({
+        accessToken: `access-${address}`,
+        address,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${address}`,
+        user,
+      })
+    const instance = () =>
+      create({
+        chainId: () => 42431,
+        enabled: true,
+        name: 'tempo-id:session',
+        signOut: () => Promise.resolve(),
+        store,
+      })
+    const a = instance()
+    const b = instance()
+    await a.change().commit(session('0xa'))
+    await b.load()
+
+    const restore = a.change({ restore: true })
+    await b.change().commit(session('0xb'))
+    await expect.poll(() => a.get()?.address).toBe('0xb')
+
+    expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
+  })
+
   test("applies another instance's sign-out at once while a revocation of a discarded session holds the lock", async () => {
     const store = Store.memory()
     const user = { email: 'tempo-id-test@example.org', id: 'user_1' }

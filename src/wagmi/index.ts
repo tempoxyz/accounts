@@ -770,6 +770,16 @@ type SignInFn = {
   }) => Promise<unknown>
 }
 
+/**
+ * Returns the parameters of a Viem transaction action for the transaction of a wallet request. The
+ * client's account signs, so `from` never applies. JSON-RPC names the calldata `input` or `data`,
+ * and Viem reads only `data`, so `input` applies when `data` is absent.
+ */
+function transactionOf(request: TransactionRequest.Rpc) {
+  const { from: _, input, ...transaction } = TransactionRequest.fromRpc(request)
+  return { ...transaction, data: transaction.data ?? input }
+}
+
 /** Returns the result of `fn` as a promise, which rejects with the error that `fn` throws. */
 function settle<value>(fn: () => value): Promise<value> {
   return new Promise((resolve) => resolve(fn()))
@@ -1141,9 +1151,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           typeof typedData === 'string' ? JSON.parse(typedData) : typedData,
         )
       }
-      const { from: _, ...transaction } = TransactionRequest.fromRpc(
-        params[0] as TransactionRequest.Rpc,
-      )
+      const transaction = transactionOf(params[0] as TransactionRequest.Rpc)
       if (parameters.method === 'eth_signTransaction')
         return actions.signTransaction(transaction)
       return actions.sendTransaction(transaction)
@@ -1299,10 +1307,13 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             return undefined
           }
         })()
+        // A string that is no address, such as a message in the address's position, is no account
+        // of the session either.
         if (
           typeof address === 'string' &&
           current &&
-          Address.isEqual(address as Address.Address, current)
+          Address.validate(address, { strict: false }) &&
+          Address.isEqual(address, current)
         )
           return client
         throw new Provider.UnauthorizedError({
@@ -1335,16 +1346,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             case 'eth_sendTransaction': {
               const request = params[0] as TransactionRequest.Rpc
               const client = await own(request.from)
-              const { from: _, ...transaction } =
-                TransactionRequest.fromRpc(request)
-              return client.sendTransaction(transaction as never)
+              return client.sendTransaction(transactionOf(request) as never)
             }
             case 'eth_signTransaction': {
               const request = params[0] as TransactionRequest.Rpc
               const client = await own(request.from)
-              const { from: _, ...transaction } =
-                TransactionRequest.fromRpc(request)
-              return client.signTransaction(transaction as never)
+              return client.signTransaction(transactionOf(request) as never)
             }
             case 'eth_signTypedData_v4': {
               const client = await own(params[0])
