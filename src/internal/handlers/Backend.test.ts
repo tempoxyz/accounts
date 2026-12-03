@@ -2996,6 +2996,44 @@ describe('authenticate', () => {
       `)
   })
 
+  test('returns to the page once with the mark saved after the start of a check fails, and then renders the session', async () => {
+    const memory = Store.memory()
+    const accounts = instance({
+      store: Store.from({
+        ...memory,
+        setItem: (key, value, options) =>
+          key.startsWith('tempo-id:pending:')
+            ? Promise.reject(new Error('The store refused the write.'))
+            : memory.setItem(key, value, options),
+      }),
+    })
+    const { id } = await accounts.backend.save({ session: session() })
+    const cookie = `__Host-tempo-id.sid=${id}; tempo-id-signed-in=b`
+
+    const start = await accounts.handler.authenticate(
+      new Request(page, { headers: { ...navigate, cookie } }),
+    )
+    const response = start.type === 'response' ? start.response : undefined
+    const again = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: { ...navigate, cookie: `${cookie}; ${cookies(response!)}` },
+      }),
+    )
+
+    expect([
+      response!.status,
+      response!.headers.get('location'),
+      ...response!.headers.getSetCookie(),
+    ]).toMatchInlineSnapshot(`
+      [
+        302,
+        "/notes?tab=1",
+        "__Host-tempo-id.presence=b; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+      ]
+    `)
+    expect(again.type).toMatchInlineSnapshot(`"session"`)
+  })
+
   test('keeps the session after a refused check of a changed presence mark, and checks it again only after the next change', async () => {
     const accounts = instance()
     const { id } = await accounts.backend.save({ session: session() })

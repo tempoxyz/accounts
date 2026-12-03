@@ -426,7 +426,7 @@ A `returnTo` on another origin returns to `/`.
 
 ### Follow a switch of account
 
-If the browser signs in to Tempo ID as another user, the app follows on the next page load. The `tempo-id-signed-in` cookie names the browser's Tempo ID session, and each sign-in saves it. If it changes, <SourceLink name="authenticate" path="src/Accounts.ts">`handler.authenticate`</SourceLink> checks the session with `prompt=none`, in either mode, and needs no code of the app.
+If the browser signs in to Tempo ID as another user, the app follows on the next page load. The `tempo-id-signed-in` cookie names the browser's Tempo ID session, and the app saves it at its first sign-in and at each check. If it changes, <SourceLink name="authenticate" path="src/Accounts.ts">`handler.authenticate`</SourceLink> checks the session with `prompt=none`, in either mode, and needs no code of the app.
 
 Another user's session replaces the app's. The same user keeps the app's session, with its access keys, as does a check that Tempo ID refuses. An app on another site receives no cookie, so no check runs.
 
