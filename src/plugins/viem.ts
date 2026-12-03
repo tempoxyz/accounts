@@ -2520,14 +2520,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             parameters: named === undefined ? parameters : named,
           })
           // A named spend within the whole limit, whose fee the limit pays too, needs a higher limit.
-          // So does the spend of a joined call beyond the rest of a raised limit, which the call
-          // that raised it spends. A later call reads the whole limit, as the chain holds the spend.
+          // So does a joined call, since `fits` found the rest of the raised limit below its spend
+          // and fee. A later call reads the whole limit, as the chain holds the raising call's spend.
           const fee =
             within === true &&
-            ((!requested && (await band(limits))) ||
-              (!!options.joined &&
-                Retry.within(unreserved(current), { parameters: named }) ===
-                  false))
+            (!!options.joined || (!requested && (await band(limits))))
           // Only a spend that Viem's error or a transaction request's transfer names raises a limit,
           // since the call's own `amount` can be that of a mint or a DEX call, which spends none of
           // the limit. A spend within the
