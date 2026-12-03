@@ -1042,6 +1042,82 @@ describe('refresh', () => {
     `)
   })
 
+  test('keeps the new tokens, and revokes them at the sign-out, when the read of the store after the answer fails', async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    // The reads of the session fail once the issuer answered, until the test ends the failure.
+    let fails = false
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        const body = new URLSearchParams(await request.text())
+        requests.push(
+          `${request.method} ${pathname} ${body.get('refresh_token') ?? body.get('token')}`,
+        )
+        if (pathname !== '/oauth2/token')
+          return new Response(null, { status: 200 })
+        fails = true
+        return Response.json({
+          access_token: 'new',
+          expires_in: 300,
+          refresh_token: 'refresh-new',
+          token_type: 'Bearer',
+        })
+      }) as typeof globalThis.fetch,
+      store: Store.from({
+        async getItem(key) {
+          if (fails && key === name) throw new Error('The read failed.')
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await memory.setItem(name, {
+      state: {
+        session: await expired({
+          accessToken: 'old',
+          expiresIn: 60_000,
+          valid: true,
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const refreshed = await accounts.session.refresh()
+    fails = false
+    const held = await accounts.session.get()
+    const stored = (await memory.getItem(name)) as {
+      state: { session?: Session.Any | undefined }
+    }
+    await accounts.signOut()
+
+    expect({
+      held: held?.refreshToken,
+      refreshed: refreshed?.refreshToken,
+      stored: stored.state.session?.refreshToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "held": "refresh-new",
+        "refreshed": "refresh-new",
+        "stored": "refresh-new",
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token refresh-old",
+        "POST /oauth2/revoke refresh-new",
+      ]
+    `)
+  })
+
   test('revokes the new refresh token, and never the rotated one, in a sign-out that empties the session while the refresh reads the store after its answer', async () => {
     const memory = Store.memory()
     const name =

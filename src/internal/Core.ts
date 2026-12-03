@@ -583,8 +583,9 @@ export function refresh(
     //
     // After a sign-out, here or in another tab, the commit revokes the new tokens. It records the
     // sent token as rotated, so a sign-out that waits for the lock revokes neither. The session
-    // stays empty, and the refresh returns no session.
-    await context.session.reload()
+    // stays empty, and the refresh returns no session. A failed read still commits the new tokens,
+    // since Tempo ID rotated the sent token already.
+    await context.session.reload().catch(() => undefined)
     // A refresh may omit the ID token, which still names the same user, so the session keeps it.
     const session = {
       ...current,
