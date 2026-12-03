@@ -56,6 +56,8 @@ describe('fetch', () => {
         'https://evil.example',
         '/\\evil.example',
         'notes',
+        '//app.example.com//evil.example/x',
+        '/.//evil.example/x',
       ].map((value) =>
         accounts.handler.fetch(
           new Request(
@@ -80,8 +82,34 @@ describe('fetch', () => {
         "%2F",
         "%2F",
         "%2F",
+        "%2F",
+        "%2F",
       ]
     `)
+  })
+
+  test('GET /callback of a denial returns to / for a returnTo whose path starts with //', async () => {
+    const accounts = instance()
+    const returnTo = '//app.example.com//app.example.com//evil.example/x'
+    const login = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/login?returnTo=${encodeURIComponent(returnTo)}`,
+      ),
+    )
+    const state = new URL(login.headers.get('location')!).searchParams.get(
+      'state',
+    )
+
+    const response = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+        { headers: { cookie: cookies(login) } },
+      ),
+    )
+
+    expect(response.headers.get('location')).toMatchInlineSnapshot(
+      `"/?error=access_denied"`,
+    )
   })
 
   test('GET /login passes the loginHint and prompt query parameters to Tempo ID, and drops a prompt other than login', async () => {
