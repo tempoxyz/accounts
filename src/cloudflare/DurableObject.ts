@@ -362,9 +362,12 @@ export function sessions<env>(
       )
     }
 
-    end(options: sessions.Call<{ id: string }>) {
+    end(options: sessions.Call<{ id: string; issuedAt?: number | undefined }>) {
       return Rpc.wrap(async () =>
-        (await this.#unchecked(options)).end({ id: options.id }),
+        (await this.#unchecked(options)).end({
+          id: options.id,
+          issuedAt: options.issuedAt,
+        }),
       )
     }
 
@@ -557,8 +560,13 @@ export declare namespace sessions {
     discard: (
       options: Call<{ id: string; issuedAt?: number | undefined }>,
     ) => Promise<Rpc.Result<void>>
-    /** Revokes the session's refresh token, then deletes the session. */
-    end: (options: Call<{ id: string }>) => Promise<Rpc.Result<void>>
+    /**
+     * Revokes the session's refresh token, then deletes the session. With `issuedAt`, in
+     * milliseconds, a session whose tokens Tempo ID issued later stays.
+     */
+    end: (
+      options: Call<{ id: string; issuedAt?: number | undefined }>,
+    ) => Promise<Rpc.Result<void>>
     /**
      * Ends the session as `end`, or as `discard` with `revoke: false`, only while it names `sid`,
      * so a session of another `sid` stays. An object of an earlier release lacks it, and reads only
