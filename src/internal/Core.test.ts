@@ -20,6 +20,74 @@ const owner = Account.fromSecp256k1(
 )
 
 describe('authorize', () => {
+  test('keeps the tokens of an authorization whose read of the account fails, and revokes them at the sign-out', async () => {
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.sig`
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: (input, init) => {
+        const { pathname } = new URL(String(input))
+        const token = new URLSearchParams(String(init?.body)).get('token')
+        requests.push(
+          `${init?.method ?? 'GET'} ${pathname}${token ? ` ${token}` : ''}`,
+        )
+        if (pathname === '/v1/auth/session')
+          return Promise.resolve(Response.json({ user: { id: 'user_1' } }))
+        if (pathname === '/v1/authorize')
+          return Promise.resolve(
+            Response.json({
+              tokens: {
+                access_token: 'access-new',
+                expires_in: 3600,
+                id_token: idToken,
+                refresh_token: 'refresh-new',
+              },
+              type: 'tokens',
+            }),
+          )
+        if (pathname === '/v1/account')
+          return Promise.resolve(
+            Response.json(
+              { error: 'temporarily_unavailable' },
+              { status: 503 },
+            ),
+          )
+        return Promise.resolve(new Response(null, { status: 200 }))
+      },
+      redirectUri: 'https://app.example/',
+      store: Store.memory(),
+      url: 'https://id.invalid',
+    })
+
+    const session = await accounts.authorize({ accessKey: false })
+    await accounts.signOut()
+    await expect
+      .poll(() => requests.some((entry) => entry.includes('/oauth2/revoke')))
+      .toBe(true)
+
+    expect({
+      account: session?.account,
+      refreshToken: session?.refreshToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "account": undefined,
+        "refreshToken": "refresh-new",
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "GET /v1/auth/session",
+        "POST /v1/authorize",
+        "GET /v1/account",
+        "POST /oauth2/revoke refresh-new",
+      ]
+    `)
+  })
+
   test('sends the authorization with no check of the Tempo ID session, for an instance that holds a session', async () => {
     const memory = Store.memory()
     const requests: string[] = []
