@@ -288,6 +288,76 @@ describe('handleCallback', () => {
       }
     `)
   })
+
+  test('names the fix of a refused client authentication, and keeps the description of a refusal with a reason', async () => {
+    const secret = 'client-secret'
+    const exchange = (body: Record<string, string>) =>
+      from({
+        clientId: 'https://app.example.com',
+        clientSecret: secret,
+        // Tempo ID refuses the app's client authentication at the code exchange.
+        fetch: (() =>
+          Promise.resolve(
+            Response.json(body, { status: 401 }),
+          )) as typeof globalThis.fetch,
+        url: 'https://id.example.com',
+      })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const errors = await Promise.all(
+      [
+        { error: 'invalid_client', error_description: 'invalid client_secret' },
+        {
+          error: 'invalid_client',
+          error_description: 'The app is not registered.',
+          reason: 'invalid_client',
+        },
+      ].map(async (body) => {
+        const error = await handleCallback(exchange(body), {
+          pending,
+          url,
+        }).catch((error: unknown) => error)
+        return error instanceof RequestError
+          ? {
+              cause: error.cause instanceof RequestError,
+              code: error.code,
+              message: error.message,
+              quoted: String(error).includes(secret),
+              reason: error.reason,
+              signedIn: error.signedIn,
+              status: error.status,
+            }
+          : String(error)
+      }),
+    )
+
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        {
+          "cause": true,
+          "code": "invalid_client",
+          "message": "Refused client authentication: the issuer does not accept the app's \`clientSecret\` or \`clientAssertion\` for its \`clientId\`. Check them, then sign in again.",
+          "quoted": false,
+          "reason": undefined,
+          "signedIn": true,
+          "status": 401,
+        },
+        {
+          "cause": false,
+          "code": "invalid_client",
+          "message": "The app is not registered.",
+          "quoted": false,
+          "reason": "invalid_client",
+          "signedIn": true,
+          "status": 401,
+        },
+      ]
+    `)
+  })
 })
 
 describe('handleResult', () => {
