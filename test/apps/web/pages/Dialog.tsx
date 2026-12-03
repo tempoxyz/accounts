@@ -6,6 +6,8 @@
  * options:
  * `par=1` pushes each request, so the sign-in opens a popup, `par=0` sets `par: false`, whose plugin
  * holds a copy of the instance's configuration, and `preload=0` loads no frame before a sign-in.
+ * `payment=preload` preloads the payment of 150 OUSD right after `Accounts.create`, as an app that
+ * preloads at its start does.
  * @module
  */
 import { Accounts } from 'accounts'
@@ -47,6 +49,12 @@ export async function start() {
         >
       >
     | undefined
+  // An app that preloads at its start calls `pay.preload` before the stored session loads. The page
+  // renders without waiting for it, and the preload never rejects.
+  if (App.query.get('payment') === 'preload')
+    void accounts.pay
+      .preload({ ...payment, amount: '150' })
+      .then((value) => (preloaded = value))
 
   App.mount(accounts, {
     actions: {

@@ -384,6 +384,46 @@ test.describe('pay', () => {
     })
   })
 
+  test('loads the payment page with `pay.preload` at the start of a page that holds a stored session, before the session loads', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await Web.enter_dialog(page, { capture, code, email, fund: false })
+    const urls: URL[] = []
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      if (request.isNavigationRequest() && url.pathname === '/embed/pay')
+        urls.push(url)
+    })
+
+    await test.step('loads the payment page once at the load of the page, with the stored account', async () => {
+      await page.goto(
+        Web.url({ path: Apps.web.paths.dialog, payment: 'preload' }),
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+
+      await expect.poll(() => urls.length).toBe(1)
+      expect(urls[0]?.searchParams.get('account')).toMatch(/^0x/)
+      await Playwright.uncovered(page)
+      await capture('preloaded at load')
+    })
+
+    await test.step("shows the loaded frame at the preloaded payment's `pay`, with no second load", async () => {
+      await Playwright.start(page, { name: 'Pay the preloaded payment' })
+      const payment = await Playwright.payment(await Playwright.dialog(page))
+      await capture('payment page')
+      expect(urls).toHaveLength(1)
+      await payment.reject.click()
+
+      expect(await paid(page, 'Pay the preloaded payment')).toMatchObject({
+        state: 'rejected',
+        value: { code: 'access_denied', name: 'Accounts.RequestError' },
+      })
+    })
+  })
+
   test('rejects a payment that the user rejects on the payment page, or closes, and sends nothing', async ({
     capture,
     code,
