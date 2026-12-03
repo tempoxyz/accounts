@@ -1342,7 +1342,8 @@ export type Accounts<
        *
        * The preloaded payment's `pay`, or the next `pay` of the same payment, takes the frame. Without `account`, the frame pays from
        * the session's account on the payment's chain, and without either it loads nothing. Before
-       * the stored session loads, such as at the page's start, it waits for that read. A
+       * the stored session loads, such as at the page's start, it waits for that read, unless a
+       * plugin restores, such as the `redirect` plugin, whose restore only `session.get` runs. A
        * plugin's send, such as the `viem` plugin's, runs first, and the frame shows only if it sends
        * nothing. It loads nothing where `Actions.account.pay_preload` loads nothing. A sign-out
        * closes the frame.
@@ -3333,8 +3334,14 @@ export function create<
       }
       // A page reads the stored session with the instance, so a preload at the page's start waits
       // for that read, and sends no request. The read loads the stored chain too. A session whose
-      // access key expired stays for the restore's renewal, and the preload loads nothing for it.
-      if (parameters.account === undefined && !context.session.get())
+      // access key expired stays for the restore's renewal. The read runs no restore hook, such as a
+      // redirect's callback, which only `session.get` completes and reports, so an instance with one
+      // reads nothing here and keeps the status `pending`, as `session.status.subscribe` does.
+      if (
+        parameters.account === undefined &&
+        !restores &&
+        !context.session.get()
+      )
         await session.load({ expired: 'keep' }).catch(() => undefined)
       // The session's account, or its access key on the payment's chain, names the account without a
       // read, as `pay` names it.

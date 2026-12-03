@@ -2480,6 +2480,37 @@ describe('pay', () => {
     )
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
+
+  test("keeps the status `pending` at a `pay.preload` at the start of a page with a plugin that restores, such as at a redirect's callback, and sends no request", async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(String(input))
+        return fetch(input, init)
+      },
+      plugins: [
+        Plugin.from({
+          hooks: { restore: () => Promise.resolve() },
+          id: 'callback',
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts.pay.preload({
+      amount: '1',
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"pending"`,
+    )
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
 })
 
 describe('RequestError', () => {
