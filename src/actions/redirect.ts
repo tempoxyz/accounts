@@ -345,9 +345,10 @@ export declare namespace createUrl {
     loginHint?: string | undefined
     /**
      * `login` requests a new sign-in of a user whom the browser holds signed in, with the email field
-     * filled. Absent, Tempo ID reuses the browser's session.
+     * filled. `none` shows no Tempo ID page: a browser without a Tempo ID session returns
+     * `login_required` to the callback. Absent, Tempo ID reuses the browser's session.
      */
-    prompt?: 'login' | undefined
+    prompt?: 'login' | 'none' | undefined
     /** Defaults to the instance's `redirectUri`, or the page's origin. */
     redirectUri?: string | undefined
     /**
