@@ -1713,6 +1713,20 @@ describe('renewal with organization', () => {
       ]
     `)
   })
+
+  test("sends no organization in `authorize` that names another account than the expired session's", async () => {
+    const { accounts, bodies } = await instance()
+
+    await accounts
+      .authorize({ account: '0x000000000000000000000000000000000000dEaD' })
+      .catch(() => undefined)
+
+    expect(bodies.map((body) => body.organization)).toMatchInlineSnapshot(`
+      [
+        undefined,
+      ]
+    `)
+  })
 })
 
 describe('getSession with an SSO organization', () => {

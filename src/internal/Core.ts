@@ -73,7 +73,8 @@ export declare namespace authorize {
      * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
      * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
      * `openid` scope. A user who is not a member fails with `organization_membership_required`.
-     * Absent, the request names no organization.
+     * Absent, a renewal of an expired session's account names that session's organization, and
+     * any other request names none.
      */
     organization?: string | undefined
     /**
@@ -167,6 +168,18 @@ async function run(
         }
       : undefined
 
+  // Only a renewal of the expired session's account keeps its organization, as the derived access
+  // key does.
+  const inherits =
+    parameters.renew &&
+    renewed !== undefined &&
+    (parameters.account === undefined ||
+      [renewing?.account, renewed.account?.address, renewed.address].some(
+        (address) =>
+          address !== undefined &&
+          Address.isEqual(parameters.account!, address),
+      ))
+
   // The app's own access key, which the sign-in named by its public key or as a Viem account, leaves
   // no material in the session, which keeps neither its public key nor its signer. A revoked access
   // key keeps none either. Its renewal could only request a new access key in its place, which the
@@ -205,9 +218,11 @@ async function run(
             check:
               parameters.check ?? (renewed === undefined && held === undefined),
             getFn: parameters.getFn ?? config.getFn,
-            // A renewal keeps the organization of the expired session, unless the call names another.
+            // A renewal keeps the organization of the expired session, unless the call names another
+            // organization or another account.
             organization:
-              parameters.organization ?? renewed?.user?.organization?.id,
+              parameters.organization ??
+              (inherits ? renewed?.user?.organization?.id : undefined),
             passkey: parameters.passkey,
           })
     )
