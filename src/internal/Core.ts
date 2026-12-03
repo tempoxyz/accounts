@@ -241,10 +241,12 @@ async function run(
     if (config.account === false) return undefined
     // The response lists the accounts on the instance's chain, so no `GET /v1/account` follows.
     if ('account' in result) return result.account
+    // A failed read leaves the session without the account, since Tempo ID issued the tokens, and
+    // the commit saves them.
     return await SignIn.account(config, {
       getFn: (parameters.getFn ?? config.getFn) as never,
       userId: result.user.id,
-    }).catch(change.fail)
+    }).catch(() => undefined)
   })()
   // A renewal that Tempo ID grants with the derived expiry keeps the requested lifetime. The time
   // left at the response is shorter by the request's latency, which repeated renewals add up.
