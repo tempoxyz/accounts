@@ -74,9 +74,10 @@ export declare namespace authorize {
      * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
      * `openid` scope. A user who is not a member fails with `organization_membership_required`.
      * Absent, a renewal of an expired session's account names that session's organization, and
-     * any other request names none.
+     * any other request names none. `null` names none, also on a renewal, so a user who left the
+     * organization signs in without it.
      */
-    organization?: string | undefined
+    organization?: string | null | undefined
     /**
      * Whether a passkey that owns the account signs the access key on the page, so a call with
      * `true` runs from a click. Defaults to `false`.
@@ -179,6 +180,16 @@ async function run(
           Address.isEqual(parameters.account!, address),
       ))
 
+  // A renewal keeps the organization of the expired session, unless the call names another
+  // organization, `null` for none, or another account.
+  const implicit = parameters.organization === undefined
+  const organization =
+    parameters.organization === undefined
+      ? inherits
+        ? renewed?.user?.organization?.id
+        : undefined
+      : parameters.organization
+
   // The app's own access key, which the sign-in named by its public key or as a Viem account, leaves
   // no material in the session, which keeps neither its public key nor its signer. A revoked access
   // key keeps none either. Its renewal could only request a new access key in its place, which the
@@ -219,9 +230,7 @@ async function run(
             getFn: parameters.getFn ?? config.getFn,
             // A renewal keeps the organization of the expired session, unless the call names another
             // organization or another account.
-            organization:
-              parameters.organization ??
-              (inherits ? renewed?.user?.organization?.id : undefined),
+            organization: organization ?? undefined,
             passkey: parameters.passkey,
           })
     )
@@ -294,6 +303,16 @@ async function run(
       latest &&
       latest !== held &&
       Session.subject(latest) !== Session.subject(session)
+    )
+      throw new SupersededError()
+    // A sign-in that names its organization, which completed during a renewal that only kept the
+    // expired session's, overtakes the renewal, so the switch stays.
+    if (
+      latest &&
+      latest !== held &&
+      implicit &&
+      latest.accessToken !== renewed?.accessToken &&
+      latest.user?.organization?.id !== session.user?.organization?.id
     )
       throw new SupersededError()
   }
@@ -793,10 +812,11 @@ function holds(session: Session.Session, parameters: authorize.Options) {
   if (parameters.challenge !== undefined) return false
   if (parameters.accessKey !== undefined) return false
   if (parameters.passkey) return false
-  // A session of another organization, or of none, holds no claims of the requested one.
+  // A session of another organization, or of none, holds no claims of the requested one, and a
+  // session of an organization holds claims that a call naming none (`null`) leaves out.
   if (
     parameters.organization !== undefined &&
-    session.user?.organization?.id !== parameters.organization
+    session.user?.organization?.id !== (parameters.organization ?? undefined)
   )
     return false
   if (parameters.account === undefined) return true
@@ -852,6 +872,9 @@ function interactiveRefusal(error: unknown) {
 /** The reasons of a refusal that only an interactive sign-in resolves, which `getSession` returns as no session. */
 const interactive = new Set<RequestError.Reason>([
   // `rejected` also covers an app's registration or scope, which no sign-in resolves, so it throws.
+  // A renewal refused for an organization that the user left leaves them signed out, so the page
+  // shows its sign-in.
+  'organization_membership_required',
   'upgrade_required',
   'webauthn_required',
 ])
