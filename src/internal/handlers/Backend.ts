@@ -68,6 +68,11 @@ type Pending = {
   /** The app's path to return to after the sign-in. Absent for a sign-in in the dialog. */
   returnTo?: string | undefined
   /**
+   * The sign-in's state, which `backend.start` sealed with the plugin's `secret`. Absent, the store
+   * holds it.
+   */
+  sealed?: string | undefined
+  /**
    * Whether `handler.authenticate` started the sign-in with `prompt=none`, so a refused callback
    * returns to the page without `error`, and marks the browser checked.
    */
@@ -301,6 +306,7 @@ export function create(options: create.Options): create.ReturnType {
             ? {}
             : { refusedTo: options.refusedTo }),
           returnTo: returnTo(options.returnTo, { origin: url.origin }),
+          ...(started.sealed ? { sealed: started.sealed } : {}),
           ...(options.silent ? { silent: true } : {}),
           startedAt: now(),
         },
@@ -440,14 +446,17 @@ export function create(options: create.Options): create.ReturnType {
     const refusal = foreign(request)
     if (refusal) return refusal
 
-    const { id, url } = await backend.start({
+    const { id, sealed, url } = await backend.start({
       display: 'popup',
       par: false,
       redirectUri: redirectUri(request),
     })
     const headers = new Headers({ 'cache-control': 'no-store' })
     for (const cookie of pendingCookies(request, {
-      entries: [{ dialog: true, id, startedAt: now() }, ...pendings(request)],
+      entries: [
+        { dialog: true, id, ...(sealed ? { sealed } : {}), startedAt: now() },
+        ...pendings(request),
+      ],
     }))
       headers.append('set-cookie', cookie)
     return Response.json({ url }, { headers })
@@ -633,7 +642,11 @@ export function create(options: create.Options): create.ReturnType {
     const settled = await Promise.allSettled(
       entries.map(async (entry) => ({
         entry,
-        result: await complete(request, { id: entry.id, url }),
+        result: await complete(request, {
+          id: entry.id,
+          sealed: entry.sealed,
+          url,
+        }),
       })),
     )
     const results = settled.flatMap((item) =>
@@ -667,7 +680,7 @@ export function create(options: create.Options): create.ReturnType {
    */
   async function complete(
     request: Request,
-    options: { id: string; url: string },
+    options: { id: string; sealed?: string | undefined; url: string },
   ): Promise<Completion> {
     const { id } = options
 
@@ -676,6 +689,7 @@ export function create(options: create.Options): create.ReturnType {
         return await operations.complete({
           id,
           replace: () => replace(request, { id }),
+          sealed: options.sealed,
           url: options.url,
         })
       } catch (error) {
@@ -1234,7 +1248,7 @@ export declare namespace create {
     ) => Promise<backend.logout.ReturnType>
     start: (
       parameters?: backend.start.Parameters,
-    ) => Promise<BackendSessions.start.ReturnType>
+    ) => Promise<backend.start.ReturnType>
   }
 
   /** The `siwe` plugin's settings that the routes read. */
@@ -1345,8 +1359,14 @@ function parse(value: string | undefined): Pending[] {
  */
 function entry(options: { id: string; value: string }): Pending[] {
   const { id, value } = options
-  const [head = '', path, refused] = value.split(':')
-  const dialog = path === undefined && head.endsWith('!')
+  const parts = value.split(':')
+  const [head = ''] = parts
+  const dialog = head.endsWith('!')
+  // A dialog's sign-in holds only its sealed state after the start. A redirect's holds its path, its
+  // refusal path, and its sealed state.
+  const [path, refused, sealed] = dialog
+    ? [undefined, undefined, parts[1]]
+    : [parts[1], parts[2], parts[3]]
   // A silent sign-in's start ends with `~`, which an earlier release's `parseInt` stops at.
   const silent = path !== undefined && head.endsWith('~')
   const started = dialog || silent ? head.slice(0, -1) : head
@@ -1354,16 +1374,15 @@ function entry(options: { id: string; value: string }): Pending[] {
 
   const startedAt = parseInt(started, 36)
   if (!(startedAt + pendingMaxAge > now())) return []
-  if (dialog) return [{ dialog, id, startedAt }]
+  if (dialog) return [{ dialog, id, ...(sealed ? { sealed } : {}), startedAt }]
   if (path === undefined) return []
   return [
     {
       dialog,
       id,
-      ...(silent && refused !== undefined
-        ? { refusedTo: decode(refused) }
-        : {}),
+      ...(silent && refused ? { refusedTo: decode(refused) } : {}),
       returnTo: decode(path),
+      ...(sealed ? { sealed } : {}),
       ...(silent ? { silent } : {}),
       startedAt,
     },
@@ -1423,15 +1442,19 @@ function pendingCookies(
     const path = encodeURIComponent(entry.returnTo ?? '/')
     return path.length > pendingBytes ? encodeURIComponent('/') : path
   }
+  // A sealed state is URL-safe Base64, which holds no `:`, so it comes last, after `:`.
+  const sealed = (entry: Pending) => (entry.sealed ? `:${entry.sealed}` : '')
   const values = kept.map((entry) => {
     const head = entry.startedAt.toString(36)
-    if (entry.dialog) return `${head}!`
+    if (entry.dialog) return `${head}!${sealed(entry)}`
     // An earlier release reads the first two parts, so a silent sign-in's refusal path comes third.
     const refused =
       entry.silent && entry.refusedTo !== undefined
         ? `:${encodeURIComponent(entry.refusedTo)}`
         : ''
-    return `${head}${entry.silent ? '~' : ''}:${path(entry)}${refused}`
+    // An entry with a sealed state holds the refusal path's part, empty for none.
+    const third = refused || (entry.sealed ? ':' : '')
+    return `${head}${entry.silent ? '~' : ''}:${path(entry)}${third}${sealed(entry)}`
   })
   // The newest entries stay, so an entry that does not fit drops every older one too.
   const overflow = values.findIndex(

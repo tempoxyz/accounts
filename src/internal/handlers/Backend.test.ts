@@ -3136,6 +3136,74 @@ describe('authenticate', () => {
     `)
   })
 
+  test('secret: seals the sign-in into its cookie, writes nothing to the store, redeems a refusal through it, and redeems nothing with a changed cookie', async () => {
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [
+        backend({ secret: 'a-secret-of-at-least-32-characters!', store }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const start = await accounts.handler.authenticate(
+      new Request(page, { headers: navigate }),
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const pending = started!.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith('__Host-tempo-id.pending.'))!
+    const id = pending.slice(
+      '__Host-tempo-id.pending.'.length,
+      pending.indexOf('='),
+    )
+    const changed = cookies(started!).replace(/.(?=;|$)/, (character) =>
+      character === 'A' ? 'B' : 'A',
+    )
+
+    const callback = (cookie: string) =>
+      accounts.handler.fetch(
+        new Request(
+          `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+          { headers: { cookie } },
+        ),
+      )
+    const tampered = await callback(changed)
+    const refused = await callback(cookies(started!))
+
+    expect({
+      parts: pending.split(';')[0]!.split(':').length,
+      refused: refused.headers.get('location'),
+      stored: await store.getItem(`tempo-id:pending:${id}`),
+      tampered: tampered.headers.get('location') ?? tampered.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "parts": 4,
+        "refused": "/notes?tab=1&error=access_denied",
+        "stored": undefined,
+        "tampered": 200,
+      }
+    `)
+  })
+
+  test('secret: refuses a secret below 32 characters', () => {
+    const error = (() => {
+      try {
+        backend({ secret: 'short', store: Store.memory() })
+        return undefined
+      } catch (error) {
+        return String(error)
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `"TypeError: Invalid \`secret\`: it holds 5 characters, below 32. Use at least 32 random characters, such as from \`openssl rand -base64 32\`."`,
+    )
+  })
+
   test('returnTo: a sign-in returns to returnTo, a refused silent sign-in to the page, and a path on another origin to /', async () => {
     const accounts = instance()
     const login = `${origin}/login`

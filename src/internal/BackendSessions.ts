@@ -1452,6 +1452,17 @@ function view(stored: Stored, id: string): BackendSession | SiweSession {
   return viewTempoId(stored, id)
 }
 
+/**
+ * Returns the session that a redirect's `authorization` signs in under the session ID `id`, without
+ * its refresh token, as `complete` returns it.
+ */
+export function viewSession(
+  authorization: Session.TempoIdSession,
+  id: string,
+): BackendSession {
+  return viewTempoId(toStored(authorization), id)
+}
+
 /** Returns the Tempo ID session `id` without its refresh token. */
 function viewTempoId(stored: StoredTempoId, id: string): BackendSession {
   const {
