@@ -421,6 +421,7 @@ test.describe('pay', () => {
         state: 'rejected',
         value: { code: 'access_denied', name: 'Accounts.RequestError' },
       })
+      await capture('payment rejected')
     })
   })
 
