@@ -49,7 +49,7 @@ export const path = '/api/sessions'
 /** Tempo testnet, the chain of the demos, which pays each fee in OUSD. */
 const chain = tempoModerato.extend({ feeToken: Addresses.ousd })
 
-/** Time that the store keeps a channel after its last voucher, in milliseconds. */
+/** Time that the store keeps a channel of the MPP route after its last voucher, in milliseconds. */
 const lifetime = 24 * 60 * 60 * 1000
 
 /** The price of one fortune, in OUSD, and in its base units. */
@@ -152,11 +152,9 @@ async function pay(request: Request): Promise<Response> {
       'The voucher exceeds the deposit of the channel. Top up the channel, or open another.',
     )
 
-  await store.setItem(
-    channelId,
-    { ...voucher, deposit },
-    { expiresAt: Date.now() + lifetime },
-  )
+  // The entry is the only record of the voucher until the close, so it has no expiry. A missing
+  // entry then always means a channel without a voucher.
+  await store.setItem(channelId, { ...voucher, deposit })
   return Response.json({
     fortune: fortune(),
     spent: cumulativeAmount.toString(),
