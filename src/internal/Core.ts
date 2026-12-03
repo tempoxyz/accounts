@@ -443,10 +443,13 @@ export function refresh(
         entry.sentAt !== undefined &&
         Date.now() - entry.sentAt <= InternalSession.replayWindow,
     )?.sentAt
-    /** Returns when the replay window of the sent token started, or `undefined` before any send. */
+    /**
+     * Returns when the replay window of the sent token started, or `undefined` before any send. The
+     * window of another refresh's sends also bounds this refresh's first send, which resends the token.
+     */
     const windowStart = () =>
       firstSentAt === undefined
-        ? undefined
+        ? earlier
         : Math.min(firstSentAt, earlier ?? firstSentAt)
     // The refusal of a resend whose fetch would start past the replay window, which sends nothing.
     // The client assertion and the DPoP proof of a resend can take long, so the check runs at the

@@ -2019,7 +2019,9 @@ export function create(options: create.Options): create.ReturnType {
           const entry = current?.find(
             (entry) => entry.from === digest(sent) && !entry.to,
           )
-          if (!current || entry?.sentAt !== opened) return
+          // Another refresh that joined the window rewrote the entry at a later time, and may have sent.
+          if (!current || entry?.sentAt !== opened || entry.at !== opened)
+            return
           history = Promise.resolve(
             await rotations.write(current, { from: sent, unsent: true }),
           )

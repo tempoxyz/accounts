@@ -5405,6 +5405,75 @@ describe('session.refresh', () => {
     `)
   }, 60_000)
 
+  test("sends no first attempt whose slow client assertion ends past the replay window of another instance's unanswered sends", async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      setTimeout(() => {
+        response.writeHead(503, { 'content-type': 'application/json' })
+        response.end('{"error":"temporarily_unavailable"}')
+      }, 100)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const first = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    // The second instance's client assertion ends 20.5 seconds after the first instance's first send.
+    const second = Accounts.create({
+      async clientAssertion() {
+        await new Promise((resolve) =>
+          setTimeout(resolve, sends[0]! + 20_500 - Date.now()),
+        )
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await Promise.all([first.session.get(), second.session.get()])
+    await first.session.refresh().catch(() => undefined)
+
+    const error = await second.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      sends: sends.length,
+      status: second.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "sends": 4,
+        "status": "signedIn",
+      }
+    `)
+  }, 60_000)
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
