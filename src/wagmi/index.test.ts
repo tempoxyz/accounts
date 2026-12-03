@@ -1383,6 +1383,65 @@ describe('tempoId', () => {
     expect(error).toMatchInlineSnapshot(`"Accounts.SignedOutError"`)
   })
 
+  test("refuses a wallet request of the provider with code 4100 for a value that is no address in the address's position", async () => {
+    const store = await sessionStore()
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      // A closed port: a call that reaches the RPC rejects.
+      transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+    })
+    await reconnect(config)
+    const { address } = getConnection(config)
+    const provider = await config.connectors[0]!.getProvider()
+    const refusal = (request: Promise<unknown>) =>
+      request.then(
+        () => 'resolved',
+        (error: Error & { code?: number }) => `${error.name} ${error.code}`,
+      )
+
+    const refusals = [
+      // The parameters in the order of `eth_sign`: the message is in the address's position.
+      await refusal(
+        provider.request({
+          method: 'personal_sign',
+          params: [address!, '0x68656c6c6f'],
+        }),
+      ),
+      await refusal(
+        provider.request({
+          method: 'eth_sendTransaction',
+          params: [
+            {
+              from: '0x1234',
+              to: '0x0000000000000000000000000000000000000001',
+            },
+          ],
+        } as never),
+      ),
+      await refusal(
+        provider.request({
+          method: 'eth_signTypedData_v4',
+          params: ['hello', '{}'],
+        } as never),
+      ),
+    ]
+
+    expect(refusals).toMatchInlineSnapshot(`
+      [
+        "Provider.UnauthorizedError 4100",
+        "Provider.UnauthorizedError 4100",
+        "Provider.UnauthorizedError 4100",
+      ]
+    `)
+  })
+
   test("disconnects at the access key's expiry, as the session's status signs out, and once", async () => {
     const config = createConfig({
       chains: [tempo],
