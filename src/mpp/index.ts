@@ -832,10 +832,15 @@ export function mpp(options: mpp.Options = {}) {
             const subject = Session.subject(started)
             // If another call replaced the refused token already, the resend sends its token. A
             // refused refresh token ends the session, and the call returns the first response.
+            // An abort of the request's signal rejects the wait at once, as `session.fetch` does. The
+            // refresh continues for other calls.
             if (started.accessToken === sent) {
-              const failed = await instance.session.refresh().then(
-                () => false,
-                () => true,
+              const failed = await Retry.abortable(
+                instance.session.refresh().then(
+                  () => false,
+                  () => true,
+                ),
+                { signal: request.signal },
               )
               if (failed) return undefined
             }
@@ -845,6 +850,8 @@ export function mpp(options: mpp.Options = {}) {
               return undefined
             if (!latest.accessToken || latest.accessToken === sent)
               return undefined
+            // An aborted request does not go again.
+            if (request.signal.aborted) throw Retry.aborted(request.signal)
             return {}
           },
         } satisfies ReturnType<typeof TempoId.Client.prover>
