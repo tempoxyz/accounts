@@ -63,6 +63,11 @@ type Pending = {
   /** The app's path to return to after the sign-in. Absent for a sign-in in the dialog. */
   returnTo?: string | undefined
   /**
+   * Whether `handler.authenticate` started the sign-in with `prompt=none`, so a refused callback
+   * returns to the page without `error`, and marks the browser checked.
+   */
+  silent?: true | undefined
+  /**
    * When the sign-in started, in seconds. The entry leaves the cookie {@link pendingMaxAge} later,
    * as the store drops its pending state. Absent in an entry of an earlier release.
    */
@@ -71,6 +76,9 @@ type Pending = {
 
 /** How long a sign-in in progress lasts, in seconds, as the plugin keeps its pending state. */
 const pendingMaxAge = 10 * 60
+
+/** How long a silent sign-in that found no Tempo ID session keeps the browser checked, in seconds. */
+const checkedMaxAge = 60 * 60
 
 /** The lifetime of a session cookie whose session has no expiry, in seconds: 400 days, a browser's limit. */
 const sessionMaxAge = 400 * 24 * 60 * 60
@@ -122,11 +130,11 @@ const relayScript = `(() => {
  * | Route | Serves |
  * | --- | --- |
  * | `POST /backchannel-logout` | Verifies the logout token that Tempo ID posts at the end of a Tempo ID session, ends each session of its `sid` that Tempo ID issued no later than the token, without a revocation, and answers 200. Answers 413 to a body above 64 KiB |
- * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` query parameter, and `prompt=login`, to `backend.start` |
+ * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` query parameter, and `prompt=login`, to `backend.start`. Sends `prompt=login` after a sign-out from the app too |
  * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
  * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo` |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB |
- * | `POST /logout` | Ends the session, and deletes its cookie |
+ * | `POST /logout` | Ends the session, deletes its cookie, and sets `__Host-tempo-id.signed-out`, so the next sign-in asks for `prompt=login` |
  * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended |
  * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }` |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
@@ -176,7 +184,7 @@ const relayScript = `(() => {
  * app.all('/api/*', (c) => accounts.handler.fetch(c.req.raw))
  * ```
  */
-export function create(options: create.Options): Handler.Handler {
+export function create(options: create.Options): create.ReturnType {
   const { backend, siwe } = options
   const operations = backend[BackendOperations.key]
   const base = (options.basePath ?? '').replace(/\/+$/, '')
@@ -205,7 +213,9 @@ export function create(options: create.Options): Handler.Handler {
    * query parameter, as in `GET /login?returnTo=/notes`, names the app's path to return to after
    * the callback. `loginHint` fills the email field of Tempo ID's sign-in page, and `prompt=login`
    * requests a new sign-in, as `GET /login?prompt=login` does for a switch to another account. The
-   * route drops any other `prompt`. A refusal of Tempo ID answers with its error body and status, or 503
+   * route drops any other `prompt`. After a sign-out from the app, the route sends `prompt=login`
+   * until the next sign-in, since the browser keeps its Tempo ID session. A refusal of Tempo ID
+   * answers with its error body and status, or 503
    * `temporarily_unavailable` for a push without a response, a 429, a 5xx, or a response below 400
    * without a valid body. It sets no cookie and redirects nowhere, so a page that sends a
    * signed-out user to this route does not loop. A fault of the instance, such as an expired
@@ -213,48 +223,57 @@ export function create(options: create.Options): Handler.Handler {
    */
   async function login(request: Request) {
     const url = new URL(request.url)
+    return redirect(request, {
+      loginHint: url.searchParams.get('loginHint') || undefined,
+      prompt:
+        url.searchParams.get('prompt') === 'login' || signedOut(request)
+          ? 'login'
+          : undefined,
+      returnTo: url.searchParams.get('returnTo'),
+    })
+  }
+
+  /**
+   * Starts a redirect sign-in under a new session ID, sets its pending cookies, and returns the
+   * redirect to Tempo ID, or the response to a refused start, as `GET /login` describes.
+   */
+  async function redirect(
+    request: Request,
+    options: {
+      accessKey?: backend.start.Parameters['accessKey']
+      loginHint?: string | undefined
+      par?: false | undefined
+      prompt?: 'login' | 'none' | undefined
+      returnTo: string | null
+      silent?: true | undefined
+    },
+  ) {
+    const url = new URL(request.url)
     const started = await backend
       .start({
-        loginHint: url.searchParams.get('loginHint') || undefined,
-        prompt:
-          url.searchParams.get('prompt') === 'login' ? 'login' : undefined,
+        ...(options.accessKey === undefined
+          ? {}
+          : { accessKey: options.accessKey }),
+        loginHint: options.loginHint,
+        par: options.par,
+        prompt: options.prompt,
         redirectUri: redirectUri(request),
       })
       .catch((error: unknown) => {
         if (error instanceof RequestError && answered(error)) return error
         throw error
       })
-    if (started instanceof RequestError) {
-      const headers = { 'cache-control': 'no-store' }
-      const status = loginStatus(started)
-      if (status === 503)
-        return Response.json(
-          { error: 'temporarily_unavailable' },
-          { headers, status: 503 },
-        )
-      return Response.json(
-        {
-          error: started.code,
-          error_description: started.message,
-          error_uri: started.uri,
-          field: started.field,
-          meta: started.meta,
-          reason: started.reason,
-        },
-        { headers, status },
-      )
-    }
+    if (started instanceof RequestError) return refusedStart(started)
 
     const { id, url: location } = started
-    const headers = new Headers({ location })
+    const headers = new Headers({ 'cache-control': 'no-store', location })
     for (const cookie of pendingCookies(request, {
       entries: [
         {
           dialog: false,
           id,
-          returnTo: returnTo(url.searchParams.get('returnTo'), {
-            origin: url.origin,
-          }),
+          returnTo: returnTo(options.returnTo, { origin: url.origin }),
+          ...(options.silent ? { silent: true } : {}),
           startedAt: now(),
         },
         ...pendings(request),
@@ -262,6 +281,97 @@ export function create(options: create.Options): Handler.Handler {
     }))
       headers.append('set-cookie', cookie)
     return new Response(null, { headers, status: 302 })
+  }
+
+  /**
+   * Returns the session of the request's cookie, or else signs the browser in, as
+   * {@link authenticate} of the module describes.
+   */
+  async function authenticate(
+    request: Request,
+    options: authenticate.Options = {},
+  ): Promise<authenticate.ReturnType> {
+    const { accessKey = false, hint = true, mode = 'required' } = options
+
+    const id = BackendCookie.get(request, {
+      name: BackendCookie.names.session,
+    })
+    const read = id
+      ? await backend.get({ id }).catch((error: unknown) => {
+          if (error instanceof RequestError) return error
+          throw error
+        })
+      : undefined
+    if (read && !(read instanceof RequestError))
+      return { session: read, type: 'session' }
+    // A refusal that can pass at the next request keeps the session, so a page that requires one
+    // answers 503, and signs nobody in again over it.
+    if (
+      read instanceof RequestError &&
+      BackendSessions.keeps(read) &&
+      transient(read)
+    )
+      return mode === 'silent'
+        ? { type: 'signedOut' }
+        : {
+            response: Response.json(
+              { error: 'temporarily_unavailable' },
+              { headers: { 'cache-control': 'no-store' }, status: 503 },
+            ),
+            type: 'response',
+          }
+
+    const url = new URL(request.url)
+    const returnPath = `${url.pathname}${url.search}`
+    // A failed sign-in returns to the page with `error`, so a page never redirects again from it.
+    const failed = url.searchParams.has('error')
+    if (mode === 'silent') {
+      if (
+        !navigation(request) ||
+        failed ||
+        signedOut(request) ||
+        BackendCookie.get(request, { name: BackendCookie.names.checked }) ||
+        (hint &&
+          !BackendCookie.hints.some((name) =>
+            BackendCookie.get(request, { name }),
+          ))
+      )
+        return { type: 'signedOut' }
+      const response = await redirect(request, {
+        accessKey: false,
+        par: false,
+        prompt: 'none',
+        returnTo: returnPath,
+        silent: true,
+      })
+      // A refused start shows no error on a page that requires no sign-in.
+      return response.status === 302
+        ? { response, type: 'response' }
+        : { type: 'signedOut' }
+    }
+
+    if (!navigation(request))
+      return {
+        response: Response.json(
+          {
+            error: 'login_required',
+            error_description:
+              'Missing session: the request names no session of the app. Sign in, then send the request again.',
+          },
+          { headers: { 'cache-control': 'no-store' }, status: 401 },
+        ),
+        type: 'response',
+      }
+    if (failed) return { type: 'signedOut' }
+    return {
+      response: await redirect(request, {
+        accessKey,
+        par: false,
+        prompt: signedOut(request) ? 'login' : undefined,
+        returnTo: returnPath,
+      }),
+      type: 'response',
+    }
   }
 
   /**
@@ -329,6 +439,20 @@ export function create(options: create.Options): Handler.Handler {
     const url = new URL(request.url)
     const path = returnTo(entry.returnTo, { origin: url.origin })
     const headers = cleared(request, { ended: [entry.id, ...stale], entries })
+    // A silent sign-in that found no Tempo ID session returns to its page signed out, with no
+    // `error`, and the browser is checked again only after an hour.
+    if ('refusal' in result && entry.silent) {
+      headers.set('location', path)
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({
+          maxAge: checkedMaxAge,
+          name: BackendCookie.names.checked,
+          value: '1',
+        }),
+      )
+      return new Response(null, { headers, status: 302 })
+    }
     if ('refusal' in result) {
       headers.set(
         'location',
@@ -343,6 +467,8 @@ export function create(options: create.Options): Handler.Handler {
 
     headers.set('location', path)
     headers.append('set-cookie', sessionCookie(result.session))
+    for (const cookie of signedInCookies(request))
+      headers.append('set-cookie', cookie)
     return new Response(null, { headers, status: 302 })
   }
 
@@ -399,6 +525,8 @@ export function create(options: create.Options): Handler.Handler {
     if ('refusal' in result) return refused(result.refusal, { headers })
 
     headers.append('set-cookie', sessionCookie(result.session))
+    for (const cookie of signedInCookies(request))
+      headers.append('set-cookie', cookie)
     return Response.json({ session: pageSession(result.session) }, { headers })
   }
 
@@ -710,6 +838,17 @@ export function create(options: create.Options): Handler.Handler {
         name: BackendCookie.names.session,
       }),
     })
+    // The browser keeps its Tempo ID session, so the next sign-in of this browser asks for a new
+    // one, and no silent sign-in signs the user in again. A page of the token mode holds no cookie.
+    if (!held)
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({
+          maxAge: sessionMaxAge,
+          name: BackendCookie.names.signedOut,
+          value: '1',
+        }),
+      )
     // The cookie goes either way. A failed revocation, store, or Durable Object call keeps the
     // session in the store until it expires, but the browser no longer names it.
     const ended = id
@@ -866,7 +1005,7 @@ export function create(options: create.Options): Handler.Handler {
     ),
   )
 
-  return Handler.from({
+  const handler = Handler.from({
     async fetch(request) {
       const { pathname } = new URL(request.url)
       const route = routes[pathname]
@@ -901,6 +1040,63 @@ export function create(options: create.Options): Handler.Handler {
       return response
     },
   })
+  return { ...handler, authenticate }
+}
+
+/**
+ * The types of `handler.authenticate`, which reads the session of a request, or else signs the
+ * browser in through Tempo ID's redirect.
+ *
+ * | Request | `required` | `silent` |
+ * | --- | --- | --- |
+ * | The cookie names a live session | `session` | `session` |
+ * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
+ * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
+ * | A page that a failed sign-in returned to, with `error` | `signedOut` | `signedOut` |
+ * | After a sign-out from the app | `response`: a 302 to Tempo ID with `prompt=login` | `signedOut` |
+ */
+export declare namespace authenticate {
+  type Options = {
+    /**
+     * The access key that a `required` sign-in requests. A request with an access key opens the
+     * approval page, also for a signed-in first-party user. A `silent` sign-in requests none.
+     * Defaults to `false`.
+     */
+    accessKey?: backend.start.Parameters['accessKey']
+    /**
+     * Whether a `silent` sign-in runs only with a hint cookie of Tempo ID, `tempo-id-signed-in` or
+     * `tempo-id-account`. Tempo ID sets them only on its account hint domain, such as `tempo.xyz`.
+     * With `false`, each browser is checked once an hour. Defaults to `true`.
+     */
+    hint?: boolean | undefined
+    /**
+     * `required` sends a browser without a session to Tempo ID. `silent` signs it in only if it holds
+     * a Tempo ID session, and shows no Tempo ID page. Defaults to `required`.
+     */
+    mode?: 'required' | 'silent' | undefined
+  }
+
+  /**
+   * The request's session, a response to return as it is, such as a 302 to Tempo ID, or
+   * `signedOut` for a page that renders without a session.
+   */
+  type ReturnType =
+    | {
+        /** The session that the request's cookie names. */
+        session: backend.Session.Cookie
+        /** The request has a session. */
+        type: 'session'
+      }
+    | {
+        /** The redirect to Tempo ID, a refusal of the start, or a 401 or 503. */
+        response: Response
+        /** Return the response as it is. */
+        type: 'response'
+      }
+    | {
+        /** The page renders without a session. */
+        type: 'signedOut'
+      }
 }
 
 export declare namespace create {
@@ -916,6 +1112,15 @@ export declare namespace create {
     redirectUri?: string | undefined
     /** The `siwe` plugin's actions, which serve the SIWE routes. Absent without the plugin. */
     siwe?: Siwe | undefined
+  }
+
+  /** The routes' handler, and {@link authenticate} on the same cookies. */
+  type ReturnType = Handler.Handler & {
+    /** Returns the request's session, or else signs the browser in, as {@link authenticate} describes. */
+    authenticate: (
+      request: Request,
+      options?: authenticate.Options,
+    ) => Promise<authenticate.ReturnType>
   }
 
   /** The `backend` plugin's actions that the routes call. */
@@ -1044,14 +1249,24 @@ function entry(options: { id: string; value: string }): Pending[] {
   const { id, value } = options
   const [head = '', path] = value.split(':')
   const dialog = path === undefined && head.endsWith('!')
-  const started = dialog ? head.slice(0, -1) : head
+  // A silent sign-in's start ends with `~`, which an earlier release's `parseInt` stops at.
+  const silent = path !== undefined && head.endsWith('~')
+  const started = dialog || silent ? head.slice(0, -1) : head
   if (!sessionId.test(id) || !started) return []
 
   const startedAt = parseInt(started, 36)
   if (!(startedAt + pendingMaxAge > now())) return []
   if (dialog) return [{ dialog, id, startedAt }]
   if (path === undefined) return []
-  return [{ dialog, id, returnTo: decode(path), startedAt }]
+  return [
+    {
+      dialog,
+      id,
+      returnTo: decode(path),
+      ...(silent ? { silent } : {}),
+      startedAt,
+    },
+  ]
 }
 
 /** Returns the time in seconds. */
@@ -1109,7 +1324,8 @@ function pendingCookies(
   }
   const values = kept.map((entry) => {
     const head = entry.startedAt.toString(36)
-    return entry.dialog ? `${head}!` : `${head}:${path(entry)}`
+    if (entry.dialog) return `${head}!`
+    return `${head}${entry.silent ? '~' : ''}:${path(entry)}`
   })
   // The newest entries stay, so an entry that does not fit drops every older one too.
   const overflow = values.findIndex(
@@ -1347,6 +1563,61 @@ function answered(error: RequestError) {
 export function loginStatus(refusal: RequestError) {
   if (transient(refusal) || refusal.status < 400) return 503
   return refusal.status
+}
+
+/** Returns the response to a refused start of a redirect sign-in, as `GET /login` describes. */
+function refusedStart(refusal: RequestError) {
+  const headers = { 'cache-control': 'no-store' }
+  const status = loginStatus(refusal)
+  if (status === 503)
+    return Response.json(
+      { error: 'temporarily_unavailable' },
+      { headers, status: 503 },
+    )
+  return Response.json(
+    {
+      error: refusal.code,
+      error_description: refusal.message,
+      error_uri: refusal.uri,
+      field: refusal.field,
+      meta: refusal.meta,
+      reason: refusal.reason,
+    },
+    { headers, status },
+  )
+}
+
+/**
+ * Returns whether `request` is a browser's navigation of a top-level document. A browser without
+ * `Sec-Fetch-Mode` counts if the request is a `GET` that accepts HTML.
+ */
+function navigation(request: Request) {
+  if (request.method !== 'GET') return false
+  const mode = request.headers.get('sec-fetch-mode')
+  if (mode === null)
+    return request.headers.get('accept')?.includes('text/html') ?? false
+  const destination = request.headers.get('sec-fetch-dest')
+  return (
+    mode === 'navigate' && (destination === null || destination === 'document')
+  )
+}
+
+/**
+ * Returns the `Set-Cookie` values that delete the marks of a sign-out and of a silent check, which a
+ * sign-in ends. A request without them receives none.
+ */
+function signedInCookies(request: Request) {
+  return [BackendCookie.names.checked, BackendCookie.names.signedOut]
+    .filter((name) => BackendCookie.get(request, { name }) !== undefined)
+    .map((name) => BackendCookie.serialize({ name }))
+}
+
+/** Returns whether the browser signed out of the app since its last sign-in. */
+function signedOut(request: Request) {
+  return (
+    BackendCookie.get(request, { name: BackendCookie.names.signedOut }) !==
+    undefined
+  )
 }
 
 /**

@@ -19,6 +19,7 @@
  */
 import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
+import type * as ServerHandler from './internal/handlers/Server.js'
 import * as BackendOperations from './internal/BackendOperations.js'
 import * as AccountActions from './actions/account.js'
 import type * as PasskeyActions from './actions/passkey.js'
@@ -1217,7 +1218,7 @@ export type Accounts<
      * app.all('/accounts/*', (c) => accounts.handler.fetch(c.req.raw))
      * ```
      */
-    handler: Handler.Handler
+    handler: AccountsHandler
     /**
      * Requests one payment from the user's Tempo Account on Tempo ID's payment page, in a frame in
      * a dialog or in a popup window, and resolves with the hash of the transaction once the chain
@@ -2463,7 +2464,39 @@ export function create<
   let fallback: viem.Namespace | undefined
 
   // The router loads at the first request, so a page's bundle holds none of it.
-  let server: Promise<Handler.Handler> | undefined
+  let server: Promise<ServerHandler.create.ReturnType> | undefined
+
+  /** Returns the instance's server routes, which it loads at the first request. */
+  function serve() {
+    server ??= import('./internal/handlers/Server.js').then((module) =>
+      module.create({
+        accessKeys: connectionsOptions
+          ? async () => (await connections()).accessKeyEndpoint
+          : undefined,
+        // The `backend` plugin's actions sit on the instance under its `id`.
+        backend: (instance as { backend?: BackendHandler.create.Actions })
+          .backend,
+        basePath: handlerOptions.basePath,
+        metadata: metadata && {
+          ...metadata,
+          authorizationServer:
+            connectionsOptions?.issuer ?? new URL(config.url).origin,
+          chainId: config.chainId,
+          clientId: config.clientId,
+          resource: connectionsOptions.resource,
+        },
+        redirectUri: config.redirectUri,
+        // The relay spends the fee payer's balance, so it is served only on request. The `relay` plugin's
+        // `extend` adds its route to the instance after this object.
+        relay: handlerOptions.relay
+          ? () => (instance as { relay: Handler.Handler }).relay
+          : undefined,
+        // The `siwe` plugin's `extend` adds its actions to the instance after this object.
+        siwe: (instance as { siwe?: BackendHandler.create.Siwe }).siwe,
+      }),
+    )
+    return server
+  }
 
   /** Refreshes the session's tokens. Overlapping calls share one request. */
   const refresh = () =>
@@ -2584,35 +2617,20 @@ export function create<
       ) => (await connections()).revokeAccessKey(parameters),
     },
     handler: {
+      async authenticate(
+        request: Request,
+        options?: BackendHandler.authenticate.Options,
+      ) {
+        const { authenticate } = await serve()
+        // Only the `backend` plugin's sessions and callback route serve it.
+        if (!authenticate)
+          throw new Error(
+            'Missing plugin: `handler.authenticate` needs the `backend` plugin. Add `backend()` to `plugins`.',
+          )
+        return authenticate(request, options)
+      },
       async fetch(request: Request) {
-        server ??= import('./internal/handlers/Server.js').then((module) =>
-          module.create({
-            accessKeys: connectionsOptions
-              ? async () => (await connections()).accessKeyEndpoint
-              : undefined,
-            // The `backend` plugin's actions sit on the instance under its `id`.
-            backend: (instance as { backend?: BackendHandler.create.Actions })
-              .backend,
-            basePath: handlerOptions.basePath,
-            metadata: metadata && {
-              ...metadata,
-              authorizationServer:
-                connectionsOptions?.issuer ?? new URL(config.url).origin,
-              chainId: config.chainId,
-              clientId: config.clientId,
-              resource: connectionsOptions.resource,
-            },
-            redirectUri: config.redirectUri,
-            // The relay spends the fee payer's balance, so it is served only on request. The `relay` plugin's
-            // `extend` adds its route to the instance after this object.
-            relay: handlerOptions.relay
-              ? () => (instance as { relay: Handler.Handler }).relay
-              : undefined,
-            // The `siwe` plugin's `extend` adds its actions to the instance after this object.
-            siwe: (instance as { siwe?: BackendHandler.create.Siwe }).siwe,
-          }),
-        )
-        return (await server).fetch(request)
+        return (await serve()).fetch(request)
       },
     },
     guest: {
@@ -3586,6 +3604,51 @@ export type SessionFetch<plugins extends readonly Plugin.Plugin[]> =
       ) => Promise<Response | undefined>
     : unknown) &
     ((parameters: Actions.fetch.Parameters) => Promise<Response>)
+
+/** `handler` of an instance: its server routes, and `authenticate` of the `backend` plugin. */
+export type AccountsHandler = Handler.Handler & {
+  /**
+   * Returns the session of a server request's cookie, or else signs the browser in through
+   * Tempo ID, before the page renders. Call it on each page request, as middleware does.
+   *
+   * With `mode: 'required'`, the default, a navigation without a session receives a 302 to
+   * Tempo ID's authorization endpoint. Its only I/O is the store write of the pending sign-in, with
+   * no pushed request.
+   * A browser that holds a Tempo ID session of a first-party app returns at once with a
+   * code, through `GET /auth/callback`, and shows no Tempo ID page. Any other browser signs
+   * in on Tempo ID's page. Any other request without a session receives a 401
+   * `login_required`, never a redirect. A page that a failed sign-in returned to, with
+   * `error`, returns `signedOut`, so the browser never loops.
+   *
+   * With `mode: 'silent'`, a navigation without a session goes to Tempo ID with
+   * `prompt=none` only if a hint cookie of Tempo ID shows a likely session. A browser without
+   * a Tempo ID session returns to the page signed out, with no `error`, and is checked again
+   * after an hour. Any other request returns `signedOut`.
+   *
+   * After `POST /auth/logout`, the browser keeps its Tempo ID session. Until the next
+   * sign-in, `required` sends `prompt=login`, and `silent` returns `signedOut`.
+   *
+   * The sign-in requests no access key by default, since an access key opens the approval
+   * page. The redirect is never pushed, so an app that requires pushed requests sends
+   * the browser to `GET /auth/login` instead.
+   *
+   * @throws {Error} Without the `backend` plugin.
+   *
+   * @example
+   * ```ts
+   * app.use('*', async (c, next) => {
+   *   const result = await accounts.handler.authenticate(c.req.raw)
+   *   if (result.type === 'response') return result.response
+   *   if (result.type === 'session') c.set('session', result.session)
+   *   await next()
+   * })
+   * ```
+   */
+  authenticate: (
+    request: Request,
+    options?: BackendHandler.authenticate.Options,
+  ) => Promise<BackendHandler.authenticate.ReturnType>
+}
 
 /**
  * `session.get` of an instance of `plugins`: the page's, and, with the `backend` plugin, the read

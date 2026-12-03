@@ -310,6 +310,100 @@ else if (session) render(session.account)
 else button.onclick = () => accounts.dialog.signIn()
 ```
 
+### Redirect signed-out users
+
+<SourceLink name="authenticate" path="src/Accounts.ts">`handler.authenticate`</SourceLink> runs before a page renders, as middleware. It returns the session of the request's cookie. A page navigation without one receives a redirect to Tempo ID at once, so the browser loads none of the page first.
+
+If the browser already holds a Tempo ID session of a [first-party app](https://github.com/tempoxyz/id/blob/main/docs/apps.md#first-party-apps), Tempo ID returns a code without a page, and the callback returns the browser to the page signed in. Any other request without a session, such as a `fetch`, receives a 401. After a sign-out from the app, the next redirect asks Tempo ID for a new sign-in.
+
+:::code-group
+
+```ts [server.ts]
+import { Hono } from 'hono'
+import { html } from 'hono/html'
+import { accounts } from './tempo.config.js'
+
+const app = new Hono<{
+  Variables: { email: string | undefined }
+}>()
+
+app.all('/api/*', (c) => accounts.handler.fetch(c.req.raw))
+
+// [!code hl:start]
+app.use('*', async (c, next) => {
+  const result = await accounts.handler.authenticate(c.req.raw)
+  if (result.type === 'response') return result.response
+  if (result.type === 'session' && result.session.method === 'tempo-id')
+    c.set('email', result.session.user.email)
+  await next()
+})
+// [!code hl:end]
+
+app.get('/', (c) => c.html(html`<p>Signed in as ${c.get('email')}</p>`))
+
+export default app
+```
+
+```ts [tempo.config.ts]
+import { Accounts, Store } from 'accounts'
+import { backend } from 'accounts/plugins'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  clientId: process.env.APP_URL,
+  plugins: [backend({ store: Store.memory() })],
+})
+```
+
+:::
+
+The redirect requests no access key by default, since an access key opens Tempo ID's approval page. A page that a failed sign-in returned to, with `error`, returns `signedOut`, so the browser never loops.
+
+### Sign in silently
+
+With `mode: 'silent'`, <SourceLink name="authenticate" path="src/Accounts.ts">`handler.authenticate`</SourceLink> signs the browser in only if it holds a Tempo ID session, and shows no Tempo ID page. Any other browser renders the page signed out, as `signedOut`.
+
+Tempo ID sets the `tempo-id-signed-in` cookie on its own parent domain, such as `tempo.xyz`, while the browser holds a session. Only with it does the call redirect, with `prompt=none`. An app on another site passes `hint: false`, and each browser is then checked once an hour.
+
+:::code-group
+
+```ts [server.ts]
+import { Hono } from 'hono'
+import { html } from 'hono/html'
+import { accounts } from './tempo.config.js'
+
+const app = new Hono()
+
+app.all('/api/*', (c) => accounts.handler.fetch(c.req.raw))
+
+app.get('/', async (c) => {
+  // [!code hl:start]
+  const result = await accounts.handler.authenticate(c.req.raw, {
+    mode: 'silent',
+  })
+  if (result.type === 'response') return result.response
+  // [!code hl:end]
+  if (result.type === 'session' && result.session.method === 'tempo-id')
+    return c.html(html`<p>Signed in as ${result.session.user.email}</p>`)
+  return c.html(html`<a href="/api/auth/login?returnTo=/">Sign in</a>`)
+})
+
+export default app
+```
+
+```ts [tempo.config.ts]
+import { Accounts, Store } from 'accounts'
+import { backend } from 'accounts/plugins'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  clientId: process.env.APP_URL,
+  plugins: [backend({ store: Store.memory() })],
+})
+```
+
+:::
+
 ### Write sign-in routes
 
 An app with its own paths or cookie names calls the plugin's actions in place of <SourceLink name="handler" path="src/Accounts.ts">`accounts.handler`</SourceLink>, and sets the cookie itself.

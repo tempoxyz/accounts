@@ -33,7 +33,7 @@ import * as ResourceMetadata from './ResourceMetadata.js'
  * app.all('/api/*', (c) => accounts.handler.fetch(c.req.raw))
  * ```
  */
-export function create(options: create.Options): Handler.Handler {
+export function create(options: create.Options): create.ReturnType {
   const { accessKeys, relay } = options
   const base = (options.basePath ?? Handler.basePath).replace(/\/+$/, '')
   const metadata =
@@ -64,7 +64,7 @@ export function create(options: create.Options): Handler.Handler {
     ].map((path) => `${auth}${path}`),
   )
 
-  return Handler.from({
+  const handler = Handler.from({
     async fetch(request) {
       const { pathname } = new URL(request.url)
       if (accessKeys && pathname === `${base}/access-keys`)
@@ -75,9 +75,16 @@ export function create(options: create.Options): Handler.Handler {
       return Response.json({ error: 'not_found' }, { status: 404 })
     },
   })
+  return backend ? { ...handler, authenticate: backend.authenticate } : handler
 }
 
 export declare namespace create {
+  /** The routes' handler, and the `backend` plugin's `authenticate`, absent without the plugin. */
+  type ReturnType = Handler.Handler & {
+    /** Returns the request's session, or else signs the browser in. Absent without the `backend` plugin. */
+    authenticate?: BackendHandler.create.ReturnType['authenticate'] | undefined
+  }
+
   type Options = {
     /** Returns the access key endpoint's handler. Absent without `connections`. */
     accessKeys?: (() => Promise<Handler.Handler>) | undefined

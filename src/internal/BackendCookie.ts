@@ -1,13 +1,19 @@
 /**
  * The cookies of the `backend` and `siwe` plugins' routes, and the session ID of the `siwe` plugin's
  * token mode in the `Authorization` header: the session ID, the session ID of a
- * sign-in in progress, the path to return to after it, and the mark of a sign-in in the dialog. Each is `HttpOnly`, `Secure`, and `SameSite=Lax`,
+ * sign-in in progress, the path to return to after it, the mark of a sign-in in the dialog, and the
+ * marks of a sign-out and of a silent check. It also reads the hint cookies of Tempo ID. Each is `HttpOnly`, `Secure`, and `SameSite=Lax`,
  * with the `__Host-` prefix, so a sibling host cannot set one.
  * @module
  */
 
 /** The name of each cookie. The `__Host-` prefix needs `Secure`, `Path=/`, and no `Domain`. */
 export const names = {
+  /**
+   * Present for an hour after a silent sign-in found no Tempo ID session, so `handler.authenticate`
+   * checks the browser again only after it.
+   */
+  checked: '__Host-tempo-id.checked',
   /** Present while a sign-in that the dialog started is in progress, for 10 minutes. */
   dialog: '__Host-tempo-id.dialog',
   /** The session ID of the newest sign-in in progress, for 10 minutes. */
@@ -22,9 +28,21 @@ export const names = {
   return: '__Host-tempo-id.return',
   /** The session ID. */
   session: '__Host-tempo-id.sid',
+  /**
+   * Present after a sign-out from the app, until the next sign-in. The browser keeps its Tempo ID
+   * session, so the next sign-in asks for `prompt=login`, and no silent sign-in runs.
+   */
+  signedOut: '__Host-tempo-id.signed-out',
   /** The session ID of a SIWE sign-in in progress, for 10 minutes. */
   siwe: '__Host-tempo-id.siwe',
 } as const
+
+/**
+ * The cookies that Tempo ID sets on its account hint domain, such as `tempo.xyz`, while the browser
+ * holds a Tempo ID session. They authorize nothing. `handler.authenticate` reads them only to decide
+ * whether a silent sign-in can succeed.
+ */
+export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
 
 /**
  * The prefix of each cookie of one sign-in in progress, which the session ID of the sign-in follows.
@@ -36,6 +54,7 @@ export const pendingPrefix = '__Host-tempo-id.pending.'
 
 /** A cookie's name. */
 export type Name =
+  | (typeof hints)[number]
   | (typeof names)[keyof typeof names]
   | `${typeof pendingPrefix}${string}`
 
