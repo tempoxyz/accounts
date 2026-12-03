@@ -534,9 +534,19 @@ export function backend(options: backend.Options) {
         start(
           parameters: backend.start.Parameters = {},
         ): Promise<{ id: string; url: string }> {
-          const accessKey = SignIn.accessKey(context, parameters.accessKey)
+          // A request with an access key needs the approval page, which `prompt=none` forbids, so the
+          // default access key gives way, and an explicit one fails before any I/O.
+          const silent = parameters.prompt === 'none'
+          const accessKey = SignIn.accessKey(
+            context,
+            silent ? (parameters.accessKey ?? false) : parameters.accessKey,
+          )
           const id = parameters.id ?? newId()
           try {
+            if (silent && accessKey)
+              throw new Error(
+                'Invalid `accessKey`: `prompt: "none"` shows no approval page, so it requests no access key. Remove `accessKey`, or remove `prompt`.',
+              )
             BackendSessions.checkId(id)
           } catch (error) {
             return Promise.reject(error)
@@ -1027,9 +1037,12 @@ export declare namespace backend {
       /**
        * `login` requests a new sign-in of a user whom the browser holds signed in, as OpenID
        * Connect's `prompt=login`, such as to sign in to another account. Absent, Tempo ID reuses
-       * a session that the browser holds.
+       * a session that the browser holds. `none` shows no Tempo ID page, as OpenID Connect's
+       * `prompt=none`: a browser without a Tempo ID session returns `login_required` to the
+       * callback. A request with an access key needs the approval page, so `none` requests none
+       * by default, and rejects an explicit `accessKey`.
        */
-      prompt?: 'login' | undefined
+      prompt?: 'login' | 'none' | undefined
       /** Where Tempo ID redirects back to. Defaults to the instance's `redirectUri`. */
       redirectUri?: string | undefined
       /**
