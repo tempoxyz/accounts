@@ -2900,6 +2900,46 @@ describe('create', () => {
       }
     `)
   })
+
+  test("applies another instance's sign-out at once while a revocation of a discarded session holds the lock", async () => {
+    const store = Store.memory()
+    const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
+    const session = (token: string) =>
+      Session.from({
+        accessToken: `access-${token}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${token}`,
+        user,
+      })
+    // The revocation of `refresh-discarded` answers only at the release.
+    const revoking: (() => void)[] = []
+    const instance = () =>
+      create({
+        chainId: () => 42431,
+        enabled: true,
+        name: 'tempo-id:session',
+        signOut: async (session) => {
+          if (session?.refreshToken !== 'refresh-discarded') return
+          await new Promise<void>((resolve) => revoking.push(resolve))
+        },
+        store,
+      })
+    const a = instance()
+    const b = instance()
+    await a.change().commit(session('signed-in'))
+    await b.load()
+    b.discard(session('discarded'))
+    await expect.poll(() => revoking.length).toBe(1)
+
+    const restore = b.change({ restore: true })
+    const signOut = a.signOut()
+    await expect.poll(() => b.get()).toBeUndefined()
+    const overtaken = restore.overtaken()
+    for (const release of revoking) release()
+    await signOut
+
+    expect(overtaken).toMatchInlineSnapshot(`true`)
+  })
 })
 
 describe('toChain', () => {
