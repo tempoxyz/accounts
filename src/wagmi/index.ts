@@ -46,6 +46,7 @@ import {
 } from 'xstate'
 import * as Accounts from '../Accounts.js'
 import * as DefaultAccounts from '../internal/DefaultAccounts.js'
+import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
@@ -385,8 +386,9 @@ export declare namespace tempoId {
      * access token. If the access token expires within 5 seconds, the read waits for the refresh
      * of `session.accessToken`. If Tempo ID refuses the live access token, the read refreshes the
      * tokens once, and reads again with the new access token. If Tempo ID also refuses the new
-     * access token, the read throws that refusal. A refused refresh token ends the session, and the
-     * read throws the refusal of the access token.
+     * access token, the read throws that refusal, as does the refused read of each later session
+     * for a minute, also in another instance on the store, such as another tab. A refused refresh
+     * token ends the session, and the read throws the refusal of the access token.
      *
      * @throws {AccountUnavailableError} When the session holds no access key, and Tempo ID returned
      *   no Tempo Account for the app. A third-party client ID, such as an origin, sends no read, so
@@ -560,7 +562,6 @@ export function wagmi(options: wagmi.Options = {}) {
         eager: true,
         // The default config and each config of overrides hold a connector over the instance.
         reads: new WeakMap(),
-        recovery: { issued: new Set(), pending: new Set() },
       })
 
       /** Returns a new config with `overrides` over the plugin's options. */
@@ -804,11 +805,26 @@ function addressOf(session: Session.Any | undefined) {
 }
 
 /**
- * Returns the key of `session` in the sessions that a refresh after a refused account read issued:
- * its subject and expiry. A reload copy of the session has the same key, and holds no token.
+ * The time, in milliseconds, in which the refused account read of a session that a refresh after an
+ * earlier refusal issued throws, and sends no refresh.
  */
-function recoveryKey(session: Session.Any) {
-  return `${Session.subject(session)}:${session.expiresAt}`
+const recoveryWindow = 60_000
+
+/**
+ * The record of the last refresh after a refused account read of a user, which every context on
+ * the store reads, such as another tab. `expiresAt` is the expiry of the refused session, so a
+ * session that expires later came from the refresh, or from a later one.
+ */
+type Recovery = { at: number; expiresAt: number }
+
+/** Returns whether `value` is a {@link Recovery}. */
+function isRecovery(value: unknown): value is Recovery {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as Recovery).at === 'number' &&
+    typeof (value as Recovery).expiresAt === 'number'
+  )
 }
 
 /**
@@ -838,21 +854,6 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
    * connector's own.
    */
   reads?: WeakMap<Session.Any, Promise<Session.Any>> | undefined
-  /**
-   * The refreshes that a refused account read started, which every connector over the instance
-   * awaits, so that one refusal starts at most one refresh. Defaults to the connector's own.
-   */
-  recovery?:
-    | {
-        /**
-         * The sessions that the refreshes issued, by {@link recoveryKey}, whose own refused read
-         * throws. A reload copies a session, so the set holds no session.
-         */
-        issued: Set<string>
-        /** The refreshes in progress. */
-        pending: Set<Promise<void>>
-      }
-    | undefined
 }): CreateConnectorFn<tempoId.Provider, tempoId.Properties<plugins>> {
   const { defaultSignIn } = source
 
@@ -883,10 +884,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // The account read in progress of each session without an address, which every caller awaits.
     const reads =
       source.reads ?? new WeakMap<Session.Any, Promise<Session.Any>>()
-    const recovery = source.recovery ?? {
-      issued: new Set<string>(),
-      pending: new Set<Promise<void>>(),
-    }
+    // The recoveries of the connector, which hold when the instance has no store, or a read of
+    // the store fails.
+    const recoveries = new Map<string, Recovery>()
     // The clients that {@link ownAccount} returns, for each client of the instance.
     const owned = new WeakMap<object, object>()
     // The sign-outs of `disconnect` in progress. The session empties at once, but wagmi's connection
@@ -1643,34 +1643,42 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
               error.reason !== 'invalid_token'
             )
               throw error
-            // The refresh commits its session before it returns, and the subscriber reads that
-            // session at once. The read of a session that a refresh issued throws its own refusal,
-            // so the reads of successive sessions never refresh without end.
-            await Promise.all(recovery.pending)
-            if (recovery.issued.has(recoveryKey(held))) throw error
             // A refresh beside this read can replace the refused token, and the new session's
             // read, which the subscriber started, ends this one.
             const current = context!.session.get()
             if (!current || !held.refreshToken) throw error
             if (current !== held) return { next: withAccount(current) }
+            // The refresh commits its session before it returns, and the subscriber, or another
+            // context on the store, reads that session at once. The read of a session that a
+            // refresh after a refusal issued throws its own refusal, so the reads of successive
+            // sessions never refresh without end, also across tabs.
+            const { config } = context!
+            const store = DefaultStore.get(config.store)
+            const key = `tempo-id:recovery:${JSON.stringify([new URL(config.url).origin, config.clientId, Session.subject(held)])}`
+            const stored = await store?.getItem(key).catch(() => undefined)
+            const now = Date.now()
+            const last = [recoveries.get(key), stored]
+              .filter(isRecovery)
+              .filter((recovery) => recovery.at + recoveryWindow > now)
+            if (last.some((recovery) => held.expiresAt > recovery.expiresAt))
+              throw error
+            // The record lands before the refresh, so a context that reads the refreshed session
+            // reads the record too. A refresh of the same session in another read waits for the
+            // lock, and adopts the first refresh's tokens with no request.
+            const recovery = { at: now, expiresAt: held.expiresAt }
+            recoveries.set(key, recovery)
+            await store
+              ?.setItem(key, recovery, { expiresAt: now + recoveryWindow })
+              .catch(() => undefined)
             // A refused refresh token ends the session, and the read throws its own refusal.
-            const refresh = InternalCore.refresh(context!).then(
-              () => {
-                const latest = context!.session.get()
-                if (!latest || latest === held) return undefined
-                recovery.issued.add(recoveryKey(latest))
-                // The subscriber started the read of the new session at its commit, and this read
-                // joins it.
-                return { next: withAccount(latest) }
-              },
+            const latest = await InternalCore.refresh(context!).then(
+              () => context!.session.get(),
               () => undefined,
             )
-            const settled = refresh.then(() => undefined)
-            recovery.pending.add(settled)
-            const result = await refresh
-            recovery.pending.delete(settled)
-            if (!result) throw error
-            return result
+            if (!latest || latest === held) throw error
+            // The subscriber started the read of the new session at its commit, and this read
+            // joins it.
+            return { next: withAccount(latest) }
           },
         )
       if ('next' in read) return read.next

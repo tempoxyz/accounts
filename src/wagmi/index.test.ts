@@ -1999,8 +1999,118 @@ describe('tempoId', () => {
           "GET /v1/account Bearer access-token",
           "POST /oauth2/token",
           "GET /v1/account Bearer access-token-new",
+          "GET /v1/account Bearer access-token-new",
         ],
         "result": "invalid_token",
+      }
+    `)
+  })
+  test('throws the refusal of a session that a refresh after a refused Tempo Account read issued in another instance on the store, on a local chain', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token-0',
+            expiresAt: Date.now() + 30 * 60 * 1000,
+            refreshToken: 'refresh-token-0',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // Tempo ID refuses each access token of the read, and each refresh issues new tokens.
+    const address = '0x000000000000000000000000000000000000dEaD'
+    const requests: string[] = []
+    let refreshes = 0
+    const fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const { pathname } = new URL(request.url)
+      // A refresh at each refusal never ends, so a bound ends the reads.
+      if (requests.length > 8)
+        return Promise.reject(new TypeError('Failed to fetch'))
+      requests.push(
+        `${request.method} ${pathname} ${request.headers.get('authorization') ?? ''}`.trim(),
+      )
+      if (pathname === '/oauth2/token') {
+        refreshes++
+        return Promise.resolve(
+          Response.json({
+            access_token: `access-token-${refreshes}`,
+            expires_in: 3600,
+            refresh_token: `refresh-token-${refreshes}`,
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      if (pathname === '/v1/account')
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_token', reason: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          ),
+        )
+      return Promise.resolve(
+        Response.json({
+          id: 'user_1',
+          tempo: [
+            {
+              address,
+              config: {
+                owners: [{ owner: address, type: 'privy', weight: 1 }],
+                salt: '0x00',
+                threshold: 1,
+                version: '0x0',
+              },
+              realm: { id: 'default', name: 'Tempo' },
+            },
+          ],
+        }),
+      )
+    }) as typeof globalThis.fetch
+    // Each config holds its own instance on the store, as each tab does.
+    const configs = [0, 1].map(() =>
+      createConfig({
+        chains: [tempoLocalnet],
+        connectors: [
+          tempoId({
+            clientId: 'client_1',
+            fetch,
+            store,
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: { [tempoLocalnet.id]: http() },
+      }),
+    )
+
+    const results = []
+    for (const config of configs)
+      results.push(
+        await config.connectors[0]!.connect().catch((error: unknown) =>
+          error instanceof Accounts.RequestError ? error.reason : error,
+        ),
+      )
+
+    expect({ requests, results }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /v1/account Bearer access-token-0",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-1",
+          "GET /v1/account Bearer access-token-1",
+          "GET /v1/account Bearer access-token-1",
+          "GET /v1/account Bearer access-token-1",
+        ],
+        "results": [
+          "invalid_token",
+          "invalid_token",
+        ],
       }
     `)
   })
