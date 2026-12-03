@@ -104,6 +104,36 @@ describe('Sessions.durableObject', () => {
     `)
   })
 
+  test('behavior: refuses the callback of a sealed start in an object whose configuration names another scope, before the code exchange', async () => {
+    const result = await run(
+      [
+        'const sealing = Accounts.create({',
+        '  chain: 42431,',
+        "  clientId: 'app',",
+        "  clientSecret: 'secret',",
+        "  plugins: [backend({ secret: 'a-secret-of-at-least-32-characters!', sessions: Sessions.durableObject(namespace) })],",
+        "  redirectUri: 'https://app.example.com/callback',",
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'const { id, sealed, url } = await sealing.backend.start({ accessKey: false, par: false })',
+        "const state = new URL(url).searchParams.get('state')",
+        'const completed = await sealing.backend',
+        '  .complete({ id, sealed, url: `https://app.example.com/callback?code=1&state=${state}` })',
+        '  .catch((e) => ({ code: e.code, name: e.name, status: e.status }))',
+        'return Response.json(completed)',
+      ],
+      { config: "() => ({ clientSecret: 'secret', scope: 'openid' })" },
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_request",
+        "name": "Accounts.RequestError",
+        "status": 400,
+      }
+    `)
+  })
+
   test('behavior: refuses an `id` of `start` and `save` that is no session ID before it reaches an object', async () => {
     const result = await run([
       "const ids = ['a b', 'a'.repeat(2000)]",

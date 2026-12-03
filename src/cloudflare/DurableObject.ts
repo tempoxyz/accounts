@@ -337,6 +337,8 @@ export function sessions<env>(
           /** The thumbprint of the DPoP key of `config`. Absent without one. */
           jkt: string | undefined
           sessions: BackendSessions.create.ReturnType
+          /** The scope of the sessions: the `scope` of `config`, or the Worker's. */
+          scope: string
           /** The Tempo ID of the sessions: the `url` of `config`, or the Worker's. */
           url: string
         }>
@@ -464,7 +466,7 @@ export function sessions<env>(
     /**
      * Redeems the callback of a sealed sign-in, whose state the Worker opened from its cookie, and
      * stores the session, in the same order with `end` as `complete`. The Worker built the sign-in
-     * with its own Tempo ID, so a `url` of `config` that names another one refuses.
+     * with its own Tempo ID and scope, so a `url` or `scope` of `config` that names another refuses.
      */
     redeem(
       options: sessions.Call<{
@@ -474,15 +476,16 @@ export function sessions<env>(
       }>,
     ) {
       return Rpc.wrap(async () => {
-        const { url } = await this.#configure(options)
+        const { scope, url } = await this.#configure(options)
         if (
-          options.tempoIdUrl !== undefined &&
-          new URL(url).origin !== new URL(options.tempoIdUrl).origin
+          (options.tempoIdUrl !== undefined &&
+            new URL(url).origin !== new URL(options.tempoIdUrl).origin) ||
+          (options.scope !== undefined && scope !== options.scope)
         )
           throw new Accounts.RequestError({
             code: 'invalid_request',
             message:
-              'Invalid configuration: a sealed sign-in started at another Tempo ID than the `url` of the sessions. Set the same `url` in both, or remove `secret`.',
+              'Invalid configuration: a sealed sign-in started with another Tempo ID or scope than the configuration of the sessions. Set the same `url` and `scope` in both, or remove `secret`.',
             status: 400,
           })
         return Rpc.toWire(
@@ -549,6 +552,7 @@ export function sessions<env>(
         }).config
         return {
           jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
+          scope: auth.scope,
           sessions: BackendSessions.create(auth, { store: this.#store }),
           url: auth.url,
         }
