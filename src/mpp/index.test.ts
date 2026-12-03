@@ -13,7 +13,7 @@ import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Address, type Hex, Secp256k1 } from 'ox'
+import { Address, Base64, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress } from 'ox/tempo'
 import { createClient, http, type Transport } from 'viem'
 import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
@@ -1745,6 +1745,48 @@ describe('mpp', () => {
           ],
         }
       `)
+  })
+
+  test('refuses a charge whose amount is a JSON number above `maxAmount` with mpp.MaxAmountError, also where its decimal string is not above it', async () => {
+    // 1000000000000000128 base units, whose shortest decimal string is 1000000000000000100.
+    const request = Base64.fromString(
+      '{"amount":1000000000000000128,"currency":"0x20c0000000000000000000000000000000000000","methodDetails":{"chainId":42431},"recipient":"0x00000000000000000000000000000000000000aa"}',
+      { pad: false, url: true },
+    )
+    const credentials: boolean[] = []
+    const endpoint = ((input: RequestInfo | URL, init?: RequestInit) => {
+      credentials.push(new Request(input, init).headers.has('authorization'))
+      return Promise.resolve(
+        new Response(null, {
+          headers: {
+            'WWW-Authenticate': `Payment id="numeric-amount", realm="mpp.test", method="tempo", intent="charge", request="${request}"`,
+          },
+          status: 402,
+        }),
+      )
+    }) as typeof globalThis.fetch
+
+    const error = await instance({ fetch: endpoint })
+      .mpp({
+        maxAmount: '1000000000000.0001',
+        session: session({ expiry: 3600 }),
+      })
+      .fetch('http://mpp.test/paid')
+      .catch((error: Error) => error)
+
+    expect({
+      credentials,
+      message: (error as Error).message,
+      name: (error as Error).name,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "message": "The charge of 1000000000000.000128 exceeds the \`maxAmount\` of 1000000000000.0001. Raise \`maxAmount\` to pay it.",
+        "name": "mpp.MaxAmountError",
+      }
+    `)
   })
 
   test('sends each request of a session manager when a read of the store fails', async () => {

@@ -2304,15 +2304,15 @@ function create(options: {
     challenge: Challenge.Challenge,
     options: { signal?: AbortSignal | undefined } = {},
   ): Promise<string | undefined> {
-    // Only a guest session's account signs as the root account, with no limits but `maxAmount`.
-    if (
-      maxAmount === undefined &&
-      account?.source === 'root' &&
-      BigInt(String(challenge.request.amount ?? 0)) > 0n
+    // mppx's charge reads the amount with `BigInt` alone, so the checks read the amount that the
+    // transfer sends. `String` rounds a JSON number of 2^54 or more to another integer.
+    const amount = BigInt(
+      (challenge.request.amount ?? 0) as bigint | boolean | number | string,
     )
+    // Only a guest session's account signs as the root account, with no limits but `maxAmount`.
+    if (maxAmount === undefined && account?.source === 'root' && amount > 0n)
       throw new MaxAmountRequiredError()
     if (maxAmount !== undefined) {
-      const amount = BigInt(String(challenge.request.amount ?? 0))
       if (amount > parseUnits(maxAmount, 6))
         throw new MaxAmountError({
           amount: formatUnits(amount, 6),
@@ -2328,7 +2328,6 @@ function create(options: {
     // nothing, so any token's proof passes, and a charge within the signed limits reads nothing.
     // A swap, such as through `autoSwap` or the endpoint's machine-token route, spends another
     // token than the currency, whose limit the payer does not know, so the chain decides.
-    const amount = BigInt(String(challenge.request.amount ?? 0))
     const swaps =
       !!autoSwap ||
       (
