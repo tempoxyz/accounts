@@ -14,6 +14,7 @@ import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as AccessKey from './AccessKey.js'
+import * as Api from './Api.js'
 import * as Core from './Core.js'
 
 const owner = Account.fromSecp256k1(
@@ -21,6 +22,74 @@ const owner = Account.fromSecp256k1(
 )
 
 describe('authorize', () => {
+  test('keeps the tokens of an authorization whose read of the account fails, and revokes them at the sign-out', async () => {
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.sig`
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: (input, init) => {
+        const { pathname } = new URL(String(input))
+        const token = new URLSearchParams(String(init?.body)).get('token')
+        requests.push(
+          `${init?.method ?? 'GET'} ${pathname}${token ? ` ${token}` : ''}`,
+        )
+        if (pathname === '/v1/auth/session')
+          return Promise.resolve(Response.json({ user: { id: 'user_1' } }))
+        if (pathname === '/v1/authorize')
+          return Promise.resolve(
+            Response.json({
+              tokens: {
+                access_token: 'access-new',
+                expires_in: 3600,
+                id_token: idToken,
+                refresh_token: 'refresh-new',
+              },
+              type: 'tokens',
+            }),
+          )
+        if (pathname === '/v1/account')
+          return Promise.resolve(
+            Response.json(
+              { error: 'temporarily_unavailable' },
+              { status: 503 },
+            ),
+          )
+        return Promise.resolve(new Response(null, { status: 200 }))
+      },
+      redirectUri: 'https://app.example/',
+      store: Store.memory(),
+      url: 'https://id.invalid',
+    })
+
+    const session = await accounts.authorize({ accessKey: false })
+    await accounts.signOut()
+    await expect
+      .poll(() => requests.some((entry) => entry.includes('/oauth2/revoke')))
+      .toBe(true)
+
+    expect({
+      account: session?.account,
+      refreshToken: session?.refreshToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "account": undefined,
+        "refreshToken": "refresh-new",
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "GET /v1/auth/session",
+        "POST /v1/authorize",
+        "GET /v1/account",
+        "POST /oauth2/revoke refresh-new",
+      ]
+    `)
+  })
+
   test('sends the authorization with no check of the Tempo ID session, for an instance that holds a session', async () => {
     const memory = Store.memory()
     const requests: string[] = []
@@ -975,6 +1044,82 @@ describe('refresh', () => {
     `)
   })
 
+  test('keeps the new tokens, and revokes them at the sign-out, when the read of the store after the answer fails', async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    // The reads of the session fail once the issuer answered, until the test ends the failure.
+    let fails = false
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        const body = new URLSearchParams(await request.text())
+        requests.push(
+          `${request.method} ${pathname} ${body.get('refresh_token') ?? body.get('token')}`,
+        )
+        if (pathname !== '/oauth2/token')
+          return new Response(null, { status: 200 })
+        fails = true
+        return Response.json({
+          access_token: 'new',
+          expires_in: 300,
+          refresh_token: 'refresh-new',
+          token_type: 'Bearer',
+        })
+      }) as typeof globalThis.fetch,
+      store: Store.from({
+        async getItem(key) {
+          if (fails && key === name) throw new Error('The read failed.')
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await memory.setItem(name, {
+      state: {
+        session: await expired({
+          accessToken: 'old',
+          expiresIn: 60_000,
+          valid: true,
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const refreshed = await accounts.session.refresh()
+    fails = false
+    const held = await accounts.session.get()
+    const stored = (await memory.getItem(name)) as {
+      state: { session?: Session.Any | undefined }
+    }
+    await accounts.signOut()
+
+    expect({
+      held: held?.refreshToken,
+      refreshed: refreshed?.refreshToken,
+      stored: stored.state.session?.refreshToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "held": "refresh-new",
+        "refreshed": "refresh-new",
+        "stored": "refresh-new",
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token refresh-old",
+        "POST /oauth2/revoke refresh-new",
+      ]
+    `)
+  })
+
   test('revokes the new refresh token, and never the rotated one, in a sign-out that empties the session while the refresh reads the store after its answer', async () => {
     const memory = Store.memory()
     const name =
@@ -1615,6 +1760,108 @@ describe('signIn', () => {
     `)
 
     await Fs.rm(directory, { force: true, recursive: true })
+  })
+})
+
+describe('upgradeAccount', () => {
+  /** Returns Tempo ID's answer for the account of `address`. */
+  const response = (address: `0x${string}`): Api.TempoAccountResponse => ({
+    address,
+    config: {
+      owners: [{ owner: address, type: 'privy', weight: 1 }],
+      salt: `0x${'00'.repeat(32)}`,
+      threshold: 1,
+      version: '0x0',
+    },
+    realm: { id: 'default', name: 'Tempo' },
+  })
+
+  /** Returns the fields of the session after an upgrade, with `during` inside its request. */
+  async function upgrade(
+    during: (accounts: {
+      session_: Plugin.Context['session']
+    }) => Promise<void>,
+  ) {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: async (input) => {
+        const { pathname } = new URL(String(input))
+        if (pathname !== '/v1/account/upgrade') return Response.json({})
+        await during(accounts)
+        return Response.json({ account: response(owner.address) })
+      },
+      plugins: [lock()],
+      store: Store.memory(),
+      url: 'https://id.invalid',
+    })
+    await accounts.session_
+      .change()
+      .commit(
+        await expired({ accessToken: 'a', expiresIn: 60_000, valid: true }),
+      )
+
+    await accounts.account.upgrade()
+    const held = await accounts.session.get()
+
+    return {
+      accessKey: held?.accessKey?.account,
+      accessToken: held?.accessToken,
+      account: held?.account?.address,
+      address: held?.address,
+    }
+  }
+
+  test('sets the upgraded account in the session of its access key', async () => {
+    const result = await upgrade(() => Promise.resolve())
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "accessKey": "0x14791697260E4c9A71f18484C9f997B308e59325",
+        "accessToken": "a",
+        "account": "0x14791697260E4c9A71f18484C9f997B308e59325",
+        "address": undefined,
+      }
+    `)
+  })
+
+  test('keeps the account of a sign-in of the same user for another account during the upgrade', async () => {
+    const other = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890125',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890126'
+    const authorization = await other.signKeyAuthorization(
+      { address: Account.fromSecp256k1(privateKey).address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600 },
+    )
+    const signedIn = Session.from({
+      accessKey: AccessKey.from({
+        account: other.address,
+        chainId: 42431,
+        keyAuthorization: KeyAuthorization.toRpc(authorization),
+        privateKey,
+      }),
+      accessToken: 'b',
+      account: Api.tempoAccount(response(other.address)),
+      address: other.address,
+      expiresAt: Date.now() + 120_000,
+      refreshToken: 'refresh-b',
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const result = await upgrade((accounts) =>
+      accounts.session_.change({ restore: true }).commit(signedIn),
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "accessKey": "0xD588307388250D0aC7aB33E0eEDbd31891F3062d",
+        "accessToken": "b",
+        "account": "0xD588307388250D0aC7aB33E0eEDbd31891F3062d",
+        "address": "0xD588307388250D0aC7aB33E0eEDbd31891F3062d",
+      }
+    `)
   })
 })
 

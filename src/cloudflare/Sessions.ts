@@ -127,13 +127,16 @@ export function durableObject(
             }),
           )
         // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
-        // `discard`, so the call throws instead. An object that has `discard` but reads no `issuedAt`
-        // ends the session of any issue.
+        // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
+        // or `end` ends the session of any issue.
         else if (revoke === false)
           Rpc.unwrap(
             await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl }),
           )
-        else Rpc.unwrap(await stub(id).end({ id, jkt, scope, tempoIdUrl }))
+        else
+          Rpc.unwrap(
+            await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
+          )
       },
       async get(options) {
         if (!named(options.id)) return undefined

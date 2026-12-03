@@ -405,6 +405,8 @@ export async function register<
   // With the credential, the verify request spends the registration challenge, so a retry requests
   // new options.
   if (single) RegistrationOptions.send(prepared)
+  // Tempo ID issues the tokens during the verify request, so their lifetime counts from its start.
+  const sentAt = Date.now()
   // A request that receives no response throws here, and the authenticator keeps the passkey,
   // since Tempo ID may have stored it.
   const response = await Api.post(
@@ -481,10 +483,10 @@ export async function register<
             'Account mismatch: Tempo ID signed the access key for another account than the new passkey. The passkey is registered, so sign in with it.',
           status: response.status,
         })
-      const authorization = Api.authorization<ChainId<accessKey>>(
-        signed,
-        headless.accessKey!,
-      )
+      const authorization = Api.authorization<ChainId<accessKey>>(signed, {
+        ...headless.accessKey!,
+        sentAt,
+      })
       User.assertOrganization(authorization.user, options.organization)
       // The access key's lifetime counts from the request, so the ceremonies leave it whole.
       return Headless.withLifetime(authorization, {

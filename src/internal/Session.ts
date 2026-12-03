@@ -332,8 +332,8 @@ export function create(options: create.Options): create.ReturnType {
   /** Runs the read of {`link replaceLapsed} that started at version `started`. */
   async function replace(started: number) {
     const stored = await read()
-    // Another user's session, valid or expired, is a sign-in, which overtakes a restore that started
-    // before it, as in another tab's message.
+    // Another user's session, or the same user's for another Tempo Account, valid or expired, is a
+    // sign-in, which overtakes a restore that started before it, as in another tab's message.
     const signIn = machines.switches({ current: context().renewing, stored })
     if (context().version !== started) return
     // The authorizations in progress read the store, so their later loads read it no more.
@@ -668,10 +668,10 @@ export function create(options: create.Options): create.ReturnType {
         stored,
       })
     })()
-    // Another context's sign-in of another user overtakes a restore, as a sign-in here does. A
-    // session where this instance holds none can be another tab's restore of the same user. The
-    // store holds the session already, so the instance writes nothing, which would overwrite a later
-    // refresh in another tab with its rotated token.
+    // Another context's sign-in of another user, or of another Tempo Account, overtakes a restore,
+    // as a sign-in here does. A session where this instance holds none can be another tab's restore
+    // of the same user. The store holds the session already, so the instance writes nothing, which
+    // would overwrite a later refresh in another tab with its rotated token.
     if (!adopt) return current
     const since = obtained
     actor.send({
@@ -4320,6 +4320,41 @@ export namespace machines {
   }
 
   /**
+   * Returns whether `latest`, the stored session that an authorization reads before its commit,
+   * supersedes the authorization's `session`. A sign-in of another user does. So does a sign-in
+   * that names its organization, which completed during a renewal of `renewed` that kept the
+   * expired session's organization, so the switch stays. A refresh of the held session, or a call
+   * that renews no session, never counts as such a switch.
+   */
+  export function supersedes(
+    options: machines.supersedes.Options,
+  ): machines.supersedes.ReturnType {
+    const { held, implicit, latest, renewed, session } = options
+    if (!latest || latest === held) return false
+    if (Session.subject(latest) !== Session.subject(session)) return true
+    if (!renewed || !implicit) return false
+    if (latest.accessToken === renewed.accessToken) return false
+    return latest.user?.organization?.id !== session.user?.organization?.id
+  }
+
+  export declare namespace supersedes {
+    type Options = {
+      /** The session that the instance held when the authorization started. */
+      held: Session.Any | undefined
+      /** Whether the authorization names no `organization`, so a renewal keeps the organization. */
+      implicit: boolean
+      /** The stored session, read again before the commit. */
+      latest: Session.Any | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+      /** The authorization's session. */
+      session: Session.Any
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
    * Returns the session of another context that a sign-in's save replaces in the store, such as a
    * second run of a CLI's login, which the sign-in then revokes. Returns `undefined` for no stored
    * session, for the session that the instance holds, and for an earlier copy of it, which
@@ -5030,15 +5065,26 @@ export namespace machines {
   }
 
   /**
-   * Returns whether the stored session is another user's than the instance's. Such a session counts
-   * as a sign-in, which overtakes a restore that started before it.
+   * Returns whether the stored session is another user's than the instance's, or the same user's
+   * for another Tempo Account. Such a session counts as a sign-in, which overtakes a restore that
+   * started before it. A session that names no account switches no account.
    */
   export function switches(
     options: machines.switches.Options,
   ): machines.switches.ReturnType {
     const { current, stored } = options
     if (!stored || !current) return false
-    return Session.subject(stored) !== Session.subject(current)
+    if (Session.subject(stored) !== Session.subject(current)) return true
+    const [from, to] = [current, stored].map((session) =>
+      Session.tempoId(session)
+        ? (
+            session.accessKey?.account ??
+            session.account?.address ??
+            session.address
+          )?.toLowerCase()
+        : undefined,
+    )
+    return !!from && !!to && from !== to
   }
 
   export declare namespace switches {
