@@ -97,7 +97,7 @@ describe('create', () => {
         org_role: 'guest',
       },
       'with organization': {
-        amr: ['hwk', 'user'],
+        amr: ['pop', 'user'],
         org_id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB',
         org_role: 'admin',
       },
@@ -132,7 +132,7 @@ describe('create', () => {
         },
         "with organization": {
           "authenticationMethods": [
-            "hwk",
+            "pop",
             "user",
           ],
           "organization": {

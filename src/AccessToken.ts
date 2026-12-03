@@ -394,7 +394,7 @@ export declare namespace create {
     apiAccessKeys: readonly AccessKey[]
     /**
      * How the user signed in to Tempo ID, from `amr` (RFC 8176): `['otp']` for an emailed code,
-     * `['hwk', 'user']` for a passkey, and `['fed']` for Google or an employee sign-in. Absent for a
+     * `['pop', 'user']` for a passkey, and `['fed']` for Google or an employee sign-in. Absent for a
      * token without the claim, such as one of a Tempo ID session that started before Tempo ID issued it.
      */
     authenticationMethods?: readonly string[] | undefined
