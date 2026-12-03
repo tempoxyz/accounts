@@ -1717,6 +1717,65 @@ describe('mpp', () => {
     `)
   })
 
+  test("sends no access token of the instance's session to the `relay` route from a payer of a fixed session", async () => {
+    const relay = 'https://app.example.com/relay'
+    const relayed: { authorization: string | null; method: string }[] = []
+    // The app's relay route records each request, and refuses it.
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const body = (await request.json()) as { id: number; method: string }
+      relayed.push({
+        authorization: request.headers.get('authorization'),
+        method: body.method,
+      })
+      return Response.json({
+        error: { code: -32000, message: 'refused' },
+        id: body.id,
+        jsonrpc: '2.0',
+      })
+    }) as typeof globalThis.fetch
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'instance-access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'one@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch,
+      plugins: [
+        viem({
+          relay,
+          transport: http('http://127.0.0.1:9', { retryCount: 0 }),
+        }),
+        mpp({ fetch: server({ amount: '0.01' }).fetch }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    await accounts
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/paid')
+      .catch(() => undefined)
+
+    expect(relayed).toMatchInlineSnapshot(`
+      [
+        {
+          "authorization": null,
+          "method": "eth_fillTransaction",
+        },
+      ]
+    `)
+  })
+
   test("reads the registration mark of a connection's `accessKey` alone, since its `accessKeys` are no session's access keys of other chains", async () => {
     const endpoint = server()
     const memory = Store.memory()
