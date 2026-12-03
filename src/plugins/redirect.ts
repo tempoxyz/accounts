@@ -344,6 +344,8 @@ export function redirect(options: redirect.Options = {}) {
             // A sign-out that started during the reads holds requests in flight too. Without one,
             // `ended` resolves at once.
             await context.session.ended()
+            // A sign-out that started during the reads keeps the Tempo ID session too.
+            if (silent && (await context.session.signedOut())) return undefined
             await RedirectActions.start(config, { ...request(), loginHint })
             return undefined
           }

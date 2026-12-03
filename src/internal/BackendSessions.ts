@@ -517,6 +517,18 @@ export function create(
               spent.delete(state)
           if (spent.has(options.pending.state)) throw new PendingNotFoundError()
           spent.set(options.pending.state, now)
+          // The store keeps the record for other instances, such as replicas or a restarted
+          // Durable Object. Its lock spans the processes that share it, so of callbacks that
+          // arrive at once, only one passes. A store without a lock orders only this instance.
+          const key = spentKey(options.pending.state)
+          const record = async (check?: () => Promise<void>) => {
+            if (await store.getItem(key)) throw new PendingNotFoundError()
+            await check?.()
+            await store.setItem(key, 1, {
+              expiresAt: now + pendingLifetime + fundingLifetime,
+            })
+          }
+          await (store.lock ? store.lock(key, record) : record())
           return redeem(options.pending)
         }
         const pending = (await store.getItem(pendingKey(id))) as
@@ -1617,6 +1629,11 @@ function issuedAfter(
 /** The key of a redirect in progress in the store. */
 function pendingKey(id: string) {
   return `tempo-id:pending:${id}`
+}
+
+/** Returns the store key of the record that a sealed sign-in of `state` redeemed. */
+function spentKey(state: string) {
+  return `tempo-id:spent:${state}`
 }
 
 /**

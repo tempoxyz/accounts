@@ -1387,16 +1387,19 @@ describe('backend', () => {
     expect(new URL(url).searchParams.get('guest')).toMatchInlineSnapshot(`null`)
   })
 
-  test('complete redeems the callback of a sealed start through `sealed` once, with nothing in the store', async () => {
+  test('complete redeems the callback of a sealed start through `sealed` once, also on another instance of the store, with no pending entry', async () => {
     const store = Store.memory()
-    const accounts = Accounts.create({
-      clientId: 'https://app.example.com',
-      plugins: [
-        backend({ secret: 'a-secret-of-at-least-32-characters!', store }),
-      ],
-      url: 'http://127.0.0.1:9',
-    })
-    const { id, sealed, url } = await accounts.backend.start({
+    // Two instances share the store, as replicas or a restarted object do.
+    const [first, second] = [0, 1].map(() =>
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ secret: 'a-secret-of-at-least-32-characters!', store }),
+        ],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id, sealed, url } = await first!.backend.start({
       accessKey: false,
       par: false,
       redirectUri: 'https://app.example.com/callback',
@@ -1405,7 +1408,7 @@ describe('backend', () => {
 
     // The browser sends the callback twice, such as at a reload, with the same cookie.
     const errors = []
-    for (const _ of [1, 2])
+    for (const accounts of [first!, second!])
       errors.push(
         await accounts.backend
           .complete({
