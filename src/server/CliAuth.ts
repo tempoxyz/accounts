@@ -774,6 +774,9 @@ export function from(options: from.Options = {}): CliAuth {
         }),
       })
       if (!valid) throw new Error('Key authorization signature is invalid.')
+      // The approver may narrow the request but never broaden it.
+      if (!isWithinRequest(actual, current))
+        throw new Error('Key authorization grants more than the device code request.')
 
       const signedKeyAuthorization = {
         address: options.request.keyAuthorization.address,
@@ -1229,6 +1232,30 @@ function expectedKeyAuthorization(entry: Exclude<Entry.Pending, { action: 'updat
     ...(entry.limits ? { limits: entry.limits } : {}),
     type: entry.keyType,
   })
+}
+
+/** @internal */
+function isWithinRequest(
+  actual: { expiry?: number | undefined; limits?: readonly z.output<typeof limit>[] | undefined },
+  expected: { expiry: number; limits?: readonly z.output<typeof limit>[] | undefined },
+) {
+  // An expiry of `0` or none never expires.
+  if (expected.expiry > 0 && (!actual.expiry || actual.expiry > expected.expiry)) return false
+  if (!expected.limits) return true
+  if (!actual.limits || actual.limits.length !== expected.limits.length) return false
+
+  const seen = new Set<string>()
+  for (const item of actual.limits) {
+    const token = item.token.toLowerCase()
+    const key = `${token}:${item.period ?? ''}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    const requested = expected.limits.find(
+      (value) => value.token.toLowerCase() === token && value.period === item.period,
+    )
+    if (!requested || item.limit > requested.limit) return false
+  }
+  return true
 }
 
 /** @internal */
