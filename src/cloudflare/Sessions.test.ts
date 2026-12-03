@@ -113,6 +113,28 @@ describe('Sessions.durableObject', () => {
     `)
   })
 
+  test('behavior: rejects a sign-in of an access key that the object refuses with the class of its error, as without Durable Objects', async () => {
+    const result = await run([
+      "const permissions = await import('../Permissions.ts')",
+      'const refusal = await accounts.backend',
+      "  .start({ accessKey: { expiry: '1d', limits: [{ limit: '100', token: 'nope' }] }, par: false })",
+      '  .catch((e) => e)',
+      'return Response.json({',
+      '  instance: refusal instanceof permissions.TokenUnknownError,',
+      '  message: refusal.message,',
+      '  name: refusal.name,',
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "instance": true,
+        "message": "Unknown token "nope" on chain 42431. Name a token that the chain lists, such as "ousd", or pass its address.",
+        "name": "Permissions.TokenUnknownError",
+      }
+    `)
+  })
+
   test("behavior: a sign-in requests the scope of the Worker's instance", async () => {
     const result = await run([
       'const scoped = Accounts.create({',

@@ -46,6 +46,9 @@ const maxNameSize = 1024
  * @throws {Accounts.RequestError} From a returned operation, for a refusal that an object returns,
  * and with `invalid_dpop_proof` and status 400 when the instance's DPoP key differs from the DPoP
  * key of the object's `config`.
+ * @throws {Permissions.TokenUnknownError} From `start`, when an object refuses the access key, as
+ * `Permissions.resolve` does. The error keeps its class and message across RPC, as the other errors
+ * of `Permissions` do.
  *
  * @example
  * ```ts

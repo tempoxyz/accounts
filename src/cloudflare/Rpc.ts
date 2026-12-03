@@ -10,6 +10,25 @@ import {
   RequestError,
 } from '../Accounts.js'
 import * as TempoAccount from '../internal/TempoAccount.js'
+import * as Permissions from '../Permissions.js'
+
+/**
+ * Returns an instance of each error of `Permissions` that an object throws for an access key, such as
+ * for a token symbol that the chain does not list. The result then takes the message of the error
+ * that crossed RPC, since the class keeps none of its options.
+ */
+const permissions = {
+  'Permissions.DecimalsUnknownError': () =>
+    new Permissions.DecimalsUnknownError({ token: '' }),
+  'Permissions.InvalidDurationError': () =>
+    new Permissions.InvalidDurationError({ value: '' }),
+  'Permissions.InvalidLimitError': () =>
+    new Permissions.InvalidLimitError({ limit: '' }),
+  'Permissions.LimitPrecisionError': () =>
+    new Permissions.LimitPrecisionError({ decimals: 0, limit: '' }),
+  'Permissions.TokenUnknownError': () =>
+    new Permissions.TokenUnknownError({ chainId: 0, token: '' }),
+} as const
 
 /** A method's result across RPC: its value, or the refusal that it threw, as data. */
 export type Result<value> =
@@ -18,6 +37,7 @@ export type Result<value> =
 
 /** A refusal that a method returns in place of throwing it. */
 export type Refusal =
+  | { message: string; name: keyof typeof permissions }
   | { name: 'Accounts.PendingNotFoundError' }
   | { name: 'Accounts.RedirectUriRequiredError' }
   | { name: 'Accounts.RequestError'; options: RequestError.Options }
@@ -61,6 +81,14 @@ export async function wrap<value>(
         },
         ok: false,
       }
+    if (error instanceof Error && Object.hasOwn(permissions, error.name))
+      return {
+        error: {
+          message: error.message,
+          name: error.name as keyof typeof permissions,
+        },
+        ok: false,
+      }
     throw error
   }
 }
@@ -72,7 +100,11 @@ export function unwrap<value>(result: Result<value>): value {
     throw new RequestError(result.error.options)
   if (result.error.name === 'Accounts.RedirectUriRequiredError')
     throw new RedirectUriRequiredError()
-  throw new PendingNotFoundError()
+  if (result.error.name === 'Accounts.PendingNotFoundError')
+    throw new PendingNotFoundError()
+  throw Object.assign(permissions[result.error.name](), {
+    message: result.error.message,
+  })
 }
 
 /** Returns a session in the form that crosses RPC. */
