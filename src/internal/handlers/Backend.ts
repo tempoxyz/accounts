@@ -15,6 +15,7 @@ import * as BackendOperations from '../BackendOperations.js'
 import * as BackendSessions from '../BackendSessions.js'
 import * as Handler from '../Handler.js'
 import * as LogoutToken from '../../LogoutToken.js'
+import * as SignIn from '../SignIn.js'
 import type { User } from '../User.js'
 
 /** The session that the page reads, without tokens: a Tempo ID session, or a SIWE session. */
@@ -60,8 +61,18 @@ type Pending = {
   dialog: boolean
   /** The session ID of the sign-in. */
   id: string
+  /**
+   * The app's path to return to after a refused silent sign-in, when it differs from `returnTo`,
+   * such as the login page of a sign-in whose `returnTo` names the page after it. Absent otherwise.
+   */
+  refusedTo?: string | undefined
   /** The app's path to return to after the sign-in. Absent for a sign-in in the dialog. */
   returnTo?: string | undefined
+  /**
+   * The sign-in's state, which `backend.start` sealed with the plugin's `secret`. Absent, the store
+   * holds it.
+   */
+  sealed?: string | undefined
   /**
    * Whether `handler.authenticate` started the sign-in with `prompt=none`, so a refused callback
    * returns to the page without `error`, and marks the browser checked.
@@ -79,17 +90,6 @@ const pendingMaxAge = 10 * 60
 
 /** How long a silent sign-in that found no Tempo ID session keeps the browser checked, in seconds. */
 const checkedMaxAge = 60 * 60
-
-/**
- * The OpenID Connect errors of a `prompt=none` request that only a Tempo ID page can resolve, so a
- * silent sign-in cannot pass them.
- */
-const interactive = new Set([
-  'account_selection_required',
-  'consent_required',
-  'interaction_required',
-  'login_required',
-])
 
 /** How long a silent sign-in that failed for another reason keeps the browser checked, in seconds. */
 const retryMaxAge = 60
@@ -256,6 +256,7 @@ export function create(options: create.Options): create.ReturnType {
       loginHint?: string | undefined
       par?: boolean | undefined
       prompt?: 'login' | 'none' | undefined
+      refusedTo?: string | undefined
       returnTo: string | null
       silent?: true | undefined
     },
@@ -276,6 +277,20 @@ export function create(options: create.Options): create.ReturnType {
         throw error
       })
     if (started instanceof RequestError) return refusedStart(started)
+    // A store of an earlier release drops `prompt`, and its redirect would show Tempo ID's page, so a
+    // silent start that neither returns `prompt` nor names it in its URL answers 503, which
+    // `authenticate` renders signed out. A custom `sessions` may return only `id` and `url`.
+    if (
+      options.prompt === 'none' &&
+      started.prompt !== 'none' &&
+      !new URL(started.url).searchParams
+        .getAll('prompt')
+        .some((prompt) => prompt.split(' ').includes('none'))
+    )
+      return new Response(null, {
+        headers: { 'cache-control': 'no-store' },
+        status: 503,
+      })
 
     const { id, url: location } = started
     const headers = new Headers({ 'cache-control': 'no-store', location })
@@ -284,7 +299,11 @@ export function create(options: create.Options): create.ReturnType {
         {
           dialog: false,
           id,
+          ...(options.refusedTo === undefined
+            ? {}
+            : { refusedTo: options.refusedTo }),
           returnTo: returnTo(options.returnTo, { origin: url.origin }),
+          ...(started.sealed ? { sealed: started.sealed } : {}),
           ...(options.silent ? { silent: true } : {}),
           startedAt: now(),
         },
@@ -343,7 +362,11 @@ export function create(options: create.Options): create.ReturnType {
             type: 'response',
           }
 
-    const returnPath = `${url.pathname}${url.search}`
+    const page = `${url.pathname}${url.search}`
+    const returnPath =
+      options.returnTo === undefined
+        ? page
+        : returnTo(options.returnTo, { origin: url.origin })
     // A refused sign-in returns to the page with `error` and marks the browser, so a page never
     // redirects again from it. An `error` without the mark, such as one in a typed URL, counts not.
     // A browser that sends no cookie completes no sign-in, so its `error` stops the redirect too.
@@ -368,15 +391,13 @@ export function create(options: create.Options): create.ReturnType {
         accessKey: false,
         par: false,
         prompt: 'none',
+        // A refused silent sign-in renders the page signed out, also with a `returnTo` elsewhere.
+        ...(returnPath === page ? {} : { refusedTo: page }),
         returnTo: returnPath,
         silent: true,
       })
-      // A refused start shows no error on a page that requires no sign-in. A store of an earlier
-      // release drops `prompt`, and its redirect would show Tempo ID's page, so it renders signed out.
-      const location = response.headers.get('location')
-      return response.status === 302 &&
-        location !== null &&
-        new URL(location).searchParams.get('prompt') === 'none'
+      // A refused start shows no error on a page that requires no sign-in.
+      return response.status === 302
         ? { response, type: 'response' }
         : { type: 'signedOut' }
     }
@@ -422,14 +443,17 @@ export function create(options: create.Options): create.ReturnType {
     const refusal = foreign(request)
     if (refusal) return refusal
 
-    const { id, url } = await backend.start({
+    const { id, sealed, url } = await backend.start({
       display: 'popup',
       par: false,
       redirectUri: redirectUri(request),
     })
     const headers = new Headers({ 'cache-control': 'no-store' })
     for (const cookie of pendingCookies(request, {
-      entries: [{ dialog: true, id, startedAt: now() }, ...pendings(request)],
+      entries: [
+        { dialog: true, id, ...(sealed ? { sealed } : {}), startedAt: now() },
+        ...pendings(request),
+      ],
     }))
       headers.append('set-cookie', cookie)
     return Response.json({ url }, { headers })
@@ -480,11 +504,16 @@ export function create(options: create.Options): create.ReturnType {
     // browser, so the page never loops. An answer that a silent sign-in cannot pass, such as
     // `login_required`, checks it for an hour. A fault, such as a failed token exchange, for a minute.
     if ('refusal' in result && entry.silent) {
-      headers.set('location', path)
+      headers.set(
+        'location',
+        entry.refusedTo === undefined
+          ? path
+          : returnTo(entry.refusedTo, { origin: url.origin }),
+      )
       headers.append(
         'set-cookie',
         BackendCookie.serialize({
-          maxAge: interactive.has(result.refusal.code)
+          maxAge: SignIn.interactive(result.refusal)
             ? checkedMaxAge
             : retryMaxAge,
           name: BackendCookie.names.checked,
@@ -496,7 +525,12 @@ export function create(options: create.Options): create.ReturnType {
     // A sign-out after the silent start wins, so the redeemed session ends, and the marks stay.
     if (entry.silent && 'session' in result && signedOut(request)) {
       await backend.end({ id: result.id }).catch(() => undefined)
-      headers.set('location', path)
+      headers.set(
+        'location',
+        entry.refusedTo === undefined
+          ? path
+          : returnTo(entry.refusedTo, { origin: url.origin }),
+      )
       return new Response(null, { headers, status: 302 })
     }
     if ('refusal' in result) {
@@ -605,7 +639,11 @@ export function create(options: create.Options): create.ReturnType {
     const settled = await Promise.allSettled(
       entries.map(async (entry) => ({
         entry,
-        result: await complete(request, { id: entry.id, url }),
+        result: await complete(request, {
+          id: entry.id,
+          sealed: entry.sealed,
+          url,
+        }),
       })),
     )
     const results = settled.flatMap((item) =>
@@ -639,7 +677,7 @@ export function create(options: create.Options): create.ReturnType {
    */
   async function complete(
     request: Request,
-    options: { id: string; url: string },
+    options: { id: string; sealed?: string | undefined; url: string },
   ): Promise<Completion> {
     const { id } = options
 
@@ -648,6 +686,7 @@ export function create(options: create.Options): create.ReturnType {
         return await operations.complete({
           id,
           replace: () => replace(request, { id }),
+          sealed: options.sealed,
           url: options.url,
         })
       } catch (error) {
@@ -1138,6 +1177,12 @@ export declare namespace authenticate {
      * the instance's `par` with one. A `silent` sign-in is never pushed.
      */
     par?: boolean | undefined
+    /**
+     * The app's path to return to after the sign-in, such as `/dashboard` from a login page. A path
+     * on another origin returns to `/`. A refused `silent` sign-in still returns to the page.
+     * Defaults to the page's path and query.
+     */
+    returnTo?: string | undefined
   }
 
   /**
@@ -1200,7 +1245,7 @@ export declare namespace create {
     ) => Promise<backend.logout.ReturnType>
     start: (
       parameters?: backend.start.Parameters,
-    ) => Promise<{ id: string; url: string }>
+    ) => Promise<backend.start.ReturnType>
   }
 
   /** The `siwe` plugin's settings that the routes read. */
@@ -1311,8 +1356,14 @@ function parse(value: string | undefined): Pending[] {
  */
 function entry(options: { id: string; value: string }): Pending[] {
   const { id, value } = options
-  const [head = '', path] = value.split(':')
-  const dialog = path === undefined && head.endsWith('!')
+  const parts = value.split(':')
+  const [head = ''] = parts
+  const dialog = head.endsWith('!')
+  // A dialog's sign-in holds only its sealed state after the start. A redirect's holds its path, its
+  // refusal path, and its sealed state.
+  const [path, refused, sealed] = dialog
+    ? [undefined, undefined, parts[1]]
+    : [parts[1], parts[2], parts[3]]
   // A silent sign-in's start ends with `~`, which an earlier release's `parseInt` stops at.
   const silent = path !== undefined && head.endsWith('~')
   const started = dialog || silent ? head.slice(0, -1) : head
@@ -1320,13 +1371,15 @@ function entry(options: { id: string; value: string }): Pending[] {
 
   const startedAt = parseInt(started, 36)
   if (!(startedAt + pendingMaxAge > now())) return []
-  if (dialog) return [{ dialog, id, startedAt }]
+  if (dialog) return [{ dialog, id, ...(sealed ? { sealed } : {}), startedAt }]
   if (path === undefined) return []
   return [
     {
       dialog,
       id,
+      ...(silent && refused ? { refusedTo: decode(refused) } : {}),
       returnTo: decode(path),
+      ...(sealed ? { sealed } : {}),
       ...(silent ? { silent } : {}),
       startedAt,
     },
@@ -1386,11 +1439,37 @@ function pendingCookies(
     const path = encodeURIComponent(entry.returnTo ?? '/')
     return path.length > pendingBytes ? encodeURIComponent('/') : path
   }
-  const values = kept.map((entry) => {
+  // A sealed state is URL-safe Base64, which holds no `:`, so it comes last, after `:`.
+  const sealed = (entry: Pending) => (entry.sealed ? `:${entry.sealed}` : '')
+  /** Returns the value of `entry`'s cookie, with its return and refusal paths. */
+  const serialize = (entry: (typeof kept)[number]) => {
     const head = entry.startedAt.toString(36)
-    if (entry.dialog) return `${head}!`
-    return `${head}${entry.silent ? '~' : ''}:${path(entry)}`
-  })
+    if (entry.dialog) return `${head}!${sealed(entry)}`
+    // An earlier release reads the first two parts, so a silent sign-in's refusal path comes third.
+    const refused =
+      entry.silent && entry.refusedTo !== undefined
+        ? `:${encodeURIComponent(entry.refusedTo)}`
+        : ''
+    // An entry with a sealed state holds the refusal path's part, empty for none.
+    const third = refused || (entry.sealed ? ':' : '')
+    return `${head}${entry.silent ? '~' : ''}:${encodeURIComponent(entry.returnTo ?? '/')}${third}${sealed(entry)}`
+  }
+  // A value above the budget, which a browser refuses, returns to `/`: first at a refusal, then
+  // also after the sign-in.
+  const values = kept.map((entry) =>
+    [
+      entry,
+      {
+        ...entry,
+        ...(entry.refusedTo === undefined ? {} : { refusedTo: '/' }),
+      },
+      { ...entry, refusedTo: entry.refusedTo && '/', returnTo: '/' },
+    ]
+      .map(serialize)
+      .reduce((value, fallback) =>
+        value.length > pendingBytes ? fallback : value,
+      ),
+  )
   // The newest entries stay, so an entry that does not fit drops every older one too.
   const overflow = values.findIndex(
     (_, index) =>

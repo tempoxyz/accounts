@@ -1387,6 +1387,94 @@ describe('backend', () => {
     expect(new URL(url).searchParams.get('guest')).toMatchInlineSnapshot(`null`)
   })
 
+  test('complete redeems the callback of a sealed start through `sealed` once, also on another instance of the store, with no pending entry', async () => {
+    const store = Store.memory()
+    // Two instances share the store, as replicas or a restarted object do.
+    const [first, second] = [0, 1].map(() =>
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ secret: 'a-secret-of-at-least-32-characters!', store }),
+        ],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id, sealed, url } = await first!.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    // The browser sends the callback twice, such as at a reload, with the same cookie.
+    const errors = []
+    for (const accounts of [first!, second!])
+      errors.push(
+        await accounts.backend
+          .complete({
+            id,
+            sealed,
+            url: `https://app.example.com/callback?code=1&state=${state}`,
+          })
+          .then(
+            () => undefined,
+            (error: Accounts.RequestError) => [error.name, error.code],
+          ),
+      )
+
+    expect({
+      errors,
+      stored: await store.getItem(`tempo-id:pending:${id}`),
+    }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          [
+            "Accounts.RequestError",
+            "server_error",
+          ],
+          [
+            "Accounts.PendingNotFoundError",
+            undefined,
+          ],
+        ],
+        "stored": undefined,
+      }
+    `)
+  })
+
+  test('complete redeems no sealed start of another app with the same secret, and sends no request', async () => {
+    const secret = 'a-secret-of-at-least-32-characters!'
+    const [first, second] = [
+      'https://a.example.com',
+      'https://b.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ secret, store: Store.memory() })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id, sealed, url } = await first!.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://a.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    const error = await second!.backend
+      .complete({
+        id,
+        sealed,
+        url: `https://a.example.com/callback?code=1&state=${state}`,
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.PendingNotFoundError"`)
+  })
+
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {
     const store = Store.memory()
     const accounts = instance({ store })

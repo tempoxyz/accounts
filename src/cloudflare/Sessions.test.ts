@@ -70,6 +70,70 @@ async function run(
 }
 
 describe('Sessions.durableObject', () => {
+  test('behavior: redeems the callback of a sealed start in the object, which holds no stored sign-in', async () => {
+    const result = await run([
+      'const sealing = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      "  plugins: [backend({ secret: 'a-secret-of-at-least-32-characters!', sessions: Sessions.durableObject(namespace) })],",
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const { id, sealed, url } = await sealing.backend.start({ accessKey: false, par: false })',
+      'const objects = names.length',
+      "const state = new URL(url).searchParams.get('state')",
+      // Nothing listens at the URL, so the object's code exchange rejects without a response.
+      'const completed = await sealing.backend',
+      '  .complete({ id, sealed, url: `https://app.example.com/callback?code=1&state=${state}` })',
+      '  .catch((e) => ({ name: e.name, status: e.status }))',
+      'return Response.json({ completed, objects: [objects, names.length] })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "completed": {
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "objects": [
+          0,
+          1,
+        ],
+      }
+    `)
+  })
+
+  test('behavior: refuses the callback of a sealed start in an object whose configuration names another scope, before the code exchange', async () => {
+    const result = await run(
+      [
+        'const sealing = Accounts.create({',
+        '  chain: 42431,',
+        "  clientId: 'app',",
+        "  clientSecret: 'secret',",
+        "  plugins: [backend({ secret: 'a-secret-of-at-least-32-characters!', sessions: Sessions.durableObject(namespace) })],",
+        "  redirectUri: 'https://app.example.com/callback',",
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'const { id, sealed, url } = await sealing.backend.start({ accessKey: false, par: false })',
+        "const state = new URL(url).searchParams.get('state')",
+        'const completed = await sealing.backend',
+        '  .complete({ id, sealed, url: `https://app.example.com/callback?code=1&state=${state}` })',
+        '  .catch((e) => ({ code: e.code, name: e.name, status: e.status }))',
+        'return Response.json(completed)',
+      ],
+      { config: "() => ({ clientSecret: 'secret', scope: 'openid' })" },
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_request",
+        "name": "Accounts.RequestError",
+        "status": 400,
+      }
+    `)
+  })
+
   test('behavior: refuses an `id` of `start` and `save` that is no session ID before it reaches an object', async () => {
     const result = await run([
       "const ids = ['a b', 'a'.repeat(2000)]",
