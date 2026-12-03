@@ -440,8 +440,9 @@ export function refresh(
       (entry) =>
         entry.from === sentDigest &&
         !entry.to &&
-        Date.now() - entry.at <= replayWindow,
-    )?.at
+        entry.sentAt !== undefined &&
+        Date.now() - entry.sentAt <= InternalSession.replayWindow,
+    )?.sentAt
     /** Returns when the replay window of the sent token started, or `undefined` before any send. */
     const windowStart = () =>
       firstSentAt === undefined
@@ -457,7 +458,10 @@ export function refresh(
         refreshToken,
         sent() {
           const start = windowStart()
-          if (start !== undefined && Date.now() - start > replayWindow)
+          if (
+            start !== undefined &&
+            Date.now() - start > InternalSession.replayWindow
+          )
             throw late
           firstSentAt ??= Date.now()
           // Every attempt waits until one deadline after the first, so a slow answer still arrives,
@@ -524,7 +528,7 @@ export function refresh(
         if (
           !refusal &&
           start !== undefined &&
-          Date.now() + delay - start > replayWindow
+          Date.now() + delay - start > InternalSession.replayWindow
         )
           throw result.error
         // A wait that ends past the resend window ends the refresh now, with no send after it.
@@ -554,7 +558,7 @@ export function refresh(
         if (
           !refusal &&
           resumed !== undefined &&
-          Date.now() - resumed > replayWindow
+          Date.now() - resumed > InternalSession.replayWindow
         )
           throw result.error
         if (refusal) refused = true
@@ -637,13 +641,6 @@ const retryDelays = [1_000, 3_000, 6_000, undefined] as const
  * within the 30 seconds in which a rotated token returns the same tokens.
  */
 const resendWindow = 10_000
-
-/**
- * The most milliseconds after the first attempt's fetch in which a refresh sends the token again
- * after an attempt without a response, so the retries stay within the 30 seconds in which a rotated
- * token returns the same tokens.
- */
-const replayWindow = 20_000
 
 /**
  * Returns whether a request failed without Tempo ID's answer: a network error, or a server error. A

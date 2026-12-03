@@ -88,10 +88,7 @@ export type Hold = {
 
 /** One refresh token rotation that the store records. */
 export type Rotation = {
-  /**
-   * When the refresh saved the new refresh token, in milliseconds since the epoch. Without `to`,
-   * when the first refresh of the sent token recorded it, which starts the token's replay window.
-   */
+  /** When the refresh saved the new refresh token, in milliseconds since the epoch. */
   at: number
   /**
    * When the access token of the new refresh token expires, in milliseconds since the epoch. Absent
@@ -100,6 +97,11 @@ export type Rotation = {
   expiresAt?: number | undefined
   /** The SHA-256 digest of the refresh token that the refresh sent. */
   from: string
+  /**
+   * When the replay window of the sent token started, in milliseconds since the epoch: the first
+   * pending entry of the token within the window. Absent with `to`, and in entries of earlier versions.
+   */
+  sentAt?: number | undefined
   /**
    * The refresh token that replaced it. Absent while the refresh waits for its answer, after a
    * refresh without one, and for a token that a sign-in revoked or a sign-in overtook the refresh of,
@@ -957,17 +959,25 @@ export function create(options: create.Options): create.ReturnType {
     ): Promise<readonly Rotation[]> {
       const { expiresAt, from, to } = options
       const key = digest(from)
-      // A pending rotation that another refresh of the token recorded keeps its time, which starts
-      // the replay window of every later send of the token.
-      const pending = to
+      const at = Date.now()
+      // A pending rotation that another refresh of the token recorded within the replay window keeps
+      // its start, so every later send of the token stays within that window.
+      const sentAt = to
         ? undefined
-        : entries?.find((entry) => entry.from === key && !entry.to)
+        : (entries?.find(
+            (entry) =>
+              entry.from === key &&
+              !entry.to &&
+              entry.sentAt !== undefined &&
+              at - entry.sentAt <= replayWindow,
+          )?.sentAt ?? at)
       const [first, ...rest] = [
         ...(entries ?? []).filter((entry) => entry.from !== key),
         {
-          at: pending?.at ?? Date.now(),
+          at,
           ...(to && expiresAt ? { expiresAt } : {}),
           from: key,
+          ...(sentAt !== undefined ? { sentAt } : {}),
           ...(to ? { to } : {}),
         },
       ].slice(-rotationLimit)
@@ -2701,6 +2711,13 @@ const bypassWindow = 60_000
 
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8
+
+/**
+ * The most milliseconds after the first attempt's fetch in which a refresh sends the token again
+ * after an attempt without a response, so the retries stay within the 30 seconds in which a rotated
+ * token returns the same tokens.
+ */
+export const replayWindow = 20_000
 
 /**
  * The longest wait of an authorization for another instance's authorization of the same session, in
