@@ -369,8 +369,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       >()
       // The account of `current` for each page's client whose retry renews an expired access key.
       const renewing_accounts = new WeakMap<LocalAccount, LocalAccount>()
-      // The accounts that `bind` returned, which sign the transactions whose preparation read them.
-      const bounds = new WeakSet<object>()
+      // The accounts that `bind` returned, which sign the transactions whose preparation read them,
+      // and the session that each was bound in.
+      const bounds = new WeakMap<object, Session.Any>()
       // The retry of the plugin's clients, whose transports mark the refusals that it retries.
       const retry = Retry.create()
       // The fix in progress for each screen, which concurrent failures that the screen resolves share:
@@ -536,9 +537,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // only read the node, and its refusal, such as for a low balance, would hide the cause.
               // Viem's sends alone prepare `sidecars`, so a prepare or an estimate, which signs
               // nothing, still fills.
+              // A prepared request that an app sends again holds the account that its preparation
+              // bound, which stands for the client's own account.
+              const own =
+                request.account === account_client ||
+                (!!bind && isBound(request.account))
               if (
                 args.phase === 'beforeFillTransaction' &&
-                request.account === account_client &&
+                own &&
                 parameters?.includes('sidecars') &&
                 account_client.source !== 'accessKey'
               )
@@ -547,10 +553,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // So the preparation takes the account that the session holds now, and that account
               // signs the transaction. Viem reads the request's account after this phase.
               const bound =
-                args.phase === 'beforeFillTransaction' &&
-                request.account === account_client
+                args.phase === 'beforeFillTransaction' && own
                   ? bind?.()
                   : undefined
+              // The account that an earlier preparation bound still signs only for its own user and
+              // account.
+              if (
+                bound &&
+                request.account !== account_client &&
+                !follows_bound(request.account as LocalAccount, bound)
+              )
+                throw new AccountChangedError()
               const prepared = bound ? { ...request, account: bound } : request
               const { account } = prepared
               // Only a transaction whose nonce the node fills takes the protocol nonce. Viem's
@@ -1644,7 +1657,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           ...account,
           async signTransaction(
             ...args: Parameters<LocalAccount['signTransaction']>
-          ) {
+          ): Promise<`0x${string}`> {
+            // A prepared request that an app sends again is bound again at its fill, such as after
+            // a retry renewed the access key, and that newer account signs it.
+            const newer = (args[0] as { account?: unknown } | undefined)
+              ?.account
+            if (newer !== bound && isBound(newer))
+              return await newer.signTransaction(...args)
             const latest = get()
             if (
               !Session.same(context.session.get(), session) ||
@@ -1655,8 +1674,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             return await account.signTransaction(...args)
           },
         } as LocalAccount
-        bounds.add(bound)
+        bounds.set(bound, session)
         return bound
+      }
+
+      /** Returns whether `account` is an account that `bind` returned. */
+      function isBound(account: unknown): account is LocalAccount {
+        return !!account && typeof account === 'object' && bounds.has(account)
+      }
+
+      /**
+       * Returns whether `bound`, an account that `bind` returns now, holds the user and address of
+       * `earlier`, an account that `bind` returned before.
+       */
+      function follows_bound(earlier: LocalAccount, bound: LocalAccount) {
+        const session = bounds.get(earlier)
+        return (
+          !!session &&
+          Session.same(bounds.get(bound), session) &&
+          Address.isEqual(earlier.address, bound.address)
+        )
       }
 
       /**
@@ -2732,9 +2769,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               bound: (transaction) => {
                 const bound = (transaction as { account?: unknown } | undefined)
                   ?.account
-                return bound && typeof bound === 'object' && bounds.has(bound)
-                  ? (bound as LocalAccount)
-                  : undefined
+                return isBound(bound) ? bound : undefined
               },
               // A renewal of an expired session holds no session, and `session.get` returns
               // its result, as it does in `pending`.
@@ -3008,6 +3043,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (!retries) return extended
         return retry.wrap(extended, {
           enabled: (kind) => retries[kind] !== false,
+          // A prepared request that an app sends holds the account that its preparation bound.
+          follows: isBound,
           fix: (failure, error, parameters, state) =>
             fix_joined(failure, {
               address: extended.account.address,

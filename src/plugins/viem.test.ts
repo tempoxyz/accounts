@@ -130,8 +130,8 @@ describe('viem', () => {
       { data: '0x', to: '0x00000000000000000000000000000000000000aa' },
     ] as const
     const feeToken = '0x20c0000000000000000000000000000000000001'
-    const send = () =>
-      accounts.viem.sendTransaction({ calls, feeToken }).then(
+    const send = (request: object = { calls, feeToken }) =>
+      accounts.viem.sendTransaction(request as never).then(
         () => 'sent',
         (error: unknown) => {
           const cause = (error as BaseError).walk?.(
@@ -153,28 +153,54 @@ describe('viem', () => {
       await expect.poll(() => name(accounts.viem.account.address)).toBe('y')
     }
     const changed = await send()
+    // An app prepares a transaction, then sends the prepared request, which holds the account that
+    // the preparation bound.
+    const prepared = await send(
+      await accounts.viem.prepareTransactionRequest({ calls, feeToken }),
+    )
+    // The earlier user signs in again and prepares a transaction, then the session changes to the
+    // other user before the send.
+    await accounts.dialog.signIn()
+    await expect.poll(() => name(accounts.viem.account.address)).toBe('x')
+    const request = await accounts.viem.prepareTransactionRequest({
+      calls,
+      feeToken,
+    })
+    await other.dialog.signIn()
+    await expect.poll(() => name(accounts.viem.account.address)).toBe('y')
+    const stale = await send(request)
 
-    expect({ changed, control, fills, sent }).toMatchInlineSnapshot(`
-      {
-        "changed": "Plugins.viem.AccountChangedError",
-        "control": "sent",
-        "fills": [
-          "x",
-          "x",
-          "x",
-        ],
-        "sent": [
-          {
-            "nonce": "7",
-            "signer": "x",
-          },
-          {
-            "nonce": "7",
-            "signer": "x",
-          },
-        ],
-      }
-    `)
+    expect({ changed, control, fills, prepared, sent, stale })
+      .toMatchInlineSnapshot(`
+        {
+          "changed": "Plugins.viem.AccountChangedError",
+          "control": "sent",
+          "fills": [
+            "x",
+            "x",
+            "x",
+            "y",
+            "y",
+            "x",
+          ],
+          "prepared": "sent",
+          "sent": [
+            {
+              "nonce": "7",
+              "signer": "x",
+            },
+            {
+              "nonce": "7",
+              "signer": "x",
+            },
+            {
+              "nonce": "7",
+              "signer": "y",
+            },
+          ],
+          "stale": "Plugins.viem.AccountChangedError",
+        }
+      `)
   })
 
   test('rejects a retry with RetryAccountError, and starts no device grant, when the session changes to another user before the fix reads it', async () => {
