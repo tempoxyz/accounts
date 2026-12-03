@@ -478,6 +478,8 @@ export class SignedOutError extends Error {
   constructor(options: SignedOutError.Options = {}) {
     super(
       (() => {
+        if (options.expired)
+          return "The session's access token expired, and the session holds no refresh token. Sign in again, or add `offline_access` to `scope` for a refresh token."
         if (options.stateless)
           return "The instance keeps no session without a `store` outside a browser. Pass the sign-in's session as `session`, or create the instance with a `store`."
         if (options.pending)
@@ -496,6 +498,12 @@ export declare namespace SignedOutError {
      * that Tempo ID refuses. Absent otherwise.
      */
     cause?: unknown
+    /**
+     * Whether the session's access token expired, and the session holds no refresh token, such as
+     * after a sign-in without `offline_access`. The session and its access key stay, so the status
+     * stays `signedIn`. Defaults to `false`.
+     */
+    expired?: boolean | undefined
     /**
      * Whether the session's status is `pending`: the instance has not read its saved session, or a
      * sign-in runs. Defaults to `false`.
@@ -2437,7 +2445,8 @@ export function create<
       // expires within 5 seconds can expire before the request arrives, so the call sends none.
       // A refreshed session keeps the token that Tempo ID issued, whatever its lifetime.
       const margin = latest.refreshToken ? 0 : 5_000
-      if (latest.expiresAt - margin <= Date.now()) throw new SignedOutError()
+      if (latest.expiresAt - margin <= Date.now())
+        throw new SignedOutError({ expired: !latest.refreshToken })
       return latest.accessToken
     })()
 
