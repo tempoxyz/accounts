@@ -1387,7 +1387,7 @@ describe('backend', () => {
     expect(new URL(url).searchParams.get('guest')).toMatchInlineSnapshot(`null`)
   })
 
-  test('complete redeems the callback of a sealed start through `sealed`, with nothing in the store', async () => {
+  test('complete redeems the callback of a sealed start through `sealed` once, with nothing in the store', async () => {
     const store = Store.memory()
     const accounts = Accounts.create({
       clientId: 'https://app.example.com',
@@ -1403,97 +1403,73 @@ describe('backend', () => {
     })
     const state = new URL(url).searchParams.get('state')
 
-    const error = await accounts.backend
-      .complete({
-        id,
-        sealed,
-        url: `https://app.example.com/callback?error=access_denied&state=${state}`,
-      })
-      .then(
-        () => undefined,
-        (error: Accounts.RequestError) => [error.name, error.code],
+    // The browser sends the callback twice, such as at a reload, with the same cookie.
+    const errors = []
+    for (const _ of [1, 2])
+      errors.push(
+        await accounts.backend
+          .complete({
+            id,
+            sealed,
+            url: `https://app.example.com/callback?error=access_denied&state=${state}`,
+          })
+          .then(
+            () => undefined,
+            (error: Accounts.RequestError) => [error.name, error.code],
+          ),
       )
 
     expect({
-      error,
+      errors,
       stored: await store.getItem(`tempo-id:pending:${id}`),
     }).toMatchInlineSnapshot(`
       {
-        "error": [
-          "Accounts.RequestError",
-          "access_denied",
+        "errors": [
+          [
+            "Accounts.RequestError",
+            "access_denied",
+          ],
+          [
+            "Accounts.PendingNotFoundError",
+            undefined,
+          ],
         ],
         "stored": undefined,
       }
     `)
   })
 
-  test('end during the code exchange of a sealed sign-in waits for it, and leaves no session', async () => {
-    const claims = { email: 'user@example.com', sid: 'sid-1', sub: 'user_1' }
-    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
-    const requests: string[] = []
-    const { promise: exchanged, resolve: release } =
-      Promise.withResolvers<void>()
-    const accounts = Accounts.create({
-      clientId: 'https://app.example.com',
-      fetch: async (input, init) => {
-        const { pathname } = new URL(new Request(input, init).url)
-        requests.push(pathname)
-        if (pathname !== '/oauth2/token') return new Response(null)
-        // The exchange answers once the test released it, after the sign-out started.
-        await exchanged
-        return Response.json({
-          access_token: 'access-token',
-          expires_in: 3600,
-          id_token: idToken,
-          refresh_token: 'refresh-token',
-          token_type: 'Bearer',
-        })
-      },
-      plugins: [
-        backend({
-          secret: 'a-secret-of-at-least-32-characters!',
-          store: Store.memory(),
-        }),
-      ],
-      url: 'http://127.0.0.1:9',
-    })
-    const { id, sealed, url } = await accounts.backend.start({
+  test('complete redeems no sealed start of another app with the same secret, and sends no request', async () => {
+    const secret = 'a-secret-of-at-least-32-characters!'
+    const [first, second] = [
+      'https://a.example.com',
+      'https://b.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ secret, store: Store.memory() })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id, sealed, url } = await first!.backend.start({
       accessKey: false,
       par: false,
-      redirectUri: 'https://app.example.com/callback',
+      redirectUri: 'https://a.example.com/callback',
     })
     const state = new URL(url).searchParams.get('state')
 
-    const completed = accounts.backend
+    const error = await second!.backend
       .complete({
         id,
         sealed,
-        url: `https://app.example.com/callback?code=1&state=${state}`,
+        url: `https://a.example.com/callback?code=1&state=${state}`,
       })
-      .then((session) => session.user.email)
-    await expect.poll(() => requests).toEqual(['/oauth2/token'])
-    const ended = accounts.backend.end({ id })
-    release()
-    const results = await Promise.all([completed, ended])
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
 
-    expect({
-      requests,
-      results,
-      session: await accounts.backend.get({ id }),
-    }).toMatchInlineSnapshot(`
-      {
-        "requests": [
-          "/oauth2/token",
-          "/oauth2/revoke",
-        ],
-        "results": [
-          "user@example.com",
-          undefined,
-        ],
-        "session": undefined,
-      }
-    `)
+    expect(error).toMatchInlineSnapshot(`"Accounts.PendingNotFoundError"`)
   })
 
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {

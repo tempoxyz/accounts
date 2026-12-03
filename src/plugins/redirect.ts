@@ -327,6 +327,9 @@ export function redirect(options: redirect.Options = {}) {
             resource: parameters.resource,
           })
           if (!change) {
+            // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
+            // sign-in after it would sign the user straight back in.
+            if (silent && (await context.session.signedOut())) return undefined
             // A refused silent sign-in returns to the page, which would start another one, so a tab
             // tries once an hour.
             if (silent && !silentAllowed(context.config)) return undefined
@@ -597,16 +600,20 @@ const silentInterval = 60 * 60 * 1000
 
 /**
  * Returns whether the tab may start a silent sign-in of the app of `config`, and marks its start in
- * `sessionStorage`. A tab without `sessionStorage` always may.
+ * `sessionStorage`. A tab that cannot read or write the mark never may, since each load of its
+ * page would start another one.
  */
 function silentAllowed(config: Plugin.Context['config']) {
   const key = `tempo-id:silent:${config.clientId}`
   try {
     const last = Number(sessionStorage.getItem(key))
     if (last && Date.now() - last < silentInterval) return false
-    sessionStorage.setItem(key, String(Date.now()))
-  } catch {}
-  return true
+    const now = String(Date.now())
+    sessionStorage.setItem(key, now)
+    return sessionStorage.getItem(key) === now
+  } catch {
+    return false
+  }
 }
 
 export declare namespace redirect {

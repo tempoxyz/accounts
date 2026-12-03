@@ -344,7 +344,7 @@ export const accounts = Accounts.create({
 
 ### Sign in silently
 
-With `prompt: 'none'`, <SourceLink name="redirect.signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> signs in only a browser that holds a Tempo ID session, and shows no Tempo ID page. A browser without one returns to the page, and `session.get()` restores no session and throws no error. A tab tries at most once an hour, so a page can call it at each load.
+With `prompt: 'none'`, <SourceLink name="redirect.signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink> signs in only a browser that holds a Tempo ID session, and shows no Tempo ID page. A browser without one returns to the page, and `session.get()` restores no session and throws no error. A tab tries at most once an hour, so a page can call it at each load. A tab without `sessionStorage` never tries, nor does one after `signOut`, which keeps the Tempo ID session.
 
 A first-party app on Tempo ID's site needs no silent sign-in, since `session.get()` restores the browser's Tempo ID session with its own request. An app on another site sends that request without the Tempo ID session cookie, so only a navigation carries it.
 

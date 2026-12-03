@@ -17,7 +17,6 @@ import * as AccessToken from '../AccessToken.js'
 import type * as AccessToken_ from '../AccessToken.js'
 import type * as AccountActions from '../actions/account.js'
 import type * as Funding from '../internal/Funding.js'
-import type * as Pending from '../internal/Pending.js'
 import * as Api from '../internal/Api.js'
 import * as BackendCookie from '../internal/BackendCookie.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
@@ -26,6 +25,7 @@ import { authorizeUrl } from '../internal/Request.js'
 import * as Seal from '../internal/Seal.js'
 import * as LogoutToken from '../LogoutToken.js'
 import * as SignIn from '../internal/SignIn.js'
+import type * as Pending from '../internal/Pending.js'
 import * as Plugin from '../Plugin.js'
 import * as Session_ from '../Session.js'
 import type { Store } from '../Store.js'
@@ -591,9 +591,11 @@ export function backend(options: backend.Options) {
               })
               // A redirect lasts as long as the store keeps one: 10 minutes, or 20 with a funding page.
               const lifetime = (parameters.funding ? 20 : 10) * 60 * 1000
+              // The value binds the app and the session ID, so another app with the same secret, or
+              // another session, opens nothing.
               const sealed = await Seal.seal(
                 { createdAt: Date.now(), lifetime, pending },
-                { context: id, secret },
+                { context: `${config.clientId} ${id}`, secret },
               )
               return {
                 id,
@@ -683,9 +685,10 @@ export function backend(options: backend.Options) {
       }) {
         const { id, url } = parameters
         const opened = secret
-          ? ((await Seal.open(parameters.sealed, { context: id, secret })) as
-              | Sealed
-              | undefined)
+          ? ((await Seal.open(parameters.sealed, {
+              context: `${config.clientId} ${id}`,
+              secret,
+            })) as Sealed | undefined)
           : undefined
         if (!opened || opened.createdAt + opened.lifetime <= Date.now())
           throw new PendingNotFoundError()
@@ -919,10 +922,12 @@ export declare namespace backend {
     logoutToken?: LogoutToken.create.Options | undefined
     /**
      * The secret that seals each redirect sign-in without an access key into its pending cookie, at
-     * least 32 random characters. The start then writes nothing to the store, and the callback
-     * redeems the code in this process, with the instance's own client credentials. A sign-in with
-     * an access key keeps its state in the store, since it holds the access key's private key. A
-     * new secret ends the sign-ins in progress. Absent, every sign-in keeps its state in the store.
+     * least 32 random characters. The start then writes nothing to the store. The callback passes
+     * the opened state to the sessions, which redeem the code with their own client credentials,
+     * such as the configuration of `DurableObject.sessions`, and redeem each sign-in once. A
+     * sign-in with an access key keeps its state in the store, since it holds the access key's
+     * private key. A new secret ends the sign-ins in progress. Absent, every sign-in keeps its
+     * state in the store.
      */
     secret?: string | undefined
   }

@@ -406,7 +406,7 @@ export const accounts = Accounts.create({
 
 ### Skip the login page
 
-An app that keeps a login page can send a user with a Tempo ID session straight past it. On the login page, `handler.authenticate` runs in `silent` mode with `returnTo`. A browser with a Tempo ID session returns signed in to `returnTo`, with no page on the way. Any other browser returns to the login page, signed out.
+An app that keeps a login page can send a user with a Tempo ID session straight past it. On the login page, `handler.authenticate` runs in `silent` mode with `returnTo`. A browser with a Tempo ID session returns signed in to `returnTo`, with no page on the way. Any other browser returns to the login page, signed out. An app on another site than Tempo ID adds `hint: false`, since the hint cookie reaches only Tempo ID's own domain.
 
 ```ts [server.ts]
 app.get('/login', async (c) => {
@@ -426,7 +426,7 @@ A `returnTo` on another origin returns to `/`.
 
 ### Seal sign-ins in a cookie
 
-With `secret`, the plugin seals each redirect sign-in without an access key into its pending cookie, with AES-256-GCM. The start then writes nothing to the store, so the first redirect does no I/O. The callback redeems the code with the instance's own client credentials, and saves the session in the store.
+With `secret`, the plugin seals each redirect sign-in without an access key into its pending cookie, with AES-256-GCM. The start then writes nothing to the store. The callback passes the sign-in to the sessions, which redeem the code with their own client credentials. With `Sessions.durableObject`, the object's configuration holds them.
 
 ```ts [tempo.config.ts]
 export const accounts = Accounts.create({

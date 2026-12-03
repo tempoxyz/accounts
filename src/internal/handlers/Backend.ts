@@ -15,6 +15,7 @@ import * as BackendOperations from '../BackendOperations.js'
 import * as BackendSessions from '../BackendSessions.js'
 import * as Handler from '../Handler.js'
 import * as LogoutToken from '../../LogoutToken.js'
+import * as SignIn from '../SignIn.js'
 import type { User } from '../User.js'
 
 /** The session that the page reads, without tokens: a Tempo ID session, or a SIWE session. */
@@ -89,17 +90,6 @@ const pendingMaxAge = 10 * 60
 
 /** How long a silent sign-in that found no Tempo ID session keeps the browser checked, in seconds. */
 const checkedMaxAge = 60 * 60
-
-/**
- * The OpenID Connect errors of a `prompt=none` request that only a Tempo ID page can resolve, so a
- * silent sign-in cannot pass them.
- */
-const interactive = new Set([
-  'account_selection_required',
-  'consent_required',
-  'interaction_required',
-  'login_required',
-])
 
 /** How long a silent sign-in that failed for another reason keeps the browser checked, in seconds. */
 const retryMaxAge = 60
@@ -288,8 +278,15 @@ export function create(options: create.Options): create.ReturnType {
       })
     if (started instanceof RequestError) return refusedStart(started)
     // A store of an earlier release drops `prompt`, and its redirect would show Tempo ID's page, so a
-    // silent start that it does not confirm answers 503, which `authenticate` renders signed out.
-    if (options.prompt === 'none' && started.prompt !== 'none')
+    // silent start that neither returns `prompt` nor names it in its URL answers 503, which
+    // `authenticate` renders signed out. A custom `sessions` may return only `id` and `url`.
+    if (
+      options.prompt === 'none' &&
+      started.prompt !== 'none' &&
+      !new URL(started.url).searchParams
+        .getAll('prompt')
+        .some((prompt) => prompt.split(' ').includes('none'))
+    )
       return new Response(null, {
         headers: { 'cache-control': 'no-store' },
         status: 503,
@@ -516,7 +513,7 @@ export function create(options: create.Options): create.ReturnType {
       headers.append(
         'set-cookie',
         BackendCookie.serialize({
-          maxAge: interactive.has(result.refusal.code)
+          maxAge: SignIn.interactive(result.refusal)
             ? checkedMaxAge
             : retryMaxAge,
           name: BackendCookie.names.checked,

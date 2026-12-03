@@ -3096,43 +3096,59 @@ describe('authenticate', () => {
     `)
   })
 
-  test('silent: renders a page signed out when a store of an earlier release drops prompt=none', async () => {
-    const accounts = Accounts.create({
-      clientId: origin,
-      handler: { basePath: '/accounts' },
-      plugins: [
-        backend({
-          sessions: () => {
-            const sessions = BackendSessions.create(
-              Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
-              { store: Store.memory() },
-            )
-            // An object of an earlier release builds the request without `prompt`, and returns none.
-            return {
-              ...sessions,
-              async start(options) {
-                const { prompt: _, ...rest } = options ?? {}
-                const { id, url } = await sessions.start(rest)
-                return { id, url }
-              },
-            }
-          },
+  test('silent: renders a page signed out when a store of an earlier release drops prompt=none, and redirects for a custom store that names it only in its URL', async () => {
+    /** Returns the result of a silent `authenticate` on a store whose `start` returns only `id` and `url`. */
+    async function silent(options: { drop: boolean }) {
+      const accounts = Accounts.create({
+        clientId: origin,
+        handler: { basePath: '/accounts' },
+        plugins: [
+          backend({
+            sessions: () => {
+              const sessions = BackendSessions.create(
+                Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
+                { store: Store.memory() },
+              )
+              // An object of an earlier release builds the request without `prompt`. A custom
+              // store keeps it in the URL. Neither returns it.
+              return {
+                ...sessions,
+                async start(parameters) {
+                  const { prompt, ...rest } = parameters ?? {}
+                  const { id, url } = await sessions.start(
+                    options.drop ? rest : { ...rest, prompt },
+                  )
+                  return { id, url }
+                },
+              }
+            },
+          }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const result = await accounts.handler.authenticate(
+        new Request(page, {
+          headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
         }),
-      ],
-      url: 'http://127.0.0.1:9',
-    })
+        { mode: 'silent' },
+      )
+      return result.type === 'response'
+        ? new URL(result.response.headers.get('location')!).searchParams.get(
+            'prompt',
+          )
+        : result.type
+    }
 
-    const result = await accounts.handler.authenticate(
-      new Request(page, {
-        headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
-      }),
-      { mode: 'silent' },
-    )
+    const results = [
+      await silent({ drop: true }),
+      await silent({ drop: false }),
+    ]
 
-    expect(result).toMatchInlineSnapshot(`
-      {
-        "type": "signedOut",
-      }
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "signedOut",
+        "none",
+      ]
     `)
   })
 

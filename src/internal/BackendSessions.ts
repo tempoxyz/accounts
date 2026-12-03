@@ -108,6 +108,10 @@ export function create(
   // The `complete` call in progress for each session ID, so a second callback redeems no code, and
   // `end` awaits it before it deletes the session.
   const completing = new Map<string, Promise<BackendSession>>()
+  // When each sealed sign-in's callback redeemed, by its `state`. The browser holds a sealed
+  // sign-in, so no store entry spends it, and a second callback with the same cookie would send
+  // its code again, which Tempo ID reads as reuse. An entry lasts as long as a sign-in can.
+  const spent = new Map<string, number>()
   // The `end` call in progress for each session ID, which concurrent calls share, and for which no
   // refresh starts. `end` awaits a refresh that started before it, and revokes the token it stored.
   const ending = new Map<string, Promise<void>>()
@@ -507,6 +511,12 @@ export function create(
         // A sealed sign-in holds its state in the browser's cookie, so the store holds none to take.
         if (options.pending) {
           check(options.pending)
+          const now = Date.now()
+          for (const [state, at] of spent)
+            if (at + pendingLifetime + fundingLifetime <= now)
+              spent.delete(state)
+          if (spent.has(options.pending.state)) throw new PendingNotFoundError()
+          spent.set(options.pending.state, now)
           return redeem(options.pending)
         }
         const pending = (await store.getItem(pendingKey(id))) as

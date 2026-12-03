@@ -337,6 +337,8 @@ export function sessions<env>(
           /** The thumbprint of the DPoP key of `config`. Absent without one. */
           jkt: string | undefined
           sessions: BackendSessions.create.ReturnType
+          /** The Tempo ID of the sessions: the `url` of `config`, or the Worker's. */
+          url: string
         }>
       | undefined
 
@@ -345,13 +347,7 @@ export function sessions<env>(
       return this.#store.alarm()
     }
 
-    complete(
-      options: sessions.Call<{
-        id: string
-        pending?: Pending.WithoutAccessKey | undefined
-        url: string
-      }>,
-    ) {
+    complete(options: sessions.Call<{ id: string; url: string }>) {
       return Rpc.wrap(async () =>
         Rpc.toWire(await (await this.#sessions(options)).complete(options)),
       )
@@ -465,6 +461,36 @@ export function sessions<env>(
       )
     }
 
+    /**
+     * Redeems the callback of a sealed sign-in, whose state the Worker opened from its cookie, and
+     * stores the session, in the same order with `end` as `complete`. The Worker built the sign-in
+     * with its own Tempo ID, so a `url` of `config` that names another one refuses.
+     */
+    redeem(
+      options: sessions.Call<{
+        id: string
+        pending: Pending.WithoutAccessKey
+        url: string
+      }>,
+    ) {
+      return Rpc.wrap(async () => {
+        const { url } = await this.#configure(options)
+        if (
+          options.tempoIdUrl !== undefined &&
+          new URL(url).origin !== new URL(options.tempoIdUrl).origin
+        )
+          throw new Accounts.RequestError({
+            code: 'invalid_request',
+            message:
+              'Invalid configuration: a sealed sign-in started at another Tempo ID than the `url` of the sessions. Set the same `url` in both, or remove `secret`.',
+            status: 400,
+          })
+        return Rpc.toWire(
+          await (await this.#sessions(options)).complete(options),
+        )
+      })
+    }
+
     take(options: sessions.Call<BackendSessions.take.Options>) {
       return Rpc.wrap(async () => (await this.#sessions(options)).take(options))
     }
@@ -515,17 +541,16 @@ export function sessions<env>(
         const configured = await config(this.env, { clientId })
         // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
         // each falls back to the Worker's instance.
+        const auth = Accounts.create({
+          ...configured,
+          clientId,
+          scope: configured.scope ?? scope,
+          url: configured.url ?? tempoIdUrl,
+        }).config
         return {
           jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
-          sessions: BackendSessions.create(
-            Accounts.create({
-              ...configured,
-              clientId,
-              scope: configured.scope ?? scope,
-              url: configured.url ?? tempoIdUrl,
-            }).config,
-            { store: this.#store },
-          ),
+          sessions: BackendSessions.create(auth, { store: this.#store }),
+          url: auth.url,
         }
       })().catch((error: unknown) => {
         this.#instance = undefined
@@ -557,7 +582,6 @@ export declare namespace sessions {
     complete: (
       options: Call<{
         id: string
-        pending?: Pending.WithoutAccessKey | undefined
         url: string
       }>,
     ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>
@@ -650,6 +674,17 @@ export declare namespace sessions {
     start: (
       options: Call<BackendSessions.start.Options & { id: string }>,
     ) => Promise<Rpc.Result<{ id: string; url: string }>>
+    /**
+     * Redeems the callback of a sealed sign-in with its opened state, and stores the session. An
+     * object of an earlier release lacks it, so the call throws.
+     */
+    redeem: (
+      options: Call<{
+        id: string
+        pending: Pending.WithoutAccessKey
+        url: string
+      }>,
+    ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>
     /** Deletes a challenge of the session, and returns it, once. */
     take: (
       options: Call<BackendSessions.take.Options>,

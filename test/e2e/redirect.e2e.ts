@@ -216,6 +216,28 @@ test.describe('redirect', () => {
       expect(pages).toEqual([])
       await capture('signed in silently', page)
     })
+
+    await test.step('signs nobody in silently after a sign-out of the app, which keeps the Tempo ID session', async () => {
+      await Playwright.run(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      // A new tab may try again at once, so only the sign-out holds the sign-in back.
+      await page.evaluate(() => sessionStorage.clear())
+      await page.reload()
+      const navigations: string[] = []
+      page.on('request', (request) => {
+        if (
+          request.isNavigationRequest() &&
+          request.url().startsWith(TempoId.url)
+        )
+          navigations.push(request.url())
+      })
+
+      const outcome = await Playwright.run(page, { name: 'Sign in silently' })
+
+      expect(outcome.value).toBeNull()
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(navigations).toEqual([])
+    })
     await Promise.all([anonymous.dispose(), context.close()])
   })
 
