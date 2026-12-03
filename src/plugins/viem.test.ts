@@ -7,9 +7,9 @@
  */
 import { Address, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
-import { type BaseError, custom, http } from 'viem'
+import { type BaseError, custom, encodeErrorResult, http } from 'viem'
 import * as TempoViem from 'viem/tempo'
-import { type Account, Actions } from 'viem/tempo'
+import { Abis, type Account, Actions } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
 import * as Tokens from 'viem/tokens'
 import { describe, expect, test } from 'vite-plus/test'
@@ -28,11 +28,123 @@ import * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
+import { dialog } from '../test/dialog.js'
 import { backend } from './backend.js'
 import { device } from './device.js'
 import { machines, viem } from './viem.js'
 
 describe('viem', () => {
+  test('rejects a retry with RetryAccountError, and starts no device grant, when the session changes to another user before the fix reads it', async () => {
+    const store = Store.memory()
+    const token = '0x20c0000000000000000000000000000000000001'
+    // Whether the node refuses each fill for the balance of the token.
+    let refuse = false
+    // What the node runs while it holds the next balance read.
+    let during: (() => Promise<void>) | undefined
+    const transport = custom({
+      async request(args: { method: string; params?: unknown }) {
+        const [first] = (args.params ?? []) as readonly unknown[]
+        if (args.method === 'eth_chainId') return '0xa5bf'
+        if (args.method === 'eth_fillTransaction') {
+          const request = first as Record<string, unknown>
+          if (refuse)
+            throw Object.assign(new Error('execution reverted'), {
+              code: 3,
+              data: encodeErrorResult({
+                abi: Abis.tip20,
+                args: [0n, 1_000_000n, token],
+                errorName: 'InsufficientBalance',
+              }),
+            })
+          return {
+            raw: '0x',
+            tx: {
+              ...request,
+              chainId: '0xa5bf',
+              gas: '0x186a0',
+              maxFeePerGas: '0x3b9aca00',
+              maxPriorityFeePerGas: '0x1',
+              nonce: request.nonce ?? '0x7',
+              nonceKey: request.nonceKey ?? '0x0',
+              type: '0x76',
+            },
+          }
+        }
+        if (args.method === 'eth_call') {
+          const hook = during
+          during = undefined
+          await hook?.()
+          return `0x${'00'.repeat(32)}`
+        }
+        // The receipt of the first transaction, which registers the access key.
+        if (args.method === 'eth_sendRawTransactionSync')
+          return {
+            blockHash: `0x${'22'.repeat(32)}`,
+            blockNumber: '0x1',
+            contractAddress: null,
+            cumulativeGasUsed: '0x5208',
+            effectiveGasPrice: '0x1',
+            from: '0x0000000000000000000000000000000000000001',
+            gasUsed: '0x5208',
+            logs: [],
+            logsBloom: `0x${'00'.repeat(256)}`,
+            status: '0x1',
+            to: '0x00000000000000000000000000000000000000aa',
+            transactionHash: `0x${'11'.repeat(32)}`,
+            transactionIndex: '0x0',
+            type: '0x76',
+          }
+        throw new Error(`Unexpected request: ${args.method}`)
+      },
+    })
+    const codes: unknown[] = []
+    const create = (user: string) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: (code) => void codes.push(code) }),
+          dialog({ user: { email: `${user}@example.com`, id: user } }),
+          viem({ transport }),
+        ],
+        store,
+        // No Tempo ID listens at the URL, so a code request of the retry's device grant fails.
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create('user_1')
+    const other = create('user_2')
+    await accounts.dialog.signIn()
+    await accounts.viem.sendTransactionSync({
+      calls: [{ data: '0x', to: '0x00000000000000000000000000000000000000aa' }],
+      feeToken: token,
+    })
+    refuse = true
+    // Another instance on the same store signs in another user, whose session this instance adopts
+    // while the retry reads the balance of the token.
+    during = async () => {
+      const session = await other.dialog.signIn()
+      await expect
+        .poll(() => accounts.viem.account.address)
+        .toBe(session.accessKey!.account)
+    }
+
+    const error = await accounts.viem.token
+      .transferSync({
+        amount: 1_000_000n,
+        feeToken: token,
+        to: '0x00000000000000000000000000000000000000b0',
+        token,
+      })
+      .catch((error: unknown) => error)
+
+    expect({ codes, error }).toMatchInlineSnapshot(`
+      {
+        "codes": [],
+        "error": [Plugins.viem.RetryAccountError: The sign-in for a new access key returned another account. The transaction did not send. Sign in with the same account, then send it again.],
+      }
+    `)
+  })
+
   test('pay rejects with the RequestError of the device grant that its retry of a spent limit starts outside a page', async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()

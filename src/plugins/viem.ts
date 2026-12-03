@@ -107,8 +107,9 @@ export class OwnerRequiredError extends Error {
 
 /**
  * The sign-in for a new access key returned another user or Tempo Account, so the transaction did
- * not send. A transaction whose retry signed in for a new access key throws it. The instance keeps
- * its session. Its `cause` is the transaction's error. Match it by `name`.
+ * not send. A transaction whose retry signed in for a new access key throws it. A retry also throws
+ * it once the session holds another user or account than the transaction started with. The
+ * instance keeps its session. Its `cause` is the transaction's error. Match it by `name`.
  */
 export class RetryAccountError extends Error {
   override readonly name = 'Plugins.viem.RetryAccountError'
@@ -1767,6 +1768,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           /** The screen, whose `funding` the fix sets outside a page. */
           screen: Screen
           signal: AbortSignal | undefined
+          /** The session that the call started with. Absent for a call without one. */
+          state: Session.Any | undefined
         },
       ) {
         const {
@@ -1778,6 +1781,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           raise,
           screen,
           signal,
+          state,
         } = options
         // The screens load from chunks of their own, so a bundle of the client holds them only once
         // a transaction fails.
@@ -1815,6 +1819,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             : undefined
         screen.funding = funding
         const before = context.session.get()
+        // The new access key renews the live session's, and the retry sends from the live account. So
+        // a session that changed to another user or account since the call started renews nothing.
+        if (state && !holds(before, state, { chainId }))
+          throw new RetryAccountError({ cause: error, kind: failure.kind })
         // The access key on the client's chain, else one on another chain, whose account and
         // permissions the new access key takes, such as after `switchChain`. A session that never
         // held an access key requests none.
@@ -2454,6 +2462,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             ? `balance:${chainId}:${address.toLowerCase()}:${failure.token ?? ''}`
             : `signIn:${chainId}`
         if (signal?.aborted) throw Retry.aborted(signal)
+        // The retry sends from the live account, so it sends only while the session holds the user
+        // and account that the call started with: before the screen starts or joins, and after it,
+        // since the session can change while the screen waits.
+        const held = () => {
+          if (before && !holds(context.session.get(), before, { chainId }))
+            throw new RetryAccountError({ cause: error, kind: failure.kind })
+        }
+        held()
         // A screen that each of its calls left closes, so a later call opens a screen of its own.
         const joined = fixes.get(key)
         const shared = joined && !machines.settled(joined.getSnapshot())
@@ -2473,6 +2489,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       raise,
                       screen,
                       signal: args.signal,
+                      state: before,
                     }),
                   ),
                 },
@@ -2485,6 +2502,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         } finally {
           if (fixes.get(key) === actor) fixes.delete(key)
         }
+        held()
         // A sign-in that another call started requests that call's limits, which can be below
         // this call's spend.
         if (shared && !(await fits())) await again()
@@ -4194,6 +4212,22 @@ function accessKeyOn(
   return [session?.accessKey, ...(session?.accessKeys ?? [])].find(
     (entry) => entry && Number(entry.chainId) === options.chainId,
   )
+}
+
+/**
+ * Returns whether `session` belongs to the user of `state`, and, if `state` holds an access key on
+ * the chain of `options.chainId`, holds an access key of the same account there.
+ */
+function holds(
+  session: Session.Any | undefined,
+  state: Session.Any,
+  options: { chainId: number },
+) {
+  if (!Session.same(session, state)) return false
+  const started = accessKeyOn(state, options)
+  if (!started) return true
+  const next = accessKeyOn(session, options)
+  return !!next && Address.isEqual(next.account, started.account)
 }
 
 /**
