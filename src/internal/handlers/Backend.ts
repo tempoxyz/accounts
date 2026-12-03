@@ -91,6 +91,9 @@ const interactive = new Set([
   'login_required',
 ])
 
+/** How long a silent sign-in that failed for another reason keeps the browser checked, in seconds. */
+const retryMaxAge = 60
+
 /** How long a refused sign-in keeps `authenticate` from redirecting from its page, in seconds. */
 const failedMaxAge = 5 * 60
 
@@ -471,20 +474,21 @@ export function create(options: create.Options): create.ReturnType {
     const url = new URL(request.url)
     const path = returnTo(entry.returnTo, { origin: url.origin })
     const headers = cleared(request, { ended: [entry.id, ...stale], entries })
-    // A refused silent sign-in returns to its page signed out, with no `error`. Only an answer that
-    // a silent sign-in cannot pass, such as `login_required`, checks the browser for an hour. A
-    // fault, such as a failed token exchange, lets the next navigation try again.
+    // A refused silent sign-in returns to its page signed out, with no `error`, and checks the
+    // browser, so the page never loops. An answer that a silent sign-in cannot pass, such as
+    // `login_required`, checks it for an hour. A fault, such as a failed token exchange, for a minute.
     if ('refusal' in result && entry.silent) {
       headers.set('location', path)
-      if (interactive.has(result.refusal.code))
-        headers.append(
-          'set-cookie',
-          BackendCookie.serialize({
-            maxAge: checkedMaxAge,
-            name: BackendCookie.names.checked,
-            value: '1',
-          }),
-        )
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({
+          maxAge: interactive.has(result.refusal.code)
+            ? checkedMaxAge
+            : retryMaxAge,
+          name: BackendCookie.names.checked,
+          value: '1',
+        }),
+      )
       return new Response(null, { headers, status: 302 })
     }
     // A sign-out after the silent start wins, so the redeemed session ends, and the marks stay.

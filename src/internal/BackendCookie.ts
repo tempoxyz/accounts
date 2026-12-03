@@ -10,8 +10,8 @@
 /** The name of each cookie. The `__Host-` prefix needs `Secure`, `Path=/`, and no `Domain`. */
 export const names = {
   /**
-   * Present for an hour after a silent sign-in found no Tempo ID session, so `handler.authenticate`
-   * checks the browser again only after it.
+   * Present after a refused silent sign-in, so `handler.authenticate` checks the browser again only
+   * after it: for an hour if no Tempo ID session showed, and for a minute after any other refusal.
    */
   checked: '__Host-tempo-id.checked',
   /** Present while a sign-in that the dialog started is in progress, for 10 minutes. */

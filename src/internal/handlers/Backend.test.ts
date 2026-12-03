@@ -3034,7 +3034,7 @@ describe('authenticate', () => {
     `)
   })
 
-  test('silent: a callback with another refusal, such as server_error, returns to the page without error, and checks the browser not', async () => {
+  test('silent: a callback with another refusal, such as server_error, returns to the page without error, and checks the browser for a minute, so it does not loop', async () => {
     const accounts = instance()
     const start = await accounts.handler.authenticate(
       new Request(page, {
@@ -3054,6 +3054,16 @@ describe('authenticate', () => {
       ),
     )
 
+    const again = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: {
+          ...navigate,
+          cookie: `${cookies(started!, callback)}; tempo-id-signed-in=1`,
+        },
+      }),
+      { mode: 'silent' },
+    )
+
     expect([
       callback.headers.get('location'),
       callback.headers
@@ -3061,10 +3071,14 @@ describe('authenticate', () => {
         .filter((cookie) =>
           /^__Host-tempo-id\.(checked|failed)=1/.test(cookie),
         ),
+      again.type,
     ]).toMatchInlineSnapshot(`
       [
         "/notes?tab=1",
-        [],
+        [
+          "__Host-tempo-id.checked=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60",
+        ],
+        "signedOut",
       ]
     `)
   })
