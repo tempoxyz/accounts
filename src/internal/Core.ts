@@ -433,6 +433,20 @@ export function refresh(
     // When the first attempt's fetch started, after its client assertion and DPoP proof. Absent, no
     // attempt reached the network, so no rotation can have started.
     let firstSentAt: number | undefined
+    // The pending rotation of the sent token that another refresh recorded within the replay window,
+    // such as another tab's, whose attempts went unanswered while this one waited for the lock. Its
+    // sends started the window, so the retries here stay within it too.
+    const earlier = rotations?.find(
+      (entry) =>
+        entry.from === sentDigest &&
+        !entry.to &&
+        Date.now() - entry.at <= replayWindow,
+    )?.at
+    /** Returns when the replay window of the sent token started, or `undefined` before any send. */
+    const windowStart = () =>
+      firstSentAt === undefined
+        ? undefined
+        : Math.min(firstSentAt, earlier ?? firstSentAt)
     // The refusal of a resend whose fetch would start past the replay window, which sends nothing.
     // The client assertion and the DPoP proof of a resend can take long, so the check runs at the
     // fetch.
@@ -442,10 +456,8 @@ export function refresh(
       Api.refresh(context.config, {
         refreshToken,
         sent() {
-          if (
-            firstSentAt !== undefined &&
-            Date.now() - firstSentAt > replayWindow
-          )
+          const start = windowStart()
+          if (start !== undefined && Date.now() - start > replayWindow)
             throw late
           firstSentAt ??= Date.now()
           // Every attempt waits until one deadline after the first, so a slow answer still arrives,
@@ -508,10 +520,11 @@ export function refresh(
         // A send that waited for its deadline can pass the window, so a later send could read as a
         // reuse of a token that the first attempt rotated. The window guards only that unconfirmed
         // rotation, so the refresh ends with the unanswered error, as a late resend does.
+        const start = windowStart()
         if (
           !refusal &&
-          firstSentAt !== undefined &&
-          Date.now() + delay - firstSentAt > replayWindow
+          start !== undefined &&
+          Date.now() + delay - start > replayWindow
         )
           throw result.error
         // A wait that ends past the resend window ends the refresh now, with no send after it.
@@ -537,10 +550,11 @@ export function refresh(
           if (Date.now() - refusedAt > resendWindow) throw end()
         }
         // A process that paused during the wait can pass the replay window too.
+        const resumed = windowStart()
         if (
           !refusal &&
-          firstSentAt !== undefined &&
-          Date.now() - firstSentAt > replayWindow
+          resumed !== undefined &&
+          Date.now() - resumed > replayWindow
         )
           throw result.error
         if (refusal) refused = true

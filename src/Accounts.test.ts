@@ -5188,6 +5188,67 @@ describe('session.refresh', () => {
     `)
   }, 20_000)
 
+  test('keeps the retries of two instances on one store that refresh one token during an outage within the replay window of its first send', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://tabs.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // Each send of the refresh token, in milliseconds since the first. Tempo ID answers none, as
+    // during an outage, after 100 milliseconds.
+    const sends: number[] = []
+    const create = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://tabs.example.com',
+        async fetch() {
+          sends.push(Date.now())
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          return Response.json(
+            { error: 'temporarily_unavailable' },
+            { status: 503 },
+          )
+        },
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const instances = [create(), create()]
+
+    // Both instances, such as two tabs, need the access token at once.
+    const errors = await Promise.all(
+      instances.map((accounts) =>
+        accounts.session
+          .accessToken()
+          .catch((error: Accounts.RequestError) => error.code),
+      ),
+    )
+
+    expect({
+      errors,
+      sends: sends.length,
+      withinWindow: sends.every((at) => at - sends[0]! <= 20_000),
+    }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "temporarily_unavailable",
+          "temporarily_unavailable",
+        ],
+        "sends": 7,
+        "withinWindow": true,
+      }
+    `)
+  }, 30_000)
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')

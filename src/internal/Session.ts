@@ -88,7 +88,10 @@ export type Hold = {
 
 /** One refresh token rotation that the store records. */
 export type Rotation = {
-  /** When the refresh saved the new refresh token, in milliseconds since the epoch. */
+  /**
+   * When the refresh saved the new refresh token, in milliseconds since the epoch. Without `to`,
+   * when the first refresh of the sent token recorded it, which starts the token's replay window.
+   */
   at: number
   /**
    * When the access token of the new refresh token expires, in milliseconds since the epoch. Absent
@@ -954,10 +957,15 @@ export function create(options: create.Options): create.ReturnType {
     ): Promise<readonly Rotation[]> {
       const { expiresAt, from, to } = options
       const key = digest(from)
+      // A pending rotation that another refresh of the token recorded keeps its time, which starts
+      // the replay window of every later send of the token.
+      const pending = to
+        ? undefined
+        : entries?.find((entry) => entry.from === key && !entry.to)
       const [first, ...rest] = [
         ...(entries ?? []).filter((entry) => entry.from !== key),
         {
-          at: Date.now(),
+          at: pending?.at ?? Date.now(),
           ...(to && expiresAt ? { expiresAt } : {}),
           from: key,
           ...(to ? { to } : {}),
