@@ -3302,13 +3302,17 @@ export function create<
   // `pay.preload` loads the frame that the next `pay` of the payment takes.
   Object.assign(instance.pay as object, {
     async preload(parameters: AccountActions.pay_preload.Options) {
-      // Only the session's account on the instance's chain names the account without a read, as
-      // `pay` names it.
+      // The session's account, or its access key on the payment's chain, names the account without a
+      // read, as `pay` names it.
       const chainId = parameters.chainId ?? chain.get()
+      const held = context.session.get()
       const account =
         parameters.account ??
         (chainId === chain.get()
-          ? context.session.get()?.account?.address
+          ? (held?.account?.address ??
+            [held?.accessKey, ...(held?.accessKeys ?? [])].find(
+              (entry) => entry && Number(entry.chainId) === chainId,
+            )?.account)
           : undefined)
       if (!account) return
       await AccountActions.pay_preload(config, {

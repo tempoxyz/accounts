@@ -727,9 +727,13 @@ export async function pay_preload(
   if (typeof document === 'undefined' || navigator.onLine === false) return
   if ((options.mode ?? 'iframe') !== 'iframe' || !FrameTrust.frames(auth))
     return
-  // An invalid payment opens no page, so its preload loads none, and `pay` throws the refusal.
+  // An invalid payment opens no page, so its preload loads none, and `pay` throws the refusal. Tempo
+  // ID posts the return only to the redirect URI's origin, so a URI of another origin loads none.
   const query = (() => {
     try {
+      const redirectUri = approvalRedirectUri(auth, options)
+      if (new URL(redirectUri).origin !== window.location.origin)
+        return undefined
       return payQuery(auth, {
         account: options.account,
         amount: Payment.amount(options.amount),
@@ -738,7 +742,7 @@ export async function pay_preload(
         memo:
           options.memo === undefined ? undefined : Payment.memo(options.memo),
         note: options.note,
-        redirectUri: approvalRedirectUri(auth, options),
+        redirectUri,
         to: Payment.to(options.to),
         token: options.token,
       })
@@ -747,7 +751,6 @@ export async function pay_preload(
     }
   })()
   if (!query) return
-  if (new URL(query.redirect_uri).origin !== window.location.origin) return
 
   // The URL equals the frame's URL of `pay`, which takes the frame only then.
   const url = approvalUrl(auth, { path: '/embed/pay', query })
@@ -2213,11 +2216,9 @@ async function approve<held = never>(
     // open, so the frame's page offers it, and the user's click on Continue opens it.
     const direct =
       mode === 'popup' || (Popup.activated() && !FrameTrust.frames(auth))
-    // A payment takes the preloaded frame of its own page below, and closes a frame of another one.
-    const preloaded = path === '/pay' ? payPreloads.get(auth) : undefined
-    if (preloaded) payPreloads.delete(auth)
     if (direct) {
-      preloaded?.sheet?.close()
+      // A popup shows the payment, so a preloaded frame serves no later call.
+      if (path === '/pay') pay_discard(auth)
       const held = hold && (await hold)
       if (held) return held
       if (mode === 'popup' || Popup.activated()) {
@@ -2234,6 +2235,10 @@ async function approve<held = never>(
     if (requested) await requested
     // An abort while the dialog's module loads fired before the listener below, so it rejects here.
     signal?.throwIfAborted()
+    // A payment takes the preloaded frame of its own page, and closes a frame of another one. It takes
+    // it only past the last abort above, so an aborted call leaves the frame for `pay_discard`.
+    const preloaded = path === '/pay' ? payPreloads.get(auth) : undefined
+    if (preloaded) payPreloads.delete(auth)
     // A covered page shows its own skeleton, measured from its screen, until the cover lifts.
     const url = `${toUrl('frame')}${covering ? '&covered=true' : ''}${challenge ? '&deferred=true' : ''}`
     // A preloaded frame of the same page has loaded the payment and its quote, so it shows at once.
