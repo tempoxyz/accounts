@@ -269,6 +269,41 @@ describe('Sessions.durableObject', () => {
       ]
     `)
   })
+
+  test('behavior: keeps a session whose tokens Tempo ID issued after the `issuedAt` of `end` without `sid`', async () => {
+    const result = await run([
+      'const issuedAt = 1800000000000',
+      'const token = (iat) => `e30.${btoa(JSON.stringify({ iat }))}.signature`',
+      'const end = async (iat, options) => {',
+      '  const session = { accessToken: token(iat), expiresAt: Date.now() + 3600000, refreshToken: "refresh-token", user: { email: "user@example.com", id: "user_1" } }',
+      '  const { id } = await accounts.backend.save({ session })',
+      '  const ended = await accounts.backend.end({ id, issuedAt, ...options }).then(() => "resolved", (e) => e.name)',
+      '  return { ended, kept: !!(await accounts.backend.get({ id })) }',
+      '}',
+      'return Response.json({',
+      '  discardEarlier: await end(issuedAt / 1000 - 60, { revoke: false }),',
+      '  discardLater: await end(issuedAt / 1000 + 60, { revoke: false }),',
+      '  endLater: await end(issuedAt / 1000 + 60, {}),',
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "discardEarlier": {
+          "ended": "resolved",
+          "kept": false,
+        },
+        "discardLater": {
+          "ended": "resolved",
+          "kept": true,
+        },
+        "endLater": {
+          "ended": "resolved",
+          "kept": true,
+        },
+      }
+    `)
+  })
 })
 
 /** Returns a new P-256 private key as a JWK, which a test Worker imports as a DPoP key. */
