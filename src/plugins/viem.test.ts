@@ -335,55 +335,58 @@ describe('viem', () => {
     let refuse = false
     const transport = custom({
       request(args: { method: string; params?: unknown }) {
-        const [first] = (args.params ?? []) as readonly unknown[]
-        if (args.method === 'eth_chainId') return '0xa5bf'
-        if (args.method === 'eth_fillTransaction') {
-          const request = first as Record<string, unknown>
-          if (refuse)
-            throw Object.assign(new Error('execution reverted'), {
-              code: 3,
-              data: encodeErrorResult({
-                abi: Abis.tip20,
-                args: [0n, 1_000_000n, token],
-                errorName: 'InsufficientBalance',
-              }),
-            })
-          return {
-            raw: '0x',
-            tx: {
-              ...request,
-              chainId: '0xa5bf',
-              gas: '0x186a0',
-              maxFeePerGas: '0x3b9aca00',
-              maxPriorityFeePerGas: '0x1',
-              nonce: request.nonce ?? '0x7',
-              nonceKey: request.nonceKey ?? '0x0',
+        // The node answers each request after a tick, as over the network.
+        return Promise.resolve().then(() => {
+          const [first] = (args.params ?? []) as readonly unknown[]
+          if (args.method === 'eth_chainId') return '0xa5bf'
+          if (args.method === 'eth_fillTransaction') {
+            const request = first as Record<string, unknown>
+            if (refuse)
+              throw Object.assign(new Error('execution reverted'), {
+                code: 3,
+                data: encodeErrorResult({
+                  abi: Abis.tip20,
+                  args: [0n, 1_000_000n, token],
+                  errorName: 'InsufficientBalance',
+                }),
+              })
+            return {
+              raw: '0x',
+              tx: {
+                ...request,
+                chainId: '0xa5bf',
+                gas: '0x186a0',
+                maxFeePerGas: '0x3b9aca00',
+                maxPriorityFeePerGas: '0x1',
+                nonce: request.nonce ?? '0x7',
+                nonceKey: request.nonceKey ?? '0x0',
+                type: '0x76',
+              },
+            }
+          }
+          if (args.method === 'eth_call') {
+            return `0x${'00'.repeat(32)}`
+          }
+          // The receipt of the first transaction, which registers the access key.
+          if (args.method === 'eth_sendRawTransactionSync')
+            return {
+              blockHash: `0x${'22'.repeat(32)}`,
+              blockNumber: '0x1',
+              contractAddress: null,
+              cumulativeGasUsed: '0x5208',
+              effectiveGasPrice: '0x1',
+              from: '0x0000000000000000000000000000000000000001',
+              gasUsed: '0x5208',
+              logs: [],
+              logsBloom: `0x${'00'.repeat(256)}`,
+              status: '0x1',
+              to: '0x00000000000000000000000000000000000000aa',
+              transactionHash: `0x${'11'.repeat(32)}`,
+              transactionIndex: '0x0',
               type: '0x76',
-            },
-          }
-        }
-        if (args.method === 'eth_call') {
-          return `0x${'00'.repeat(32)}`
-        }
-        // The receipt of the first transaction, which registers the access key.
-        if (args.method === 'eth_sendRawTransactionSync')
-          return {
-            blockHash: `0x${'22'.repeat(32)}`,
-            blockNumber: '0x1',
-            contractAddress: null,
-            cumulativeGasUsed: '0x5208',
-            effectiveGasPrice: '0x1',
-            from: '0x0000000000000000000000000000000000000001',
-            gasUsed: '0x5208',
-            logs: [],
-            logsBloom: `0x${'00'.repeat(256)}`,
-            status: '0x1',
-            to: '0x00000000000000000000000000000000000000aa',
-            transactionHash: `0x${'11'.repeat(32)}`,
-            transactionIndex: '0x0',
-            type: '0x76',
-          }
-        throw new Error(`Unexpected request: ${args.method}`)
+            }
+          throw new Error(`Unexpected request: ${args.method}`)
+        })
       },
     })
     const codes: unknown[] = []
