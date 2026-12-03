@@ -1570,10 +1570,10 @@ function retry(url: URL) {
   const target = new URL(url)
   for (const name of ['error', 'error_description', 'field', 'reason'])
     target.searchParams.delete(name)
-  const href = `${target.pathname}${target.search}`.replace(
-    /[&"<>]/g,
-    (character) => `&#${character.charCodeAt(0)};`,
-  )
+  // A path such as `//evil.example/` names another host, so the link goes through `returnTo`.
+  const href = returnTo(`${target.pathname}${target.search}`, {
+    origin: target.origin,
+  }).replace(/[&"<>]/g, (character) => `&#${character.charCodeAt(0)};`)
   return new Response(
     `<!doctype html><meta charset="utf-8"><title>Sign-in</title><p>The sign-in did not finish.</p><p><a href="${href}">Sign in again</a></p>`,
     {

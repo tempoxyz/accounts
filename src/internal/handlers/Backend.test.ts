@@ -2824,6 +2824,9 @@ describe('authenticate', () => {
     const cookieless = await accounts.handler.authenticate(
       new Request(`${page}&error=invalid_request`, { headers: navigate }),
     )
+    const foreign = await accounts.handler.authenticate(
+      new Request(`${origin}//evil.example/?error=x`, { headers: navigate }),
+    )
 
     expect([
       callback.headers.get('location'),
@@ -2833,6 +2836,8 @@ describe('authenticate', () => {
       ],
       typed.type === 'response' && typed.response.status,
       cookieless.type === 'response' && cookieless.response.status,
+      foreign.type === 'response' &&
+        (await foreign.response.text()).match(/href="([^"]*)"/)?.[1],
     ]).toMatchInlineSnapshot(`
       [
         "/notes?tab=1&error=access_denied",
@@ -2842,6 +2847,7 @@ describe('authenticate', () => {
         ],
         302,
         401,
+        "/",
       ]
     `)
   })
