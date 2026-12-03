@@ -243,6 +243,7 @@ export async function signIn<
       challenge: options.challenge,
       createFn,
       getFn,
+      organization: options.organization,
       registration: RegistrationOptions.bind(
         RegistrationOptions.from(creation, { requestedAt }),
       ),
@@ -391,6 +392,13 @@ export declare namespace signIn {
      * The call first runs the passkey's ceremony.
      */
     link?: string | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+     * Absent, the request names no organization.
+     */
+    organization?: string | undefined
     /**
      * Whether to return passkey registration options as `registration`, in the same request as the
      * sign-in, which `Actions.passkey.register` takes. Defaults to `false`.

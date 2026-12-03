@@ -123,7 +123,8 @@ export class OwnerRequiredError extends Error {
 /**
  * The sign-in for a new access key returned another user or Tempo Account, so the transaction did
  * not send. A transaction whose retry signed in for a new access key throws it. A retry also throws
- * it once the session holds another user or account than the transaction started with. The
+ * it once the session holds another user or account than the transaction started with, and outside
+ * a page for a session that names an organization, which the device grant cannot name. The
  * instance keeps its session. Its `cause` is the transaction's error. Match it by `name`.
  */
 export class RetryAccountError extends Error {
@@ -2051,6 +2052,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 // The session's user most likely still holds the browser's Tempo ID session, so the
                 // renewal sends the authorization alone.
                 check: false,
+                // The renewal keeps the session's organization, so Tempo ID refuses a user who left it.
+                organization: before.user?.organization?.id,
                 // The renewed account's passkey signs through the instance's ceremony, as a restore's does.
                 getFn: config.getFn,
               }).catch(() => undefined)
@@ -2085,6 +2088,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const headless =
             renewed?.accessKey &&
             renewed.user.id === Session.subject(before) &&
+            renewed.user.organization?.id === before.user?.organization?.id &&
             onChain &&
             Address.isEqual(renewed.accessKey.account, onChain.account)
               ? renewed
@@ -2124,6 +2128,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // Only an instance with the `device` plugin retries outside a page, and its `onCode`
               // shows the code.
               if (!page) {
+                // The device grant names no organization, so its tokens never keep the session's.
+                // The retry refuses before a device code, which the user would approve in vain.
+                if (before.user?.organization)
+                  return change.fail(
+                    new RetryAccountError({ cause: error, kind: failure.kind }),
+                  )
                 const authorization = await deviceRequests.get(config)!({
                   // The new tokens keep the API audiences and the API scopes of the replaced session's
                   // tokens.
@@ -2170,6 +2180,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               return await Dialog.signIn(config, {
                 accessKey,
                 mode: 'iframe',
+                organization: before.user?.organization?.id,
                 ...(grant.resource ? { resource: grant.resource } : {}),
                 // The dialog's `scope` replaces the instance's, so it names both, as the device grant
                 // adds the instance's.
@@ -2202,6 +2213,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const session = SignIn.toSession(result)
           if (
             Session.subject(session) !== Session.subject(before) ||
+            // A replacement keeps the session's organization, as the device grant names none.
+            session.user?.organization?.id !== before.user?.organization?.id ||
             !session.accessKey ||
             (expected && !Address.isEqual(session.accessKey.account, expected))
           ) {

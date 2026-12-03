@@ -4325,6 +4325,41 @@ export namespace machines {
   }
 
   /**
+   * Returns whether `latest`, the stored session that an authorization reads before its commit,
+   * supersedes the authorization's `session`. A sign-in of another user does. So does a sign-in
+   * that names its organization, which completed during a renewal of `renewed` that kept the
+   * expired session's organization, so the switch stays. A refresh of the held session, or a call
+   * that renews no session, never counts as such a switch.
+   */
+  export function supersedes(
+    options: machines.supersedes.Options,
+  ): machines.supersedes.ReturnType {
+    const { held, implicit, latest, renewed, session } = options
+    if (!latest || latest === held) return false
+    if (Session.subject(latest) !== Session.subject(session)) return true
+    if (!renewed || !implicit) return false
+    if (latest.accessToken === renewed.accessToken) return false
+    return latest.user?.organization?.id !== session.user?.organization?.id
+  }
+
+  export declare namespace supersedes {
+    type Options = {
+      /** The session that the instance held when the authorization started. */
+      held: Session.Any | undefined
+      /** Whether the authorization names no `organization`, so a renewal keeps the organization. */
+      implicit: boolean
+      /** The stored session, read again before the commit. */
+      latest: Session.Any | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+      /** The authorization's session. */
+      session: Session.Any
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
    * Returns the session of another context that a sign-in's save replaces in the store, such as a
    * second run of a CLI's login, which the sign-in then revokes. Returns `undefined` for no stored
    * session, for the session that the instance holds, and for an earlier copy of it, which

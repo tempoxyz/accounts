@@ -552,6 +552,7 @@ export function backend(options: backend.Options) {
             funding: parameters.funding,
             id,
             loginHint: parameters.loginHint,
+            organization: parameters.organization,
             par: parameters.par,
             prompt: parameters.prompt,
             redirectUri: parameters.redirectUri ?? config.redirectUri,
@@ -1017,6 +1018,16 @@ export declare namespace backend {
        * field is empty.
        */
       loginHint?: string | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * Whether the request goes to `POST /oauth2/par` first
        * ([RFC 9126](https://www.rfc-editor.org/rfc/rfc9126)). The dialog's frame takes only a

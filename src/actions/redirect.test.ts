@@ -998,3 +998,62 @@ describe('start', () => {
     expect(index.length).toMatchInlineSnapshot(`2`)
   })
 })
+
+describe('organization', () => {
+  /** The organization that each sign-in names. */
+  const organization = 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB'
+
+  /** Returns an unsigned ID token of user_1 with `claims`. */
+  const idToken = (claims: Record<string, unknown> = {}) =>
+    `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1', ...claims }),
+      { pad: false, url: true },
+    )}.signature`
+
+  test('createUrl records the organization in the pending state', async () => {
+    const auth = from({
+      clientId: 'https://app.example.com',
+      url: 'https://id.example.com',
+    })
+
+    const { pending: started } = await createUrl(auth, {
+      organization,
+      redirectUri: pending.redirectUri,
+    })
+
+    expect(started.organization).toBe(organization)
+  })
+
+  test("handleResult, which completes the dialog's sign-in in the web message mode, refuses tokens of no organization for a request that named one", () => {
+    const error = (() => {
+      try {
+        handleResult({
+          authorization: {
+            access_token: 'access-token',
+            expires_in: 3600,
+            id_token: idToken(),
+          },
+          pending: { ...pending, organization },
+          state: pending.state,
+        })
+      } catch (error) {
+        return error
+      }
+      return undefined
+    })()
+
+    expect(
+      error instanceof RequestError && {
+        code: error.code,
+        reason: error.reason,
+        signedIn: error.signedIn,
+      },
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "access_denied",
+        "reason": "organization_membership_required",
+        "signedIn": true,
+      }
+    `)
+  })
+})

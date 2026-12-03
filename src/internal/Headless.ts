@@ -12,6 +12,7 @@ import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
 import { request } from './Request.js'
 import type { Tokens } from './Tokens.js'
+import * as User from './User.js'
 
 /**
  * A headless authorization, without its access key for a sign-in without `accessKey`, and whether
@@ -35,7 +36,7 @@ export async function authorize(
   auth: Config,
   options: authorize.Options,
 ): Promise<Result> {
-  const { accessKey, challenge, getFn } = options
+  const { accessKey, challenge, getFn, organization } = options
   // The user is signed in already, so every failure from here on, access key generation included, is marked.
   try {
     const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
@@ -49,6 +50,7 @@ export async function authorize(
       accessKey: resolved &&
         accessKey && { ...accessKey, account: resolved.signer },
       challenge,
+      organization,
     })
     // The access key's lifetime counts from the request, so a slow response leaves it whole.
     const span = lifetime(json)
@@ -70,6 +72,7 @@ export async function authorize(
               sentAt,
             })
         if (authorization.user.id !== options.userId) throw sessionChanged()
+        User.assertOrganization(authorization.user, organization)
         return authorization
       },
     })
@@ -98,6 +101,11 @@ export declare namespace authorize {
     challenge?: string | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
+     * scope. Absent, the request names no organization.
+     */
+    organization?: string | undefined
     /** The user that the sign-in verified. */
     userId: string
   }
@@ -144,6 +152,10 @@ export async function complete(
               sentAt,
             })
         if (authorization.user.id !== body.user.id) throw sessionChanged()
+        User.assertOrganization(
+          authorization.user,
+          options.request.organization,
+        )
         return authorization
       },
     })
@@ -215,6 +227,7 @@ export async function prepare(auth: Config, options: prepare.Options) {
     accessKey: resolved &&
       accessKey && { ...accessKey, account: resolved.signer },
     challenge: options.challenge,
+    organization: options.organization,
   })
   return { accessKey: resolved, authorize, lifetime: lifetime(authorize) }
 }

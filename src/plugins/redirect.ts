@@ -310,6 +310,7 @@ export function redirect(options: redirect.Options = {}) {
             }),
             challenge: parameters.challenge,
             funding: parameters.funding,
+            organization: parameters.organization,
             resource: parameters.resource,
           })
           if (!change) {
@@ -626,6 +627,16 @@ export declare namespace redirect {
        * editable. Defaults to the saved session's email.
        */
       loginHint?: string | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * The [registered resources](https://github.com/tempoxyz/id/blob/main/docs/resources.md)
        * (RFC 8707) that the tokens are for, such as `https://mercator.sh/mcp`. Each access token

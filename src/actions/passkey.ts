@@ -21,6 +21,7 @@ import * as Headless from '../internal/Headless.js'
 import * as RegistrationOptions from '../internal/Registration.js'
 import { request } from '../internal/Request.js'
 import type { TempoAccount } from '../internal/TempoAccount.js'
+import * as User from '../internal/User.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 
 /**
@@ -198,6 +199,13 @@ export declare namespace prepare {
     /** The browser's mediation, such as `conditional` for autofill. Defaults to its own. */
     mediation?: 'conditional' | 'optional' | 'required' | 'silent' | undefined
     /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+     * Absent, the request names no organization.
+     */
+    organization?: string | undefined
+    /**
      * Whether the browser offers every passkey of the relying party, for a sign-in that starts
      * with no known user, such as one that switches accounts. Leave out `credentialId` with it.
      * Defaults to `false`: with a session, the browser offers only the signed-in user's passkeys.
@@ -295,6 +303,7 @@ export async function register<
     ? await Headless.prepare(auth, {
         accessKey: options.accessKey,
         challenge: options.challenge,
+        organization: options.organization,
       })
     : undefined
   // A sign-in's registration options save the options request while their challenge lasts. Their
@@ -474,14 +483,15 @@ export async function register<
             'Account mismatch: Tempo ID signed the access key for another account than the new passkey. The passkey is registered, so sign in with it.',
           status: response.status,
         })
+      const authorization = Api.authorization<ChainId<accessKey>>(signed, {
+        ...headless.accessKey!,
+        sentAt,
+      })
+      User.assertOrganization(authorization.user, options.organization)
       // The access key's lifetime counts from the request, so the ceremonies leave it whole.
-      return Headless.withLifetime(
-        Api.authorization<ChainId<accessKey>>(signed, {
-          ...headless.accessKey!,
-          sentAt,
-        }),
-        { lifetime: headless.lifetime },
-      )
+      return Headless.withLifetime(authorization, {
+        lifetime: headless.lifetime,
+      })
     },
   })
   // A proof whose witness is the hash of the challenge signed it, so the authorization carries its
@@ -637,6 +647,13 @@ export declare namespace register {
        */
       challenge?: string | undefined
       existingAccessKey?: undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
     }
 
     /**
@@ -670,6 +687,7 @@ export declare namespace register {
       existingAccessKey?:
         | Pick<AccessKey_public.AccessKey, 'account' | 'chainId'>
         | undefined
+      organization?: undefined
     }
   }
 

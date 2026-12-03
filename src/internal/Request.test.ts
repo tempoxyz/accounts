@@ -574,6 +574,44 @@ describe('challenge', () => {
   })
 })
 
+describe('organization', () => {
+  test('names the organization in the authorization URL and the headless request, and none without it', async () => {
+    const auth = Accounts.from({ clientId: 'client_1' })
+    const organization = 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB'
+
+    const [named, unnamed] = await Promise.all([
+      Request.authorizeUrl(auth, {
+        organization,
+        redirectUri: 'https://app.example/callback',
+      }),
+      Request.authorizeUrl(auth, {
+        redirectUri: 'https://app.example/callback',
+      }),
+    ])
+    const json = [
+      Request.request(auth, { organization }),
+      Request.request(auth, {}),
+    ]
+
+    expect([
+      new URL(named.url).searchParams.get('organization'),
+      new URL(unnamed.url).searchParams.has('organization'),
+    ]).toMatchInlineSnapshot(`
+      [
+        "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+        false,
+      ]
+    `)
+    expect(json.map((entry) => 'organization' in entry && entry.organization))
+      .toMatchInlineSnapshot(`
+      [
+        "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+        false,
+      ]
+    `)
+  })
+})
+
 describe('guestParameters', () => {
   test.for([
     { challenge: undefined, expected: 'offer', guest: true, offer: undefined },

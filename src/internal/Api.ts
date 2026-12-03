@@ -13,6 +13,7 @@ import * as AccessKey from './AccessKey.js'
 import * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
 import type { User } from './User.js'
+import * as User_ from './User.js'
 
 /**
  * Builds an authorization from Tempo ID's response and the sign-in's access key: generated material, or
@@ -1014,9 +1015,35 @@ export function user(tokens: Tokens): User {
       typeof (parsed as { sub?: unknown }).sub !== 'string'
     )
       throw refusal()
-    return parsed as { email: string; sub: string }
+    return parsed as Record<string, unknown> & { email: string; sub: string }
   })()
-  return { email: claims.email, id: claims.sub }
+  const organization = User_.organization(claims)
+  return {
+    email: claims.email,
+    id: claims.sub,
+    ...(organization ? { organization } : {}),
+  }
+}
+
+/**
+ * Returns `current` with the role in its organization that the ID token of a refresh's `tokens`
+ * names, which can have changed since the sign-in. Returns `current` for tokens without an ID
+ * token, or whose ID token names another user or organization, or does not parse.
+ */
+export function refreshed(current: User, tokens: Tokens): User {
+  if (!current.organization || !tokens.idToken) return current
+  const next = (() => {
+    try {
+      return user(tokens)
+    } catch {
+      return undefined
+    }
+  })()
+  if (next?.id !== current.id) return current
+  const organization = next.organization
+  if (organization?.id !== current.organization.id) return current
+  if (organization.role === current.organization.role) return current
+  return { ...current, organization }
 }
 
 /**

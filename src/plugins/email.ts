@@ -260,6 +260,8 @@ export function email(options: email.Options = {}) {
          * @throws {Accounts.RequestError} On a page, when Tempo ID refuses the authorization. The
          *   user is signed in, and `signedIn` is `true`.
          *   - `foreign_account`: The access key names a Tempo Account that is not the user's.
+         *   - `organization_membership_required`: The user is not a member of `organization`,
+         *     which `meta.organization` names.
          *   - `rejected`: The user holds no Tempo Account, and the app's first realm creates none.
          *   - `upgrade_required`: The call cannot run a passkey ceremony, and the access key waits
          *     for a wallet.tempo passkey's upgrade. For a user without an account,
@@ -364,6 +366,7 @@ export function email(options: email.Options = {}) {
               email: parameters.email,
               getFn,
               link,
+              organization: parameters.organization,
               registration: parameters.registration,
             }
             const result = await EmailActions.signIn(config, request)
@@ -477,6 +480,7 @@ export declare namespace email {
     /** The parameters on a backend, which an instance with `clientSecret` or `clientAssertion` is. */
     type Backend = Shared & {
       link?: undefined
+      organization?: undefined
       registration?: undefined
       /** The end user's IP address, which rate limits count in place of the backend's. */
       userIp?: string | undefined
@@ -490,6 +494,13 @@ export declare namespace email {
        * code stays valid, so call again without `link`.
        */
       link?: string | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * Whether to return passkey registration options as `registration`, in the same request as
        * the sign-in, which `passkey.register` takes. Defaults to `false`.
