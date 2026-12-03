@@ -173,6 +173,12 @@ export type Change = {
    * request. Rejects when the store cannot record it, so the change sends no request.
    */
   prepare: () => Promise<void>
+  /**
+   * Removes the start of the replay window from the pending rotation that `prepare` recorded, after
+   * a refresh whose attempts reached no network. A later refresh of the token then starts its own
+   * window. Rejects when the write fails.
+   */
+  unsent: () => Promise<void>
 }
 
 /**
@@ -955,22 +961,24 @@ export function create(options: create.Options): create.ReturnType {
         expiresAt?: number | undefined
         from: string
         to?: string | undefined
+        unsent?: boolean | undefined
       },
     ): Promise<readonly Rotation[]> {
-      const { expiresAt, from, to } = options
+      const { expiresAt, from, to, unsent } = options
       const key = digest(from)
       const at = Date.now()
       // A pending rotation that another refresh of the token recorded within the replay window keeps
       // its start, so every later send of the token stays within that window.
-      const sentAt = to
-        ? undefined
-        : (entries?.find(
-            (entry) =>
-              entry.from === key &&
-              !entry.to &&
-              entry.sentAt !== undefined &&
-              at - entry.sentAt <= replayWindow,
-          )?.sentAt ?? at)
+      const sentAt =
+        to || unsent
+          ? undefined
+          : (entries?.find(
+              (entry) =>
+                entry.from === key &&
+                !entry.to &&
+                entry.sentAt !== undefined &&
+                at - entry.sentAt <= replayWindow,
+            )?.sentAt ?? at)
       const [first, ...rest] = [
         ...(entries ?? []).filter((entry) => entry.from !== key),
         {
@@ -1641,6 +1649,7 @@ export function create(options: create.Options): create.ReturnType {
           overtaken: () => false,
           refused: () => false,
           async prepare() {},
+          async unsent() {},
         }
 
       // The context when the change starts, such as whether a sign-out runs, which a restore reads.
@@ -1993,6 +2002,24 @@ export function create(options: create.Options): create.ReturnType {
               throw error
             })
           history = Promise.resolve(entries)
+        },
+        async unsent() {
+          if (!options.sent || !store || !history || sending === 'refused')
+            return
+          const sent = options.sent
+          const known = await history
+          if (
+            !known?.some(
+              (entry) =>
+                entry.from === digest(sent) &&
+                !entry.to &&
+                entry.sentAt !== undefined,
+            )
+          )
+            return
+          history = Promise.resolve(
+            await rotations.write(known, { from: sent, unsent: true }),
+          )
         },
       }
     },

@@ -5329,6 +5329,75 @@ describe('session.refresh', () => {
     `)
   }, 40_000)
 
+  test("gives a refresh its own replay window after another instance's refresh of the token reached no network", async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      setTimeout(() => {
+        response.writeHead(503, { 'content-type': 'application/json' })
+        response.end('{"error":"temporarily_unavailable"}')
+      }, 100)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // The first instance's client assertion fails, so its refresh sends nothing.
+    const first = Accounts.create({
+      clientAssertion: () =>
+        Promise.reject(new Error('The signer is unavailable.')),
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    const second = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await Promise.all([first.session.get(), second.session.get()])
+    const startedAt = Date.now()
+    await first.session.refresh().catch(() => undefined)
+    await new Promise((resolve) =>
+      setTimeout(resolve, startedAt + 11_000 - Date.now()),
+    )
+
+    const error = await second.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      sends: sends.length,
+      window: sends.at(-1)! - sends[0]! <= 20_000,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "sends": 4,
+        "window": true,
+      }
+    `)
+  }, 60_000)
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')

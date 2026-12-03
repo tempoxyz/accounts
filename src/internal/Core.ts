@@ -577,6 +577,10 @@ export function refresh(
       }
       throw new Error('Unreachable.')
     })().catch(async (error: unknown) => {
+      // A refresh whose attempts reached no network rotated nothing, so the window that its record
+      // opened guards no rotation, and a later refresh of the token starts its own.
+      if (firstSentAt === undefined && earlier === undefined)
+        await change.unsent().catch(() => undefined)
       // A refused refresh token never refreshes again, so the session ends. A device that stays
       // offline keeps its token, so it signs in again only when Tempo ID refuses the token.
       const refusal =
