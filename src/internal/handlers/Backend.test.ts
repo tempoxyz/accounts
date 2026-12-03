@@ -2795,7 +2795,7 @@ describe('authenticate', () => {
     `)
   })
 
-  test('renders a page that a refused sign-in returned to signed out, and redirects from an error that no refusal set, unless the browser sends no cookie', async () => {
+  test('answers a page that a refused sign-in returned to with a 401 page, and redirects from an error that no refusal set, unless the browser sends no cookie', async () => {
     const accounts = instance()
     const start = await accounts.handler.authenticate(
       new Request(page, { headers: navigate }),
@@ -2827,15 +2827,21 @@ describe('authenticate', () => {
 
     expect([
       callback.headers.get('location'),
-      returned.type,
+      returned.type === 'response' && [
+        returned.response.status,
+        await returned.response.text(),
+      ],
       typed.type === 'response' && typed.response.status,
-      cookieless.type,
+      cookieless.type === 'response' && cookieless.response.status,
     ]).toMatchInlineSnapshot(`
       [
         "/notes?tab=1&error=access_denied",
-        "signedOut",
+        [
+          401,
+          "<!doctype html><meta charset="utf-8"><title>Sign-in</title><p>The sign-in did not finish.</p><p><a href="/notes?tab=1">Sign in again</a></p>",
+        ],
         302,
-        "signedOut",
+        401,
       ]
     `)
   })

@@ -357,7 +357,7 @@ export const accounts = Accounts.create({
 
 :::
 
-The redirect requests no access key by default, since an access key opens Tempo ID's approval page. A page that a refused sign-in returned to, with `error`, returns `signedOut` for 5 minutes, so the browser never loops. A request to the handler's own routes, such as `/api/auth/callback`, and a request with an `Authorization` header return `signedOut`, so middleware on every path never blocks them.
+The redirect requests no access key by default, since an access key opens Tempo ID's approval page. A page that a refused sign-in returned to, with `error`, receives a 401 page with a link to sign in again, so the browser never loops, and a page that requires a session never renders without one. A request to the handler's own routes, such as `/api/auth/callback`, and a request with an `Authorization` header return `signedOut`, so middleware on every path never blocks them.
 
 ### Sign in silently
 

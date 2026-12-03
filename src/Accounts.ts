@@ -3618,9 +3618,10 @@ export type AccountsHandler = Handler.Handler & {
    * code, through `GET /auth/callback`, and shows no Tempo ID page. Any other browser signs
    * in on Tempo ID's page. Any other request without a session receives a 401
    * `login_required`, never a redirect. A page that a refused sign-in returned to, with
-   * `error`, returns `signedOut` for 5 minutes, so the browser never loops. An `error` that
-   * no refused sign-in set, such as one in a typed URL, still receives the redirect, unless
-   * the browser sends no cookie and so cannot finish a sign-in. A request
+   * `error`, receives a 401 page with a link to sign in again, for 5 minutes, so the browser
+   * never loops and the page never renders without a session. An `error` that no refused
+   * sign-in set, such as one in a typed URL, still receives the redirect, unless the browser
+   * sends no cookie and so cannot finish a sign-in. A request
    * with an `Authorization` header, and a request to the handler's own routes, return
    * `signedOut`, so the route itself reads the session.
    *

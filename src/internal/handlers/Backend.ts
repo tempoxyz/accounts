@@ -397,7 +397,9 @@ export function create(options: create.Options): create.ReturnType {
         ),
         type: 'response',
       }
-    if (failed) return { type: 'signedOut' }
+    // A page that requires a session never renders without one, so a refused sign-in receives a
+    // page of its own, which starts no new sign-in and so never loops.
+    if (failed) return { response: retry(url), type: 'response' }
     return {
       response: await redirect(request, {
         accessKey,
@@ -1108,7 +1110,7 @@ export function create(options: create.Options): create.ReturnType {
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
  * | Any other request with an `Authorization` header, such as a bearer access token | `signedOut` | `signedOut` |
  * | A request to the handler's own routes, such as `GET /callback` | `signedOut` | `signedOut` |
- * | A page that a refused sign-in returned to, with `error`, in the next 5 minutes | `signedOut` | `signedOut` |
+ * | A page that a refused sign-in returned to, with `error`, in the next 5 minutes, or with any `error` without a cookie | `response`: a 401 page that links to a new sign-in | `signedOut` |
  * | After a sign-out from the app | `response`: a 302 to Tempo ID with `prompt=login` | `signedOut` |
  */
 export declare namespace authenticate {
@@ -1558,6 +1560,32 @@ function pageSession(session: backend.Session.Cookie): PageSession {
     method: 'tempo-id',
     user: session.user,
   }
+}
+
+/**
+ * Returns the 401 page of a page that requires a session after a refused sign-in. Its link returns to
+ * the page without the callback's `error`, so a click starts a new sign-in.
+ */
+function retry(url: URL) {
+  const target = new URL(url)
+  for (const name of ['error', 'error_description', 'field', 'reason'])
+    target.searchParams.delete(name)
+  const href = `${target.pathname}${target.search}`.replace(
+    /[&"<>]/g,
+    (character) => `&#${character.charCodeAt(0)};`,
+  )
+  return new Response(
+    `<!doctype html><meta charset="utf-8"><title>Sign-in</title><p>The sign-in did not finish.</p><p><a href="${href}">Sign in again</a></p>`,
+    {
+      headers: {
+        'cache-control': 'no-store',
+        'content-security-policy': "default-src 'none'",
+        'content-type': 'text/html; charset=utf-8',
+        'referrer-policy': 'no-referrer',
+      },
+      status: 401,
+    },
+  )
 }
 
 /**
