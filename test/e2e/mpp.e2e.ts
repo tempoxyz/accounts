@@ -15,6 +15,7 @@ import type { Page } from '@playwright/test'
 import { Accounts, Session, Store } from 'accounts'
 import { mpp } from 'accounts/mpp'
 import { viem } from 'accounts/plugins'
+import { Challenge } from 'mppx'
 import { Mppx, Store as MppxStore, tempo } from 'mppx/server'
 import { Address, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
@@ -307,6 +308,54 @@ test.describe('mpp', () => {
         })
         expect(await balance(key.account)).toBe(before)
         await capture('above the maximum')
+      })
+
+      await test.step('rejects a charge of 150 OUSD with PaymentExpiredError, and shows no payment page, once its challenge expires during the read of the limit', async () => {
+        // The challenge expires 2 seconds after its 402, and the node answers each read only once it
+        // expired, so the limit's read outlasts the challenge.
+        const route = `${Apps.mpp.url}${Apps.mpp.paths.chargeLarge}`
+        let expiresAt = 0
+        await page.route(route, async (request) => {
+          const response = await request.fetch()
+          if (response.status() !== 402) return request.fulfill({ response })
+          const challenge = Challenge.fromResponse(
+            new Response(null, { headers: response.headers(), status: 402 }),
+          )
+          expiresAt = Date.now() + 2_000
+          const expiring = Challenge.from({
+            ...challenge,
+            expires: new Date(expiresAt).toISOString(),
+          })
+          return request.fulfill({
+            headers: {
+              ...response.headers(),
+              'www-authenticate': Challenge.serialize(expiring),
+            },
+            response,
+          })
+        })
+        await page.route(Chain.rpcUrl, async (request) => {
+          const body = request.request().postDataJSON() as
+            | { method?: string | undefined }
+            | undefined
+          if (body?.method === 'eth_call')
+            await expect
+              .poll(() => Date.now() > expiresAt, { timeout })
+              .toBe(true)
+          return request.continue()
+        })
+
+        const paid = await pay(page, 'Pay the large charge')
+        await page.unroute(route)
+        await page.unroute(Chain.rpcUrl)
+
+        expect(paid).toMatchObject({
+          state: 'rejected',
+          value: { name: 'PaymentExpiredError' },
+        })
+        await Playwright.uncovered(page)
+        expect(await balance(key.account)).toBe(before)
+        await capture('expired before the payment page')
       })
 
       await test.step('shows the payment page for a charge of 150 OUSD with an access key of a limit of 100, and rejects the charge on Reject', async () => {

@@ -2355,13 +2355,21 @@ function create(options: {
           ...(mode ? { mode } : {}),
         })
       : undefined
+    // mppx checks the expiry only before `challenge.received`, and the turn of an earlier charge or
+    // a read of the access key's limit can outlast the challenge. So neither the payment page nor the
+    // access key pays a charge of an expired challenge.
+    const unexpired = () => {
+      if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
+    }
     const remote =
       pay && transfer
-        ? async () =>
-            Charge.credential(challenge, {
+        ? async () => {
+            unexpired()
+            return Charge.credential(challenge, {
               chainId,
               ...(await pay(transfer)),
             })
+          }
         : undefined
     // A payer without an access key signs nothing, so it pays only a charge that the payment page
     // pays. Any other charge, such as a proof, needs an access key.
@@ -2397,9 +2405,7 @@ function create(options: {
           return await remote()
         }
     }
-    // mppx checks the expiry only before `challenge.received`, and the turn of an earlier charge
-    // can outlast the challenge, so the access key signs no charge of an expired challenge.
-    if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
+    unexpired()
     return undefined
   }
 
