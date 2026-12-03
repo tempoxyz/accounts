@@ -14,6 +14,7 @@ import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as AccessKey from './AccessKey.js'
+import * as Api from './Api.js'
 
 const owner = Account.fromSecp256k1(
   '0x0123456789012345678901234567890123456789012345678901234567890123',
@@ -1690,6 +1691,108 @@ describe('signIn', () => {
     `)
 
     await Fs.rm(directory, { force: true, recursive: true })
+  })
+})
+
+describe('upgradeAccount', () => {
+  /** Returns Tempo ID's answer for the account of `address`. */
+  const response = (address: `0x${string}`): Api.TempoAccountResponse => ({
+    address,
+    config: {
+      owners: [{ owner: address, type: 'privy', weight: 1 }],
+      salt: `0x${'00'.repeat(32)}`,
+      threshold: 1,
+      version: '0x0',
+    },
+    realm: { id: 'default', name: 'Tempo' },
+  })
+
+  /** Returns the fields of the session after an upgrade, with `during` inside its request. */
+  async function upgrade(
+    during: (accounts: {
+      session_: Plugin.Context['session']
+    }) => Promise<void>,
+  ) {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: async (input) => {
+        const { pathname } = new URL(String(input))
+        if (pathname !== '/v1/account/upgrade') return Response.json({})
+        await during(accounts)
+        return Response.json({ account: response(owner.address) })
+      },
+      plugins: [lock()],
+      store: Store.memory(),
+      url: 'https://id.invalid',
+    })
+    await accounts.session_
+      .change()
+      .commit(
+        await expired({ accessToken: 'a', expiresIn: 60_000, valid: true }),
+      )
+
+    await accounts.account.upgrade()
+    const held = await accounts.session.get()
+
+    return {
+      accessKey: held?.accessKey?.account,
+      accessToken: held?.accessToken,
+      account: held?.account?.address,
+      address: held?.address,
+    }
+  }
+
+  test('sets the upgraded account in the session of its access key', async () => {
+    const result = await upgrade(() => Promise.resolve())
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "accessKey": "0x14791697260E4c9A71f18484C9f997B308e59325",
+        "accessToken": "a",
+        "account": "0x14791697260E4c9A71f18484C9f997B308e59325",
+        "address": undefined,
+      }
+    `)
+  })
+
+  test('keeps the account of a sign-in of the same user for another account during the upgrade', async () => {
+    const other = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890125',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890126'
+    const authorization = await other.signKeyAuthorization(
+      { address: Account.fromSecp256k1(privateKey).address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600 },
+    )
+    const signedIn = Session.from({
+      accessKey: AccessKey.from({
+        account: other.address,
+        chainId: 42431,
+        keyAuthorization: KeyAuthorization.toRpc(authorization),
+        privateKey,
+      }),
+      accessToken: 'b',
+      account: Api.tempoAccount(response(other.address)),
+      address: other.address,
+      expiresAt: Date.now() + 120_000,
+      refreshToken: 'refresh-b',
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const result = await upgrade((accounts) =>
+      accounts.session_.change({ restore: true }).commit(signedIn),
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "accessKey": "0xD588307388250D0aC7aB33E0eEDbd31891F3062d",
+        "accessToken": "b",
+        "account": "0xD588307388250D0aC7aB33E0eEDbd31891F3062d",
+        "address": "0xD588307388250D0aC7aB33E0eEDbd31891F3062d",
+      }
+    `)
   })
 })
 

@@ -903,6 +903,10 @@ export async function upgradeAccount(
       // An account belongs to one chain, so a switch during the upgrade keeps the session's account.
       if (context.chain.get() !== chainId) return
       if (!Session.same(latest, current) || Session.guest(latest)) return
+      // A sign-in of the same user for another account during the upgrade keeps that account.
+      const address =
+        latest.accessKey?.account ?? latest.account?.address ?? latest.address
+      if (address && !Address.isEqual(address, upgraded.address)) return
       const change = context.session.change({ update: true })
       await change.commit({ ...latest, account: upgraded })
     })
