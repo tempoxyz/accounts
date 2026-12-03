@@ -877,7 +877,9 @@ export function from(options: from.Options = {}): CliAuth {
       if (approved.limits) {
         const keys = new Set<string>()
         for (const limit of approved.limits) {
-          const key = `${limit.token.toLowerCase()}:${limit.period ?? 0}`
+          // Policies may pass the requested period through untyped.
+          const period = (limit as { period?: number | undefined }).period ?? 0
+          const key = `${limit.token.toLowerCase()}:${period}`
           if (keys.has(key))
             throw new Error('Key authorization limits must use unique token and period pairs.')
           keys.add(key)
