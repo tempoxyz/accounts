@@ -2377,6 +2377,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           /** The fee token of the client that sent the call, such as its own `feeToken`. */
           feeToken?: unknown
           /**
+           * Whether the call joined another call's sign-in, whose call spends part of the new access
+           * key's limit. Defaults to `false`.
+           */
+          joined?: boolean | undefined
+          /**
            * Whether the failure's `amount` holds the fee already, such as a shortfall that a shared
            * deposit left. Defaults to `false`.
            */
@@ -2470,7 +2475,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // Signs in again from the access key that another call's sign-in granted, whose limit the
         // call's spend is above.
         const again = (): Promise<void> =>
-          fix_joined(failure, { ...options, paying, state: same() })
+          fix_joined(failure, {
+            ...options,
+            joined: true,
+            paying,
+            state: same(),
+          })
         if (failure.kind === 'limit' && before && current) {
           // A sign-in that ended since the call started replaced the access key, which the retry
           // sends with, so a second sign-in would replace it again. The retry sends only from the
@@ -2510,12 +2520,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             parameters: named === undefined ? parameters : named,
           })
           // A named spend within the whole limit, whose fee the limit pays too, needs a higher limit.
-          // So does one beyond the rest of a raised limit, which the call that raised it spends.
+          // So does the spend of a joined call beyond the rest of a raised limit, which the call
+          // that raised it spends. A later call reads the whole limit, as the chain holds the spend.
           const fee =
             within === true &&
             ((!requested && (await band(limits))) ||
-              Retry.within(unreserved(current), { parameters: named }) ===
-                false)
+              (!!options.joined &&
+                Retry.within(unreserved(current), { parameters: named }) ===
+                  false))
           // Only a spend that Viem's error or a transaction request's transfer names raises a limit,
           // since the call's own `amount` can be that of a mint or a DEX call, which spends none of
           // the limit. A spend within the
