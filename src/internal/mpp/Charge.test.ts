@@ -107,8 +107,20 @@ describe('transfer', () => {
       {},
     ],
     'a charge whose amount is no integer': [challenge({ amount: '0.5' }), {}],
+    'a charge whose currency is an array of an address': [
+      challenge({ currency: [pathUsd] }),
+      {},
+    ],
     'a charge whose currency is no address': [
       challenge({ currency: 'usd' }),
+      {},
+    ],
+    'a charge whose recipient is a nested array of an address': [
+      challenge({ recipient: [[recipient]] }),
+      {},
+    ],
+    'a charge whose recipient is an array of an address': [
+      challenge({ recipient: [recipient] }),
       {},
     ],
     'a charge whose recipient is no address': [

@@ -138,9 +138,11 @@ type Request = {
 
 /** Returns the address of `value`, in either address format, or `undefined` for any other value. */
 function address(value: unknown) {
+  // `String` turns an array of one address into the address, which the method's schema refuses.
+  if (typeof value !== 'string') return undefined
   const resolved = (() => {
     try {
-      return TempoAddress.resolve(String(value) as TempoAddress.Address)
+      return TempoAddress.resolve(value as TempoAddress.Address)
     } catch {
       return undefined
     }
