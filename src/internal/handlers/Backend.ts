@@ -371,7 +371,10 @@ export function create(options: create.Options): create.ReturnType {
         response?.status === 302
           ? response
           : new Response(null, {
-              headers: { 'cache-control': 'no-store', location: page },
+              headers: {
+                'cache-control': 'no-store',
+                location: returnTo(page, { origin: url.origin }),
+              },
               status: 302,
             })
       answer.headers.append('set-cookie', presenceCookie(presence))

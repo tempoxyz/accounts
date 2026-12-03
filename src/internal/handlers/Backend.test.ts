@@ -3010,10 +3010,14 @@ describe('authenticate', () => {
     const { id } = await accounts.backend.save({ session: session() })
     const cookie = `__Host-tempo-id.sid=${id}; tempo-id-signed-in=b`
 
-    const start = await accounts.handler.authenticate(
-      new Request(page, { headers: { ...navigate, cookie } }),
+    const [start, foreign] = await Promise.all(
+      [page, `${origin}//evil.example/x`].map((url) =>
+        accounts.handler.authenticate(
+          new Request(url, { headers: { ...navigate, cookie } }),
+        ),
+      ),
     )
-    const response = start.type === 'response' ? start.response : undefined
+    const response = start?.type === 'response' ? start.response : undefined
     const again = await accounts.handler.authenticate(
       new Request(page, {
         headers: { ...navigate, cookie: `${cookie}; ${cookies(response!)}` },
@@ -3032,6 +3036,10 @@ describe('authenticate', () => {
       ]
     `)
     expect(again.type).toMatchInlineSnapshot(`"session"`)
+    // A path that starts with `//` returns to the app's own `/`, never to another origin.
+    expect(
+      foreign?.type === 'response' && foreign.response.headers.get('location'),
+    ).toMatchInlineSnapshot(`"/"`)
   })
 
   test('keeps the session after a refused check of a changed presence mark, and checks it again only after the next change', async () => {
