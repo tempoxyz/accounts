@@ -1305,7 +1305,9 @@ function relay() {
 
 /**
  * Returns `value` as a path on the app's own origin, with its query and fragment, or `/` for any
- * other value, such as `//evil.example` or `https://evil.example`.
+ * other value, such as `//evil.example` or `https://evil.example`. A path that starts with `//`,
+ * such as of `//app.example.com//evil.example`, returns `/` too, since a `Location` header reads
+ * it as another host.
  */
 function returnTo(
   value: string | null | undefined,
@@ -1319,7 +1321,8 @@ function returnTo(
       return undefined
     }
   })()
-  if (url?.origin !== options.origin) return '/'
+  if (url?.origin !== options.origin || url.pathname.startsWith('//'))
+    return '/'
   return `${url.pathname}${url.search}${url.hash}`
 }
 

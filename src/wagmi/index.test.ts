@@ -28,7 +28,7 @@ import { KeyAuthorization } from 'ox/tempo'
 import { custom, MethodNotSupportedRpcError } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { sendTransaction, signTransaction } from 'viem/actions'
-import { Actions } from 'viem/tempo'
+import { Actions, Transaction } from 'viem/tempo'
 import { tempo, tempoDevnet, tempoModerato } from 'viem/tempo/chains'
 import { rolldown } from 'vite/rolldown'
 import { describe, expect, test } from 'vite-plus/test'
@@ -854,6 +854,84 @@ describe('tempoId', () => {
     expect(methods).toMatchInlineSnapshot(`[]`)
   })
 
+  test('signs the calldata of a wallet request that names it `input`, on the provider and the client', async () => {
+    const raw: string[] = []
+    const store = await sessionStore()
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: {
+        // An RPC that records each signed transaction, and refuses every other method.
+        [tempo.id]: custom(
+          {
+            request(args) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0x1079')
+              // The keychain's `getKey` read of an access key that the chain has not registered.
+              if (
+                args.method === 'eth_call' &&
+                (
+                  args.params as readonly { data?: string }[]
+                )[0]?.data?.startsWith('0xbc298553')
+              )
+                return Promise.resolve(`0x${'00'.repeat(160)}`)
+              if (args.method === 'eth_sendRawTransaction') {
+                raw.push((args.params as readonly string[])[0]!)
+                return Promise.resolve(`0x${'11'.repeat(32)}`)
+              }
+              return Promise.reject(new Error('Method not supported.'))
+            },
+          },
+          { retryCount: 0 },
+        ),
+      },
+    })
+    await reconnect(config)
+    const { address } = getConnection(config)
+    const connector = config.connectors[0]!
+    const provider = await connector.getProvider()
+    const client = (await connector.getClient!()) as unknown as {
+      request: (parameters: unknown) => Promise<unknown>
+    }
+    const request = {
+      feeToken: '0x20c0000000000000000000000000000000000000',
+      from: address!,
+      gas: '0x186a0',
+      input: '0x12345678',
+      maxFeePerGas: '0x1',
+      maxPriorityFeePerGas: '0x1',
+      nonce: '0x0',
+      to: '0x0000000000000000000000000000000000000001',
+    }
+    const calldata = (serialized: unknown) =>
+      Transaction.deserialize(serialized as `0x76${string}`).calls?.map(
+        (call) => call.data,
+      )
+
+    const signed = await provider.request({
+      method: 'eth_signTransaction',
+      params: [request],
+    } as never)
+    await client.request({ method: 'eth_sendTransaction', params: [request] })
+
+    expect(calldata(signed)).toMatchInlineSnapshot(`
+      [
+        "0x12345678",
+      ]
+    `)
+    expect(calldata(raw[0])).toMatchInlineSnapshot(`
+      [
+        "0x12345678",
+      ]
+    `)
+  })
+
   test('reconnects to a session that another context saved with the DPoP key of the connector, over a held session that another DPoP key binds', async () => {
     const dpop = await Dpop.create()
     const token = (key: Dpop.Dpop) =>
@@ -1381,6 +1459,65 @@ describe('tempoId', () => {
       .catch((error: Error) => error.name)
 
     expect(error).toMatchInlineSnapshot(`"Accounts.SignedOutError"`)
+  })
+
+  test("refuses a wallet request of the provider with code 4100 for a value that is no address in the address's position", async () => {
+    const store = await sessionStore()
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      // A closed port: a call that reaches the RPC rejects.
+      transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+    })
+    await reconnect(config)
+    const { address } = getConnection(config)
+    const provider = await config.connectors[0]!.getProvider()
+    const refusal = (request: Promise<unknown>) =>
+      request.then(
+        () => 'resolved',
+        (error: Error & { code?: number }) => `${error.name} ${error.code}`,
+      )
+
+    const refusals = [
+      // The parameters in the order of `eth_sign`: the message is in the address's position.
+      await refusal(
+        provider.request({
+          method: 'personal_sign',
+          params: [address!, '0x68656c6c6f'],
+        }),
+      ),
+      await refusal(
+        provider.request({
+          method: 'eth_sendTransaction',
+          params: [
+            {
+              from: '0x1234',
+              to: '0x0000000000000000000000000000000000000001',
+            },
+          ],
+        } as never),
+      ),
+      await refusal(
+        provider.request({
+          method: 'eth_signTypedData_v4',
+          params: ['hello', '{}'],
+        } as never),
+      ),
+    ]
+
+    expect(refusals).toMatchInlineSnapshot(`
+      [
+        "Provider.UnauthorizedError 4100",
+        "Provider.UnauthorizedError 4100",
+        "Provider.UnauthorizedError 4100",
+      ]
+    `)
   })
 
   test("disconnects at the access key's expiry, as the session's status signs out, and once", async () => {

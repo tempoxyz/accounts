@@ -672,6 +672,43 @@ describe('viem', () => {
     `)
   })
 
+  test("sends no fill through the relay's `fetch` for a `relay` object without a URL, such as from an unset variable", async () => {
+    const route = relayRoute()
+    const store = await sessionStore()
+    const empty = relayInstance({
+      fetch: route.fetch,
+      relay: { credentials: 'include', url: '' },
+      store,
+    })
+    const unset = relayInstance({
+      fetch: route.fetch,
+      relay: { credentials: 'include', url: undefined as never },
+      store,
+    })
+    await Promise.all([empty.session.get(), unset.session.get()])
+
+    // The chain's transport, a closed port, receives each fill.
+    const errors = await Promise.all(
+      [empty, unset].map((accounts) =>
+        fill(accounts).then(
+          () => undefined,
+          (error: Error) => error.name,
+        ),
+      ),
+    )
+
+    expect({ authorizations: route.authorizations, errors })
+      .toMatchInlineSnapshot(`
+        {
+          "authorizations": [],
+          "errors": [
+            "HttpRequestError",
+            "HttpRequestError",
+          ],
+        }
+      `)
+  })
+
   test('sends the token of a session without a refresh token until it expires', async () => {
     const route = relayRoute()
     const accounts = relayInstance({

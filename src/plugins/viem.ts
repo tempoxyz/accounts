@@ -1254,6 +1254,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         return chainId === target ? options : {}
       }
 
+      /**
+       * Returns the relay route of the chain of `chainId`, with its `credentials`, or `undefined`
+       * without one. An object without a URL, such as one from an unset variable, names no route,
+       * since Viem's `http()` would send its requests to the chain's own RPC.
+       */
+      function relayOf(chainId: number): viem.Relay | undefined {
+        const { relay } = routing(chainId)
+        const route = typeof relay === 'string' ? { url: relay } : relay
+        if (!route?.url) return undefined
+        return route
+      }
+
       /** Returns the transport of the chain of `chainId` without its relay route. */
       function rpc(chainId: number): Transport {
         return routing(chainId).transport ?? http()
@@ -1295,7 +1307,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             fix_joined(failure, {
               ...options,
               parameters: undefined,
-              relayed: !!routing(options.chainId).relay,
+              relayed: !!relayOf(options.chainId),
               // The check of a spent limit only reads the chain, so it needs no relay route.
               transport: rpc(options.chainId),
             }),
@@ -1308,13 +1320,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           options: { token?: boolean | undefined } = {},
         ) => {
           const { token = true } = options
-          const { relay } = routing(chainId)
+          const relay = relayOf(chainId)
           const transport = rpc(chainId)
           // Viem's `withRelay` sends a fill, and a raw transaction without its fee payer's signature, to
           // the relay route, and every other request to `transport`.
           if (!relay) return transport
-          const { credentials = 'same-origin', url: route } =
-            typeof relay === 'string' ? { url: relay } : relay
+          const { credentials = 'same-origin', url: route } = relay
           return withRelay(
             transport,
             http(route, {
@@ -3068,7 +3079,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               feeToken: clientOptions.feeToken,
               parameters,
               // A client's own `transport` sends past the relay route.
-              relayed: !transport && !!routing(chainId).relay,
+              relayed: !transport && !!relayOf(chainId),
               signal: retries.signal,
               state: state as Session.Any | undefined,
               transport: reads,
@@ -3229,7 +3240,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             // access key sends up to the whole limit. Only the chain's own RPC leaves the fee to the
             // limit.
             relayed:
-              !!routing(payment.chainId).relay ||
+              !!relayOf(payment.chainId) ||
               (!page && resolve(payment.chainId).transport !== undefined),
           },
         )

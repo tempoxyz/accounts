@@ -2236,6 +2236,9 @@ async function approve<held = never>(
       if (path === '/pay') pay_discard(auth)
       const held = hold && (await hold)
       if (held) return held
+      // An abort while `hold` runs fired before the listener of `watch`, so it rejects here, and
+      // no popup opens.
+      signal?.throwIfAborted()
       if (mode === 'popup' || Popup.activated()) {
         const { popup, shown } = open()
         if (popup === null) throw new BlockedError()

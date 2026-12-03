@@ -231,9 +231,11 @@ export function create(
       if (audiences.length !== 1 || audiences[0] !== audience)
         throw new InvalidError()
       const { chain_id, client_id, jti, nonce } = payload
+      // `verify` refuses the access tokens of another app, so its access key is never claimed.
       if (
         typeof chain_id !== 'number' ||
         typeof client_id !== 'string' ||
+        (clientIds !== 'any' && !clientIds.includes(client_id)) ||
         typeof jti !== 'string' ||
         typeof nonce !== 'string'
       )
@@ -309,10 +311,10 @@ export declare namespace create {
     verify: (options: VerifyOptions) => Promise<Token>
     /**
      * Verifies an access key request token, which Tempo ID posts to an API's access key endpoint: its RS256
-     * signature, `typ: access-key-request+jwt`, `iss` of the issuer, an `aud` of `audience` alone, and
-     * an `exp` that has not passed. Returns its claims. The caller refuses a repeated `id` or
-     * `nonce`.
-     * @throws {InvalidError} For a token that does not verify.
+     * signature, `typ: access-key-request+jwt`, `iss` of the issuer, an `aud` of `audience` alone,
+     * an `exp` that has not passed, and a `client_id` of `clientIds`. Returns its claims. The caller
+     * refuses a repeated `id` or `nonce`.
+     * @throws {InvalidError} For a token that does not verify, or another app's token.
      * @throws {Accounts.RequestError} With status 0, when the key set cannot be fetched.
      */
     verifyAccessKeyRequest: (options: {

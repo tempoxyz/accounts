@@ -274,10 +274,12 @@ async function run(
     if (config.account === false) return undefined
     // The response lists the accounts on the instance's chain, so no `GET /v1/account` follows.
     if ('account' in result) return result.account
+    // A failed read leaves the session without the account, since Tempo ID issued the tokens, and
+    // the commit saves them.
     return await SignIn.account(config, {
       getFn: (parameters.getFn ?? config.getFn) as never,
       userId: result.user.id,
-    }).catch(change.fail)
+    }).catch(() => undefined)
   })()
   // A renewal that Tempo ID grants with the derived expiry keeps the requested lifetime. The time
   // left at the response is shorter by the request's latency, which repeated renewals add up.
@@ -618,8 +620,9 @@ export function refresh(
     //
     // After a sign-out, here or in another tab, the commit revokes the new tokens. It records the
     // sent token as rotated, so a sign-out that waits for the lock revokes neither. The session
-    // stays empty, and the refresh returns no session.
-    await context.session.reload()
+    // stays empty, and the refresh returns no session. A failed read still commits the new tokens,
+    // since Tempo ID rotated the sent token already.
+    await context.session.reload().catch(() => undefined)
     // A refresh may omit the ID token, which still names the same user, so the session keeps it.
     // One that it returns names the user's role in the organization now.
     const session = {
@@ -951,6 +954,10 @@ export async function upgradeAccount(
       // An account belongs to one chain, so a switch during the upgrade keeps the session's account.
       if (context.chain.get() !== chainId) return
       if (!Session.same(latest, current) || Session.guest(latest)) return
+      // A sign-in of the same user for another account during the upgrade keeps that account.
+      const address =
+        latest.accessKey?.account ?? latest.account?.address ?? latest.address
+      if (address && !Address.isEqual(address, upgraded.address)) return
       const change = context.session.change({ update: true })
       await change.commit({ ...latest, account: upgraded })
     })
