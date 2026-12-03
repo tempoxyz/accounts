@@ -380,6 +380,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The failure that each screen resolves, the account of its deposit, and, outside a page, the
       // balance that its deposit reaches.
       const resolving = new WeakMap<machines.screen.Actor, Screen>()
+      // The spend that the call of each raised limit sends with the new access key, by the access
+      // key's address, so a call that the new access key replaced counts it as spent.
+      const reserved = new Map<string, Retry.Spend>()
       // The clients without overrides beyond `chainId`, one for each chain.
       const clients = new Map<number, viem.Client>()
       // The refusals of `refuse` for the instance's session, whose call's rejection starts the read
@@ -2217,6 +2220,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const granted = KeyAuthorization.fromRpc(
             session.accessKey.keyAuthorization,
           )
+          if (raise) {
+            // The oldest entry goes first, so a long-running process holds a bounded set.
+            if (reserved.size >= registeredLimit)
+              reserved.delete(reserved.keys().next().value!)
+            reserved.set(
+              session.accessKey.keyAuthorization.keyId.toLowerCase(),
+              raise,
+            )
+          }
           // The user's access keys on other chains stay, since this sign-in only adds an access key
           // on this chain. A switch during the sign-in leaves the session on another chain, so the
           // commit moves the new access key to `accessKeys`. They come from the latest session of the
@@ -2412,6 +2424,18 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           (await (paying ??= pays(named.token, { chainId, transport }).catch(
             () => false,
           )))
+        // Returns the limits of `accessKey` that hold this call's spend. The call that raised a limit
+        // sends its spend with the new access key, so only the rest of that limit holds this call's.
+        const unreserved = (accessKey: NonNullable<typeof current>) => {
+          const spend = reserved.get(
+            accessKey.keyAuthorization.keyId.toLowerCase(),
+          )
+          return accessKey.keyAuthorization.limits?.map((entry) =>
+            spend && Address.isEqual(entry.token, spend.token)
+              ? { ...entry, limit: BigInt(entry.limit) - spend.amount }
+              : entry,
+          )
+        }
         // Returns the session, once it holds the user and account that failed. The retry sends only
         // from the account that failed, and the session can change to another user or account
         // during the read of `band`.
@@ -2433,7 +2457,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const fits = async () => {
           const next = accessKeyOn(context.session.get(), { chainId })
           if (failure.kind !== 'limit' || !named || !next) return true
-          const limits = next.keyAuthorization.limits
+          const limits = unreserved(next)
           if (Retry.within(limits, { parameters: named }) === false)
             return false
           const fee = await band(limits)
@@ -2476,7 +2500,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // amount of a mint or a DEX call, is not the limited spend. A refusal that names no spend,
           // with Viem's error or without it, can be one of the fee payment, which a new access key
           // resolves.
-          const limits = current.keyAuthorization.limits
+          const limits = unreserved(current)
           const within = Retry.within(limits, {
             parameters: named === undefined ? parameters : named,
           })
