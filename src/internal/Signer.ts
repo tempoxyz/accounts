@@ -124,19 +124,28 @@ export declare namespace fromSession {
  * Returns an account that reads through to `get()` at each use, so it follows a session that changes.
  * While `get()` returns `undefined`, a read throws `Accounts.SignedOutError`, which names
  * `session.get` while `options.pending` returns `true`, and the `session` override with
- * `options.stateless`.
+ * `options.stateless`. A transaction that `options.bound` names an account for signs with that
+ * account, such as the account that its preparation read.
  */
 export function live(
   get: () => LocalAccount | undefined,
   options: live.Options = {},
 ): LocalAccount {
-  const { pending, stateless } = options
+  const { bound, pending, stateless } = options
 
   // Viem reads a client's account when an action runs, through property reads, `in` checks, and
   // spreads. Each trap reads through to the current account.
   return new Proxy({} as LocalAccount, {
     get(_, key) {
       const target = get()
+      // Viem reads `signTransaction` after the preparation of a transaction, which can outlast a
+      // change of the session. The account that the preparation read then signs it.
+      if (target && bound && key === 'signTransaction')
+        return ((transaction, parameters) =>
+          (bound(transaction) ?? target).signTransaction(
+            transaction,
+            parameters,
+          )) satisfies LocalAccount['signTransaction']
       if (target) return Reflect.get(target, key)
       // Promise resolution, serialization, and inspection probe these, which must not throw.
       if (typeof key === 'symbol' || key === 'then' || key === 'toJSON')
@@ -163,6 +172,11 @@ export function live(
 
 export declare namespace live {
   type Options = {
+    /**
+     * Returns the account that signs `transaction` in place of the current account, or `undefined`
+     * for the current account. Absent, the current account signs each transaction.
+     */
+    bound?: ((transaction: unknown) => LocalAccount | undefined) | undefined
     /**
      * Returns whether the instance reads its saved session or a sign-in runs, such as the session's
      * status `pending` or `reauthorizing`. Absent, a read without a session names the sign-in.
