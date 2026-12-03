@@ -119,6 +119,12 @@ export function redirect(options: redirect.Options = {}) {
   // The removal of the email that each instance's own sign-out started, so its `afterSignOut` sends
   // no second removal.
   const removals = new WeakMap<Plugin.Context['config'], Promise<void>>()
+  // The read of each instance's asset list, so the calls of a page load send one request. A read
+  // that lists no assets, such as a failed one, is not kept.
+  const prefetched = new WeakMap<
+    Plugin.Context['config'],
+    Promise<readonly string[]>
+  >()
   // Removes the stored email. A store that throws or rejects marks the instance as unhinted.
   const unhint = async (context: Plugin.Context) => {
     hinted.delete(context.config)
@@ -140,15 +146,26 @@ export function redirect(options: redirect.Options = {}) {
          * Prefetches the scripts and style sheets of Tempo ID's sign-in page, so the page that
          * `redirect.signIn` opens loads them from the browser's cache. Returns their URLs. Outside
          * a browser, it prefetches nothing. Never throws. Only a page on Tempo ID's site gains from
-         * it, since a browser partitions its cache by site.
+         * it, since a browser partitions its cache by site. The instance reads the list once, so
+         * a later call, such as at each render, sends no request. After a failed read, the next
+         * call reads the list again.
          *
          * @example
          * ```ts
          * void accounts.redirect.prefetch()
          * ```
          */
-        prefetch: (): Promise<readonly string[]> =>
-          RedirectActions.prefetch(config),
+        prefetch: (): Promise<readonly string[]> => {
+          const pending = prefetched.get(config)
+          if (pending) return pending
+
+          const read = RedirectActions.prefetch(config).then((urls) => {
+            if (urls.length === 0) prefetched.delete(config)
+            return urls
+          })
+          prefetched.set(config, read)
+          return read
+        },
         /**
          * Sends the user to Tempo ID's sign-in. Without `open`, the page leaves, and the promise
          * resolves with `undefined`. If a sign-out runs, such as at a switch of account, the page
