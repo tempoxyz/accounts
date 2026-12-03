@@ -874,6 +874,15 @@ export function from(options: from.Options = {}): CliAuth {
         ...(options.request.limits ? { limits: options.request.limits } : {}),
         pubKey,
       })
+      if (approved.limits) {
+        const keys = new Set<string>()
+        for (const limit of approved.limits) {
+          const key = `${limit.token.toLowerCase()}:${limit.period ?? 0}`
+          if (keys.has(key))
+            throw new Error('Key authorization limits must use unique token and period pairs.')
+          keys.add(key)
+        }
+      }
 
       await store.create({
         ...(account ? { account } : {}),
@@ -1247,11 +1256,13 @@ function isWithinRequest(
   const seen = new Set<string>()
   for (const item of actual.limits) {
     const token = item.token.toLowerCase()
-    const key = `${token}:${item.period ?? ''}`
+    // An omitted period and `0` are the same (no period).
+    const period = item.period ?? 0
+    const key = `${token}:${period}`
     if (seen.has(key)) return false
     seen.add(key)
     const requested = expected.limits.find(
-      (value) => value.token.toLowerCase() === token && value.period === item.period,
+      (value) => value.token.toLowerCase() === token && (value.period ?? 0) === period,
     )
     if (!requested || item.limit > requested.limit) return false
   }

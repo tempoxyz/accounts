@@ -67,7 +67,7 @@ async function authorize(
       | undefined
     accessKeyAddress?: `0x${string}` | undefined
     expiry?: number | undefined
-    limits?: readonly { token: `0x${string}`; limit: bigint }[] | undefined
+    limits?: readonly { token: `0x${string}`; limit: bigint; period?: number }[] | undefined
   } = {},
 ) {
   const key = options.accessKey ?? accessKey
@@ -105,7 +105,7 @@ async function authorizeWebAuthn(
         }
       | undefined
     expiry?: number | undefined
-    limits?: readonly { token: `0x${string}`; limit: bigint }[] | undefined
+    limits?: readonly { token: `0x${string}`; limit: bigint; period?: number }[] | undefined
   } = {},
 ) {
   const key = options.accessKey ?? secpAccessKey
@@ -144,7 +144,7 @@ async function createRequest(
       | undefined
     expiry?: number | undefined
     keyType?: 'secp256k1' | 'p256' | 'webAuthn' | undefined
-    limits?: readonly { token: `0x${string}`; limit: bigint }[] | undefined
+    limits?: readonly { token: `0x${string}`; limit: bigint; period?: number }[] | undefined
     showDeposit?: z.output<typeof CliAuth.createRequest>['showDeposit'] | undefined
   } = {},
 ) {
@@ -308,6 +308,26 @@ describe('createDeviceCode', () => {
         "status": "pending",
       }
     `)
+  })
+
+  test('error: rejects repeated token and period limits', async () => {
+    const store = CliAuth.Store.memory()
+    const { request } = await createRequest('device-code-verifier', {
+      limits: [
+        { limit, token },
+        { limit: 500n, period: 0, token },
+      ],
+    })
+
+    await expect(
+      CliAuth.createDeviceCode({
+        chainId: chain.id,
+        request,
+        store,
+      }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Key authorization limits must use unique token and period pairs.]`,
+    )
   })
 
   test('behavior: creates an access key update request', async () => {
@@ -1658,6 +1678,30 @@ describe('authorize', () => {
           ],
         }
       `)
+  })
+
+  test('behavior: treats an omitted limit period and a zero period as the same', async () => {
+    const store = CliAuth.Store.memory()
+    const { request } = await createRequest('device-code-verifier', {
+      limits: [{ limit, period: 0, token }],
+    })
+    const { code } = await CliAuth.createDeviceCode({
+      chainId: chain.id,
+      request,
+      store,
+    })
+
+    const authorized = await CliAuth.authorize({
+      chainId: chain.id,
+      request: await authorize(code, { limits: [{ limit, token }] }),
+      store,
+    })
+
+    expect(authorized).toMatchInlineSnapshot(`
+      {
+        "status": "authorized",
+      }
+    `)
   })
 
   test('behavior: rejects signed key authorizations broader than the request', async () => {
