@@ -33,6 +33,16 @@ import * as Plugin from '../Plugin.js'
 import * as Session_ from '../Session.js'
 import type { Store } from '../Store.js'
 
+/** A redirect sign-in in progress, as `start` seals it with `secret`. */
+type Sealed = {
+  /** When the sign-in started, in milliseconds. */
+  createdAt: number
+  /** How long the sign-in lasts, in milliseconds. */
+  lifetime: number
+  /** The sign-in's PKCE verifier, `state`, and redirect URI. */
+  pending: Pending.WithoutAccessKey
+}
+
 /**
  * Returns the plugin of a backend's sessions: one for each of its users, under an opaque session ID
  * that the browser holds in an `HttpOnly` cookie. It adds `backend.start`, `backend.complete`,
@@ -98,16 +108,6 @@ import type { Store } from '../Store.js'
  *   return c.json({ error: 'invalid_token' }, 401)
  * ```
  */
-/** A redirect sign-in in progress, as `start` seals it with `secret`. */
-type Sealed = {
-  /** When the sign-in started, in milliseconds. */
-  createdAt: number
-  /** How long the sign-in lasts, in milliseconds. */
-  lifetime: number
-  /** The sign-in's PKCE verifier, `state`, and redirect URI. */
-  pending: Pending.WithoutAccessKey
-}
-
 export function backend(options: backend.Options) {
   const { secret } = options
   if (secret !== undefined && secret.length < Seal.minLength)
@@ -189,7 +189,11 @@ export function backend(options: backend.Options) {
         complete: (
           parameters: backend.complete.Parameters,
         ): Promise<backend.Session.TempoId> =>
-          redeem({ id: parameters.id, url: parameters.url }),
+          redeem({
+            id: parameters.id,
+            sealed: parameters.sealed,
+            url: parameters.url,
+          }),
         /**
          * Ends the connection of the app and the session's user at
          * `POST /v1/connection/disconnect`, with the session's access token, after a refresh if

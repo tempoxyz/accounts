@@ -3160,7 +3160,8 @@ describe('authenticate', () => {
       '__Host-tempo-id.pending.'.length,
       pending.indexOf('='),
     )
-    const changed = cookies(started!).replace(/.(?=;|$)/, (character) =>
+    // The last base64url character may hold only padding bits, so the change takes the one before it.
+    const changed = cookies(started!).replace(/.(?=.(?:;|$))/, (character) =>
       character === 'A' ? 'B' : 'A',
     )
 
@@ -3249,6 +3250,40 @@ describe('authenticate', () => {
         "/login",
         "/?error=access_denied",
       ]
+    `)
+  })
+
+  test('returnTo: a refused silent sign-in of a page with a long query returns to /, and its cookie fits', async () => {
+    const accounts = instance()
+    const start = await accounts.handler.authenticate(
+      new Request(`${origin}/login?data=${'a'.repeat(5000)}`, {
+        headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+      }),
+      { mode: 'silent', returnTo: '/dashboard' },
+    )
+    const started = start.type === 'response' ? start.response : undefined
+    const state = new URL(started!.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const pending = started!.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith('__Host-tempo-id.pending.'))!
+
+    const callback = await accounts.handler.fetch(
+      new Request(
+        `${origin}/accounts/auth/callback?error=login_required&state=${state}`,
+        { headers: { cookie: cookies(started!) } },
+      ),
+    )
+
+    expect({
+      fits: pending.split(';')[0]!.length < 4096,
+      location: callback.headers.get('location'),
+    }).toMatchInlineSnapshot(`
+      {
+        "fits": true,
+        "location": "/",
+      }
     `)
   })
 

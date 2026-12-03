@@ -1387,6 +1387,47 @@ describe('backend', () => {
     expect(new URL(url).searchParams.get('guest')).toMatchInlineSnapshot(`null`)
   })
 
+  test('complete redeems the callback of a sealed start through `sealed`, with nothing in the store', async () => {
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({ secret: 'a-secret-of-at-least-32-characters!', store }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id, sealed, url } = await accounts.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    const error = await accounts.backend
+      .complete({
+        id,
+        sealed,
+        url: `https://app.example.com/callback?error=access_denied&state=${state}`,
+      })
+      .then(
+        () => undefined,
+        (error: Accounts.RequestError) => [error.name, error.code],
+      )
+
+    expect({
+      error,
+      stored: await store.getItem(`tempo-id:pending:${id}`),
+    }).toMatchInlineSnapshot(`
+      {
+        "error": [
+          "Accounts.RequestError",
+          "access_denied",
+        ],
+        "stored": undefined,
+      }
+    `)
+  })
+
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {
     const store = Store.memory()
     const accounts = instance({ store })

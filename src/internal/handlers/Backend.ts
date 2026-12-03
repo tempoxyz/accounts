@@ -1444,7 +1444,8 @@ function pendingCookies(
   }
   // A sealed state is URL-safe Base64, which holds no `:`, so it comes last, after `:`.
   const sealed = (entry: Pending) => (entry.sealed ? `:${entry.sealed}` : '')
-  const values = kept.map((entry) => {
+  /** Returns the value of `entry`'s cookie, with its return and refusal paths. */
+  const serialize = (entry: (typeof kept)[number]) => {
     const head = entry.startedAt.toString(36)
     if (entry.dialog) return `${head}!${sealed(entry)}`
     // An earlier release reads the first two parts, so a silent sign-in's refusal path comes third.
@@ -1454,8 +1455,24 @@ function pendingCookies(
         : ''
     // An entry with a sealed state holds the refusal path's part, empty for none.
     const third = refused || (entry.sealed ? ':' : '')
-    return `${head}${entry.silent ? '~' : ''}:${path(entry)}${third}${sealed(entry)}`
-  })
+    return `${head}${entry.silent ? '~' : ''}:${encodeURIComponent(entry.returnTo ?? '/')}${third}${sealed(entry)}`
+  }
+  // A value above the budget, which a browser refuses, returns to `/`: first at a refusal, then
+  // also after the sign-in.
+  const values = kept.map((entry) =>
+    [
+      entry,
+      {
+        ...entry,
+        ...(entry.refusedTo === undefined ? {} : { refusedTo: '/' }),
+      },
+      { ...entry, refusedTo: entry.refusedTo && '/', returnTo: '/' },
+    ]
+      .map(serialize)
+      .reduce((value, fallback) =>
+        value.length > pendingBytes ? fallback : value,
+      ),
+  )
   // The newest entries stay, so an entry that does not fit drops every older one too.
   const overflow = values.findIndex(
     (_, index) =>
