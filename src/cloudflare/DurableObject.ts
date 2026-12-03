@@ -10,6 +10,7 @@ import * as Accounts from '../Accounts.js'
 import * as InternalConnections from '../internal/Connections.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Dpop from '../internal/Dpop.js'
+import type * as Pending from '../internal/Pending.js'
 import * as Rpc from './Rpc.js'
 import * as Store from './Store.js'
 
@@ -344,7 +345,13 @@ export function sessions<env>(
       return this.#store.alarm()
     }
 
-    complete(options: sessions.Call<{ id: string; url: string }>) {
+    complete(
+      options: sessions.Call<{
+        id: string
+        pending?: Pending.WithoutAccessKey | undefined
+        url: string
+      }>,
+    ) {
       return Rpc.wrap(async () =>
         Rpc.toWire(await (await this.#sessions(options)).complete(options)),
       )
@@ -550,6 +557,7 @@ export declare namespace sessions {
     complete: (
       options: Call<{
         id: string
+        pending?: Pending.WithoutAccessKey | undefined
         url: string
       }>,
     ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>

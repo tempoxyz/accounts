@@ -1428,6 +1428,74 @@ describe('backend', () => {
     `)
   })
 
+  test('end during the code exchange of a sealed sign-in waits for it, and leaves no session', async () => {
+    const claims = { email: 'user@example.com', sid: 'sid-1', sub: 'user_1' }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const requests: string[] = []
+    const { promise: exchanged, resolve: release } =
+      Promise.withResolvers<void>()
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      fetch: async (input, init) => {
+        const { pathname } = new URL(new Request(input, init).url)
+        requests.push(pathname)
+        if (pathname !== '/oauth2/token') return new Response(null)
+        // The exchange answers once the test released it, after the sign-out started.
+        await exchanged
+        return Response.json({
+          access_token: 'access-token',
+          expires_in: 3600,
+          id_token: idToken,
+          refresh_token: 'refresh-token',
+          token_type: 'Bearer',
+        })
+      },
+      plugins: [
+        backend({
+          secret: 'a-secret-of-at-least-32-characters!',
+          store: Store.memory(),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id, sealed, url } = await accounts.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    const completed = accounts.backend
+      .complete({
+        id,
+        sealed,
+        url: `https://app.example.com/callback?code=1&state=${state}`,
+      })
+      .then((session) => session.user.email)
+    await expect.poll(() => requests).toEqual(['/oauth2/token'])
+    const ended = accounts.backend.end({ id })
+    release()
+    const results = await Promise.all([completed, ended])
+
+    expect({
+      requests,
+      results,
+      session: await accounts.backend.get({ id }),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/oauth2/token",
+          "/oauth2/revoke",
+        ],
+        "results": [
+          "user@example.com",
+          undefined,
+        ],
+        "session": undefined,
+      }
+    `)
+  })
+
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {
     const store = Store.memory()
     const accounts = instance({ store })

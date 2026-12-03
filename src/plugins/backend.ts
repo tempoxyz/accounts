@@ -22,11 +22,8 @@ import * as Api from '../internal/Api.js'
 import * as BackendCookie from '../internal/BackendCookie.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
-import * as Callback from '../internal/Callback.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as Seal from '../internal/Seal.js'
-import * as Verifier from '../internal/Verifier.js'
-import * as RedirectActions from '../actions/redirect.js'
 import * as LogoutToken from '../LogoutToken.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
@@ -677,8 +674,7 @@ export function backend(options: backend.Options) {
 
       /**
        * Redeems the callback `url` of a sealed start under the session ID `id`, and saves its
-       * session. A value that `secret` did not seal for `id`, or that expired, names no sign-in. A
-       * failed save revokes the new refresh token, since no cookie names its session.
+       * session. A value that `secret` did not seal for `id`, or that expired, names no sign-in.
        */
       async function unseal(parameters: {
         id: string
@@ -693,25 +689,8 @@ export function backend(options: backend.Options) {
           : undefined
         if (!opened || opened.createdAt + opened.lifetime <= Date.now())
           throw new PendingNotFoundError()
-        const callback = Callback.url(url)
-        Callback.checkState(callback, { state: opened.pending.state })
-        // Another Tempo ID deployment's redirect redeems its code only at that deployment.
-        const { issuer } = opened.pending
-        if (issuer !== undefined && issuer !== Verifier.issuerOf(config))
-          throw new PendingNotFoundError()
-        const authorization = await RedirectActions.handleCallback(config, {
-          pending: opened.pending,
-          url: callback,
-        })
-        await sessions
-          .save({ id, session: authorization })
-          .catch(async (error: unknown) => {
-            const { refreshToken } = authorization
-            if (refreshToken)
-              await Api.revoke(config, { refreshToken }).catch(() => undefined)
-            throw error
-          })
-        return BackendSessions.viewSession(authorization, id)
+        // The sessions redeem the code in the same order with a sign-out as a stored sign-in's.
+        return sessions.complete({ id, pending: opened.pending, url })
       }
 
       /** Returns when Tempo ID issued the session's tokens, from its access token, or `undefined`. */
@@ -950,8 +929,16 @@ export declare namespace backend {
 
   /** The operations of the sessions, with the session ID that each takes. */
   type Sessions = {
-    /** Redeems the callback of the session's redirect, and stores the session. */
-    complete: (options: complete.Parameters) => Promise<Session.TempoId>
+    /**
+     * Redeems the callback of the session's redirect, and stores the session. With `secret`, a
+     * sealed sign-in passes its opened state as `pending`, in place of the store's.
+     */
+    complete: (
+      options: Omit<complete.Parameters, 'sealed'> & {
+        /** The opened state of a sealed sign-in. Absent, the store holds the sign-in in progress. */
+        pending?: Pending.WithoutAccessKey | undefined
+      },
+    ) => Promise<Session.TempoId>
     /** Revokes the session's refresh token, then deletes the session, or only deletes it. */
     end: (options: end.Parameters) => Promise<void>
     /** Returns the session, after a refresh if necessary, or `undefined` without one. */

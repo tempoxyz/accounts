@@ -504,6 +504,11 @@ export function create(
       const saved = saving.get(id)
       const completed = (async () => {
         await previous?.catch(() => undefined)
+        // A sealed sign-in holds its state in the browser's cookie, so the store holds none to take.
+        if (options.pending) {
+          check(options.pending)
+          return redeem(options.pending)
+        }
         const pending = (await store.getItem(pendingKey(id))) as
           | StoredPending
           | undefined
@@ -516,15 +521,7 @@ export function create(
           throw new PendingNotFoundError()
         }
 
-        const callback = Callback.url(url)
-        Callback.checkState(callback, { state: pending.pending.state })
-        // Another Tempo ID deployment's redirect in a shared store redeems its code only at that
-        // deployment, so this instance leaves it for that deployment's instance. The check follows
-        // the state's, so a callback of another `state` refuses on `state`, and the handler keeps
-        // that redirect's cookie. A redirect that names no issuer completes.
-        const { issuer } = pending.pending
-        if (issuer !== undefined && issuer !== Verifier.issuerOf(auth))
-          throw new PendingNotFoundError()
+        check(pending.pending)
         // Consume before any token exchange, including one whose outcome may be unknown. A store
         // with `takeItem` spends it in one step, so of processes that share the store, only one
         // redeems the code.
@@ -540,9 +537,30 @@ export function create(
         // start, so the spent redirect stays spent, as a removal after the read spends it.
         if (taken.pending.state !== pending.pending.state)
           throw new PendingNotFoundError()
+        return redeem(pending.pending)
+      })().finally(() => {
+        if (completing.get(id) === completed) completing.delete(id)
+      })
+
+      /**
+       * Checks the callback's `state` against `pending`. Another Tempo ID deployment's redirect in a
+       * shared store redeems its code only at that deployment, so this instance leaves it for that
+       * deployment's instance. The check follows the state's, so a callback of another `state`
+       * refuses on `state`, and the handler keeps that redirect's cookie. A redirect that names no
+       * issuer completes.
+       */
+      function check(pending: StoredPending['pending']) {
+        Callback.checkState(Callback.url(url), { state: pending.state })
+        const { issuer } = pending
+        if (issuer !== undefined && issuer !== Verifier.issuerOf(auth))
+          throw new PendingNotFoundError()
+      }
+
+      /** Redeems the code of the callback for `pending`, and stores the session. */
+      async function redeem(pending: StoredPending['pending']) {
         const authorization = await RedirectActions.handleCallback(auth, {
-          pending: pending.pending,
-          url: callback,
+          pending,
+          url: Callback.url(url),
         })
         // The ID token holds the user's personal data, so only its `sid` stays, for a logout token.
         // The access key rebuilds from `accessKey`.
@@ -570,9 +588,7 @@ export function create(
             throw error
           })
         return viewTempoId(stored, id)
-      })().finally(() => {
-        if (completing.get(id) === completed) completing.delete(id)
-      })
+      }
       completing.set(id, completed)
       return completed
     },
@@ -1055,6 +1071,11 @@ export declare namespace complete {
   type Options = {
     /** The session ID that `start` returned. */
     id: string
+    /**
+     * The redirect's state, which the caller opened from a sealed cookie and checked for expiry.
+     * Absent, the store holds it.
+     */
+    pending?: Pending.WithoutAccessKey | undefined
     /** The callback URL that Tempo ID redirected to. */
     url: string | URL
   }
