@@ -98,7 +98,9 @@ export function payable(
   const { chainId, feeToken, relayed } = options
   const key = accessKeyOn(session, { chainId })
   if (!key || !AccessKey.held(key) || AccessKey.expired(key)) return undefined
-  if (!Address.isEqual(key.account, options.account)) return undefined
+  // A string comparison never throws, so an `account` that is no address goes to the payment page.
+  if (key.account.toLowerCase() !== options.account.toLowerCase())
+    return undefined
 
   // The permissions resolve a token's symbol and a decimal amount, as a sign-in's limits do.
   const resolved = (() => {

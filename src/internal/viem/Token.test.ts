@@ -273,6 +273,30 @@ describe('payable', () => {
     ).toBe(undefined)
   })
 
+  test('returns undefined for an account that is no address, which the payment page takes', () => {
+    const session = { accessKey: key({ chainId: 4217, material: true }) }
+
+    expect(
+      Token.payable(session, { ...payment, account: '0x1234' }),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('returns the transfer for the access key account in lowercase', () => {
+    const session = { accessKey: key({ chainId: 4217, material: true }) }
+
+    expect(
+      Token.payable(session, {
+        ...payment,
+        account: account.toLowerCase() as `0x${string}`,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 5000000n,
+        "token": "0x20C0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
   test('returns undefined for an amount of 0', () => {
     const session = { accessKey: key({ chainId: 4217, material: true }) }
 
