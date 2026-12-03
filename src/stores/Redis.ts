@@ -24,8 +24,9 @@ import type * as Store from '../Store.js'
  * an `EVAL` that deletes only that token. A crashed holder's lock expires within 30 seconds, and a
  * hung holder's at about 120 seconds. `update` reads with `GET` and writes with an `EVAL` that sets
  * the key only if it still holds the value read and no `lock` holds the key, and reads again otherwise. On
- * Redis Cluster, where the key and its lock occupy two hash slots, `update` writes under `lock`. So the `backend` plugin's
- * replicas write the logout index of each `sid` in a read and a write, without the lock, and a
+ * Redis Cluster, where the key and its lock occupy two hash slots, `update` writes under `lock`,
+ * with the same `EVAL` on the key alone, so a holder whose lease expired overwrites no later write.
+ * So the `backend` plugin's replicas write the logout index of each `sid` in a read and a write, without the lock, and a
  * logout token ends every session of the `sid`. The store needs Redis 6.2 or later. The instances on
  * one store hear each other's saved changes in memory through `connect`, so a sign-out empties the
  * session of every instance in the process at once. An instance in another process reads the
@@ -163,15 +164,19 @@ export function create(client: create.Client): Store.Store {
     ])
   }
 
-  const update: NonNullable<Store.Store['update']> = async (key, fn) => {
-    if (slots === 'split')
-      return lock(key, async () => {
-        const { expiresAt, result, value } = fn(await getItem(key))
-        if (value === undefined) await removeItem(key)
-        else await setItem(key, value, { expiresAt })
-        return result
-      })
+  const update: NonNullable<Store.Store['update']> = (key, fn) =>
+    slots === 'split' ? lock(key, () => write(key, fn)) : write(key, fn)
 
+  /**
+   * Reads the entry at `key`, and writes the `value` that `fn` returns with `swap`, only if the
+   * entry still holds the value read, and reads again otherwise. On Redis Cluster, `update` holds
+   * `lock`, so the script names only the entry's key, since the lock's key occupies another slot.
+   */
+  async function write<result>(
+    key: string,
+    fn: (value: unknown) => Store.update.Return<result>,
+  ): Promise<result> {
+    const keys = slots === 'split' ? [key] : [key, `${key}:lock`]
     // The text that the previous attempt read, and the attempts in a row whose write found another
     // value while that text stayed the same.
     let read: unknown
@@ -206,9 +211,8 @@ export function create(client: create.Client): Store.Store {
       const written = await send([
         'EVAL',
         swap,
-        '2',
-        key,
-        `${key}:lock`,
+        String(keys.length),
+        ...keys,
         typeof previous === 'string' ? previous : '',
         typeof previous === 'string' ? '1' : '0',
         next === undefined || expired ? '' : next,
@@ -275,13 +279,13 @@ const renewalInterval = lease / 3
 /**
  * Writes `ARGV[3]` to the key `KEYS[1]`, with the expiry `ARGV[4]` if any, or deletes it for an empty
  * `ARGV[3]`, only if the key still holds `ARGV[1]`, or is absent for an `ARGV[2]` of `0`. A
- * `lock` of the key, at `KEYS[2]`, also refuses the write, so a replica that writes the key under
- * `lock` with `setItem`, such as a replica of an earlier version, overwrites no update. Returns
+ * `lock` of the key, at `KEYS[2]` if the caller names it, also refuses the write, so a replica that
+ * writes the key under `lock` with `setItem`, such as a replica of an earlier version, overwrites no update. Returns
  * the status `OK` for a write, `LOCKED` for a held lock, and `CHANGED` for another value. A status
  * reply stays a string in each client, which can map an integer reply to a string or a `bigint`.
  */
 const swap = [
-  "if redis.call('EXISTS', KEYS[2]) == 1 then return redis.status_reply('LOCKED') end",
+  "if KEYS[2] and redis.call('EXISTS', KEYS[2]) == 1 then return redis.status_reply('LOCKED') end",
   "local current = redis.call('GET', KEYS[1])",
   "if (ARGV[2] == '0' and current) or (ARGV[2] == '1' and current ~= ARGV[1]) then return redis.status_reply('CHANGED') end",
   "if ARGV[3] == '' then redis.call('DEL', KEYS[1])",
