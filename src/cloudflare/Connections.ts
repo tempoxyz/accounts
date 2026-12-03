@@ -49,6 +49,8 @@ export function durableObject(
   options: durableObject.Options,
 ): durableObject.ReturnType {
   const adapter: InternalConnections.Adapter = (api) => {
+    // Each object of a connection uses the instance's Tempo ID, unless its `config` names one.
+    const tempoIdUrl = api.url
     const stub = (connection: { clientId: string; userId: string }) =>
       namespace.getByName(
         Rpc.connectionName({
@@ -85,6 +87,7 @@ export function durableObject(
         await stub(token).resolve({
           accessToken: options.accessToken,
           pending: options.pending,
+          tempoIdUrl,
           token,
         }),
       )
@@ -94,13 +97,17 @@ export function durableObject(
       connections: {
         connect,
         async get(options) {
-          return Rpc.unwrap(await stub(options).get(options))
+          return Rpc.unwrap(await stub(options).get({ ...options, tempoIdUrl }))
         },
         async revoke(options) {
-          return Rpc.unwrap(await stub(options).revoke(options))
+          return Rpc.unwrap(
+            await stub(options).revoke({ ...options, tempoIdUrl }),
+          )
         },
         async revokeAccessKey(options) {
-          return Rpc.unwrap(await stub(options).revokeAccessKey(options))
+          return Rpc.unwrap(
+            await stub(options).revokeAccessKey({ ...options, tempoIdUrl }),
+          )
         },
       },
       prepared: {

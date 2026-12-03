@@ -25,7 +25,8 @@ import * as Store from './Store.js'
  * An object's name holds the API's client ID and resource beside the app's client ID and the
  * user's ID, so one class serves several APIs. `config` returns the configuration of the API's
  * OAuth app `clientId` from the Worker's bindings, in each object and never at module scope, and
- * throws for an API that the Worker does not serve. The object passes `clientId` itself.
+ * throws for an API that the Worker does not serve. The object passes `clientId` itself. Without a
+ * `url` of `config`, the object uses the `url` of the Worker's instance.
  *
  * The Worker verifies each token before it calls an object. The object connects and revokes at
  * Tempo ID.
@@ -92,8 +93,8 @@ export function connections<env>(
       return this.#store.alarm()
     }
 
-    get(options: InternalConnections.create.get.Options) {
-      return Rpc.wrap(() => this.#connections().get(options))
+    get(options: connections.Call<InternalConnections.create.get.Options>) {
+      return Rpc.wrap(() => this.#connections(options).get(options))
     }
 
     prepare(options: InternalConnections.pending.prepare.Options) {
@@ -109,30 +110,37 @@ export function connections<env>(
     }
 
     // A stub's own `connect` opens a TCP socket, so the RPC method that connects has another name.
-    resolve(options: InternalConnections.create.connect.Options) {
-      return Rpc.wrap(() => this.#connections().connect(options))
+    resolve(
+      options: connections.Call<InternalConnections.create.connect.Options>,
+    ) {
+      return Rpc.wrap(() => this.#connections(options).connect(options))
     }
 
-    revoke(options: InternalConnections.create.get.Options) {
-      return Rpc.wrap(() => this.#connections().revoke(options))
+    revoke(options: connections.Call<InternalConnections.create.get.Options>) {
+      return Rpc.wrap(() => this.#connections(options).revoke(options))
     }
 
     revokeAccessKey(
-      options: InternalConnections.create.revokeAccessKey.Options,
+      options: connections.Call<InternalConnections.create.revokeAccessKey.Options>,
     ) {
-      return Rpc.wrap(() => this.#connections().revokeAccessKey(options))
+      return Rpc.wrap(() => this.#connections(options).revokeAccessKey(options))
     }
 
-    /** Returns the connections of the API that the object's name holds. */
-    #connections() {
+    /**
+     * Returns the connections of the API that the object's name holds. Without a `url` of
+     * `config`, the connections use `tempoIdUrl`, the Tempo ID of the Worker's instance.
+     */
+    #connections(call: connections.Call<object>) {
       if (this.#instance) return this.#instance
       const { apiClientId, resource } = Rpc.parseConnectionName(
         this.ctx.id.name,
       )
+      const configured = config(this.env, { clientId: apiClientId })
       this.#instance = InternalConnections.create(
         Accounts.create({
-          ...config(this.env, { clientId: apiClientId }),
+          ...configured,
           clientId: apiClientId,
+          url: configured.url ?? call.tempoIdUrl,
         }).config,
         { resource, store: this.#store },
       )
@@ -167,7 +175,7 @@ export declare namespace connections {
     alarm: () => Promise<void>
     /** Returns the stored connection, or `undefined` without a live access key. */
     get: (
-      options: InternalConnections.create.get.Options,
+      options: Call<InternalConnections.create.get.Options>,
     ) => Promise<Rpc.Result<InternalConnections.Connection | undefined>>
     /** Generates an access key for a verified access key request of the object's app. */
     prepare: (
@@ -183,7 +191,7 @@ export declare namespace connections {
     ) => Promise<Rpc.Result<void>>
     /** Returns the connection of a verified token. A stub's own `connect` opens a TCP socket. */
     resolve: (
-      options: InternalConnections.create.connect.Options,
+      options: Call<InternalConnections.create.connect.Options>,
     ) => Promise<
       Rpc.Result<
         | InternalConnections.create.connect.ReturnType
@@ -192,15 +200,30 @@ export declare namespace connections {
     >
     /** Revokes every access key of the connection, then deletes the connection. */
     revoke: (
-      options: InternalConnections.create.get.Options,
+      options: Call<InternalConnections.create.get.Options>,
     ) => Promise<Rpc.Result<readonly TransactionReceipt[]>>
     /** Revokes one access key of the connection. */
     revokeAccessKey: (
-      options: InternalConnections.create.revokeAccessKey.Options,
+      options: Call<InternalConnections.create.revokeAccessKey.Options>,
     ) => Promise<Rpc.Result<TransactionReceipt | null>>
   }
 
-  /** The API's configuration: the client authentication of its OAuth app, and its URLs. */
+  /**
+   * The options of a connection's RPC method, with the Tempo ID of the Worker's instance, which
+   * `Connections.durableObject` sends with each call.
+   */
+  type Call<options> = options & {
+    /**
+     * The `url` of the Worker's instance. The object's connections use it without a `url` of
+     * `config`. Absent from a Worker of an earlier release.
+     */
+    tempoIdUrl?: string | undefined
+  }
+
+  /**
+   * The API's configuration: the client authentication of its OAuth app, and its URLs. Without
+   * `url`, the object uses the `url` of the Worker's instance.
+   */
   type Config = Pick<
     Accounts.create.Options,
     'clientAssertion' | 'clientSecret' | 'fetch' | 'url'
