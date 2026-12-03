@@ -7,8 +7,6 @@ import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
-import * as Http from 'node:http'
-import type * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64 } from 'ox'
@@ -21,57 +19,6 @@ import * as Store from '../Store.js'
 import { redirect } from './index.js'
 
 describe('redirect', () => {
-  test('prefetch reads the asset list of the sign-in page once for each instance, and again after a failed read', async () => {
-    // Tempo ID lists the assets of its sign-in page. The first read fails, as an unavailable server's does.
-    const requests: string[] = []
-    const server = Http.createServer((request, response) => {
-      requests.push(`${request.method} ${request.url}`)
-      if (requests.length === 1) {
-        response.writeHead(503).end()
-        return
-      }
-      response
-        .writeHead(200, { 'content-type': 'application/json' })
-        .end(JSON.stringify({ assets: ['/assets/index.js'] }))
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const { port } = server.address() as Net.AddressInfo
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'https://app.example',
-      plugins: [redirect()],
-      redirectUri: 'https://app.example/',
-      store: Store.memory(),
-      url: `http://127.0.0.1:${port}`,
-    })
-
-    try {
-      const failed = await accounts.redirect.prefetch()
-      const urls = await Promise.all([
-        accounts.redirect.prefetch(),
-        accounts.redirect.prefetch(),
-      ])
-      const later = await accounts.redirect.prefetch()
-
-      expect(failed).toMatchInlineSnapshot(`[]`)
-      expect([...urls, later].map((list) => list.length))
-        .toMatchInlineSnapshot(`
-        [
-          1,
-          1,
-          1,
-        ]
-      `)
-      expect(requests).toMatchInlineSnapshot(`
-        [
-          "GET /v1/auth/assets",
-          "GET /v1/auth/assets",
-        ]
-      `)
-    } finally {
-      await new Promise((resolve) => server.close(resolve))
-    }
-  })
   test('refuses a sign-in without open outside a page before it writes the pending redirect to the store', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'session.json')

@@ -553,6 +553,12 @@ test.describe('redirect', () => {
     capture,
     page,
   }) => {
+    // The reads of Tempo ID's asset list, which the page sends.
+    const reads: string[] = []
+    page.on('request', (request) => {
+      if (request.url().startsWith(`${TempoId.url}/v1/auth/assets`))
+        reads.push(`${request.method()} ${new URL(request.url()).pathname}`)
+    })
     await page.goto(url)
     const links = page.locator('link[rel="prefetch"]')
     await expect(links).toHaveCount(0)
@@ -570,11 +576,12 @@ test.describe('redirect', () => {
         return assets
       })
 
-    await test.step('adds no link at a second prefetch', async () => {
+    await test.step('adds no link and reads no asset list at a second prefetch', async () => {
       expect((await Playwright.run(page, { name: 'Prefetch' })).value).toEqual(
         assets,
       )
       await expect(links).toHaveCount(assets.length)
+      expect(reads).toEqual(['GET /v1/auth/assets'])
       await capture('prefetched again')
     })
   })
