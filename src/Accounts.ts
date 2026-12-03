@@ -1361,11 +1361,11 @@ export type Accounts<
       ) => Promise<{
         /**
          * Sends the preloaded payment, as `pay` with the parameters of `preload` sends it. It takes
-         * `attempt` and `signal` of `pay`. A call shows the preloaded frame, or loads its own if
-         * another payment or a sign-out closed it.
+         * the `signal` of `pay`. A call shows the preloaded frame, or loads its own if another
+         * payment or a sign-out closed it.
          */
         pay: (
-          options?: Pick<AccountActions.pay.Parameters, 'attempt' | 'signal'>,
+          options?: Pick<AccountActions.pay.Parameters, 'signal'>,
         ) => Promise<
           AccountActions.pay.ReturnType<parameters> & PayAuth<plugins>
         >
@@ -3320,12 +3320,7 @@ export function create<
   Object.assign(instance.pay as object, {
     async preload(parameters: AccountActions.pay_preload.Options) {
       const preloaded = {
-        pay: (
-          options: Pick<
-            AccountActions.pay.Parameters,
-            'attempt' | 'signal'
-          > = {},
-        ) =>
+        pay: (options: Pick<AccountActions.pay.Parameters, 'signal'> = {}) =>
           (
             instance.pay as (
               parameters: AccountActions.pay.Parameters,
