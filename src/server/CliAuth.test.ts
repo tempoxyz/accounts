@@ -67,7 +67,7 @@ async function authorize(
       | undefined
     accessKeyAddress?: `0x${string}` | undefined
     expiry?: number | undefined
-    limits?: readonly { token: `0x${string}`; limit: bigint }[] | undefined
+    limits?: readonly { token: `0x${string}`; limit: bigint; period?: number }[] | undefined
   } = {},
 ) {
   const key = options.accessKey ?? accessKey
@@ -105,7 +105,7 @@ async function authorizeWebAuthn(
         }
       | undefined
     expiry?: number | undefined
-    limits?: readonly { token: `0x${string}`; limit: bigint }[] | undefined
+    limits?: readonly { token: `0x${string}`; limit: bigint; period?: number }[] | undefined
   } = {},
 ) {
   const key = options.accessKey ?? secpAccessKey
@@ -144,7 +144,7 @@ async function createRequest(
       | undefined
     expiry?: number | undefined
     keyType?: 'secp256k1' | 'p256' | 'webAuthn' | undefined
-    limits?: readonly { token: `0x${string}`; limit: bigint }[] | undefined
+    limits?: readonly { token: `0x${string}`; limit: bigint; period?: number }[] | undefined
     showDeposit?: z.output<typeof CliAuth.createRequest>['showDeposit'] | undefined
   } = {},
 ) {
@@ -308,6 +308,26 @@ describe('createDeviceCode', () => {
         "status": "pending",
       }
     `)
+  })
+
+  test('error: rejects repeated token and period limits', async () => {
+    const store = CliAuth.Store.memory()
+    const { request } = await createRequest('device-code-verifier', {
+      limits: [
+        { limit, token },
+        { limit: 500n, period: 0, token },
+      ],
+    })
+
+    await expect(
+      CliAuth.createDeviceCode({
+        chainId: chain.id,
+        request,
+        store,
+      }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Key authorization limits must use unique token and period pairs.]`,
+    )
   })
 
   test('behavior: creates an access key update request', async () => {
@@ -1610,7 +1630,7 @@ describe('authorize', () => {
     )
   })
 
-  test('behavior: accepts user-approved expiry and limit changes', async () => {
+  test('behavior: accepts user-approved reductions of expiry and limits', async () => {
     const store = CliAuth.Store.memory()
     const { codeVerifier, request } = await createRequest()
     const { code } = await CliAuth.createDeviceCode({
@@ -1620,14 +1640,14 @@ describe('authorize', () => {
     })
     const approvedLimits = [
       {
-        limit: 2_000n,
+        limit: 500n,
         token,
       },
     ] as const
 
     const authorized = await CliAuth.authorize({
       chainId: chain.id,
-      request: await authorize(code, { expiry: expiry + 60 * 60 * 24 * 6, limits: approvedLimits }),
+      request: await authorize(code, { expiry: expiry - 600, limits: approvedLimits }),
       store,
     })
     const polled = await CliAuth.poll({
@@ -1649,15 +1669,83 @@ describe('authorize', () => {
     expect({ expiry: polled.keyAuthorization.expiry, limits: polled.keyAuthorization.limits })
       .toMatchInlineSnapshot(`
         {
-          "expiry": ${expiry + 60 * 60 * 24 * 6},
+          "expiry": ${expiry - 600},
           "limits": [
             {
-              "limit": 2000n,
+              "limit": 500n,
               "token": "0x20c0000000000000000000000000000000000001",
             },
           ],
         }
       `)
+  })
+
+  test('behavior: treats an omitted limit period and a zero period as the same', async () => {
+    const store = CliAuth.Store.memory()
+    const { request } = await createRequest('device-code-verifier', {
+      limits: [{ limit, period: 0, token }],
+    })
+    const { code } = await CliAuth.createDeviceCode({
+      chainId: chain.id,
+      request,
+      store,
+    })
+
+    const authorized = await CliAuth.authorize({
+      chainId: chain.id,
+      request: await authorize(code, { limits: [{ limit, token }] }),
+      store,
+    })
+
+    expect(authorized).toMatchInlineSnapshot(`
+      {
+        "status": "authorized",
+      }
+    `)
+  })
+
+  test('behavior: rejects signed key authorizations broader than the request', async () => {
+    const store = CliAuth.Store.memory()
+    const { request } = await createRequest()
+    const { code } = await CliAuth.createDeviceCode({
+      chainId: chain.id,
+      request,
+      store,
+    })
+    const otherToken = '0x20c0000000000000000000000000000000000002' as const
+
+    const results = await Promise.all(
+      [
+        { expiry: expiry + 60 * 60 * 24 * 6 },
+        { limits: [{ limit: limit + 1n, token }] },
+        { limits: [{ limit, token: otherToken }] },
+        {
+          limits: [
+            { limit, token },
+            { limit, token: otherToken },
+          ],
+        },
+        { limits: [] },
+      ].map(async (options) =>
+        CliAuth.authorize({
+          chainId: chain.id,
+          request: await authorize(code, options),
+          store,
+        }).catch((error: Error) => error.message),
+      ),
+    )
+    const pending = await store.get(code)
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "Key authorization grants more than the device code request.",
+        "Key authorization grants more than the device code request.",
+        "Key authorization grants more than the device code request.",
+        "Key authorization grants more than the device code request.",
+        "Key authorization grants more than the device code request.",
+      ]
+    `)
+    expect(pending?.status).toMatchInlineSnapshot(`"pending"`)
   })
 
   test('behavior: rejects unsigned expiry and limit changes', async () => {
