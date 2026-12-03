@@ -1667,6 +1667,8 @@ export function create(options: create.Options): create.ReturnType {
         : undefined
       // A refresh whose record of the pending rotation fails sends no request, so it rotated nothing.
       let sending: 'possible' | 'refused' = 'possible'
+      // The start of the replay window that the record of the pending rotation holds, if any.
+      let opened: number | undefined
       /** Returns whether a change that overtakes this one completed since it started. */
       const overtaken = () =>
         machines.overtaken({
@@ -2002,23 +2004,24 @@ export function create(options: create.Options): create.ReturnType {
               throw error
             })
           history = Promise.resolve(entries)
+          // A window that another refresh opened keeps its start, which differs from the write time.
+          const entry = entries.find(
+            (entry) => entry.from === digest(sent) && !entry.to,
+          )
+          opened = entry?.sentAt === entry?.at ? entry?.sentAt : undefined
         },
         async unsent() {
-          if (!options.sent || !store || !history || sending === 'refused')
-            return
+          if (!options.sent || !store || opened === undefined) return
           const sent = options.sent
-          const known = await history
-          if (
-            !known?.some(
-              (entry) =>
-                entry.from === digest(sent) &&
-                !entry.to &&
-                entry.sentAt !== undefined,
-            )
+          // Another process can have rotated the token since the record, so the write starts from
+          // the store's current rotations, and only clears the window that this record opened.
+          const current = await rotations.read()
+          const entry = current?.find(
+            (entry) => entry.from === digest(sent) && !entry.to,
           )
-            return
+          if (!current || entry?.sentAt !== opened) return
           history = Promise.resolve(
-            await rotations.write(known, { from: sent, unsent: true }),
+            await rotations.write(current, { from: sent, unsent: true }),
           )
         },
       }

@@ -5374,12 +5374,11 @@ describe('session.refresh', () => {
       url,
     })
     await Promise.all([first.session.get(), second.session.get()])
-    const startedAt = Date.now()
-    await first.session.refresh().catch(() => undefined)
-    await new Promise((resolve) =>
-      setTimeout(resolve, startedAt + 11_000 - Date.now()),
-    )
 
+    await first.session.refresh().catch(() => undefined)
+    const rotations = (await store.getItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]:rotated`,
+    )) as readonly { sentAt?: number | undefined; to?: string | undefined }[]
     const error = await second.session
       .refresh()
       .catch((error: Accounts.RequestError) => error.code)
@@ -5387,13 +5386,21 @@ describe('session.refresh', () => {
 
     expect({
       error,
+      rotations: rotations.map((entry) => ({
+        sentAt: entry.sentAt !== undefined,
+        to: entry.to !== undefined,
+      })),
       sends: sends.length,
-      window: sends.at(-1)! - sends[0]! <= 20_000,
     }).toMatchInlineSnapshot(`
       {
         "error": "temporarily_unavailable",
+        "rotations": [
+          {
+            "sentAt": false,
+            "to": false,
+          },
+        ],
         "sends": 4,
-        "window": true,
       }
     `)
   }, 60_000)
