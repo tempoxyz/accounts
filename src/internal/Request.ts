@@ -180,8 +180,11 @@ export declare namespace authorizeUrl {
     loginHint?: string | undefined
     /** Whether the request goes to `/oauth2/par` first. Defaults to {@link pushes}. */
     par?: boolean | undefined
-    /** `login` requests a new sign-in of a user whom the browser holds signed in. */
-    prompt?: 'login' | undefined
+    /**
+     * `login` requests a new sign-in of a user whom the browser holds signed in. `none` shows no page,
+     * and returns `login_required` without a Tempo ID session.
+     */
+    prompt?: 'login' | 'none' | undefined
     /** Defaults to the instance's `redirectUri`, or the page's origin. */
     redirectUri?: string | undefined
     /** The registered resources that the tokens are for. Defaults to the instance's `resource`. */

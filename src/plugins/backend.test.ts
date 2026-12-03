@@ -1639,6 +1639,48 @@ describe('backend', () => {
     expect(search.get('prompt')).toMatchInlineSnapshot(`"login"`)
   })
 
+  test('requests no default access key with prompt=none, and rejects an explicit one before it stores a pending sign-in', async () => {
+    const store = Store.memory()
+    const accounts = instance({ store })
+
+    const { url } = await accounts.backend.start({
+      par: false,
+      prompt: 'none',
+      redirectUri,
+    })
+    const error = await accounts.backend
+      .start({
+        accessKey: { expiry: 3600 },
+        id: 'session_1',
+        par: false,
+        prompt: 'none',
+        redirectUri,
+      })
+      .then(
+        (started) => started.url,
+        (error: unknown) => error,
+      )
+
+    expect([...new URL(url).searchParams.keys()]).toMatchInlineSnapshot(`
+      [
+        "client_id",
+        "code_challenge",
+        "code_challenge_method",
+        "prompt",
+        "redirect_uri",
+        "response_type",
+        "scope",
+        "state",
+      ]
+    `)
+    expect(error).toMatchInlineSnapshot(
+      `[Error: Invalid \`accessKey\`: \`prompt: "none"\` shows no approval page, so it requests no access key. Remove \`accessKey\`, or remove \`prompt\`.]`,
+    )
+    expect(
+      await store.getItem('tempo-id:pending:session_1'),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('throws RedirectUriRequiredError from start without a redirect URI outside a page, and stores no pending sign-in', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
