@@ -1885,6 +1885,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           /** The screen, whose `funding` the fix sets outside a page. */
           screen: Screen
           signal: AbortSignal | undefined
+          /** The spend that the call of a raised limit sends with the new access key. Absent for no raise. */
+          spend?: Retry.Spend | undefined
           /** The session that the call started with. Absent for a call without one. */
           state: Session.Any | undefined
         },
@@ -1898,6 +1900,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           raise,
           screen,
           signal,
+          spend,
           state,
         } = options
         // The screens load from chunks of their own, so a bundle of the client holds them only once
@@ -2220,13 +2223,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const granted = KeyAuthorization.fromRpc(
             session.accessKey.keyAuthorization,
           )
-          if (raise) {
+          if (raise && spend) {
             // The oldest entry goes first, so a long-running process holds a bounded set.
             if (reserved.size >= registeredLimit)
               reserved.delete(reserved.keys().next().value!)
             reserved.set(
               session.accessKey.keyAuthorization.keyId.toLowerCase(),
-              raise,
+              spend,
             )
           }
           // The user's access keys on other chains stay, since this sign-in only adds an access key
@@ -2500,12 +2503,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // amount of a mint or a DEX call, is not the limited spend. A refusal that names no spend,
           // with Viem's error or without it, can be one of the fee payment, which a new access key
           // resolves.
-          const limits = unreserved(current)
+          // The new access key holds no spend, so its limit derives from the whole limit. The rest
+          // of a raised limit decides only whether the replaced access key holds this call's spend.
+          const limits = current.keyAuthorization.limits
           const within = Retry.within(limits, {
             parameters: named === undefined ? parameters : named,
           })
           // A named spend within the whole limit, whose fee the limit pays too, needs a higher limit.
-          const fee = within === true && !requested && (await band(limits))
+          // So does one beyond the rest of a raised limit, which the call that raised it spends.
+          const fee =
+            within === true &&
+            ((!requested && (await band(limits))) ||
+              Retry.within(unreserved(current), { parameters: named }) ===
+                false)
           // Only a spend that Viem's error or a transaction request's transfer names raises a limit,
           // since the call's own `amount` can be that of a mint or a DEX call, which spends none of
           // the limit. A spend within the
@@ -2627,6 +2637,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       raise,
                       screen,
                       signal: args.signal,
+                      spend: named ?? undefined,
                       state: before,
                     }),
                   ),
