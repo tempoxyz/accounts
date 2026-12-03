@@ -874,6 +874,7 @@ const interactive = new Set<RequestError.Reason>([
   // A renewal refused for an organization that the user left leaves them signed out, so the page
   // shows its sign-in.
   'organization_membership_required',
+  'sso_required',
   'upgrade_required',
   'webauthn_required',
 ])

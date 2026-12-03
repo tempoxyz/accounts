@@ -263,6 +263,7 @@ export function email(options: email.Options = {}) {
          *   - `organization_membership_required`: The user is not a member of `organization`,
          *     which `meta.organization` names.
          *   - `rejected`: The user holds no Tempo Account, and the app's first realm creates none.
+         *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO.
          *   - `upgrade_required`: The call cannot run a passkey ceremony, and the access key waits
          *     for a wallet.tempo passkey's upgrade. For a user without an account,
          *     `meta.credentialId` names the email's passkey.

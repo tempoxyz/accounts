@@ -2573,6 +2573,7 @@ describe('RequestError', () => {
       'sign_not_permitted',
       'sign_out_link_expired',
       'signing_key_in_use',
+      'sso_required',
       'too_many_signing_keys',
       'unexpected',
       'unknown_allowance',

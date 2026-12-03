@@ -578,6 +578,7 @@ export function passkey(options: passkey.Options = {}) {
          *     scope.
          *   - `organization_membership_required`: The user is not a member of `organization`,
          *     which `meta.organization` names.
+         *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO.
          * @throws {Accounts.RequestError} With `invalid_field`, `rate_limited`,
          *   `upstream_unavailable`, or `unexpected`, when a field is missing or malformed, such as
          *   a padded `credentialId`, or a retry later may succeed.

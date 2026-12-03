@@ -430,6 +430,7 @@ export declare namespace RequestError {
     | 'sign_not_permitted'
     | 'sign_out_link_expired'
     | 'signing_key_in_use'
+    | 'sso_required'
     | 'too_many_signing_keys'
     | 'unexpected'
     | 'unknown_allowance'
@@ -889,6 +890,8 @@ export type Accounts<
      *   - `challenge_not_permitted`: The app sent a `challenge` without the `tempo-id:sign` scope.
      *   - `organization_membership_required`: The user is not a member of `organization`, which
      *     `meta.organization` names.
+     *   - `sso_required`: The organization in `meta.organization` requires enterprise SSO, and
+     *     the session was not created through its SSO provider.
      * @throws {RequestError} With `invalid_field`, `rate_limited`, `upstream_unavailable`, or
      *   `unexpected`, when a field is missing or malformed, or a retry later may succeed.
      * @throws {RequestError} With `server_error` and status 0, when the check of the browser's
@@ -1519,7 +1522,7 @@ export type Accounts<
        * function can call `authorize` itself to read it.
        *
        * With `true` or an object, a refusal that only an interactive sign-in resolves
-       * (`upgrade_required` or `webauthn_required`) returns `undefined`, so the page shows its
+       * (`sso_required`, `upgrade_required`, or `webauthn_required`) returns `undefined`, so the page shows its
        * sign-in. A third-party client ID, such as an origin, also returns `undefined`, with no
        * authorization request, since it signs in only on an approval page. So does an instance
        * outside a browser without `redirectUri`, such as a CLI's. Tempo ID accepts no redirect URI
