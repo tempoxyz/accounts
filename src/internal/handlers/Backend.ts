@@ -80,6 +80,17 @@ const pendingMaxAge = 10 * 60
 /** How long a silent sign-in that found no Tempo ID session keeps the browser checked, in seconds. */
 const checkedMaxAge = 60 * 60
 
+/**
+ * The OpenID Connect errors of a `prompt=none` request that only a Tempo ID page can resolve, so a
+ * silent sign-in cannot pass them.
+ */
+const interactive = new Set([
+  'account_selection_required',
+  'consent_required',
+  'interaction_required',
+  'login_required',
+])
+
 /** How long a refused sign-in keeps `authenticate` from redirecting from its page, in seconds. */
 const failedMaxAge = 5 * 60
 
@@ -332,10 +343,12 @@ export function create(options: create.Options): create.ReturnType {
     const returnPath = `${url.pathname}${url.search}`
     // A refused sign-in returns to the page with `error` and marks the browser, so a page never
     // redirects again from it. An `error` without the mark, such as one in a typed URL, counts not.
+    // A browser that sends no cookie completes no sign-in, so its `error` stops the redirect too.
     const failed =
       url.searchParams.has('error') &&
-      BackendCookie.get(request, { name: BackendCookie.names.failed }) !==
-        undefined
+      (!request.headers.has('cookie') ||
+        BackendCookie.get(request, { name: BackendCookie.names.failed }) !==
+          undefined)
     if (mode === 'silent') {
       if (
         !navigation(request) ||
@@ -355,8 +368,12 @@ export function create(options: create.Options): create.ReturnType {
         returnTo: returnPath,
         silent: true,
       })
-      // A refused start shows no error on a page that requires no sign-in.
-      return response.status === 302
+      // A refused start shows no error on a page that requires no sign-in. A store of an earlier
+      // release drops `prompt`, and its redirect would show Tempo ID's page, so it renders signed out.
+      const location = response.headers.get('location')
+      return response.status === 302 &&
+        location !== null &&
+        new URL(location).searchParams.get('prompt') === 'none'
         ? { response, type: 'response' }
         : { type: 'signedOut' }
     }
@@ -454,18 +471,26 @@ export function create(options: create.Options): create.ReturnType {
     const url = new URL(request.url)
     const path = returnTo(entry.returnTo, { origin: url.origin })
     const headers = cleared(request, { ended: [entry.id, ...stale], entries })
-    // A silent sign-in that found no Tempo ID session returns to its page signed out, with no
-    // `error`, and the browser is checked again only after an hour.
+    // A refused silent sign-in returns to its page signed out, with no `error`. Only an answer that
+    // a silent sign-in cannot pass, such as `login_required`, checks the browser for an hour. A
+    // fault, such as a failed token exchange, lets the next navigation try again.
     if ('refusal' in result && entry.silent) {
       headers.set('location', path)
-      headers.append(
-        'set-cookie',
-        BackendCookie.serialize({
-          maxAge: checkedMaxAge,
-          name: BackendCookie.names.checked,
-          value: '1',
-        }),
-      )
+      if (interactive.has(result.refusal.code))
+        headers.append(
+          'set-cookie',
+          BackendCookie.serialize({
+            maxAge: checkedMaxAge,
+            name: BackendCookie.names.checked,
+            value: '1',
+          }),
+        )
+      return new Response(null, { headers, status: 302 })
+    }
+    // A sign-out after the silent start wins, so the redeemed session ends, and the marks stay.
+    if (entry.silent && 'session' in result && signedOut(request)) {
+      await backend.end({ id: result.id }).catch(() => undefined)
+      headers.set('location', path)
       return new Response(null, { headers, status: 302 })
     }
     if ('refusal' in result) {
@@ -1545,6 +1570,12 @@ function relay() {
         'content-security-policy': `default-src 'none'; script-src 'nonce-${nonce}'`,
         'content-type': 'text/html; charset=utf-8',
         'referrer-policy': 'no-referrer',
+        // A tab that no script opened returns to `/` with `error`, which `authenticate` then renders.
+        'set-cookie': BackendCookie.serialize({
+          maxAge: failedMaxAge,
+          name: BackendCookie.names.failed,
+          value: '1',
+        }),
       },
     },
   )
