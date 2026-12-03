@@ -18,6 +18,7 @@ import * as Session from '../../Session.js'
 import * as Store from '../../Store.js'
 import * as Api from '../Api.js'
 import * as BackendCookie from '../BackendCookie.js'
+import * as BackendSessions from '../BackendSessions.js'
 import * as Backend from './Backend.js'
 
 const origin = 'https://app.example.com'
@@ -3091,6 +3092,94 @@ describe('authenticate', () => {
           "__Host-tempo-id.checked=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60",
         ],
         "signedOut",
+      ]
+    `)
+  })
+
+  test('silent: renders a page signed out when a store of an earlier release drops prompt=none', async () => {
+    const accounts = Accounts.create({
+      clientId: origin,
+      handler: { basePath: '/accounts' },
+      plugins: [
+        backend({
+          sessions: () => {
+            const sessions = BackendSessions.create(
+              Accounts.from({ clientId: origin, url: 'http://127.0.0.1:9' }),
+              { store: Store.memory() },
+            )
+            // An object of an earlier release builds the request without `prompt`, and returns none.
+            return {
+              ...sessions,
+              async start(options) {
+                const { prompt: _, ...rest } = options ?? {}
+                const { id, url } = await sessions.start(rest)
+                return { id, url }
+              },
+            }
+          },
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const result = await accounts.handler.authenticate(
+      new Request(page, {
+        headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+      }),
+      { mode: 'silent' },
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "type": "signedOut",
+      }
+    `)
+  })
+
+  test('returnTo: a sign-in returns to returnTo, a refused silent sign-in to the page, and a path on another origin to /', async () => {
+    const accounts = instance()
+    const login = `${origin}/login`
+    async function refuse(
+      options: Backend.authenticate.Options & { error: string },
+    ) {
+      const { error, ...rest } = options
+      const start = await accounts.handler.authenticate(
+        new Request(login, {
+          headers: { ...navigate, cookie: 'tempo-id-signed-in=1' },
+        }),
+        rest,
+      )
+      const started = start.type === 'response' ? start.response : undefined
+      const state = new URL(started!.headers.get('location')!).searchParams.get(
+        'state',
+      )
+      const callback = await accounts.handler.fetch(
+        new Request(
+          `${origin}/accounts/auth/callback?error=${error}&state=${state}`,
+          { headers: { cookie: cookies(started!) } },
+        ),
+      )
+      return callback.headers.get('location')
+    }
+
+    const locations = [
+      await refuse({ error: 'access_denied', returnTo: '/dashboard' }),
+      await refuse({
+        error: 'login_required',
+        mode: 'silent',
+        returnTo: '/dashboard',
+      }),
+      await refuse({
+        error: 'access_denied',
+        returnTo: 'https://evil.example/dashboard',
+      }),
+    ]
+
+    expect(locations).toMatchInlineSnapshot(`
+      [
+        "/dashboard?error=access_denied",
+        "/login",
+        "/?error=access_denied",
       ]
     `)
   })

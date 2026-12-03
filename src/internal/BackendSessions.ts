@@ -873,7 +873,7 @@ export function create(
       await store.setItem(pendingKey(id), stored, {
         expiresAt: createdAt + lifetime,
       })
-      return { id, url }
+      return { id, ...(options.prompt ? { prompt: options.prompt } : {}), url }
     },
   }
 }
@@ -1203,6 +1203,11 @@ export declare namespace start {
   type ReturnType = {
     /** The session ID, for an `HttpOnly` cookie. */
     id: string
+    /**
+     * The `prompt` that the request carries. A store of an earlier release, such as a Durable Object
+     * that a rollout has not reached, drops `prompt` and returns none.
+     */
+    prompt?: 'login' | 'none' | undefined
     /** Where to send the browser. */
     url: string
   }

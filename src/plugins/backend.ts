@@ -533,7 +533,7 @@ export function backend(options: backend.Options) {
          */
         start(
           parameters: backend.start.Parameters = {},
-        ): Promise<{ id: string; url: string }> {
+        ): Promise<BackendSessions.start.ReturnType> {
           // A request with an access key needs the approval page, which `prompt=none` forbids, so the
           // default access key gives way, and an explicit one fails before any I/O.
           const silent = parameters.prompt === 'none'
@@ -890,7 +890,7 @@ export declare namespace backend {
     /** Starts the session's redirect sign-in, and returns the URL of Tempo ID's page. */
     start: (
       options: BackendSessions.start.Options & { id: string },
-    ) => Promise<{ id: string; url: string }>
+    ) => Promise<BackendSessions.start.ReturnType>
     /**
      * The store that every process of the app shares, which holds the `viem` plugin's marks of
      * registered access keys, also when the instance has a `store`. Absent, the marks live in the

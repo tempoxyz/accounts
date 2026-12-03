@@ -60,6 +60,11 @@ type Pending = {
   dialog: boolean
   /** The session ID of the sign-in. */
   id: string
+  /**
+   * The app's path to return to after a refused silent sign-in, when it differs from `returnTo`,
+   * such as the login page of a sign-in whose `returnTo` names the page after it. Absent otherwise.
+   */
+  refusedTo?: string | undefined
   /** The app's path to return to after the sign-in. Absent for a sign-in in the dialog. */
   returnTo?: string | undefined
   /**
@@ -256,6 +261,7 @@ export function create(options: create.Options): create.ReturnType {
       loginHint?: string | undefined
       par?: boolean | undefined
       prompt?: 'login' | 'none' | undefined
+      refusedTo?: string | undefined
       returnTo: string | null
       silent?: true | undefined
     },
@@ -276,6 +282,13 @@ export function create(options: create.Options): create.ReturnType {
         throw error
       })
     if (started instanceof RequestError) return refusedStart(started)
+    // A store of an earlier release drops `prompt`, and its redirect would show Tempo ID's page, so a
+    // silent start that it does not confirm answers 503, which `authenticate` renders signed out.
+    if (options.prompt === 'none' && started.prompt !== 'none')
+      return new Response(null, {
+        headers: { 'cache-control': 'no-store' },
+        status: 503,
+      })
 
     const { id, url: location } = started
     const headers = new Headers({ 'cache-control': 'no-store', location })
@@ -284,6 +297,9 @@ export function create(options: create.Options): create.ReturnType {
         {
           dialog: false,
           id,
+          ...(options.refusedTo === undefined
+            ? {}
+            : { refusedTo: options.refusedTo }),
           returnTo: returnTo(options.returnTo, { origin: url.origin }),
           ...(options.silent ? { silent: true } : {}),
           startedAt: now(),
@@ -343,7 +359,11 @@ export function create(options: create.Options): create.ReturnType {
             type: 'response',
           }
 
-    const returnPath = `${url.pathname}${url.search}`
+    const page = `${url.pathname}${url.search}`
+    const returnPath =
+      options.returnTo === undefined
+        ? page
+        : returnTo(options.returnTo, { origin: url.origin })
     // A refused sign-in returns to the page with `error` and marks the browser, so a page never
     // redirects again from it. An `error` without the mark, such as one in a typed URL, counts not.
     // A browser that sends no cookie completes no sign-in, so its `error` stops the redirect too.
@@ -368,15 +388,13 @@ export function create(options: create.Options): create.ReturnType {
         accessKey: false,
         par: false,
         prompt: 'none',
+        // A refused silent sign-in renders the page signed out, also with a `returnTo` elsewhere.
+        ...(returnPath === page ? {} : { refusedTo: page }),
         returnTo: returnPath,
         silent: true,
       })
-      // A refused start shows no error on a page that requires no sign-in. A store of an earlier
-      // release drops `prompt`, and its redirect would show Tempo ID's page, so it renders signed out.
-      const location = response.headers.get('location')
-      return response.status === 302 &&
-        location !== null &&
-        new URL(location).searchParams.get('prompt') === 'none'
+      // A refused start shows no error on a page that requires no sign-in.
+      return response.status === 302
         ? { response, type: 'response' }
         : { type: 'signedOut' }
     }
@@ -480,7 +498,12 @@ export function create(options: create.Options): create.ReturnType {
     // browser, so the page never loops. An answer that a silent sign-in cannot pass, such as
     // `login_required`, checks it for an hour. A fault, such as a failed token exchange, for a minute.
     if ('refusal' in result && entry.silent) {
-      headers.set('location', path)
+      headers.set(
+        'location',
+        entry.refusedTo === undefined
+          ? path
+          : returnTo(entry.refusedTo, { origin: url.origin }),
+      )
       headers.append(
         'set-cookie',
         BackendCookie.serialize({
@@ -496,7 +519,12 @@ export function create(options: create.Options): create.ReturnType {
     // A sign-out after the silent start wins, so the redeemed session ends, and the marks stay.
     if (entry.silent && 'session' in result && signedOut(request)) {
       await backend.end({ id: result.id }).catch(() => undefined)
-      headers.set('location', path)
+      headers.set(
+        'location',
+        entry.refusedTo === undefined
+          ? path
+          : returnTo(entry.refusedTo, { origin: url.origin }),
+      )
       return new Response(null, { headers, status: 302 })
     }
     if ('refusal' in result) {
@@ -1138,6 +1166,12 @@ export declare namespace authenticate {
      * the instance's `par` with one. A `silent` sign-in is never pushed.
      */
     par?: boolean | undefined
+    /**
+     * The app's path to return to after the sign-in, such as `/dashboard` from a login page. A path
+     * on another origin returns to `/`. A refused `silent` sign-in still returns to the page.
+     * Defaults to the page's path and query.
+     */
+    returnTo?: string | undefined
   }
 
   /**
@@ -1200,7 +1234,7 @@ export declare namespace create {
     ) => Promise<backend.logout.ReturnType>
     start: (
       parameters?: backend.start.Parameters,
-    ) => Promise<{ id: string; url: string }>
+    ) => Promise<BackendSessions.start.ReturnType>
   }
 
   /** The `siwe` plugin's settings that the routes read. */
@@ -1311,7 +1345,7 @@ function parse(value: string | undefined): Pending[] {
  */
 function entry(options: { id: string; value: string }): Pending[] {
   const { id, value } = options
-  const [head = '', path] = value.split(':')
+  const [head = '', path, refused] = value.split(':')
   const dialog = path === undefined && head.endsWith('!')
   // A silent sign-in's start ends with `~`, which an earlier release's `parseInt` stops at.
   const silent = path !== undefined && head.endsWith('~')
@@ -1326,6 +1360,9 @@ function entry(options: { id: string; value: string }): Pending[] {
     {
       dialog,
       id,
+      ...(silent && refused !== undefined
+        ? { refusedTo: decode(refused) }
+        : {}),
       returnTo: decode(path),
       ...(silent ? { silent } : {}),
       startedAt,
@@ -1389,7 +1426,12 @@ function pendingCookies(
   const values = kept.map((entry) => {
     const head = entry.startedAt.toString(36)
     if (entry.dialog) return `${head}!`
-    return `${head}${entry.silent ? '~' : ''}:${path(entry)}`
+    // An earlier release reads the first two parts, so a silent sign-in's refusal path comes third.
+    const refused =
+      entry.silent && entry.refusedTo !== undefined
+        ? `:${encodeURIComponent(entry.refusedTo)}`
+        : ''
+    return `${head}${entry.silent ? '~' : ''}:${path(entry)}${refused}`
   })
   // The newest entries stay, so an entry that does not fit drops every older one too.
   const overflow = values.findIndex(
