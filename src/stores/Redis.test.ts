@@ -455,6 +455,68 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: an update on Redis Cluster whose lease expires before its write keeps the write of another replica', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withCommand(['redis-server', '--cluster-enabled', 'yes'])
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    await client.call('CLUSTER', 'ADDSLOTSRANGE', '0', '16383')
+    await expect
+      .poll(async () => String(await client.call('CLUSTER', 'INFO')), {
+        timeout: 30_000,
+      })
+      .toContain('cluster_state:ok')
+    const key = 'tempo-id:sid:sid'
+    // Runs once, after the next read of the first replica, before the replica receives its reply.
+    let stall: (() => Promise<void>) | undefined
+    const first = Redis.create({
+      async sendCommand(args) {
+        const reply = await client.call(...(args as [string, ...string[]]))
+        const run = args[0] === 'GET' && args[1] === key ? stall : undefined
+        if (run) {
+          stall = undefined
+          await run()
+        }
+        return reply
+      },
+    })
+    const second = Redis.create({
+      sendCommand: (args) => client.call(...(args as [string, ...string[]])),
+    })
+    const append = (store: typeof first, entry: string) =>
+      store.update!(key, (value) => ({
+        result: undefined,
+        value: [...((value as string[] | undefined) ?? []), entry],
+      }))
+    // The first update of each replica meets `CROSSSLOT`, so each writes under `lock` from then.
+    await append(first, 'a')
+    await append(second, 'b')
+
+    // The lease of the first replica's hold expires after its read, and the second replica writes.
+    stall = async () => {
+      await client.del(`${key}:lock`)
+      await append(second, 'd')
+    }
+    await append(first, 'c')
+    const index = await second.getItem(key)
+    client.disconnect()
+    await container.stop()
+
+    expect(index).toMatchInlineSnapshot(`
+      [
+        "a",
+        "b",
+        "d",
+        "c",
+      ]
+    `)
+  }, 120_000)
+
   test('behavior: updates an entry with a client that returns each integer reply as a string', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
