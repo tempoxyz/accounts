@@ -298,18 +298,18 @@ function refusal(error: unknown): error is RequestError {
  * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
  * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
  * session without a request if its access token expires later than `margin` from now. With
- * `refusedToken`, returns the session without a request if it holds another access token that has not
- * expired. Without `margin`, returns the stored session without a request when another refresh or
- * a sign-in replaced the refresh token while the call waited for the lock, and its access token
- * holds. If a sign-out
- * in this instance empties the session while the call reads the store, the call sends no request
- * and returns the instance's session.
+ * `refusedToken`, returns the session without a request if it holds another access token that has
+ * not expired, and that it received at or after `requestedAt`. Without `margin`, returns the stored
+ * session without a request when another refresh or a sign-in replaced the refresh token while the
+ * call waited for the lock, and its access token holds. If a sign-out in this instance empties the
+ * session while the call reads the store, the call sends no request and returns the instance's
+ * session.
  */
 export function refresh(
   context: Plugin.Context,
   options: refresh.Options = {},
 ): Promise<Session.Any | undefined> {
-  const { margin, refusedToken } = options
+  const { margin, refusedToken, requestedAt } = options
   // The instance's session, and the time, when the call starts, before it waits for the lock.
   const started = context.session.get()
   const startedAt = Date.now()
@@ -359,11 +359,22 @@ export function refresh(
       return context.session.get()
     }
     // Another refresh, such as one that started beside the refused request, saved tokens that
-    // replace the refused access token, so the call rotates the refresh token no more.
+    // replace the refused access token, so the call rotates the refresh token no more. Tokens
+    // received before the refused request read its token refresh, as `machines.rotated` decides,
+    // so a Tempo ID session that ended elsewhere ends this session too.
+    const received =
+      current.receivedAt ??
+      (() => {
+        const lifetime = Api.lifetime(current.accessToken)
+        return lifetime === undefined ? undefined : current.expiresAt - lifetime
+      })()
     if (
       refusedToken !== undefined &&
+      requestedAt !== undefined &&
       current.accessToken !== refusedToken &&
-      current.expiresAt > Date.now()
+      current.expiresAt > Date.now() &&
+      received !== undefined &&
+      received >= requestedAt
     ) {
       await context.session
         .change({ stored: adopted, update: true })
@@ -625,10 +636,15 @@ export declare namespace refresh {
     margin?: number | undefined
     /**
      * The access token that an API refused. If the session holds another access token that has not
-     * expired, the refresh sends no request and returns the session. Absent, the refresh decides
-     * by `margin` alone.
+     * expired, and that it received at or after `requestedAt`, the refresh sends no request and
+     * returns the session. Absent, the refresh decides by `margin` alone.
      */
     refusedToken?: string | undefined
+    /**
+     * When the refused request read its access token, in milliseconds since the epoch. Tokens
+     * received earlier refresh. Needs `refusedToken`.
+     */
+    requestedAt?: number | undefined
   }
 }
 

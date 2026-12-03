@@ -3370,6 +3370,89 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('ends the session when the API refuses its access token and the store holds tokens that another context received before the request', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const store = Store.memory()
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          requests.push(`${request.method} ${pathname}`)
+          // The user's Tempo ID session ended elsewhere, so Tempo ID refuses the refresh token.
+          return Promise.resolve(
+            Response.json({ error: 'invalid_grant' }, { status: 400 }),
+          )
+        }
+        const authorization = request.headers.get('authorization')
+        requests.push(`${request.method} ${pathname} ${authorization}`)
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const user = { email: 'user@example.com', id: 'user_1' }
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 290_000,
+          receivedAt: Date.now() - 10_000,
+          refreshToken: 'refresh-token',
+          user,
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    // Another context, such as another tab, refreshed before the request and saved its tokens,
+    // which this instance has not read.
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token-other',
+          expiresAt: Date.now() + 300_000,
+          receivedAt: Date.now() - 1_000,
+          refreshToken: 'refresh-token-other',
+          user,
+        }),
+      },
+      version: 0,
+    })
+
+    const response = await accounts.session.fetch({
+      init: { body: 'note', method: 'POST' },
+      url: 'https://api.example.com/notes',
+    })
+
+    expect({
+      requests,
+      session: await accounts.session.get(),
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes Bearer access-token",
+          "POST /oauth2/token",
+        ],
+        "session": undefined,
+        "status": 401,
+      }
+    `)
+  })
+
   test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.

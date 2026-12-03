@@ -2467,9 +2467,13 @@ export function create<
   // The router loads at the first request, so a page's bundle holds none of it.
   let server: Promise<Handler.Handler> | undefined
 
-  /** Refreshes the session's tokens. Overlapping calls share one request. */
-  const refresh = () =>
-    (rotating ??= Core.refresh(context).finally(() => {
+  /**
+   * Refreshes the session's tokens. Overlapping calls share one request. With the refused access
+   * token, and when its request read it, the refresh sends no request if another refresh saved
+   * newer tokens since, such as one that started beside the refused request.
+   */
+  const refresh = (options: Core.refresh.Options = {}) =>
+    (rotating ??= Core.refresh(context, options).finally(() => {
       rotating = undefined
     }))
 
@@ -2487,6 +2491,7 @@ export function create<
       return account
     }
     if (parameters.accessToken) return await read(parameters.accessToken)
+    const requestedAt = Date.now()
     const accessToken = await ownAccessToken()
     if (!accessToken) return await read(undefined)
     // The call started for the user of this token, so its retry never returns another user's account.
@@ -2506,7 +2511,10 @@ export function create<
         // Another call can have replaced the refused token already, and then the read sends its token.
         if (current.accessToken !== accessToken) return undefined
         if (!current.refreshToken) throw error
-        const refusal = await refresh().then(
+        const refusal = await refresh({
+          refusedToken: accessToken,
+          requestedAt,
+        }).then(
           () => undefined,
           (refusal: unknown) => refusal,
         )
@@ -2955,6 +2963,7 @@ export function create<
               .finally(() => signal.removeEventListener('abort', abort))
           })
         }
+        const requestedAt = Date.now()
         const token = await until(accessToken())
         // The call started for the user of this token, so its retry never sends another user's token.
         const started = context.session.get()
@@ -2978,7 +2987,7 @@ export function create<
           // within 30 seconds, can hold new tokens before the instance does. The refresh under the
           // lock then reads them, and rotates the refresh token no more.
           const failed = await until(
-            Core.refresh(context, { refusedToken: token }).then(
+            refresh({ refusedToken: token, requestedAt }).then(
               () => false,
               () => true,
             ),
