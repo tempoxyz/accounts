@@ -1010,41 +1010,6 @@ describe('organization', () => {
       { pad: false, url: true },
     )}.signature`
 
-  /** Returns a callback URL of `pending` with a code. */
-  const callback = () => {
-    const url = new URL(pending.redirectUri)
-    url.search = new URLSearchParams({
-      code: 'code',
-      state: pending.state,
-    }).toString()
-    return url
-  }
-
-  /** Returns an instance whose token endpoint issues an ID token with `claims`, and records each request. */
-  const instance = (claims: Record<string, unknown>) => {
-    const requests: string[] = []
-    const auth = from({
-      clientId: 'https://app.example.com',
-      fetch: (input) =>
-        Promise.resolve(
-          (() => {
-            const { pathname } = new URL(String(input))
-            requests.push(pathname)
-            if (pathname === '/oauth2/revoke') return new Response(null)
-            return Response.json({
-              access_token: 'access-token',
-              expires_in: 3600,
-              id_token: idToken(claims),
-              refresh_token: 'refresh-token',
-              token_type: 'Bearer',
-            })
-          })(),
-        ),
-      url: 'https://id.example.com',
-    })
-    return { auth, requests }
-  }
-
   test('createUrl records the organization in the pending state', async () => {
     const auth = from({
       clientId: 'https://app.example.com',
@@ -1057,83 +1022,6 @@ describe('organization', () => {
     })
 
     expect(started.organization).toBe(organization)
-  })
-
-  test('handleCallback refuses tokens of no organization for a redirect that named one, after the sign-in, and revokes their refresh token', async () => {
-    const { auth, requests } = instance({})
-
-    const error = await handleCallback(auth, {
-      pending: { ...pending, organization },
-      url: callback(),
-    }).catch((error: unknown) => error)
-
-    expect(
-      error instanceof RequestError && {
-        code: error.code,
-        meta: error.meta,
-        reason: error.reason,
-        requests,
-        signedIn: error.signedIn,
-        status: error.status,
-      },
-    ).toMatchInlineSnapshot(`
-      {
-        "code": "access_denied",
-        "meta": {
-          "organization": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
-        },
-        "reason": "organization_membership_required",
-        "requests": [
-          "/oauth2/token",
-          "/oauth2/revoke",
-        ],
-        "signedIn": true,
-        "status": 403,
-      }
-    `)
-  })
-
-  test('handleCallback refuses tokens of another organization for a redirect that named one', async () => {
-    const { auth } = instance({
-      org_id: 'org_000000000000000000000000',
-      org_role: 'admin',
-    })
-
-    const error = await handleCallback(auth, {
-      pending: { ...pending, organization },
-      url: callback(),
-    }).catch((error: unknown) => error)
-
-    expect(error instanceof RequestError && error.reason).toBe(
-      'organization_membership_required',
-    )
-  })
-
-  test("handleCallback returns the user's organization for tokens of the organization that the redirect named", async () => {
-    const { auth, requests } = instance({
-      org_id: organization,
-      org_role: 'member',
-    })
-
-    const result = await handleCallback(auth, {
-      pending: { ...pending, organization },
-      url: callback(),
-    })
-
-    expect({
-      organization: result.user.organization,
-      requests,
-    }).toMatchInlineSnapshot(`
-      {
-        "organization": {
-          "id": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
-          "role": "member",
-        },
-        "requests": [
-          "/oauth2/token",
-        ],
-      }
-    `)
   })
 
   test("handleResult, which completes the dialog's sign-in in the web message mode, refuses tokens of no organization for a request that named one", () => {

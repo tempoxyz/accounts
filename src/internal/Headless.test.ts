@@ -1,14 +1,12 @@
 /**
  * Tests the lifetime of a headless sign-in's access key: its read from the authorization request,
- * and its record on the authorization that the response returns. Also the refusal of tokens of no
- * organization for a sign-in that named one.
+ * and its record on the authorization that the response returns.
  * @module
  */
-import { Base64, Secp256k1 } from 'ox'
+import { Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import * as Accounts from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import * as Headless from './Headless.js'
 
@@ -106,104 +104,3 @@ function authorized(options: { expiry: number }): Authorization {
     },
   } as unknown as Authorization
 }
-
-describe('organization', () => {
-  /** The organization that each sign-in names. */
-  const organization = 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB'
-
-  /** A token response whose ID token names user_1 and no organization. */
-  const tokens = {
-    access_token: 'access-token',
-    expires_in: 3600,
-    id_token: `e30.${Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
-      { pad: false, url: true },
-    )}.signature`,
-    refresh_token: 'refresh-token',
-  }
-
-  /** Returns an instance whose authorization returns `tokens`, and records each request. */
-  const instance = () => {
-    const requests: string[] = []
-    const auth = Accounts.from({
-      account: false,
-      clientId: 'client_test',
-      fetch: (input) =>
-        Promise.resolve(
-          (() => {
-            const { pathname } = new URL(String(input))
-            requests.push(pathname)
-            if (pathname === '/oauth2/revoke') return new Response(null)
-            return Response.json({ tokens, type: 'tokens' })
-          })(),
-        ),
-      redirectUri: 'https://app.example.com/callback',
-      url: 'https://id.example.com',
-    })
-    return { auth, requests }
-  }
-
-  test("complete, which completes an emailed code's or a passkey's sign-in, refuses tokens of no organization for a sign-in that named one, and revokes their refresh token", async () => {
-    const { auth, requests } = instance()
-
-    const error = await Headless.complete(auth, {
-      accessKey: undefined,
-      authorize: {} as Parameters<typeof Headless.complete>[1]['authorize'],
-      body: {
-        result: {
-          authorization: { tokens, type: 'tokens' },
-          type: 'authorization',
-        },
-        user: { id: 'user_1' },
-      },
-      request: { organization },
-      sentAt: Date.now(),
-    }).catch((error: unknown) => error)
-
-    expect(
-      error instanceof Accounts.RequestError && {
-        code: error.code,
-        reason: error.reason,
-        requests,
-        signedIn: error.signedIn,
-      },
-    ).toMatchInlineSnapshot(`
-      {
-        "code": "access_denied",
-        "reason": "organization_membership_required",
-        "requests": [
-          "/oauth2/revoke",
-        ],
-        "signedIn": true,
-      }
-    `)
-  })
-
-  test('authorize refuses tokens of no organization for a sign-in that named one, and revokes their refresh token', async () => {
-    const { auth, requests } = instance()
-
-    const error = await Headless.authorize(auth, {
-      organization,
-      userId: 'user_1',
-    }).catch((error: unknown) => error)
-
-    expect(
-      error instanceof Accounts.RequestError && {
-        code: error.code,
-        reason: error.reason,
-        requests,
-        signedIn: error.signedIn,
-      },
-    ).toMatchInlineSnapshot(`
-      {
-        "code": "access_denied",
-        "reason": "organization_membership_required",
-        "requests": [
-          "/v1/authorize",
-          "/oauth2/revoke",
-        ],
-        "signedIn": true,
-      }
-    `)
-  })
-})

@@ -168,10 +168,9 @@ async function run(
         }
       : undefined
 
-  // Only a renewal of the expired session's account keeps its organization, as the derived access
-  // key does.
+  // Only a renewal of the expired session's account keeps its organization, whatever the instance's
+  // `accessKey` and `account`, which decide only whether the renewal derives an access key.
   const inherits =
-    parameters.renew &&
     renewed !== undefined &&
     (parameters.account === undefined ||
       [renewing?.account, renewed.account?.address, renewed.address].some(
