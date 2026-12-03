@@ -49,8 +49,14 @@ export const path = '/api/sessions'
 /** Tempo testnet, the chain of the demos, which pays each fee in OUSD. */
 const chain = tempoModerato.extend({ feeToken: Addresses.ousd })
 
-/** Time that the store keeps a channel after its last voucher, in milliseconds. */
+/** Time that the store keeps a channel of the MPP route after its last voucher, in milliseconds. */
 const lifetime = 24 * 60 * 60 * 1000
+
+/**
+ * Time that the route trusts the deposit of a channel that it last read, in milliseconds: the grace
+ * period of a requested close, after which the payer can withdraw the deposit.
+ */
+const freshness = 15 * 60 * 1000
 
 /** The price of one fortune, in OUSD, and in its base units. */
 const price = { amount: '0.001', units: parseUnits('0.001', 6) } as const
@@ -71,6 +77,8 @@ type Entry = {
   cumulativeAmount: bigint
   /** The deposit of the channel at the last read of the chain, in base units. */
   deposit: bigint
+  /** Time of the last read of the chain, in milliseconds since the epoch. */
+  readAt: number
   /** The voucher's signature. */
   signature: Hex
 }
@@ -99,8 +107,8 @@ export function fetch(request: Request): Promise<Response> | Response {
 /**
  * Serves a fortune for a voucher of a self-managed channel. The voucher pays the price above the
  * highest voucher that the payee holds, within the deposit of the channel. The route reads the
- * chain only for a voucher above the deposit that it knows, such as the first one, or the first
- * after a top-up.
+ * chain for a voucher above the deposit that it knows, such as the first one, or the first after a
+ * top-up, and once the deposit that it knows is older than the grace period of a requested close.
  */
 async function pay(request: Request): Promise<Response> {
   const voucher = parse(await request.json().catch(() => undefined))
@@ -137,13 +145,21 @@ async function pay(request: Request): Promise<Response> {
       `The voucher pays less than ${price.amount} OUSD above the last one. Sign a voucher for ${formatUnits(spent + price.units, 6)} OUSD.`,
     )
 
-  const deposit = await (async () => {
-    if (entry && cumulativeAmount <= entry.deposit) return entry.deposit
+  const { deposit, readAt } = await (async () => {
+    if (
+      entry &&
+      cumulativeAmount <= entry.deposit &&
+      Date.now() - (entry.readAt ?? 0) < freshness
+    )
+      return entry
     const state = await Actions.channel.getStates(client, {
       channel: channelId,
     })
-    // The payer withdraws the deposit after the grace period of a requested close.
-    return state.closeRequestedAt === 0 ? state.deposit : 0n
+    return {
+      // The payer withdraws the deposit after the grace period of a requested close.
+      deposit: state.closeRequestedAt === 0 ? state.deposit : 0n,
+      readAt: Date.now(),
+    }
   })()
   if (cumulativeAmount > deposit)
     return refuse(
@@ -152,11 +168,13 @@ async function pay(request: Request): Promise<Response> {
       'The voucher exceeds the deposit of the channel. Top up the channel, or open another.',
     )
 
-  await store.setItem(
-    channelId,
-    { ...voucher, deposit },
-    { expiresAt: Date.now() + lifetime },
-  )
+  // The entry is the only record of the voucher until the close, so it has no expiry. A missing
+  // entry then always means a channel without a voucher.
+  await store.setItem(channelId, {
+    ...voucher,
+    deposit,
+    readAt,
+  } satisfies Entry)
   return Response.json({
     fortune: fortune(),
     spent: cumulativeAmount.toString(),
