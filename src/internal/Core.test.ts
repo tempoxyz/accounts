@@ -1657,12 +1657,25 @@ describe('interactiveRefusal', () => {
       Core.interactiveRefusal(
         new Accounts.RequestError({
           code: 'access_denied',
+          message: 'The app is not registered.',
+          reason: 'rejected',
+          status: 403,
+        }),
+      ),
+    ).toMatchInlineSnapshot(`false`)
+  })
+
+  test('treats a refusal for an organization the user left as one that signs out', () => {
+    expect(
+      Core.interactiveRefusal(
+        new Accounts.RequestError({
+          code: 'access_denied',
           message: 'Not a member of the organization.',
           reason: 'organization_membership_required',
           status: 403,
         }),
       ),
-    ).toMatchInlineSnapshot(`false`)
+    ).toMatchInlineSnapshot(`true`)
   })
 })
 
