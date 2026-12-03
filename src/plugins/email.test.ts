@@ -1,8 +1,11 @@
 /**
  * Runs the `email` plugin without a server: what `email.sendCode` and `email.signIn` throw for a
- * request without a response, in a browser and on a backend.
+ * request without a response, in a browser and on a backend, and for a response that ends before
+ * its body.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Store from '../Store.js'
@@ -54,6 +57,58 @@ describe('email', () => {
         "status": 0,
       }
     `)
+  })
+
+  test('signIn throws RequestError with status 0 that names the spent code, with signedIn and no session, when the success response ends before its body', async () => {
+    const requests: string[] = []
+    // The server accepts the code, then closes the connection before the body it announced.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(200, {
+          'content-length': '1024',
+          'content-type': 'application/json',
+        })
+        response.write('{"session":', () => response.socket?.destroy())
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    try {
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store: Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+      })
+
+      const error = await accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: unknown) => error)
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.RequestError: The sign-in response ended before its body arrived, so the code is spent. Check the connection, then request a new code.]`,
+      )
+      expect({
+        requests,
+        session: await accounts.session.get(),
+        signedIn: (error as Accounts.RequestError).signedIn,
+        status: (error as Accounts.RequestError).status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /v1/auth/code/verify",
+          ],
+          "session": undefined,
+          "signedIn": true,
+          "status": 0,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 
   test('sendCode and signIn throw RequestError with status 0 on a backend when the request receives no response', async () => {
