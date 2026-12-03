@@ -712,12 +712,13 @@ export type Accounts<
        * session ended in another app, the call refreshes the tokens once, and reads again. If Tempo
        * ID refuses the refresh token too, the session ends, and the status is `signedOut`.
        *
-       * @throws {SignedOutError} Outside a page, without a session, such as after a sign-out, and
-       *   sends no request, since no session cookie reaches Tempo ID there. Also outside a page,
-       *   when Tempo ID refuses the session's access token and its refresh token, with the
-       *   refresh's `RequestError` as `cause`, and when the session ends during the refresh, such
-       *   as at a sign-out in another context, with the read's refusal as `cause`. On a page, the
-       *   read then sends the session cookie.
+       * @throws {SignedOutError} Outside a page, without a session, such as after a sign-out. The
+       *   call sends no request, since no session cookie reaches Tempo ID there.
+       * @throws {SignedOutError} Outside a page, when Tempo ID refuses the access token and the
+       *   refresh token. `cause` holds the refresh's `RequestError`. On a page, the read sends the
+       *   session cookie instead.
+       * @throws {SignedOutError} Outside a page, when the session ends during the refresh, such as
+       *   at a sign-out in another context. `cause` holds the read's refusal.
        * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
        *   after it fails without an end of the session, with the refresh's error, as
        *   `session.refresh` throws it, such as `server_error` with status 0 for a refresh without
@@ -2347,7 +2348,8 @@ export function create<
    * browser knows whether the `Lax` cookie reaches Tempo ID from it. A cross-origin page then sends one
    * CORS preflight. A DPoP token that the instance's key does not bind, such as in a worker that
    * shares the page's session without its DPoP key, leaves the read to the cookie, as does a page whose
-   * session holds no live access token. Returns `undefined` then, and for an instance without a session.
+   * session holds no live access token. Returns `undefined` then, and on a page without a session.
+   * Outside a page, an instance without a session throws `SignedOutError`, and sends no request.
    */
   async function ownAccessToken() {
     const page = Api.page()
