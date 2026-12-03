@@ -2447,6 +2447,73 @@ describe('machines.session', () => {
       })
   })
 
+  describe('replaced', () => {
+    const cases = [
+      [
+        'tokens received after the refused request read its token',
+        Session.from({ ...renewed, expiresAt: 3, receivedAt: 2 }),
+        undefined,
+        0,
+        1,
+        true,
+      ],
+      [
+        'tokens received in the millisecond the refused request read its token',
+        Session.from({ ...renewed, expiresAt: 3, receivedAt: 1 }),
+        undefined,
+        0,
+        1,
+        true,
+      ],
+      [
+        'tokens received before the refused request read its token',
+        Session.from({ ...renewed, expiresAt: 3, receivedAt: 1 }),
+        undefined,
+        0,
+        2,
+        false,
+      ],
+      [
+        'tokens whose receipt the lifetime names, after the refused request read its token',
+        renewed,
+        1,
+        0,
+        1,
+        true,
+      ],
+      ['tokens of unknown receipt', renewed, undefined, 0, 0, false],
+      [
+        'the refused access token',
+        Session.from({ ...renewed, accessToken: 'expired', receivedAt: 2 }),
+        undefined,
+        0,
+        1,
+        false,
+      ],
+      [
+        'tokens whose access token expired',
+        Session.from({ ...renewed, expiresAt: 3, receivedAt: 2 }),
+        undefined,
+        3,
+        1,
+        false,
+      ],
+    ] as const
+
+    for (const [name, current, lifetime, now, requestedAt, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.replaced({
+          current,
+          lifetime,
+          now,
+          refusedToken: 'expired',
+          requestedAt,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   test('tracks no user at a refusal, so a refusal without an end, such as a failed save, keeps no user out', () => {
     const actor = createActor(machines.session).start()
 

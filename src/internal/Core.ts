@@ -360,21 +360,18 @@ export function refresh(
     }
     // Another refresh, such as one that started beside the refused request, saved tokens that
     // replace the refused access token, so the call rotates the refresh token no more. Tokens
-    // received before the refused request read its token refresh, as `machines.rotated` decides,
+    // received before the refused request read its token refresh, as `machines.replaced` decides,
     // so a Tempo ID session that ended elsewhere ends this session too.
-    const received =
-      current.receivedAt ??
-      (() => {
-        const lifetime = Api.lifetime(current.accessToken)
-        return lifetime === undefined ? undefined : current.expiresAt - lifetime
-      })()
     if (
       refusedToken !== undefined &&
       requestedAt !== undefined &&
-      current.accessToken !== refusedToken &&
-      current.expiresAt > Date.now() &&
-      received !== undefined &&
-      received >= requestedAt
+      InternalSession.machines.replaced({
+        current,
+        lifetime: Api.lifetime(current.accessToken),
+        now: Date.now(),
+        refusedToken,
+        requestedAt,
+      })
     ) {
       await context.session
         .change({ stored: adopted, update: true })

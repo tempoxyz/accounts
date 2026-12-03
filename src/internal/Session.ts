@@ -4912,6 +4912,46 @@ export namespace machines {
   }
 
   /**
+   * Returns whether `current` holds tokens that replace an access token that an API refused, which
+   * a refresh or a sign-in received at or after `requestedAt`, when the refused request read its
+   * token, and whose access token holds at `now`. The refresh after the refusal then returns
+   * `current`, and sends no request. Tokens received earlier, such as another context's tokens that
+   * a Tempo ID session that ended elsewhere also ended, refresh. Without `receivedAt`, `expiresAt`
+   * less `lifetime` is no later than that receipt.
+   */
+  export function replaced(
+    options: machines.replaced.Options,
+  ): machines.replaced.ReturnType {
+    const { current, lifetime, now, refusedToken, requestedAt } = options
+    // A local or guest session holds no tokens to refresh.
+    if (!Session.tempoId(current)) return false
+    if (current.accessToken === refusedToken) return false
+    if (current.expiresAt <= now) return false
+    const received =
+      current.receivedAt ??
+      (lifetime === undefined ? undefined : current.expiresAt - lifetime)
+    if (received === undefined) return false
+    return received >= requestedAt
+  }
+
+  export declare namespace replaced {
+    type Options = {
+      /** The session that the refresh read under the lock. */
+      current: Session.Any
+      /** The lifetime of the access token of `current`, in milliseconds. Absent when unknown. */
+      lifetime: number | undefined
+      /** The time of the read under the lock, in milliseconds since the epoch. */
+      now: number
+      /** The access token that the API refused. */
+      refusedToken: string
+      /** When the refused request read its access token, in milliseconds since the epoch. */
+      requestedAt: number
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
    * Returns whether `stored` is the session of a user whose refusal end waits for the lock, so a
    * reload never sets it again. The end empties any stored session of that user, such as another
    * context's successor of the ended session.
