@@ -1641,8 +1641,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             // so the reads of successive sessions never refresh without end.
             await Promise.all(recovery.pending)
             if (recovery.issued.has(recoveryKey(held))) throw error
-            if (context!.session.get() !== held || !held.refreshToken)
-              throw error
+            // A refresh beside this read can replace the refused token, and the new session's
+            // read, which the subscriber started, ends this one.
+            const current = context!.session.get()
+            if (!current || !held.refreshToken) throw error
+            if (current !== held) return { next: withAccount(current) }
             // A refused refresh token ends the session, and the read throws its own refusal.
             const refresh = InternalCore.refresh(context!).then(
               () => {
