@@ -300,19 +300,13 @@ async function run(
   if (!change.overtaken()) {
     const latest = await context.session.reload().catch(() => undefined)
     if (
-      latest &&
-      latest !== held &&
-      Session.subject(latest) !== Session.subject(session)
-    )
-      throw new SupersededError()
-    // A sign-in that names its organization, which completed during a renewal that only kept the
-    // expired session's, overtakes the renewal, so the switch stays.
-    if (
-      latest &&
-      latest !== held &&
-      implicit &&
-      latest.accessToken !== renewed?.accessToken &&
-      latest.user?.organization?.id !== session.user?.organization?.id
+      InternalSession.machines.supersedes({
+        held,
+        implicit,
+        latest,
+        renewed,
+        session,
+      })
     )
       throw new SupersededError()
   }
@@ -627,10 +621,12 @@ export function refresh(
     // stays empty, and the refresh returns no session.
     await context.session.reload()
     // A refresh may omit the ID token, which still names the same user, so the session keeps it.
+    // One that it returns names the user's role in the organization now.
     const session = {
       ...current,
       ...tokens,
       idToken: tokens.idToken ?? current.idToken,
+      ...(current.user ? { user: Api.refreshed(current.user, tokens) } : {}),
     }
     return change.commit(session).then(
       () => session,

@@ -387,9 +387,11 @@ export function create(
     const { idToken: _, ...rest } = tokens
     const { renewed: __, ...base } = stored
     // If the write fails, store still holds the rotated token, which `unknown` keeps unsent.
+    // The ID token names the user's role in the organization now, which only the user keeps.
     const next = await settle({
       ...base,
       ...rest,
+      user: Api.refreshed(base.user, tokens),
       ...(refused === undefined ? {} : { renewed: true }),
     })
     unknown.delete(refreshToken)

@@ -123,7 +123,8 @@ export class OwnerRequiredError extends Error {
 /**
  * The sign-in for a new access key returned another user or Tempo Account, so the transaction did
  * not send. A transaction whose retry signed in for a new access key throws it. A retry also throws
- * it once the session holds another user or account than the transaction started with. The
+ * it once the session holds another user or account than the transaction started with, and outside
+ * a page for a session that names an organization, which the device grant cannot name. The
  * instance keeps its session. Its `cause` is the transaction's error. Match it by `name`.
  */
 export class RetryAccountError extends Error {
@@ -2116,6 +2117,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               // Only an instance with the `device` plugin retries outside a page, and its `onCode`
               // shows the code.
               if (!page) {
+                // The device grant names no organization, so its tokens never keep the session's.
+                // The retry refuses before a device code, which the user would approve in vain.
+                if (before.user?.organization)
+                  return change.fail(
+                    new RetryAccountError({ cause: error, kind: failure.kind }),
+                  )
                 const authorization = await deviceRequests.get(config)!({
                   // The new tokens keep the API audiences and the API scopes of the replaced session's
                   // tokens.

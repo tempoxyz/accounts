@@ -599,6 +599,67 @@ describe('user', () => {
     `)
   })
 
+  test('refreshed keeps the user, and takes the role in the same organization from a refreshed ID token', () => {
+    const idToken = (claims: Record<string, unknown>) =>
+      `header.${Base64.fromString(JSON.stringify({ email: 'user@example.com', sub: 'user_1', ...claims }), { pad: false, url: true })}.signature`
+    const tokens = (idToken?: string) => ({
+      accessToken: 'access-token',
+      expiresAt: 0,
+      ...(idToken ? { idToken } : {}),
+      refreshToken: 'refresh-token',
+    })
+    const id = 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB'
+    const current = {
+      email: 'user@example.com',
+      id: 'user_1',
+      organization: { id, role: 'member' },
+    } as const
+
+    const results = {
+      changed: Api.refreshed(
+        current,
+        tokens(idToken({ org_id: id, org_role: 'admin' })),
+      ),
+      noIdToken: Api.refreshed(current, tokens()) === current,
+      none: Api.refreshed(current, tokens(idToken({}))) === current,
+      other:
+        Api.refreshed(
+          current,
+          tokens(
+            idToken({
+              org_id: 'org_0000000000000000000000ab',
+              org_role: 'owner',
+            }),
+          ),
+        ) === current,
+      otherUser:
+        Api.refreshed(
+          current,
+          tokens(idToken({ org_id: id, org_role: 'admin', sub: 'user_2' })),
+        ) === current,
+      unparsed:
+        Api.refreshed(current, tokens('header.@.signature')) === current,
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "changed": {
+          "email": "user@example.com",
+          "id": "user_1",
+          "organization": {
+            "id": "org_4Fq2zX8mN1pR7tY0wK3hJ6vB",
+            "role": "admin",
+          },
+        },
+        "noIdToken": true,
+        "none": true,
+        "other": true,
+        "otherUser": true,
+        "unparsed": true,
+      }
+    `)
+  })
+
   test('throws server_error for an ID token whose claims parse to no user', () => {
     const tokens = {
       accessToken: 'access-token',

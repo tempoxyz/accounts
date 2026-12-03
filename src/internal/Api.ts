@@ -1026,6 +1026,27 @@ export function user(tokens: Tokens): User {
 }
 
 /**
+ * Returns `current` with the role in its organization that the ID token of a refresh's `tokens`
+ * names, which can have changed since the sign-in. Returns `current` for tokens without an ID
+ * token, or whose ID token names another user or organization, or does not parse.
+ */
+export function refreshed(current: User, tokens: Tokens): User {
+  if (!current.organization || !tokens.idToken) return current
+  const next = (() => {
+    try {
+      return user(tokens)
+    } catch {
+      return undefined
+    }
+  })()
+  if (next?.id !== current.id) return current
+  const organization = next.organization
+  if (organization?.id !== current.organization.id) return current
+  if (organization.role === current.organization.role) return current
+  return { ...current, organization }
+}
+
+/**
  * Reads a token response into `Tokens`. Its `expires_in` counts from `options.sentAt`, the start of
  * the request that issued the tokens, or from the read without it. A response without a string
  * `access_token` or a finite `expires_in` throws `server_error` with status 200.
