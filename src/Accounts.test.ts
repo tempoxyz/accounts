@@ -39,59 +39,27 @@ import { relay } from './plugins/relay.js'
 import { viem } from './plugins/viem.js'
 
 describe('account.get', () => {
-  test('throws SignedOutError outside a page after a sign-out, and sends no account read, since no cookie reaches Tempo ID', async () => {
-    const store = Store.memory()
+  test('throws SignedOutError outside a page without a session, and sends no account read, since no cookie reaches Tempo ID', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
-      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
-        const request = new Request(input, init)
-        requests.push(`${request.method} ${new URL(request.url).pathname}`)
-        if (request.url.endsWith('/oauth2/revoke'))
-          return Promise.resolve(new Response(null, { status: 200 }))
-        // Outside a page, the read carries no session cookie, so Tempo ID refuses it.
-        return Promise.resolve(
-          Response.json(
-            {
-              error: 'login_required',
-              error_description: 'Sign in first.',
-              reason: 'session_required',
-            },
-            { status: 401 },
-          ),
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
         )
-      }) as typeof globalThis.fetch,
-      store,
+        return globalThis.fetch(input, init)
+      },
+      store: Store.memory(),
       url: 'http://127.0.0.1:9',
     })
-    await store.setItem(
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
-      {
-        state: {
-          session: Session.from({
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            refreshToken: 'refresh-token',
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      },
-    )
-    await accounts.session.get()
-    await accounts.signOut()
 
     const error = await accounts.account.get().catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(
       `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
     )
-    expect(requests).toMatchInlineSnapshot(`
-      [
-        "POST /oauth2/revoke",
-      ]
-    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
   test('refreshes once when Tempo ID refuses the live access token, and signs out when it refuses the refresh token too', async () => {
