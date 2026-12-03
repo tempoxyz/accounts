@@ -27,7 +27,7 @@ import { type AccessToken, Accounts } from 'accounts/lite'
 import { tokens } from 'accounts/plugins'
 import { Hono } from 'hono'
 import { Transport } from 'mppx/mcp-sdk/server'
-import { Mppx, tempo } from 'mppx/server'
+import { Mppx, Store, tempo } from 'mppx/server'
 import type { Address } from 'viem'
 import { Addresses } from 'viem/tempo'
 
@@ -62,6 +62,8 @@ const mppx = Mppx.create({
     tempo.charge({
       currencies: [Addresses.ousd],
       recipient: process.env.RECIPIENT as Address,
+      // mppx throws for a missing store in a Worker, so the store of the isolate is explicit.
+      store: Store.memory(),
       testnet: true,
     }),
   ],
