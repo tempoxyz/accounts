@@ -155,6 +155,30 @@ describe('relay fee payer', () => {
     )
   })
 
+  test('throws for `verify: false` with `authorize`, which a route without a verifier never runs', () => {
+    const options = { apiKey: 'test', authorize: () => undefined }
+
+    const create = () =>
+      // @ts-expect-error The options type refuses `authorize` with `verify: false`.
+      relay({ ...options, verify: false })
+
+    expect(create).toThrowErrorMatchingInlineSnapshot(
+      `[Error: Invalid options: \`verify: false\` is set with \`authorize\` or \`url\`, and a route that verifies no access token runs neither. Remove \`verify: false\` for a route that runs them, or remove \`authorize\` and \`url\`.]`,
+    )
+  })
+
+  test('throws for `verify: false` with `url`, which a route without a verifier never reads', () => {
+    const account = privateKeyToAccount(generatePrivateKey())
+
+    const create = () =>
+      // @ts-expect-error The options type refuses `url` with `verify: false`.
+      relay({ account, url: 'https://app.example/api/relay', verify: false })
+
+    expect(create).toThrowErrorMatchingInlineSnapshot(
+      `[Error: Invalid options: \`verify: false\` is set with \`authorize\` or \`url\`, and a route that verifies no access token runs neither. Remove \`verify: false\` for a route that runs them, or remove \`authorize\` and \`url\`.]`,
+    )
+  })
+
   test('signs a prepared fill with `account`', async () => {
     const keys = await issuer()
     const fees = feePayer()

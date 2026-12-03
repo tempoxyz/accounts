@@ -76,6 +76,8 @@ import { settings, viem } from './viem.js'
  *   in `plugins`, at its place in the order.
  * @throws {Error} When the options hold `apiKey` and `plugins`. The Tempo API mode runs no plugin,
  *   so remove one of the two.
+ * @throws {Error} When the options hold `verify: false` with `authorize` or `url`. A route that
+ *   verifies no access token runs neither, so remove `verify: false` or both of them.
  *
  * @example
  * ```ts
@@ -121,6 +123,14 @@ export function relay(options: relay.Options) {
   if (options.apiKey !== undefined && options.plugins)
     throw new Error(
       'Invalid options: `apiKey` and `plugins` are both set, and a route with `apiKey` runs no plugin. Remove `apiKey` for a route that runs `plugins`, or remove `plugins`.',
+    )
+  // A route without a verifier runs neither `authorize` nor `url`, so it would relay each caller.
+  if (
+    options.verify === false &&
+    (options.authorize !== undefined || options.url !== undefined)
+  )
+    throw new Error(
+      'Invalid options: `verify: false` is set with `authorize` or `url`, and a route that verifies no access token runs neither. Remove `verify: false` for a route that runs them, or remove `authorize` and `url`.',
     )
 
   // The `viem` plugin that the plugin adds to each instance without one. Its `pay` hook sends the
