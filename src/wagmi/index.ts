@@ -884,6 +884,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // The account read in progress of each session without an address, which every caller awaits.
     const reads =
       source.reads ?? new WeakMap<Session.Any, Promise<Session.Any>>()
+    // The last account read that started for each session, also after it settled, which the read
+    // that a refresh after a refusal hands its session to joins.
+    const started = new WeakMap<Session.Any, Promise<Session.Any>>()
     // The recoveries of the connector, which hold when the instance has no store, or a read of
     // the store fails.
     const recoveries = new Map<string, Recovery>()
@@ -1591,6 +1594,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (pending) return pending
       const read = readAccount(held).finally(() => reads.delete(held))
       reads.set(held, read)
+      started.set(held, read)
       return read
     }
 
@@ -1670,15 +1674,26 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             await store
               ?.setItem(key, recovery, { expiresAt: now + recoveryWindow })
               .catch(() => undefined)
-            // A refused refresh token ends the session, and the read throws its own refusal.
+            // A refused refresh token ends the session, and the read throws its own refusal. Any
+            // other failure of the refresh, such as a network error, keeps the session, and the
+            // read throws that failure.
             const latest = await InternalCore.refresh(context!).then(
               () => context!.session.get(),
-              () => undefined,
+              (refusal: unknown) => {
+                const current = context!.session.get()
+                if (
+                  !(refusal instanceof Accounts.RequestError) ||
+                  refusal.code !== 'invalid_grant' ||
+                  current
+                )
+                  throw refusal
+                return undefined
+              },
             )
             if (!latest || latest === held) throw error
             // The subscriber started the read of the new session at its commit, and this read
-            // joins it.
-            return { next: withAccount(latest) }
+            // joins it, also when it settled before the refresh returned.
+            return { next: started.get(latest) ?? withAccount(latest) }
           },
         )
       if ('next' in read) return read.next
