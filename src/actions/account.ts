@@ -525,7 +525,7 @@ export async function pay<const options extends pay.Options>(
   auth: Config,
   options: options,
 ): Promise<pay.ReturnType<options>> {
-  const reserved = PopupWindow.read(options)
+  const reserved = PopupWindow.take(options)
   let handed = false
   try {
     const { account, attempt, challenge, note, to, token } = options
@@ -945,7 +945,7 @@ export async function pay_guest(
   auth: Config,
   options: pay_guest.Options,
 ): Promise<pay_guest.ReturnType> {
-  const reserved = PopupWindow.read(options)
+  const reserved = PopupWindow.take(options)
   let handed = false
   try {
     const { note, to, token } = options
@@ -1170,7 +1170,7 @@ export async function revokeAccessKey<
   // The type parameter follows the caller's `mode`. The union of every mode narrows on it.
   const delivery: revokeAccessKey.Options = options
 
-  const reserved = PopupWindow.read(options)
+  const reserved = PopupWindow.take(options)
   if (
     delivery.mode === 'iframe' ||
     delivery.mode === 'popup' ||
@@ -1672,7 +1672,7 @@ export async function updateAccessKey<
   auth: Config,
   options: updateAccessKey.Options<mode>,
 ): Promise<updateAccessKey.ReturnType<mode>> {
-  const reserved = PopupWindow.read(options)
+  const reserved = PopupWindow.take(options)
   let handed = false
   try {
     const { accessKey, account, chainId } = options

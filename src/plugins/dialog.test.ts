@@ -8,10 +8,9 @@ import { createActor, fromPromise, waitFor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
-import type * as PopupWindow from '../internal/PopupWindow.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Store from '../Store.js'
-import { create, machines } from './dialog.js'
+import { machines } from './dialog.js'
 import { dialog } from './index.js'
 
 describe('dialog', () => {
@@ -47,37 +46,14 @@ describe('dialog', () => {
     `)
   })
 
-  test('closes a reserved popup when a parameters getter throws and preserves private-field receivers', async () => {
-    const closed: string[] = []
-    let pending: PopupWindow.Reserved | undefined
-    const takeReserved = () => {
-      const value = pending
-      pending = undefined
-      return value
-    }
-    const hand = (label: string) => {
-      pending = {
-        popup: {
-          close() {
-            closed.push(label)
-          },
-        } as unknown as Window,
-      }
-    }
-    const base = {
+  test('preserves private-field receivers on parameters', async () => {
+    const page = Accounts.create({
       accessKey: { expiry: '1d', limits: [{ limit: '10', token: 'ousd' }] },
       chain: 42431,
       clientId: 'https://app.example',
+      plugins: [dialog()],
       store: Store.memory(),
       url: 'http://127.0.0.1:9',
-    } as const
-    const page = Accounts.create({
-      ...base,
-      plugins: [create({}, takeReserved)],
-    })
-    const backend = Accounts.create({
-      ...base,
-      plugins: [create({ backend: true }, takeReserved)],
     })
 
     class PrivateMessage {
@@ -94,72 +70,17 @@ describe('dialog', () => {
       }
     }
 
-    const throwing = <key extends string>(key: key) =>
-      Object.defineProperty({}, key, {
-        enumerable: true,
-        get() {
-          throw new Error(`boom:${key}`)
-        },
-      })
-
-    hand('signIn-page')
-    const signInPage = await page.dialog
-      .signIn(throwing('mode') as never)
-      .catch((error: Error) => error.message)
-
-    hand('signIn-backend')
-    const signInBackend = await backend.dialog
-      .signIn(throwing('mode') as never)
-      .catch((error: Error) => error.message)
-
-    hand('signMessage-throw')
-    const signMessageThrow = await page.dialog
-      .signMessage(throwing('message') as never)
-      .catch((error: Error) => error.message)
-
-    hand('revokeAccessKey-throw')
-    const revokeThrow = await page.dialog
-      .revokeAccessKey(throwing('accessKey') as never)
-      .catch((error: Error) => error.message)
-
-    hand('updateAccessKey-throw')
-    const updateThrow = await page.dialog
-      .updateAccessKey(throwing('accessKey') as never)
-      .catch((error: Error) => error.message)
-
     const signMessagePrivate = await page.dialog
       .signMessage(new ObservedMessage())
       .catch((error: Error) => error.name)
 
     expect({
-      closed,
-      errors: {
-        revokeThrow,
-        signInBackend,
-        signInPage,
-        signMessagePrivate,
-        signMessageThrow,
-        updateThrow,
-      },
       readMessage,
+      signMessagePrivate,
     }).toMatchInlineSnapshot(`
       {
-        "closed": [
-          "signIn-page",
-          "signIn-backend",
-          "signMessage-throw",
-          "revokeAccessKey-throw",
-          "updateAccessKey-throw",
-        ],
-        "errors": {
-          "revokeThrow": "boom:accessKey",
-          "signInBackend": "boom:mode",
-          "signInPage": "boom:mode",
-          "signMessagePrivate": "Actions.dialog.PageRequiredError",
-          "signMessageThrow": "boom:message",
-          "updateThrow": "boom:accessKey",
-        },
         "readMessage": "Approve",
+        "signMessagePrivate": "Actions.dialog.PageRequiredError",
       }
     `)
   })

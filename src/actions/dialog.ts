@@ -488,7 +488,8 @@ async function authorize<
     timeout = 10_000,
     ...rest
   } = options
-  const reserved = retried ? undefined : PopupWindow.read(options)
+  const taken = PopupWindow.take(options)
+  const reserved = retried ? undefined : taken
   let handed = false
   const { actor, entry, mode, popup, prompt, redirectUri, responseMode } =
     (() => {

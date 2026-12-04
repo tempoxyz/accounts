@@ -108,6 +108,7 @@ describe('machines.signIn', () => {
         type: 'chunk.loaded',
       }),
       popupClosed: runCase({ type: 'popup.closed' }),
+      replaced: runCase({ type: 'replace' }),
       signedOut: runCase({ type: 'session.signedOut' }),
     }).toMatchInlineSnapshot(`
       {
@@ -138,6 +139,12 @@ describe('machines.signIn', () => {
         "popupClosed": {
           "closed": 1,
           "failure": "closed",
+          "handed": false,
+          "value": "cancelled",
+        },
+        "replaced": {
+          "closed": 1,
+          "failure": "replaced",
           "handed": false,
           "value": "cancelled",
         },
@@ -198,6 +205,7 @@ describe('machines.signIn', () => {
             ],
       'popup.closed': (state) =>
         machines.done(state) ? [] : [{ type: 'popup.closed' }],
+      replace: (state) => (machines.done(state) ? [] : [{ type: 'replace' }]),
       'restore.settled': (state) =>
         state.matches({ waiting: 'restoring' })
           ? [
@@ -222,6 +230,7 @@ describe('machines.signIn', () => {
         JSON.stringify({
           failure: state.context.failure,
           held: state.context.held ?? null,
+          settled: state.context.settled,
           value: state.value,
         }),
     })
@@ -260,8 +269,12 @@ describe('machines.signIn', () => {
       if (state.matches('cancelled'))
         expect(machines.failure(state)).toBeDefined()
       else expect(machines.failure(state)).toBeUndefined()
-      if (state.matches({ waiting: 'restoring' }))
+      if (state.matches({ waiting: 'restoring' })) {
         expect(state.context.held).toBeUndefined()
+        expect(state.context.settled).toBe(false)
+      }
+      if (state.matches({ waiting: 'settled' }))
+        expect(state.context.settled).toBe(true)
     }
   })
 })

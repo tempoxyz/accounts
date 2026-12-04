@@ -62,6 +62,9 @@ export function plugin(): Dialog {
   // Pre-opened popup handed synchronously into the loaded dialog action without mutating or cloning
   // the caller's parameters object.
   let pendingReserved: PopupWindow.Reserved | undefined
+  // Monotonic counter of cold sign-ins, so a later sign-in supersedes an earlier one even across
+  // the microtask gap after `chunk.loaded` enters `handed`.
+  let latest = 0
   // Sign-in actors awaiting the dialog chunk, so a sign-out or another user's sign-in cancels them.
   const waiting = new Set<Pending>()
 
@@ -152,6 +155,12 @@ export function plugin(): Dialog {
                 ? { noun: 'revocation', popup: reserved.popup }
                 : undefined,
             )
+            if (signal?.aborted) throw abortReason(signal)
+            if (reserved?.popup.closed)
+              throw new DOMException(
+                'The user closed the revocation.',
+                'AbortError',
+              )
             handed = true
             return await hand(reserved, () =>
               loaded.revokeAccessKey(parameters),
@@ -177,6 +186,8 @@ export function plugin(): Dialog {
           const signal = parameters?.signal
           if (signal?.aborted)
             return PopupWindow.until(Promise.resolve(), signal) as never
+          const call = ++latest
+          for (const earlier of waiting) earlier.send({ type: 'replace' })
           const change = context.session.change()
           const reserved = !loaded_plugin
             ? PopupWindow.reserve(context.config, {
@@ -223,12 +234,7 @@ export function plugin(): Dialog {
           waiting.add(entry)
           let abortError: unknown
           const onAbort = () => {
-            if (signal?.reason !== undefined) abortError = signal.reason
-            else {
-              const error = new Error('The operation was aborted.')
-              error.name = 'AbortError'
-              abortError = error
-            }
+            abortError = abortReason(signal!)
             send({ type: 'abort' })
           }
           signal?.addEventListener('abort', onAbort, { once: true })
@@ -281,7 +287,27 @@ export function plugin(): Dialog {
                   'AbortError',
                 )
               if (reason === 'failed') throw loadError
+              if (reason === 'replaced')
+                throw new DOMException(
+                  'A later sign-in replaced this one.',
+                  'AbortError',
+                )
               throw new SupersededError()
+            }
+            if (call !== latest)
+              throw new DOMException(
+                'A later sign-in replaced this one.',
+                'AbortError',
+              )
+            if (signal?.aborted) throw abortReason(signal)
+            if (change.overtaken()) throw new SupersededError()
+            if (final.context.settled) {
+              const current = context.session.get()
+              if (
+                current !== undefined &&
+                Session.subject(current) !== final.context.held
+              )
+                throw new SupersededError()
             }
             if (reserved?.popup.closed)
               throw new DOMException(
@@ -319,6 +345,12 @@ export function plugin(): Dialog {
               undefined,
               reserved ? { noun: 'sign-in', popup: reserved.popup } : undefined,
             )
+            if (signal?.aborted) throw abortReason(signal)
+            if (reserved?.popup.closed)
+              throw new DOMException(
+                'The user closed the sign-in.',
+                'AbortError',
+              )
             handed = true
             return await hand(reserved, () => loaded.signMessage(parameters))
           } finally {
@@ -357,6 +389,12 @@ export function plugin(): Dialog {
               undefined,
               reserved ? { noun: 'change', popup: reserved.popup } : undefined,
             )
+            if (signal?.aborted) throw abortReason(signal)
+            if (reserved?.popup.closed)
+              throw new DOMException(
+                'The user closed the change.',
+                'AbortError',
+              )
             handed = true
             return await hand(reserved, () =>
               loaded.updateAccessKey(parameters),
@@ -480,6 +518,14 @@ type Pending = {
   send: (event: machines.signIn.Event) => void
 }
 
+/** Returns `signal.reason`, or an `AbortError` when `reason` is absent. */
+function abortReason(signal: AbortSignal) {
+  if (signal.reason !== undefined) return signal.reason
+  const error = new Error('The operation was aborted.')
+  error.name = 'AbortError'
+  return error
+}
+
 /**
  * Returns whether the dialog falls back to a popup without an explicit `mode: 'popup'`: a pushed
  * request, a resource request before a preloaded frame reports resource support, or an `http:` page
@@ -592,7 +638,9 @@ export namespace machines {
           assertEvent(args.event, 'restore.settled')
           return args.event.subject
         },
+        settled: () => true,
       }),
+      recordReplaced: assign({ failure: () => 'replaced' as const }),
       recordSuperseded: assign({ failure: () => 'superseded' as const }),
     },
     actors: {
@@ -624,6 +672,7 @@ export namespace machines {
     context: {
       failure: undefined,
       held: undefined,
+      settled: false,
     },
     id: 'defaultDialogSignIn',
     initial: 'waiting',
@@ -657,6 +706,10 @@ export namespace machines {
           ],
           'popup.closed': {
             actions: ['recordClosed', 'close'],
+            target: 'cancelled',
+          },
+          replace: {
+            actions: ['recordReplaced', 'close'],
             target: 'cancelled',
           },
           'session.signedOut': {
@@ -697,6 +750,8 @@ export namespace machines {
       failure: Failure | undefined
       /** The subject held once startup restore settled, or `undefined` while restoring or signed out. */
       held: string | undefined
+      /** Whether startup restore settled before the wait ended. */
+      settled: boolean
     }
 
     /** An event of {@link signIn}. */
@@ -722,6 +777,10 @@ export namespace machines {
           type: 'popup.closed'
         }
       | {
+          /** A later sign-in replaced this one while the chunk loaded. */
+          type: 'replace'
+        }
+      | {
           /** The subject held after startup restore settled, or `undefined` when signed out. */
           subject: string | undefined
           /** Startup session restore settled. */
@@ -739,7 +798,12 @@ export namespace machines {
         }
 
     /** Why a pre-load sign-in cancelled before handing off to the loaded plugin. */
-    export type Failure = 'aborted' | 'closed' | 'failed' | 'superseded'
+    export type Failure =
+      | 'aborted'
+      | 'closed'
+      | 'failed'
+      | 'replaced'
+      | 'superseded'
 
     /** The snapshot of {@link signIn}. */
     export type Snapshot = ReturnType<Actor['getSnapshot']>

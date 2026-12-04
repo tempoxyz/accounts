@@ -537,7 +537,7 @@ test.describe('popup', () => {
     }
   })
 
-  test('honors signal abort and sign-out while the default dialog chunk loads', async ({
+  test('honors signal abort, popup close, replacement, and sign-out while the default dialog chunk loads', async ({
     capture,
     page,
   }) => {
@@ -565,6 +565,46 @@ test.describe('popup', () => {
           }),
         })
         await capture('aborted before chunk load')
+      })
+
+      await test.step('rejects when the user closes the reserved popup while the chunk is held', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+        })
+        expect(window.url()).toBe('about:blank')
+        await window.close()
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining(closed),
+        })
+        await capture('popup closed before chunk load')
+      })
+
+      await test.step('closes the reserved popup when a later cold sign-in replaces it while the chunk is held', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+        })
+        expect(window.url()).toBe('about:blank')
+        await Promise.all([
+          window.waitForEvent('close'),
+          Playwright.start(page, { name: 'Sign in with a signal' }),
+        ])
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            message: 'A later sign-in replaced this one.',
+            name: 'AbortError',
+          }),
+        })
+        await Playwright.abort(page)
+        await Playwright.outcome(page, { name: 'Sign in with a signal' })
+        await capture('replaced before chunk load')
       })
 
       await test.step('closes the reserved popup and rejects on sign-out while the chunk is held', async () => {

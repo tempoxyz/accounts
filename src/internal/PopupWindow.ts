@@ -105,6 +105,14 @@ export function reserve(
   return popup ? { popup } : undefined
 }
 
+/** Reads and removes a reserved popup attached to `options`, if any. */
+export function take(options: object): Reserved | undefined {
+  const value = read(options)
+  if (value !== undefined)
+    delete (options as { [reservation]?: Reserved })[reservation]
+  return value
+}
+
 /**
  * Awaits `promise` until `signal` or `cancel` aborts, or `closed.popup` closes, without
  * cancelling the shared `promise` (such as a lazy chunk import). Rejects with the aborting
