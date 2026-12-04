@@ -812,9 +812,9 @@ const recoveryWindow = 60_000
 /**
  * The record of the last refresh after a refused account read of the app, which every context on
  * the store reads, such as another tab. `expiresAt` is the expiry of the refused session, so a
- * session with another expiry came from the refresh, or from a later one. The key names the
- * configured chain, as the session's name does, so the record of one chain never blocks the
- * refresh of another chain's session. The record holds no user ID, since a store can keep it after
+ * session with another expiry came from the refresh, or from a later one. The key starts with the
+ * session's name, so the record of one instance never blocks the refresh of the session of another
+ * configured chain or resource set. The record holds no user ID, since a store can keep it after
  * its expiry, such as IndexedDB.
  */
 type Recovery = { at: number; expiresAt: number }
@@ -1658,9 +1658,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             // context on the store, reads that session at once. The read of a session that a
             // refresh after a refusal issued throws its own refusal, so the reads of successive
             // sessions never refresh without end, also across tabs.
-            const { config } = context!
-            const store = DefaultStore.get(config.store)
-            const key = `tempo-id:recovery:${JSON.stringify([new URL(config.url).origin, config.clientId, config.chainId])}`
+            const store = DefaultStore.get(context!.config.store)
+            const key = `${context!.session.name}:recovery`
             const stored = await store?.getItem(key).catch(() => undefined)
             const now = Date.now()
             const last = [recoveries.get(key), stored]
@@ -1676,6 +1675,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             await store
               ?.setItem(key, recovery, { expiresAt: now + recoveryWindow })
               .catch(() => undefined)
+            // Another read's refresh can commit its session while the record loads or lands, and the
+            // new session's read ends this one, with no second refresh.
+            const replaced = context!.session.get()
+            if (!replaced) throw error
+            if (replaced !== held) return { next: withAccount(replaced) }
             // A refused refresh token ends the session, and the read throws its own refusal. Any
             // other failure of the refresh, such as a network error, keeps the session, and the
             // read throws that failure.

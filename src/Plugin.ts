@@ -266,6 +266,12 @@ export type Context = {
       locked?: boolean | undefined
     }) => Promise<Session.Any | undefined>
     /**
+     * The key of the saved session in the instance's `store`. It names the deployment, the app, the
+     * configured chain, and the configured resource set, so a plugin's record of the session takes
+     * it as the prefix of its own key.
+     */
+    name: string
+    /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
      * adoption in place of no session, or another user's, runs the plugins' `afterSignIn` hooks,

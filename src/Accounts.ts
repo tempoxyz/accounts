@@ -2348,6 +2348,7 @@ export function create<
         ])
         return loaded
       },
+      name,
       reload: session.reload,
       renewing: session.renewing,
       rotations: session.rotations,
