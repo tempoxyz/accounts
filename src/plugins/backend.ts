@@ -707,26 +707,15 @@ export function backend(options: backend.Options) {
           : undefined
         if (!opened || opened.createdAt + opened.lifetime <= Date.now())
           throw new PendingNotFoundError()
-        // Validate the callback before calling `sessions.complete`, so a refused silent sign-in,
-        // a callback without a code, or a non-matching pending cookie wakes no session store.
-        const callback = Callback.url(url)
-        Callback.checkState(callback, { state: opened.pending.state })
+        // Check `state` and `issuer` before calling `sessions.complete`, so a non-matching sealed
+        // cookie (such as from another tab) wakes no session store while matching callbacks still
+        // pass through `sessions.complete` to consume the sign-in.
+        Callback.checkState(Callback.url(url), { state: opened.pending.state })
         if (
           opened.pending.issuer !== undefined &&
           opened.pending.issuer !== Verifier.issuerOf(config)
         )
           throw new PendingNotFoundError()
-        const denial = Callback.error(callback, {
-          redirectUri: opened.pending.redirectUri,
-        })
-        if (denial) throw denial
-        if (!callback.searchParams.getAll('code').at(-1))
-          throw new RequestError({
-            code: 'invalid_request',
-            field: 'code',
-            message: 'Missing `code` in the callback URL. Start sign-in again.',
-            status: 400,
-          })
         // The sessions redeem the code in the same order with a sign-out as a stored sign-in's.
         return sessions.complete({ id, pending: opened.pending, url })
       }
