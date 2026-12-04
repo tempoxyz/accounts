@@ -568,6 +568,38 @@ describe('Store.file', () => {
     ).toMatchInlineSnapshot(`[]`)
   })
 
+  test('behavior: a relative path names the file of the working directory at creation, also after the program changes it', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const cwd = process.cwd()
+    process.chdir(directory)
+    const store = File.create('store.json')
+    await store.setItem('session', 'session-1')
+
+    process.chdir(other)
+    const value = await store.getItem('session')
+    await store.setItem('chain', 'chain-1')
+    process.chdir(cwd)
+    const files = {
+      directory: await Fs.readdir(directory),
+      other: await Fs.readdir(other),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+    await Fs.rm(other, { force: true, recursive: true })
+
+    expect({ files, value }).toMatchInlineSnapshot(`
+      {
+        "files": {
+          "directory": [
+            "store.json",
+          ],
+          "other": [],
+        },
+        "value": "session-1",
+      }
+    `)
+  })
+
   test('behavior: a sign-out of one instance empties the session of the other instances in the process on the file, of one store or of another store of its path', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')

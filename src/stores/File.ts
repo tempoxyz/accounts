@@ -95,7 +95,8 @@ export class NodeRequiredError extends Error {
  * through another store of its path, so a sign-out empties their sessions at once. Another process
  * reads the sign-out only from the file.
  *
- * A path that starts with `~/` starts in the user's home directory. The first write creates the
+ * A path that starts with `~/` starts in the user's home directory. A relative path starts in the
+ * working directory at creation, so a later change of the working directory keeps the file. The first write creates the
  * file and its folders. Keep the file in the user's own folder, since it holds a refresh token and
  * an access key's private key.
  *
@@ -126,7 +127,14 @@ export function create(path?: string): Store.Store {
   // An instance reads a failed store read as no session. A page with this store thus restores no
   // session, and its sign-in fails only at the save, after Tempo ID spent the code.
   const modules = node()
-  const file = path ?? Node.file(modules)
+  // A relative path resolves once, against the working directory at creation, so a program that
+  // changes it later, such as for a subcommand, keeps one file. A path that starts with `~/`
+  // resolves at each use, so a home directory that cannot be read fails only the read or write.
+  const file = (() => {
+    const file = path ?? Node.file(modules)
+    if (file.startsWith('~/')) return file
+    return modules.Path.resolve(file)
+  })()
 
   // Writes run in order, so a later write never lands before an earlier one.
   let pending: Promise<unknown> = Promise.resolve()
@@ -238,9 +246,9 @@ export function create(path?: string): Store.Store {
     // order their refreshes through a lock file of the key, and rotate a refresh token once.
     async lock(key, fn) {
       const { Fs, Path } = node()
-      // The hold awaits `fn`, which can change the working directory, so the lock file of a
-      // relative path is resolved once, and its release removes the same file.
-      const target = Path.resolve(resolve())
+      // The hold awaits `fn`, which can change the working directory. The path is absolute, so its
+      // release removes the same lock file.
+      const target = resolve()
       await Fs.mkdir(Path.dirname(target), { mode: 0o700, recursive: true })
       const digest = new Uint8Array(
         await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)),
