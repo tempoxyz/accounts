@@ -2637,12 +2637,20 @@ export function create<
         if (!current) return { cause: error }
         if (Session.subject(current) !== subject) throw new SignedOutError()
         // Tokens issued for an external resource are always refused on Tempo ID's own routes,
-        // and a refreshed token keeps the same audience, so skip refreshing them.
+        // and a refreshed token keeps the same audience. Reload the store first so a Tempo ID
+        // session that another context saved for the same user can still replace it.
         if (
           current.accessToken &&
           Api.grant(config, current.accessToken).resource
-        )
-          throw error
+        ) {
+          const latest = await context.session.reload().catch(() => current)
+          if (!latest) return { cause: error }
+          if (Session.subject(latest) !== subject) throw new SignedOutError()
+          if (!latest.accessToken || latest.accessToken === accessToken)
+            throw error
+          if (Api.grant(config, latest.accessToken).resource) throw error
+          return undefined
+        }
         // Another call can have replaced the refused token already, and then the read sends its token.
         if (current.accessToken !== accessToken) return undefined
         if (!current.refreshToken) throw error
