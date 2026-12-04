@@ -252,6 +252,9 @@ export function redirect(options: redirect.Options = {}) {
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
+         *   - With `open`, with `invalid_client`, when the code exchange's client authentication
+         *     fails, such as for a rotated `clientSecret`. Check `clientSecret` or
+         *     `clientAssertion`.
          *   - For a refusal of the token response after the code exchange, such as one without a
          *     key authorization, after it revokes the response's refresh token, which no session
          *     holds. Without `open`, `session.get()` on the callback's page revokes it too.
@@ -598,11 +601,25 @@ export function redirect(options: redirect.Options = {}) {
         if (open || typeof location === 'undefined') return Promise.resolve()
         const pending = completing.get(context.config)
         if (pending) return pending
+        // Skip loading the redirect actions on page loads that carry no callback parameters.
+        if (!redirectActionsLoaded) {
+          const params = new URLSearchParams(location.search)
+          if (
+            !params.has('code') &&
+            !params.has('error') &&
+            !params.has('guest') &&
+            !params.has('state')
+          ) {
+            completing.set(context.config, Promise.resolve())
+            return Promise.resolve()
+          }
+        }
         const completion = (async () => {
           const change = context.session.change()
           const config = configOf(context)
           // A page holds one result for each app and chain, a failure too, which applies once.
           const RedirectActions = await import('../actions/redirect.js')
+          redirectActionsLoaded = true
           const result = await RedirectActions.complete(config).catch(
             (error: unknown) => {
               if (typeof error === 'object' && error !== null) {
@@ -758,3 +775,6 @@ function signedOutKey(config: Plugin.Context['config']) {
 
 /** The results and failures of `Actions.redirect.complete` that an instance applied, of every instance on the page. */
 const applied = new WeakSet<object>()
+
+/** Whether the page has loaded the redirect actions to inspect or apply a callback. */
+let redirectActionsLoaded = false
