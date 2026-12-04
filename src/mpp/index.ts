@@ -771,11 +771,12 @@ export function mpp(options: mpp.Options = {}) {
       /**
        * Returns the prover of the instance's session for `options.identity`, or `undefined` without
        * it. Each request reads the session's current tokens, and none once `ended` returns true.
-       * With `options.resend` off, the prover never resends a refused request.
+       * With `options.resend` off, the prover never resends a refused request. A function decides at
+       * each request, as for a session manager that sends a streamed body.
        */
       function prover(
         ended: () => boolean,
-        options: { resend?: boolean | undefined } = {},
+        options: { resend?: boolean | (() => boolean) | undefined } = {},
       ) {
         if (!scope) return undefined
         const read = async () => {
@@ -863,9 +864,17 @@ export function mpp(options: mpp.Options = {}) {
         // mppx copies each request of a prover with `retry` before it sends it, so it can resend
         // it. A copy of a streamed body holds the whole upload in memory, so a request that cannot
         // go again takes the prover without `retry`.
-        return options.resend === false
-          ? { ...identity, retry: undefined }
-          : identity
+        const { resend } = options
+        if (resend === false) return { ...identity, retry: undefined }
+        if (typeof resend !== 'function') return identity
+        // mppx reads `retry` at each send, so the getter decides for each request of a session
+        // manager.
+        const retry: typeof identity.retry = (...args) =>
+          identity.retry(...args)
+        return Object.defineProperty({ ...identity }, 'retry', {
+          enumerable: true,
+          get: () => (resend() ? retry : undefined),
+        })
       }
 
       function payer(
@@ -874,7 +883,7 @@ export function mpp(options: mpp.Options = {}) {
           balance?: boolean | undefined
           check?: (() => void) | undefined
           page?: boolean | undefined
-          resend?: boolean | undefined
+          resend?: boolean | (() => boolean) | undefined
           signal?: AbortSignal | undefined
         } = {},
       ) {
@@ -1369,10 +1378,12 @@ export function mpp(options: mpp.Options = {}) {
         }
         // The calls of `close` in progress, whose final voucher the access key signs.
         const closing = { count: 0 }
+        const streams = streaming()
         const manager = payer(overrides, {
           check: () => {
             if (closing.count === 0) check()
           },
+          resend: streams.resend,
         }).session(parameters)
         // The manager's getters read its own state, so the guard inherits them.
         return Object.create(manager, {
@@ -1389,13 +1400,17 @@ export function mpp(options: mpp.Options = {}) {
           fetch: {
             value: async (...args: Parameters<mpp.SessionManager['fetch']>) => {
               check()
-              return manager.fetch(...args).catch(rethrow)
+              return streams
+                .send(args, () => manager.fetch(...args))
+                .catch(rethrow)
             },
           },
           sse: {
             value: async (...args: Parameters<mpp.SessionManager['sse']>) => {
               check()
-              return manager.sse(...args).catch(rethrow)
+              return streams
+                .send(args, () => manager.sse(...args))
+                .catch(rethrow)
             },
           },
           topUp: {
@@ -1495,10 +1510,12 @@ export function mpp(options: mpp.Options = {}) {
         // The calls of `close` in progress. Their final voucher signs the amount spent, and the
         // manager refuses new vouchers while it closes, so the access key signs for them.
         const closing = { count: 0 }
+        const streams = streaming()
         const manager = payer(overrides, {
           check: () => {
             if (closing.count === 0) check()
           },
+          resend: streams.resend,
         }).session(parameters)
         // The manager keeps its access key, so only a deposit resolves a failure of its channel's
         // open or top-up, which the manager signs again at the next call.
@@ -1532,7 +1549,7 @@ export function mpp(options: mpp.Options = {}) {
               funded(
                 async () => {
                   await checkStored()
-                  return manager.fetch(...args)
+                  return streams.send(args, () => manager.fetch(...args))
                 },
                 {
                   replayable: () => resendable(...args),
@@ -1545,7 +1562,7 @@ export function mpp(options: mpp.Options = {}) {
               funded(
                 async () => {
                   await checkStored()
-                  return manager.sse(...args)
+                  return streams.send(args, () => manager.sse(...args))
                 },
                 {
                   replayable: () => resendable(...args),
@@ -3163,6 +3180,34 @@ function transaction(serialized: string) {
     }
   } catch {
     return undefined
+  }
+}
+
+/**
+ * Returns the count of a session manager's requests that send a body that cannot go again. While
+ * one sends, `resend` returns `false`, so mppx copies no request of the manager. A copy of a
+ * streamed body holds the whole upload in memory. A request that sends at the same time resends
+ * no refused request.
+ */
+function streaming() {
+  let count = 0
+  return {
+    resend: () => count === 0,
+    async send<value>(
+      args: readonly [
+        input: RequestInfo | URL,
+        init?: { body?: unknown } | undefined,
+      ],
+      fn: () => Promise<value>,
+    ) {
+      if (resendable(...args)) return fn()
+      count += 1
+      try {
+        return await fn()
+      } finally {
+        count -= 1
+      }
+    },
   }
 }
 
