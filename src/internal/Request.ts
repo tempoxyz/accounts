@@ -12,8 +12,7 @@ import {
 } from '../Accounts.js'
 import type * as Funding from './Funding.js'
 import * as Pending from './Pending.js'
-import * as Permissions from '../Permissions.js'
-import * as AccessKey from './AccessKey.js'
+import * as Permissions from './Permissions.js'
 import * as Api from './Api.js'
 
 /** Unpadded URL-safe Base64, as PKCE and `key_authorization` use. */
@@ -54,7 +53,7 @@ export async function authorizeUrl(
   // Another party holds an access key named by its address, so the page keeps no material for it.
   const resolved =
     accessKey && !('address' in accessKey)
-      ? await AccessKey.resolve(accessKey)
+      ? await (await import('./AccessKey.js')).resolve(accessKey)
       : undefined
   const authorization = (() => {
     if (!accessKey) return undefined
@@ -82,6 +81,7 @@ export async function authorizeUrl(
         }
       : {}),
     redirectUri,
+    silent: options.prompt === 'none',
     // `Bytes.random` needs only `crypto.getRandomValues`, which React Native polyfills.
     state: Base64.fromBytes(Bytes.random(16), base64url),
     verifier: Base64.fromBytes(Bytes.random(32), base64url),

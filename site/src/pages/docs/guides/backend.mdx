@@ -404,6 +404,87 @@ export const accounts = Accounts.create({
 
 :::
 
+### Skip the login page
+
+An app that keeps a login page can send a user with a Tempo ID session straight past it. On the login page, `handler.authenticate` runs in `silent` mode with `returnTo`. A browser with a Tempo ID session returns signed in to `returnTo`, with no page on the way. Any other browser returns to the login page, signed out. An app on another site than Tempo ID adds `hint: false`, since the hint cookie reaches only Tempo ID's own domain.
+
+```ts [server.ts]
+app.get('/login', async (c) => {
+  // [!code hl:start]
+  const result = await accounts.handler.authenticate(c.req.raw, {
+    mode: 'silent',
+    returnTo: '/dashboard',
+  })
+  // [!code hl:end]
+  if (result.type === 'response') return result.response
+  if (result.type === 'session') return c.redirect('/dashboard')
+  return c.html(loginPage)
+})
+```
+
+A `returnTo` on another origin returns to `/`.
+
+### Follow a switch of account
+
+If the browser signs in to Tempo ID as another user, the app follows on the next page load. The `tempo-id-signed-in` cookie names the browser's Tempo ID session, and each check saves it. If it changes, <SourceLink name="authenticate" path="src/Accounts.ts">`handler.authenticate`</SourceLink> checks the session with `prompt=none`, in either mode, and needs no code of the app. The first page after a sign-in checks once.
+
+Another user's session replaces the app's. On a page that requires an access key, both sessions end, and the next sign-in requests the access key. The same user keeps the app's session, with its access keys, as does a check that Tempo ID refuses. An app on another site receives no cookie, so no check runs.
+
+### Seal sign-ins in a cookie
+
+With `secret`, the plugin seals each redirect sign-in without an access key into its pending cookie, with AES-256-GCM. The start then writes nothing to the store. The callback passes the sign-in to the sessions, which redeem the code with their own client credentials. With `Sessions.durableObject`, the object's configuration holds them.
+
+```ts [tempo.config.ts]
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  clientId: process.env.APP_URL,
+  clientSecret: process.env.CLIENT_SECRET,
+  plugins: [
+    backend({
+      // [!code hl]
+      secret: process.env.AUTH_SECRET, // openssl rand -base64 32
+      sessions: Sessions.durableObject(env.SESSIONS),
+    }),
+  ],
+})
+```
+
+A sign-in with an access key keeps its state in the store, since it holds the access key's private key. A new secret ends the sign-ins in progress.
+
+An app that completes the sign-in in its own callback seals its state with <SourceLink name="seal" path="src/internal/Seal.ts">`Seal`</SourceLink> of `accounts/internal`, as the plugin does. `Seal.open` returns `undefined` for a value that another secret or context sealed.
+
+```ts [server.ts]
+import { Seal } from 'accounts/internal'
+
+const secret = process.env.AUTH_SECRET! // openssl rand -base64 32
+const state = crypto.randomUUID()
+
+const sealed = await Seal.seal({ returnTo: '/notes', state }, { context: state, secret })
+const opened = await Seal.open(sealed, { context: state, secret })
+```
+
+### Share an origin with other apps
+
+The cookies start with `__Host-tempo-id.` by default. An app under a path of an origin that other apps share, such as `https://tempo.com/console`, sets <SourceLink name="backend" path="src/plugins/backend.ts">`cookie`</SourceLink>. The routes then read and write only the cookies of its prefix, and keep the cookies of the other apps.
+
+```ts [tempo.config.ts]
+export const accounts = Accounts.create({
+  clientId: 'https://tempo.com',
+  handler: { basePath: '/console/api' },
+  plugins: [
+    backend({
+      // [!code hl]
+      cookie: { prefix: 'tempo-console' },
+      sessions: Sessions.durableObject(env.SESSIONS),
+    }),
+  ],
+})
+```
+
+Each cookie keeps `__Host-` and the path `/`, so a sibling host cannot set one. The browser sends the cookies to each path of the origin, so each app there reads only its own prefix.
+
+Without a valid `returnTo`, the callback returns to `/`. An app under a path passes `returnTo` on each sign-in, such as `/console/api/auth/login?returnTo=/console`. A callback in a tab that no script opened always returns to `/?error=invalid_request`, at the origin's root.
+
 ### Write sign-in routes
 
 An app with its own paths or cookie names calls the plugin's actions in place of <SourceLink name="handler" path="src/Accounts.ts">`accounts.handler`</SourceLink>, and sets the cookie itself.

@@ -480,7 +480,7 @@ describe('create', () => {
 
   /** Returns an instance whose `test.commit` commits a session, as a sign-in does. */
   function create(
-    options: Pick<Accounts.create.Options, 'clientId' | 'store'>,
+    options: Pick<Accounts.create.Options, 'clientId' | 'resource' | 'store'>,
   ) {
     return Accounts.create({
       chain: 42431,
@@ -602,6 +602,65 @@ describe('create', () => {
           "id/store.json 600",
         ],
         "status": "other@example.com",
+      }
+    `)
+  })
+
+  test('keeps sessions for different configured resources apart in a shared store and shares equivalent resource sets', async () => {
+    const entry = (accessToken: string) =>
+      Session.from({
+        ...session(),
+        accessToken,
+        refreshToken: `refresh-${accessToken}`,
+      })
+    await create({
+      clientId: 'cli:mcp-example',
+      resource: 'https://mcp-a.example/mcp',
+    }).test.commit(entry('token-a'))
+    await create({
+      clientId: 'cli:mcp-example',
+      resource: 'https://mcp-b.example/mcp',
+    }).test.commit(entry('token-b'))
+    await create({
+      clientId: 'cli:mcp-example',
+      resource: ['https://mcp-a.example/mcp', 'https://mcp-b.example/mcp'],
+    }).test.commit(entry('token-ab'))
+
+    const [mcpA, mcpAArray, mcpB, multiBA, plain] = await Promise.all([
+      create({
+        clientId: 'cli:mcp-example',
+        resource: 'https://mcp-a.example/mcp',
+      }).session.get(),
+      create({
+        clientId: 'cli:mcp-example',
+        resource: ['https://mcp-a.example/mcp'],
+      }).session.get(),
+      create({
+        clientId: 'cli:mcp-example',
+        resource: 'https://mcp-b.example/mcp',
+      }).session.get(),
+      create({
+        clientId: 'cli:mcp-example',
+        resource: ['https://mcp-b.example/mcp', 'https://mcp-a.example/mcp'],
+      }).session.get(),
+      create({
+        clientId: 'cli:mcp-example',
+      }).session.get(),
+    ])
+
+    expect({
+      mcpA: mcpA?.accessToken,
+      mcpAArray: mcpAArray?.accessToken,
+      mcpB: mcpB?.accessToken,
+      multiBA: multiBA?.accessToken,
+      plain: plain?.accessToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "mcpA": "token-a",
+        "mcpAArray": "token-a",
+        "mcpB": "token-b",
+        "multiBA": "token-ab",
+        "plain": undefined,
       }
     `)
   })
@@ -3229,9 +3288,65 @@ describe('session.fetch', () => {
 
     expect(errors.map(String)).toMatchInlineSnapshot(`
       [
-        "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
-        "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
+        "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
+        "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
       ]
+    `)
+  })
+
+  test('throws SignedOutError that names the expired access token, and keeps the session, for a session with an access key and no refresh token', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    // A sign-in without `offline_access`, as on `Store.memory`, holds no refresh token, and its
+    // access key outlives its access token.
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 42431,
+              keyAuthorization: KeyAuthorization.toRpc(
+                await owner.signKeyAuthorization(
+                  { address: accessKey.address, type: 'secp256k1' },
+                  { chainId: 42431n },
+                ),
+              ),
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .fetch({ url: 'http://127.0.0.1:9/me' })
+      .catch((error: unknown) => error)
+
+    expect({
+      error: String(error),
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
+        "status": "signedIn",
+      }
     `)
   })
 
@@ -3269,8 +3384,8 @@ describe('session.fetch', () => {
 
     expect(results.map(String)).toMatchInlineSnapshot(`
       [
-        "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
-        "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
+        "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
+        "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
       ]
     `)
   })
@@ -3373,6 +3488,269 @@ describe('session.fetch', () => {
     } finally {
       await new Promise((resolve) => server.close(resolve))
     }
+  })
+
+  test('returns the refusal, and does not resend, when a shared session switches to another resource for the same user before retry', async () => {
+    const jwt = (aud: readonly string[], jti: string) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud, jti, sub: 'user_1' },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const store = Store.memory()
+    const sent: string[] = []
+    let name = ''
+    let tokenB = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/oauth2/token') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: tokenB,
+            expires_in: 300,
+            refresh_token: 'refresh-b-2',
+            token_type: 'Bearer',
+          }),
+        )
+        return
+      }
+      const auth = String(request.headers.authorization ?? '')
+      sent.push(`${request.method} ${request.url} ${auth}`)
+      // While the endpoint holds the first request, another process signs the same user in for
+      // another resource in the shared store.
+      Promise.resolve(
+        store.setItem(name, {
+          state: {
+            session: Session.from({
+              accessToken: tokenB,
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-b',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        }),
+      )
+        .then(() => {
+          response.writeHead(401, {
+            'content-type': 'application/json',
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end('{"error":"invalid_token"}')
+        })
+        .catch(() => {
+          response.writeHead(500).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    const tokenA = jwt(
+      ['https://mcp-a.example/mcp', `${origin}/oauth2/userinfo`],
+      'a-1',
+    )
+    tokenB = jwt(
+      ['https://mcp-b.example/mcp', `${origin}/oauth2/userinfo`],
+      'b-1',
+    )
+    name = `tempo-id:session:${JSON.stringify([origin, 'cli:mcp-example', 42431])}`
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:mcp-example',
+      store,
+      url: origin,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: tokenA,
+          expiresAt: Date.now() + 30 * 60 * 1000,
+          refreshToken: 'refresh-a',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const response = await accounts.session.fetch({
+        init: { body: '{}', method: 'POST' },
+        url: `${origin}/mcp`,
+      })
+
+      expect({
+        requests: sent.length,
+        sentTokenB: sent.some((line) => line.includes(tokenB)),
+        status: response.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": 1,
+          "sentTokenB": false,
+          "status": 401,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('resends after a refusal when the refreshed token keeps the same audience in a different order', async () => {
+    const jwt = (aud: readonly string[], jti: string) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud, jti, sub: 'user_1' },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const calls: string[] = []
+    let firstToken = ''
+    let refreshedToken = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/oauth2/token') {
+        calls.push('refresh')
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: refreshedToken,
+            expires_in: 300,
+            refresh_token: 'refresh-new',
+            token_type: 'Bearer',
+          }),
+        )
+        return
+      }
+      const auth = String(request.headers.authorization ?? '')
+      calls.push(auth === `Bearer ${firstToken}` ? 'first' : 'refreshed')
+      if (auth === `Bearer ${firstToken}`) {
+        response.writeHead(401, {
+          'content-type': 'application/json',
+          'www-authenticate': 'Bearer error="invalid_token"',
+        })
+        response.end('{"error":"invalid_token"}')
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end('{"ok":true}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    firstToken = jwt(
+      ['https://mcp.example/mcp', `${origin}/oauth2/userinfo`],
+      'tok-1',
+    )
+    refreshedToken = jwt(
+      [`${origin}/oauth2/userinfo`, 'https://mcp.example/mcp'],
+      'tok-2',
+    )
+    const store = Store.memory()
+    const name = `tempo-id:session:${JSON.stringify([origin, 'cli:mcp-example', 42431, ['https://mcp.example/mcp']])}`
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:mcp-example',
+      resource: 'https://mcp.example/mcp',
+      store,
+      url: origin,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: firstToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-old',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const response = await accounts.session.fetch({
+        init: { body: '{}', method: 'POST' },
+        url: `${origin}/mcp`,
+      })
+
+      expect({ calls, status: response.status }).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "first",
+            "refresh",
+            "refreshed",
+          ],
+          "status": 200,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('throws SignedOutError, and sends no request, when another context replaces the shared session with another resource for the same user while the access token expires', async () => {
+    const jwt = (aud: readonly string[], jti: string) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud, jti, sub: 'user_1' },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const tokenA = jwt(['https://mcp-a.example/mcp'], 'a-1')
+    const tokenB = jwt(['https://mcp-b.example/mcp'], 'b-1')
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:mcp-example',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","cli:mcp-example",42431]'
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: tokenA,
+          expiresAt: Date.now() - 1000,
+          refreshToken: 'refresh-a',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+    // Another process signs the same user in for another resource in the shared store.
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: tokenB,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-b',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+
+    const error = await accounts.session
+      .fetch({ url: 'http://127.0.0.1:9/mcp' })
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
   })
 })
 
@@ -4689,6 +5067,77 @@ describe('session.status', () => {
         "signedOut > signedIn user@example.com",
         "signedIn > signedOut undefined",
       ]
+    `)
+  })
+
+  test('holds `pending` with no `signedOut` flash when `session.get` with `reauthorize` follows `status.subscribe` in the same turn', async () => {
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+    accounts.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+    const authorized = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const session = await accounts.session.get({
+      reauthorize: async () => {
+        await accounts.test.commit(authorized)
+        return authorized
+      },
+    })
+
+    expect({ email: session?.user.email, statuses }).toMatchInlineSnapshot(`
+      {
+        "email": "user@example.com",
+        "statuses": [
+          "pending > signedIn",
+        ],
+      }
+    `)
+  })
+
+  test('holds `pending` with no `signedOut` flash when `authorize` follows `status.subscribe` in the same turn', async () => {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-deploy',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+    accounts.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+
+    const error = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({ error, statuses }).toMatchInlineSnapshot(`
+      {
+        "error": "rejected",
+        "statuses": [
+          "pending > signedOut",
+        ],
+      }
     `)
   })
 })

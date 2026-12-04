@@ -175,25 +175,30 @@ test.describe('third-party app', () => {
     page,
   }) => {
     await page.goto(urls.dialog)
+    // The cover shows once the frame requests the code. The email's submit passed the frame's check
+    // by then, since the frame requests a popup for an action that it finds covered. The cover stays
+    // past the code's arrival, so `signIn` fills the code only once it goes.
+    const covered = new Promise<void>((resolve) => {
+      void page.route(`${TempoId.url}/v1/auth/code`, async (route) => {
+        await page.evaluate(() => {
+          const cover = document.createElement('div')
+          cover.popover = 'manual'
+          cover.style.cssText =
+            'background: white; border: 0; height: 100vh; inset: 0; margin: 0; opacity: 0.5; pointer-events: none; width: 100vw;'
+          document.body.append(cover)
+          cover.showPopover()
+          setTimeout(() => cover.remove(), 3_000)
+        })
+        resolve()
+        await route.continue()
+      })
+    })
 
     await test.step('signs in while a cover hides the content of the frame', async () => {
       await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.signIn(await Playwright.dialog(page), {
-        code,
-        email,
-        // The cover lets clicks through, and stays past the code's arrival, so the frame holds the
-        // email's submit and the code until it goes.
-        filled: () =>
-          page.evaluate(() => {
-            const cover = document.createElement('div')
-            cover.popover = 'manual'
-            cover.style.cssText =
-              'background: white; border: 0; height: 100vh; inset: 0; margin: 0; opacity: 0.5; pointer-events: none; width: 100vw;'
-            document.body.append(cover)
-            cover.showPopover()
-            setTimeout(() => cover.remove(), 3_000)
-          }),
-      })
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      // A sign-in that never showed the cover would not check the wait of `signIn`.
+      await covered
       const session = await Playwright.outcome(page, { name: 'Sign in' })
 
       expect(session).toMatchObject({ state: 'fulfilled', value: { email } })

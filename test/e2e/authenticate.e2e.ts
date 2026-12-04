@@ -2,10 +2,11 @@
  * Tests `handler.authenticate` on the backend test app, whose Worker runs it before each page of
  * `/authenticated/` renders: the redirect of a signed-out navigation to Tempo ID, the return of a
  * browser that holds a Tempo ID session with no Tempo ID page, the silent mode's return of a
- * browser without one, and the new sign-in after a sign-out from the app.
+ * browser without one, the new sign-in after a sign-out from the app, and the switch of the app's
+ * session after the browser switches Tempo ID session.
  * @module
  */
-import type { Page } from '@playwright/test'
+import type { BrowserContext, Page } from '@playwright/test'
 import * as Apps from '../Apps.js'
 import * as Playwright from '../Playwright.js'
 import { expect, test } from '../Playwright.js'
@@ -44,6 +45,37 @@ function enter(page: Page, options: enter.Options) {
     await expect(page.locator('#session')).toHaveText(`Signed in as ${email}`)
     await capture('signed in')
   })
+}
+
+/**
+ * Sets Tempo ID's presence mark on the app's host to `value`, as Tempo ID sets it on its account
+ * hint domain. The local Tempo ID sets none, since it runs without one.
+ */
+function mark(context: BrowserContext, options: { value: string }) {
+  return context.addCookies([
+    { name: 'tempo-id-signed-in', url: Apps.backend.url, value: options.value },
+  ])
+}
+
+/**
+ * Signs `email` in on Tempo ID's own sign-in page in a new Tempo ID session, without a sign-out,
+ * so the earlier Tempo ID session stays, as after a sign-in as another user on Tempo ID.
+ */
+async function switchTo(
+  context: BrowserContext,
+  options: { code: Playwright.Code; email: string; page: Page },
+) {
+  const { code, email, page } = options
+  // The app and the local Tempo ID share a host, so every cookie other than the app's is Tempo ID's.
+  for (const cookie of await context.cookies(TempoId.url))
+    if (
+      !cookie.name.startsWith('__Host-tempo-id.') &&
+      cookie.name !== 'tempo-id-signed-in'
+    )
+      await context.clearCookies({ name: cookie.name })
+  await page.goto(`${TempoId.url}/login`)
+  await Playwright.signIn(page, { code, email })
+  await page.waitForURL(`${TempoId.url}/`)
 }
 
 declare namespace enter {
@@ -172,6 +204,61 @@ test.describe('authenticate', () => {
 
       await expect(page.locator('#session')).toHaveText(`Signed in as ${email}`)
       await capture('signed in again')
+    })
+  })
+  test("follows a switch of the browser's Tempo ID session to another user, keeps the session of the same user, and checks each mark once", async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    const other = email.replace('@', '+other@')
+    const sid = async () =>
+      (await context.cookies(Apps.backend.url)).find(
+        (cookie) => cookie.name === '__Host-tempo-id.sid',
+      )?.value
+
+    await mark(context, { value: 'first' })
+    await enter(page, { capture, code, email })
+
+    await test.step('signs the app in as the other user after the browser signs in to Tempo ID as that user', async () => {
+      const before = await sid()
+      await switchTo(context, { code, email: other, page })
+      await mark(context, { value: 'other' })
+      const urls = documents(page)
+
+      await page.goto(requiredUrl)
+
+      await expect(page.locator('#session')).toHaveText(`Signed in as ${other}`)
+      expect(urls.filter((value) => value.startsWith(TempoId.url))).toEqual([])
+      expect(await sid()).not.toBe(before)
+      await capture('signed in as the other user')
+    })
+
+    await test.step('checks no more at a reload with the same mark', async () => {
+      const requests: string[] = []
+      page.on('request', (request) => requests.push(request.url()))
+
+      await page.reload()
+
+      await expect(page.locator('#session')).toHaveText(`Signed in as ${other}`)
+      expect(requests.filter((value) => value.startsWith(TempoId.url))).toEqual(
+        [],
+      )
+      await capture('no check at a reload')
+    })
+
+    await test.step('keeps the app’s session after a new Tempo ID session of the same user', async () => {
+      const before = await sid()
+      await switchTo(context, { code, email: other, page })
+      await mark(context, { value: 'again' })
+
+      await page.goto(requiredUrl)
+
+      await expect(page.locator('#session')).toHaveText(`Signed in as ${other}`)
+      expect(await sid()).toBe(before)
+      await capture('same session after a new Tempo ID session')
     })
   })
 })

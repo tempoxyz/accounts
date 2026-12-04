@@ -1967,7 +1967,6 @@ describe('wagmi', () => {
 
     expect(actions).toMatchInlineSnapshot(`
       [
-        "actions/account.ts",
         "actions/funding.ts",
       ]
     `)
