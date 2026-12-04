@@ -396,6 +396,7 @@ export function redirect(options: redirect.Options = {}) {
             // overlap, only the first marks. A start that sends no request rolls the mark back, and
             // a failed pushed request waits a minute.
             let pushed = false
+            const baseFetch = config.fetch ?? globalThis.fetch
             const startConfig = Object.defineProperties(
               Object.create(Object.getPrototypeOf(config)),
               {
@@ -410,7 +411,7 @@ export function redirect(options: redirect.Options = {}) {
                   configurable: true,
                   enumerable: true,
                   value: ((...args: Parameters<typeof fetch>) => {
-                    const response = (config.fetch ?? globalThis.fetch)(...args)
+                    const response = baseFetch(...args)
                     pushed = true
                     return response
                   }) as typeof fetch,
