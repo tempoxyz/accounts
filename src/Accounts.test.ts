@@ -8129,7 +8129,7 @@ describe('Plugin.Context.session.refresh', () => {
     `)
   })
 
-  test('runs `before` before the request, and sends no request when it rejects', async () => {
+  test('runs `before` before the request, and sends no request and keeps the session when it rejects, also with a refusal marked `signedIn`', async () => {
     const store = Store.memory()
     await store.setItem(
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
@@ -8184,6 +8184,22 @@ describe('Plugin.Context.session.refresh', () => {
         refreshToken: 'refresh-token-0',
       })
       .catch((error: Error) => error.message)
+    // Tempo ID refused no token of the session, so a refusal from `before` never ends it.
+    const refused = await context!.session
+      .refresh({
+        before: () =>
+          Promise.reject(
+            new Accounts.RequestError({
+              code: 'invalid_token',
+              message: 'The access token is invalid.',
+              reason: 'invalid_token',
+              signedIn: true,
+              status: 401,
+            }),
+          ),
+        refreshToken: 'refresh-token-0',
+      })
+      .catch((error: Accounts.RequestError) => error.reason)
     const kept = context!.session.get()?.accessToken
     const refreshed = await context!.session.refresh({
       before: () => {
@@ -8198,6 +8214,7 @@ describe('Plugin.Context.session.refresh', () => {
       failed,
       kept,
       refreshed: refreshed?.accessToken,
+      refused,
     }).toMatchInlineSnapshot(`
       {
         "events": [
@@ -8207,6 +8224,7 @@ describe('Plugin.Context.session.refresh', () => {
         "failed": "The record failed.",
         "kept": "access-token-0",
         "refreshed": "access-token-1",
+        "refused": "invalid_token",
       }
     `)
   })

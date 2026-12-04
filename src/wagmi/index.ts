@@ -1749,8 +1749,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // account, whose own read would send a second request.
       const accessToken = await (async () => {
         // A session that a refresh after a refused read issued sends the access token that Tempo ID
-        // issued, whatever its lifetime, so the read never rotates the tokens a second time.
-        if (reads.recovered.has(held) || held.expiresAt - 5_000 > Date.now()) {
+        // issued while it holds, also within 5 seconds of its expiry, so the read never rotates the
+        // tokens a second time. An expired one refreshes, as every other session does.
+        const live = reads.recovered.has(held)
+          ? held.expiresAt > Date.now()
+          : held.expiresAt - 5_000 > Date.now()
+        if (live) {
           Api.checkBound(getInstance().config, {
             accessToken: held.accessToken,
           })

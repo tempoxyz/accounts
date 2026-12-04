@@ -2448,6 +2448,79 @@ describe('tempoId', () => {
     `)
   })
 
+  test('refreshes the expired access token of a session that a refresh after a refused Tempo Account read issued, when a later connect reads its Tempo Account, on a local chain', async () => {
+    const store = Store.memory()
+    await saveSession(store)
+    // Tempo ID refuses the first access token. The first refresh issues tokens that expire in
+    // 1 second, and the first read of them fails without an answer.
+    const requests: string[] = []
+    const config = createConfig({
+      chains: [tempoLocalnet],
+      connectors: [
+        tempoId({
+          clientId: 'client_1',
+          fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+            const request = record(requests, new Request(input, init))
+            const authorization = request.headers.get('authorization')
+            if (new URL(request.url).pathname === '/oauth2/token') {
+              const index = requests.filter((entry) =>
+                entry.startsWith('POST /oauth2/token'),
+              ).length
+              return Promise.resolve(
+                tokens(requests, { expiresIn: index === 1 ? 1 : undefined }),
+              )
+            }
+            if (authorization === 'Bearer access-token-0')
+              return Promise.resolve(refusal())
+            if (authorization === 'Bearer access-token-1') {
+              const reads = requests.filter(
+                (entry) => entry === 'GET /v1/account Bearer access-token-1',
+              ).length
+              if (reads === 1)
+                return Promise.reject(new TypeError('Failed to fetch'))
+              return Promise.resolve(refusal())
+            }
+            return Promise.resolve(tempoAccount())
+          }) as typeof globalThis.fetch,
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempoLocalnet.id]: http() },
+    })
+    const connector = config.connectors[0]!
+    const settle = (error: unknown) =>
+      error instanceof Accounts.RequestError
+        ? (error.reason ?? error.message)
+        : String(error)
+
+    const first = await connector.connect().catch(settle)
+    const expiresAt = Date.now() + 1_000
+    await expect
+      .poll(() => Date.now() > expiresAt, { interval: 100, timeout: 3_000 })
+      .toBe(true)
+    const second = await connector.connect().catch(settle)
+
+    expect({ first, requests, second }).toMatchInlineSnapshot(`
+      {
+        "first": "The account read received no response. Check the connection, and read the account again.",
+        "requests": [
+          "GET /v1/account Bearer access-token-0",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-2",
+        ],
+        "second": {
+          "accounts": [
+            "0x000000000000000000000000000000000000dEaD",
+          ],
+          "chainId": 1337,
+        },
+      }
+    `)
+  })
+
   test('throws the refusal of a session that another instance on the store saved after a refresh after a refused read, also with the expiry of the refused session, on a local chain', async () => {
     const store = Store.memory()
     const expiresAt = Date.now() + 30 * 60 * 1000

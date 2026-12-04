@@ -115,8 +115,9 @@ export function refresh(
       update: true,
     })
     // The caller's record of the request lands before the record of the pending rotation, so a
-    // failed record of the caller leaves no pending rotation. A failed record sends no request.
-    if (before) await before().catch(change.fail)
+    // failed record of the caller leaves no pending rotation. A failed record sends no request,
+    // and its error rejects as it is: Tempo ID refused no token, so the session stays.
+    if (before) await before()
     // The store records the pending rotation before Tempo ID can rotate the token, so no context
     // revokes a rotated token as a reuse. A refresh whose record fails sends no request.
     await change.prepare().catch(change.fail)
