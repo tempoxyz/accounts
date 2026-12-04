@@ -3706,6 +3706,138 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('sends one refresh request, and keeps the tokens of a sign-in of the same user, for a session.refresh that joins the refresh after a refusal whose save that sign-in supersedes', async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let held = false
+    let release = () => {}
+    const saved = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    // After the token response, the store holds each read until the test releases it, as a slow
+    // store does, so the instance holds the refused access token after the response.
+    const store: Store.Store = {
+      ...memory,
+      getItem: async (key) => {
+        if (requests.includes('POST /oauth2/token')) {
+          held = true
+          await saved
+        }
+        return memory.getItem(key)
+      },
+    }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          // An exchange ends in a later millisecond than it starts, as over a network.
+          const sentAt = Date.now()
+          await expect.poll(() => Date.now()).toBeGreaterThan(sentAt)
+          requests.push(`${request.method} ${pathname}`)
+          const count = requests.filter(
+            (entry) => entry === 'POST /oauth2/token',
+          ).length
+          return Promise.resolve(
+            Response.json({
+              access_token: `access-token-${count}`,
+              expires_in: 300,
+              refresh_token: `refresh-token-${count}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.get('authorization')}`,
+        )
+        if (request.headers.get('authorization') === 'Bearer access-token')
+          return Promise.resolve(
+            Response.json(
+              { error: 'invalid_token' },
+              {
+                headers: {
+                  'www-authenticate': 'Bearer error="invalid_token"',
+                },
+                status: 401,
+              },
+            ),
+          )
+        return Promise.resolve(Response.json({ ok: true }))
+      }) as typeof globalThis.fetch,
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const response = accounts.session.fetch({
+      url: 'https://api.example.com/a',
+    })
+    await expect.poll(() => held).toBe(true)
+    const receivedAt = Date.now()
+    await expect.poll(() => Date.now()).toBeGreaterThan(receivedAt)
+    const refreshed = accounts.session.refresh()
+    const startedAt = Date.now()
+    await expect.poll(() => Date.now()).toBeGreaterThan(startedAt)
+    // A sign-in of the same user, after the call started, commits before the refresh saves its
+    // tokens.
+    const committed = accounts.test.commit(
+      Session.from({
+        accessToken: 'access-token-signed-in',
+        expiresAt: Date.now() + 300_000,
+        receivedAt: Date.now(),
+        refreshToken: 'refresh-token-signed-in',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    )
+    release()
+    const [status, session] = await Promise.all([
+      response.then((response) => response.status),
+      refreshed,
+      committed,
+    ])
+
+    expect({
+      accessToken: session?.accessToken,
+      requests,
+      status,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-signed-in",
+        "requests": [
+          "GET /a Bearer access-token",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke null",
+          "GET /a Bearer access-token-signed-in",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
   test('sends one refresh request, and keeps the session of another user, for a later refusal that joins the refresh after a first refusal whose save a sign-in of that user supersedes', async () => {
     const memory = Store.memory()
     const name =

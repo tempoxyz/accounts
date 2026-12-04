@@ -2622,21 +2622,25 @@ export function create<
         ? undefined
         : (exchanging_last.get(accessToken) ??
           recovering.get(accessToken)?.at(-1)?.promise)
+    // A sign-in of another user, or for another resource, during the joined refresh keeps its
+    // session, so the call never rotates its grant.
+    const held = context.session.get()
+    // A refresh after the joined one starts later than the call, so it judges tokens by the start
+    // of the call, and keeps those of a sign-in during the wait.
+    const started = { at: Date.now(), session: held }
     const own = async (): Promise<Recovery> => {
       let issued: string | undefined
       const session = await Refresh.refresh(context, {
         received(accessToken) {
           issued = accessToken
         },
+        started,
       })
       return {
         received: issued !== undefined && session?.accessToken === issued,
         session,
       }
     }
-    // A sign-in of another user, or for another resource, during the joined refresh keeps its
-    // session, so the call never rotates its grant.
-    const held = context.session.get()
     const next = (): Promise<Recovery> | Recovery => {
       const current = context.session.get()
       if (held && current && !sameSession(current, { other: held }))

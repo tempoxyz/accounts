@@ -25,8 +25,10 @@ export function refresh(
 ): Promise<Session.Any | undefined> {
   const { margin, refusedToken, requestedAt } = options
   // The instance's session, and the time, when the call starts, before it waits for the lock.
-  const started = context.session.get()
-  const startedAt = Date.now()
+  const started = options.started
+    ? options.started.session
+    : context.session.get()
+  const startedAt = options.started ? options.started.at : Date.now()
 
   // One refresh runs at a time, also across a browser's tabs, and each reads the stored session
   // first, so it never sends a refresh token that another tab rotated.
@@ -364,6 +366,18 @@ export declare namespace refresh {
      * received earlier, or in the same millisecond, refresh. Needs `refusedToken`.
      */
     requestedAt?: number | undefined
+    /**
+     * The instance's session, and the time in milliseconds since the epoch, when the caller's
+     * operation started, such as a call that waited for another refresh first. Tokens that a refresh
+     * or a sign-in saved after that time return without a request. Defaults to the session and the
+     * time at the start of the call.
+     */
+    started?:
+      | {
+          at: number
+          session: Session.Any | undefined
+        }
+      | undefined
   }
 }
 
