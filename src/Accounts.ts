@@ -2785,7 +2785,25 @@ export function create<
                 refusedToken,
                 requestedAt,
               })
-            return replaced ? result : exchange()
+            if (replaced) return result
+            // A refusal of the adopted access token shares this exchange, so its tokens refresh once.
+            const followed = exchange()
+            const { accessToken } = session
+            if (accessToken === undefined) return followed
+            const entry = { promise: followed, requestedAt: Date.now() }
+            const remove = () => {
+              const rest = (recovering.get(accessToken) ?? []).filter(
+                (other) => other !== entry,
+              )
+              if (rest.length > 0) recovering.set(accessToken, rest)
+              else recovering.delete(accessToken)
+            }
+            recovering.set(accessToken, [
+              ...(recovering.get(accessToken) ?? []),
+              entry,
+            ])
+            followed.then(remove, remove)
+            return followed
           })
         : exchange()
     )
