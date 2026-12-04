@@ -220,15 +220,54 @@ export function device(options: device.Options = {}) {
         ): Promise<device.fundGuest.ReturnType> {
           if (!onCode) throw new OnCodeRequiredError()
           const { signal } = parameters
-          const code = await DeviceActions.fund(context.config, parameters)
-          if (signal?.aborted) throw signal.reason
-          await onCode({
-            expiresIn: code.expiresIn,
-            userCode: code.userCode,
-            verificationUri: code.verificationUri,
-            verificationUriComplete: code.verificationUriComplete,
+          const reason = () =>
+            signal?.reason !== undefined
+              ? signal.reason
+              : Object.assign(new Error('The request was aborted.'), {
+                  name: 'AbortError',
+                })
+          if (signal?.aborted) throw reason()
+          // The call removes its listener once it settles, so a signal that many calls share, such
+          // as a CLI's Ctrl+C, keeps none of them.
+          let abort_signal: (() => void) | undefined
+          // The code request's own signal, since a fetch can keep its listener on the signal it
+          // takes.
+          const controller = new AbortController()
+          const aborted = new Promise<never>((_, reject) => {
+            abort_signal = () => {
+              const error = reason()
+              controller.abort(error)
+              reject(error)
+            }
+            signal?.addEventListener('abort', abort_signal, { once: true })
           })
-          return code
+          aborted.catch(() => undefined)
+          /** Settles with `promise`, or rejects at once when `signal` aborts. */
+          const until = <value>(promise: Promise<value>) =>
+            Promise.race([promise, aborted])
+
+          try {
+            const code = await until(
+              DeviceActions.fund(context.config, {
+                ...parameters,
+                signal: controller.signal,
+              }),
+            )
+            if (signal?.aborted) throw reason()
+            await until(
+              Promise.resolve(
+                onCode({
+                  expiresIn: code.expiresIn,
+                  userCode: code.userCode,
+                  verificationUri: code.verificationUri,
+                  verificationUriComplete: code.verificationUriComplete,
+                }),
+              ),
+            )
+            return code
+          } finally {
+            if (abort_signal) signal?.removeEventListener('abort', abort_signal)
+          }
         },
         /**
          * Sends one poll of a device code that `authorize` started, as `Actions.device.poll` does.
