@@ -469,6 +469,39 @@ describe('refusesToken', () => {
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
   })
 
+  test('does not refuse for a 401 whose JSON body exceeds 64 KiB', async () => {
+    const response = Response.json(
+      { error: 'invalid_token', padding: 'x'.repeat(64 * 1_024) },
+      { status: 401 },
+    )
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('does not refuse for a 401 whose JSON body does not end', async () => {
+    const encoder = new TextEncoder()
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":"invalid_token"'))
+      },
+    })
+    const response = new Response(body, {
+      headers: { 'content-type': 'application/json' },
+      status: 401,
+    })
+
+    const started = Date.now()
+    const refused = await Api.refusesToken(response)
+
+    expect({ bounded: Date.now() - started < 5_000, refused })
+      .toMatchInlineSnapshot(`
+        {
+          "bounded": true,
+          "refused": false,
+        }
+      `)
+  })
+
   test('does not refuse for a 401 without JSON, or another status with the body', async () => {
     const results = await Promise.all([
       Api.refusesToken(new Response('invalid_token', { status: 401 })),
