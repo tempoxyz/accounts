@@ -35,6 +35,8 @@ export function authorize(
   })
 }
 
+type SessionChange = ReturnType<Plugin.Context['session']['change']>
+
 export declare namespace authorize {
   type Parameters = {
     /**
@@ -74,6 +76,11 @@ export declare namespace authorize {
   }
 
   type Options = Parameters & {
+    /**
+     * Change snapshot taken before loading `Core`, so a sign-out or sign-in during the dynamic
+     * import overtakes the restore.
+     */
+    change?: SessionChange | undefined
     /**
      * Whether the renewal of an expired access key that the sign-in named requests that access
      * key's permissions again, for the same lifetime, when the call names no `accessKey` and no other
@@ -119,7 +126,8 @@ export async function runAuthorize(
     if (!held) {
       // Without a session, the status settles as for an authorization that finds no Tempo ID
       // session.
-      const change = context.session.change({ restore: true })
+      const change =
+        parameters.change ?? context.session.change({ restore: true })
       if (!change.overtaken())
         await context.session.reload().catch(() => undefined)
       await change.commit(undefined)
@@ -134,7 +142,7 @@ export async function runAuthorize(
   }
   // The authorization reads the browser's Tempo ID session, which a sign-in that completes first
   // replaces, so that sign-in overtakes it.
-  const change = context.session.change({ restore: true })
+  const change = parameters.change ?? context.session.change({ restore: true })
   // The renewal of an access key that the sign-in named requests its permissions again, for the
   // same lifetime, so the session keeps an access key. It names the expired access key's account,
   // so Tempo ID refuses it for another user, and a renewal for another account requests none.

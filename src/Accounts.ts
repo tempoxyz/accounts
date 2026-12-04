@@ -2652,11 +2652,14 @@ export function create<
         // Enter the authorization synchronously before loading `Core`, so `session.settled()` and
         // `session.status` observe it at once.
         context.session.authorize(async () => {
+          await context.session.load()
+          const change = context.session.change({ restore: true })
           const Core = await loadCore().catch((error: unknown) =>
             Api.unloaded(error, { noun: 'authorization' }),
           )
           const result = await Core.runAuthorize(context, {
             ...parameters,
+            change,
             renew: accessKey_option === undefined && merged.account !== false,
           })
           if (result instanceof RequestError) throw result
@@ -3301,11 +3304,19 @@ export function create<
                     Callback.native(context.config.redirectUri))
                 )
                   return undefined
+                const change = context.session.change({ restore: true })
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'authorization' }),
                 )
+                // A sign-out or sign-in while `Core` loaded overtakes the restore before any
+                // request, without erasing the sign-out mark.
+                if (change.overtaken()) {
+                  if (await session.signedOut()) return undefined
+                  await change.check()
+                }
                 const authorized = await Core.runAuthorize(context, {
                   ...authorizeParameters,
+                  change,
                   renew:
                     accessKey_option === undefined && merged.account !== false,
                 }).catch((error: unknown) => {
@@ -3521,7 +3532,9 @@ export function create<
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
             ? await (
-                await loadCore()
+                await loadCore().catch((error: unknown) =>
+                  Api.unloaded(error, { noun: 'account read' }),
+                )
               ).getAccount(context, {
                 accessToken: await accessToken(),
                 chainId,
