@@ -2648,6 +2648,10 @@ export function create<
       const current = context.session.get()
       if (held && current && !sameSession(current, { other: held }))
         return { received: false, session: current }
+      // The joined refresh can save other tokens, such as tokens that it adopted. A refusal of those
+      // shares the exchange that starts here.
+      if (exchanging_recovery)
+        exchanging_recovery.accessToken = current?.accessToken
       return own()
     }
     const exchange = (): Promise<Recovery> =>
