@@ -4,7 +4,8 @@
  * sign-in in progress, the path to return to after it, the mark of a sign-in in the dialog, and the
  * marks of a sign-out, of a refused sign-in, and of a silent check, and the presence mark that the
  * app last saw. It also reads the hint cookies of Tempo ID. Each is `HttpOnly`, `Secure`, and `SameSite=Lax`,
- * with the `__Host-` prefix, so a sibling host cannot set one.
+ * with the `__Host-` prefix, so a sibling host cannot set one. A {@link Scope} renames the cookies,
+ * for an app that shares its origin with other apps.
  * @module
  */
 
@@ -70,6 +71,22 @@ export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
  */
 export const pendingPrefix = '__Host-tempo-id.pending.'
 
+/**
+ * The prefix of the cookies of one app. The {@link names} hold the default scope's names. A scope
+ * replaces their `tempo-id` with its `prefix`. Each cookie keeps `__Host-` and `Path=/`, so a
+ * sibling host cannot set one, and the prefix alone keeps the apps of one origin apart.
+ */
+export type Scope = {
+  /** The part of each name after `__Host-`, such as `tempo-console`. */
+  prefix: string
+}
+
+/** The scope of the {@link names}: the prefix `tempo-id`. */
+export const defaultScope = { prefix: 'tempo-id' } as const satisfies Scope
+
+/** The start of each name of the default scope, except the hint cookies. */
+const defaultStart = `__Host-${defaultScope.prefix}.`
+
 /** A cookie's name. */
 export type Name =
   | (typeof hints)[number]
@@ -93,7 +110,8 @@ export function get(
   for (const part of header.split(';')) {
     const index = part.indexOf('=')
     if (index < 0) continue
-    if (part.slice(0, index).trim() !== options.name) continue
+    if (part.slice(0, index).trim() !== rename(options.name, options.scope))
+      continue
     const value = part.slice(index + 1).trim()
     return value || undefined
   }
@@ -102,8 +120,10 @@ export function get(
 
 export declare namespace get {
   type Options = {
-    /** The cookie's name. */
+    /** The cookie's name, as the default scope names it. */
     name: Name
+    /** The scope of the app's cookies. Defaults to {@link defaultScope}. */
+    scope?: Scope | undefined
   }
 }
 
@@ -128,7 +148,8 @@ export function bearer(request: Request): string | undefined {
 
 /**
  * Returns the name and value of each cookie in `request`'s `Cookie` header whose name starts with
- * `prefix`, in the order of the header. A cookie without a value is left out.
+ * `prefix`, in the order of the header. A cookie without a value is left out. Each name is the name
+ * of the default scope, also under another `scope`.
  *
  * @example
  * ```ts
@@ -141,20 +162,25 @@ export function list(
 ): readonly (readonly [Name, string])[] {
   const header = request.headers.get('cookie')
   if (!header) return []
+  const prefix = rename(options.prefix, options.scope)
   return header.split(';').flatMap((part) => {
     const index = part.indexOf('=')
     if (index < 0) return []
     const name = part.slice(0, index).trim()
     const value = part.slice(index + 1).trim()
-    if (!name.startsWith(options.prefix) || !value) return []
-    return [[name as Name, value] as const]
+    if (!name.startsWith(prefix) || !value) return []
+    return [
+      [`${options.prefix}${name.slice(prefix.length)}` as Name, value] as const,
+    ]
   })
 }
 
 export declare namespace list {
   type Options = {
-    /** The prefix of the cookies' names. */
+    /** The prefix of the cookies' names, as the default scope names it. */
     prefix: typeof pendingPrefix
+    /** The scope of the app's cookies. Defaults to {@link defaultScope}. */
+    scope?: Scope | undefined
   }
 }
 
@@ -168,20 +194,30 @@ export declare namespace list {
  * ```
  */
 export function serialize(options: serialize.Options): string {
-  const { maxAge, name, value } = options
+  const { maxAge, name, scope, value } = options
   const attributes = ['Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax']
   if (value === undefined) attributes.push('Max-Age=0')
   else if (maxAge !== undefined) attributes.push(`Max-Age=${maxAge}`)
-  return [`${name}=${value ?? ''}`, ...attributes].join('; ')
+  return [`${rename(name, scope)}=${value ?? ''}`, ...attributes].join('; ')
 }
 
 export declare namespace serialize {
   type Options = {
     /** How long the cookie lasts, in seconds. Absent, until the browser closes. */
     maxAge?: number | undefined
-    /** The cookie's name. */
+    /** The cookie's name, as the default scope names it. */
     name: Name
+    /** The scope of the app's cookies. Defaults to {@link defaultScope}. */
+    scope?: Scope | undefined
     /** The cookie's value. Absent, the cookie is deleted. */
     value?: string | undefined
   }
+}
+
+/**
+ * Returns the name of the cookie `name` under `scope`. A hint cookie of Tempo ID keeps its name.
+ */
+function rename(name: string, scope: Scope | undefined) {
+  if (!scope || !name.startsWith(defaultStart)) return name
+  return `__Host-${scope.prefix}.${name.slice(defaultStart.length)}`
 }

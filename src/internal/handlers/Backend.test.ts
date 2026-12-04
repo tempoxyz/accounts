@@ -1884,6 +1884,117 @@ describe('fetch', () => {
   })
 })
 
+describe('fetch with cookie', () => {
+  test('GET /login and GET /callback name the cookies with the prefix, and keep __Host- at the path /', async () => {
+    const accounts = scopedInstance({ prefix: 'tempo-console' })
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/console/auth/login?returnTo=/console/keys`),
+    )
+    const state = new URL(login.headers.get('location')!).searchParams.get(
+      'state',
+    )
+
+    const response = await accounts.handler.fetch(
+      new Request(
+        `${origin}/console/auth/callback?error=access_denied&state=${state}`,
+        { headers: { cookie: cookies(login) } },
+      ),
+    )
+
+    expect(login.headers.getSetCookie().map(masked)).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-console.pending.<id>=<start>:%2Fconsole%2Fkeys; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        "__Host-tempo-console.pending=<id>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        "__Host-tempo-console.return=%2Fconsole%2Fkeys; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        "__Host-tempo-console.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+      ]
+    `)
+    expect(response.headers.get('location')).toMatchInlineSnapshot(
+      `"/console/keys?error=access_denied"`,
+    )
+    expect(response.headers.getSetCookie().map(masked)).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-console.pending.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.pending=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.return=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.failed=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300",
+      ]
+    `)
+  })
+
+  test("GET /session, POST /logout, and session.get read only the prefix's session cookie, and keep another app's cookie on the origin", async () => {
+    const accounts = scopedInstance({ prefix: 'tempo-console' })
+    const { id } = await accounts.backend.save({ session: session() })
+    const other = await accounts.backend.save({ session: session() })
+    const cookie = `__Host-tempo-id.sid=${other.id}; __Host-tempo-console.sid=${id}`
+
+    const read = await accounts.handler.fetch(
+      new Request(`${origin}/console/auth/session`, { headers: { cookie } }),
+    )
+    const foreign = await accounts.handler.fetch(
+      new Request(`${origin}/console/auth/session`, {
+        headers: { cookie: `__Host-tempo-id.sid=${other.id}` },
+      }),
+    )
+    const held = await accounts.session.get(
+      new Request(`${origin}/console`, { headers: { cookie } }),
+    )
+    const logout = await accounts.handler.fetch(
+      new Request(`${origin}/console/auth/logout`, {
+        headers: { cookie, origin },
+        method: 'POST',
+      }),
+    )
+
+    expect((await read.json()).session.user).toMatchInlineSnapshot(`
+      {
+        "email": "user@example.com",
+        "id": "user_1",
+      }
+    `)
+    expect(await foreign.json()).toMatchInlineSnapshot(`
+      {
+        "session": null,
+      }
+    `)
+    expect(foreign.headers.getSetCookie()).toMatchInlineSnapshot(`[]`)
+    expect(held?.method).toMatchInlineSnapshot(`"tempo-id"`)
+    expect(logout.headers.getSetCookie()).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-console.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+      ]
+    `)
+    expect(
+      (await accounts.backend.get({ id: other.id }))?.method,
+    ).toMatchInlineSnapshot(`"tempo-id"`)
+  })
+
+  test('backend refuses a prefix that a cookie name cannot hold', () => {
+    const refusals = [
+      { prefix: 'tempo id' },
+      { prefix: 'tempo;id' },
+      { prefix: 'tempo.console' },
+    ].map((cookie) => {
+      try {
+        backend({ cookie, store: Store.memory() })
+        return 'created'
+      } catch (error) {
+        return (error as Error).message
+      }
+    })
+
+    expect(refusals).toMatchInlineSnapshot(`
+      [
+        "Invalid \`cookie.prefix\`: "tempo id" holds a character other than letters, digits, \`-\`, and \`_\`. Use a name such as \`tempo-console\`.",
+        "Invalid \`cookie.prefix\`: "tempo;id" holds a character other than letters, digits, \`-\`, and \`_\`. Use a name such as \`tempo-console\`.",
+        "Invalid \`cookie.prefix\`: "tempo.console" holds a character other than letters, digits, \`-\`, and \`_\`. Use a name such as \`tempo-console\`.",
+      ]
+    `)
+  })
+})
+
 describe('fetch with siwe', () => {
   test('POST /siwe/challenge and POST /siwe/verify sign in, and GET /session and POST /logout serve the SIWE session', async () => {
     const accounts = siweInstance()
@@ -3511,11 +3622,11 @@ function cookies(...responses: readonly Response[]) {
 function masked(cookie: string) {
   return cookie
     .replace(
-      /^(__Host-tempo-id\.pending\.)[\w-]+=([0-9a-z]+(?=[!~:]))?/,
+      /^(__Host-[\w-]+\.pending\.)[\w-]+=([0-9a-z]+(?=[!~:]))?/,
       (_, prefix: string, start?: string) =>
         `${prefix}<id>=${start ? '<start>' : ''}`,
     )
-    .replace(/^(__Host-tempo-id\.pending=)[\w-]+/, '$1<id>')
+    .replace(/^(__Host-[\w-]+\.pending=)[\w-]+/, '$1<id>')
     .replace(/^(__Host-tempo-id\.switch=)[\w-]+/, '$1<id>')
 }
 
@@ -3535,6 +3646,16 @@ function instance(
     clientId: origin,
     handler: { basePath: '/accounts' },
     plugins: [backend({ store: store ?? Store.memory() })],
+    url: 'http://127.0.0.1:9',
+  })
+}
+
+/** Returns an instance whose routes sit under `/console/auth`, with the cookies of `cookie`. */
+function scopedInstance(cookie: backend.Options['cookie']) {
+  return Accounts.create({
+    clientId: origin,
+    handler: { basePath: '/console' },
+    plugins: [backend({ cookie, store: Store.memory() })],
     url: 'http://127.0.0.1:9',
   })
 }

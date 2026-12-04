@@ -451,6 +451,40 @@ export const accounts = Accounts.create({
 
 A sign-in with an access key keeps its state in the store, since it holds the access key's private key. A new secret ends the sign-ins in progress.
 
+An app that completes the sign-in in its own callback seals its state with <SourceLink name="seal" path="src/internal/Seal.ts">`Seal`</SourceLink> of `accounts/internal`, as the plugin does. `Seal.open` returns `undefined` for a value that another secret or context sealed.
+
+```ts [server.ts]
+import { Seal } from 'accounts/internal'
+
+const secret = process.env.AUTH_SECRET! // openssl rand -base64 32
+const state = crypto.randomUUID()
+
+const sealed = await Seal.seal({ returnTo: '/notes', state }, { context: state, secret })
+const opened = await Seal.open(sealed, { context: state, secret })
+```
+
+### Share an origin with other apps
+
+The cookies start with `__Host-tempo-id.` by default. An app under a path of an origin that other apps share, such as `https://tempo.com/console`, sets <SourceLink name="backend" path="src/plugins/backend.ts">`cookie`</SourceLink>. The routes then read and write only the cookies of its prefix, and keep the cookies of the other apps.
+
+```ts [tempo.config.ts]
+export const accounts = Accounts.create({
+  clientId: 'https://tempo.com',
+  handler: { basePath: '/console/api' },
+  plugins: [
+    backend({
+      // [!code hl]
+      cookie: { prefix: 'tempo-console' },
+      sessions: Sessions.durableObject(env.SESSIONS),
+    }),
+  ],
+})
+```
+
+Each cookie keeps `__Host-` and the path `/`, so a sibling host cannot set one. The browser sends the cookies to each path of the origin, so each app there reads only its own prefix.
+
+Without a valid `returnTo`, the callback returns to `/`. An app under a path passes `returnTo` on each sign-in, such as `/console/api/auth/login?returnTo=/console`. A callback in a tab that no script opened always returns to `/?error=invalid_request`, at the origin's root.
+
 ### Write sign-in routes
 
 An app with its own paths or cookie names calls the plugin's actions in place of <SourceLink name="handler" path="src/Accounts.ts">`accounts.handler`</SourceLink>, and sets the cookie itself.
