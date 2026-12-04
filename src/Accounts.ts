@@ -2654,7 +2654,11 @@ export function create<
       pending
         ? pending.then(
             (result) => (result.received && result.session ? result : next()),
-            () => next(),
+            // A refused refresh token ended the session, so the call throws that refusal too.
+            (error: unknown) => {
+              if (endedBy(error)) throw error
+              return next()
+            },
           )
         : own()
     if (exchanging) return exchanging

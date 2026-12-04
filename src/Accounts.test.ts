@@ -6865,7 +6865,7 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('returns no session at a session.refresh beside a refusal whose refresh Tempo ID refuses', async () => {
+  test('throws the refusal of the refresh token at a session.refresh beside a refusal whose refresh Tempo ID refuses', async () => {
     const result = await refreshBesideRefusal({ other: false, refused: true })
 
     expect(result).toMatchInlineSnapshot(`
@@ -6875,7 +6875,7 @@ describe('session.fetch', () => {
           "POST /oauth2/token",
           "POST /oauth2/token",
         ],
-        "result": undefined,
+        "result": "invalid_grant",
         "status": 401,
       }
     `)
