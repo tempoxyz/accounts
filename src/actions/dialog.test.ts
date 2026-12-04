@@ -224,6 +224,29 @@ describe('machines.dialog', () => {
       expect(closed).toEqual(['a', 'c'])
       expect(taken).toEqual([false, true, false])
     })
+    test('keeps the replacement of a failed frame for a sign-in that would show it', () => {
+      const closed: (string | undefined)[] = []
+      const taken: boolean[] = []
+      const actor = createActor(
+        machines.dialog.provide({
+          actions: {
+            close: ({ context }) => closed.push(context.entry?.redirectUri),
+          },
+        }),
+      ).start()
+      actor.on('taken', (event) => taken.push(event.reuse))
+
+      actor.send({ entry: entry('a'), type: 'preload' })
+      actor.send({ failed: true, fits: false, type: 'take' })
+      const after = machines.reloaded(actor.getSnapshot())
+      actor.send({ entry: entry('b'), type: 'preload' })
+      actor.send({ failed: true, fits: true, type: 'take' })
+
+      expect(after).toBe(false)
+      expect(machines.reloaded(actor.getSnapshot())).toBe(true)
+      expect(closed).toEqual(['a', 'b'])
+      expect(taken).toEqual([false, false])
+    })
   })
 
   describe('ending', () => {

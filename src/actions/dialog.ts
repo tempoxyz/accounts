@@ -1544,9 +1544,14 @@ export namespace machines {
       /**
        * Whether the sign-in closes a frame that failed to load, to load a new one in its place. A
        * sign-in does so once, so a page whose frames always fail offers the popup at later clicks.
+       * Only a frame that the sign-in would show counts: a popup sign-in, or one of another redirect
+       * URI, closes the frame without loading a new one in its place.
        */
       reload: ({ context, event }) =>
-        event.type === 'take' && event.failed && !context.reloaded,
+        event.type === 'take' &&
+        event.failed &&
+        event.fits &&
+        !context.reloaded,
       /** Whether the sign-in shows the preloaded frame. */
       reuse: ({ event }) => event.type === 'take' && event.fits,
     },
