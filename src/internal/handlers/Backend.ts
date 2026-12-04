@@ -735,6 +735,12 @@ export function create(options: create.Options): create.ReturnType {
         BackendCookie.serialize({ name: BackendCookie.names.switch }),
       )
     }
+    // A later start saved the mark of another Tempo ID session, so the next page checks this one.
+    if (entry.silent && !newest && saved)
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.presence }),
+      )
     for (const cookie of signedInCookies(request, { silent: entry.silent }))
       headers.append('set-cookie', cookie)
     return new Response(null, { headers, status: 302 })
