@@ -2640,15 +2640,20 @@ export function create<
     // A refresh after a refusal decides at the lock from its own refused access token, so it joins
     // no plain refresh: that refresh can return the very access token that it refused.
     const exchange = async (): Promise<Recovery> => {
-      let received = false
+      let issued: string | undefined
       const session = await Refresh.refresh(context, {
-        received() {
-          received = true
+        received(accessToken) {
+          issued = accessToken
         },
         refusedToken,
         requestedAt,
       })
-      return { received, session }
+      // A sign-in that superseded the save returns its own tokens, which Tempo ID did not issue to
+      // this refresh.
+      return {
+        received: issued !== undefined && session?.accessToken === issued,
+        session,
+      }
     }
     // A refresh whose request read the access token no earlier adopts only tokens that this
     // request's refresh would adopt too, so the refusal joins it.

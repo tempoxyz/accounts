@@ -4581,6 +4581,105 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('refreshes once more, and ends the session, when a sign-in of another context supersedes the save of the refresh after the refusal, and the API and Tempo ID refuse its tokens', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const store = Store.memory()
+    const requests: string[] = []
+    const user = { email: 'user@example.com', id: 'user_1' }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        // A revocation of a replaced refresh token runs in the background, so the test ignores it.
+        if (pathname === '/oauth2/revoke') return new Response(null)
+        if (pathname === '/oauth2/token') {
+          requests.push(`${request.method} ${pathname}`)
+          // The user's Tempo ID session ended after the other context's sign-in, so Tempo ID
+          // refuses its refresh token.
+          if (
+            requests.filter((entry) => entry === 'POST /oauth2/token').length >
+            1
+          )
+            return Response.json({ error: 'invalid_grant' }, { status: 400 })
+          // Another context, such as another tab, signed in during the exchange, in a later
+          // millisecond than the exchange started, and saved its tokens.
+          const sentAt = Date.now()
+          await expect.poll(() => Date.now()).toBeGreaterThan(sentAt)
+          await store.setItem(name, {
+            state: {
+              session: Session.from({
+                accessToken: 'access-token-other',
+                expiresAt: Date.now() + 300_000,
+                receivedAt: Date.now(),
+                refreshToken: 'refresh-token-other',
+                user,
+              }),
+            },
+            version: 0,
+          })
+          return Response.json({
+            access_token: 'access-token-new',
+            expires_in: 300,
+            refresh_token: 'refresh-token-new',
+            token_type: 'Bearer',
+          })
+        }
+        const authorization = request.headers.get('authorization')
+        requests.push(`${request.method} ${pathname} ${authorization}`)
+        // The API refuses each token that Tempo ID did not issue to the refusal's refresh.
+        if (authorization === 'Bearer access-token-new')
+          return Response.json({ ok: true })
+        return Response.json(
+          { error: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 290_000,
+          receivedAt: Date.now() - 10_000,
+          refreshToken: 'refresh-token',
+          user,
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.session.fetch({
+      init: { body: 'note', method: 'POST' },
+      url: 'https://api.example.com/notes',
+    })
+
+    expect({
+      requests: requests.toSorted(),
+      session: await accounts.session.get(),
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes Bearer access-token",
+          "POST /notes Bearer access-token-other",
+          "POST /oauth2/token",
+          "POST /oauth2/token",
+        ],
+        "session": undefined,
+        "status": 401,
+      }
+    `)
+  })
+
   test('refreshes when the store holds tokens that another context received in the millisecond before the request read its token', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'

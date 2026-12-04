@@ -314,7 +314,7 @@ export function refresh(
       return change.fail(error, { unanswered: rotating || refused })
     })
     if (!tokens) return replaced
-    options.received?.()
+    options.received?.(tokens.accessToken)
     // A sign-in in another tab takes no lock, so the refresh reads the store again. A newer session
     // there overtakes the refresh, and its commit changes nothing.
     //
@@ -347,11 +347,12 @@ export declare namespace refresh {
      */
     margin?: number | undefined
     /**
-     * Runs when Tempo ID answers the refresh's request with new tokens, before the refresh saves
-     * them. A refresh that returns a session without them, such as one that another context saved,
-     * never runs it.
+     * Runs with the new access token when Tempo ID answers the refresh's request, before the
+     * refresh saves the tokens. A refresh that returns a session without them, such as one that
+     * another context saved, never runs it. A sign-in that supersedes the save returns its own
+     * session, so compare its access token with the one that this callback received.
      */
-    received?: (() => void) | undefined
+    received?: ((accessToken: string) => void) | undefined
     /**
      * The access token that an API refused. If the session holds another access token that has not
      * expired, and that it received after `requestedAt`, the refresh sends no request and returns
