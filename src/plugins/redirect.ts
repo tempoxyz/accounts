@@ -6,8 +6,6 @@
 import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
 import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
-import * as RedirectActions from '../actions/redirect.js'
-import * as Callback from '../internal/Callback.js'
 import type * as Funding from '../internal/Funding.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as SignIn from '../internal/SignIn.js'
@@ -147,8 +145,8 @@ export function redirect(options: redirect.Options = {}) {
          * void accounts.redirect.prefetch()
          * ```
          */
-        prefetch: (): Promise<readonly string[]> =>
-          RedirectActions.prefetch(config),
+        prefetch: async (): Promise<readonly string[]> =>
+          (await import('../actions/redirect.js')).prefetch(config),
         /**
          * Sends the user to Tempo ID's sign-in. Without `open`, the page leaves, and the promise
          * resolves with `undefined`. If a sign-out runs, such as at a switch of account, the page
@@ -346,6 +344,7 @@ export function redirect(options: redirect.Options = {}) {
             await context.session.ended()
             // A sign-out that started during the reads keeps the Tempo ID session too.
             if (silent && (await context.session.signedOut())) return undefined
+            const RedirectActions = await import('../actions/redirect.js')
             await RedirectActions.start(config, { ...request(), loginHint })
             return undefined
           }
@@ -417,6 +416,7 @@ export function redirect(options: redirect.Options = {}) {
             if (change.overtaken()) throw new SupersededError()
             return undefined
           }
+          const RedirectActions = await import('../actions/redirect.js')
           const { pending, url } = await RedirectActions.createUrl(config, {
             ...request(),
             loginHint,
@@ -425,6 +425,7 @@ export function redirect(options: redirect.Options = {}) {
           const callback = await open(url, { redirectUri: pending.redirectUri })
           if (!callback) return undefined
           const result = await (async () => {
+            const Callback = await import('../internal/Callback.js')
             const returned = Callback.url(callback)
             // `open` resolves with any URL that the browser returns, so the code of a URL outside
             // the redirect URI never reaches the token endpoint.
@@ -564,6 +565,7 @@ export function redirect(options: redirect.Options = {}) {
           const change = context.session.change()
           const config = configOf(context)
           // A page holds one result for each app and chain, a failure too, which applies once.
+          const RedirectActions = await import('../actions/redirect.js')
           const result = await RedirectActions.complete(config).catch(
             (error: unknown) => {
               if (typeof error === 'object' && error !== null) {

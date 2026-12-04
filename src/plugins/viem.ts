@@ -50,23 +50,21 @@ import {
   SupersededError,
 } from '../Accounts.js'
 import * as AccessKey_internal from '../internal/AccessKey.js'
-import * as AccountActions from '../actions/account.js'
-import * as Actions_accounts from '../internal/Actions.js'
+import type * as Actions_accounts from '../internal/Actions.js'
 import * as Api from '../internal/Api.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
-import * as Core from '../internal/Core.js'
 import * as InternalSession from '../internal/Session.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as GuestKey from '../internal/GuestKey.js'
-import * as Request_internal from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import type { Payment } from '../internal/Payment.js'
-import * as AccessKey from '../internal/viem/AccessKey.js'
+import * as ViemSettings from '../internal/ViemSettings.js'
+import type * as AccessKey from '../internal/viem/AccessKey.js'
 import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
 import * as Signer from '../internal/Signer.js'
-import * as Verify from '../internal/viem/Verify.js'
-import * as Permissions from '../Permissions.js'
+import type * as Verify from '../internal/viem/Verify.js'
+import type * as Permissions from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
@@ -1452,6 +1450,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             : chainId === config.chainId
           if (held && session.account) return session.account.owners
           const token = await accessToken(session)
+          const AccountActions = await import('../actions/account.js')
           const read = await AccountActions.get(config, {
             ...(token ? { accessToken: token } : {}),
             chain: chainId,
@@ -1593,6 +1592,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       async function refreshed(session: Session.Any) {
         if (!Session.tempoId(session)) return undefined
         if (session.expiresAt - 30_000 > Date.now()) return session.accessToken
+        const Core = await import('../internal/Core.js')
         return (await Core.refresh(context, { margin: 30_000 }))?.accessToken
       }
 
@@ -1978,8 +1978,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // expiry nor its lifetime, which a sign-in refuses, so the new access key takes the instance's
         // expiry, or the one that Tempo ID fills.
         const milliseconds =
-          !!authorization.expiry &&
-          authorization.expiry >= Request_internal.millisecondExpiry
+          !!authorization.expiry && authorization.expiry >= 1_000_000_000_000
         // `kept`: the earliest granted expiry, in Unix seconds, at which the new access key keeps the
         // old one's lifetime. An earlier expiry means that Tempo ID shortened the request. Tempo ID
         // refuses an approval after the requested expiry, so an old expiry that can pass while the
@@ -2009,9 +2008,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // which resolve on that chain. Without one, the other chain's limits and scopes apply.
         const configured = onChain ? undefined : resolved
         // An authorization without scopes makes any call.
-        const accessKey = configured
-          ? Permissions.from({ ...configured, chainId })
-          : Permissions.from({
+        const accessKey: Permissions.Permissions = configured
+          ? { ...configured, chainId }
+          : {
               chainId,
               ...(expiry === undefined ? {} : { expiry }),
               // The old limit stays on top of the spend, since the fees of the access key spend
@@ -2025,7 +2024,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 token: entry.token,
               })),
               scopes: authorization.scopes ?? 'any',
-            })
+            }
         // An expired access key renews through the browser's Tempo ID session with no screen, as a
         // restore at a mount does. A third-party app, a passkey that must sign, another user's
         // session, or no Tempo ID session falls back to the sign-in on Tempo ID's page. The headless
@@ -2045,15 +2044,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         /** Renews the access key, or signs in on Tempo ID's page, and commits the new session. */
         const renew = async () => {
           const request = renewal
-            ? Actions_accounts.authorize(config, {
-                accessKey,
-                account: onChain?.account,
-                // The session's user most likely still holds the browser's Tempo ID session, so the
-                // renewal sends the authorization alone.
-                check: false,
-                // The renewed account's passkey signs through the instance's ceremony, as a restore's does.
-                getFn: config.getFn,
-              }).catch(() => undefined)
+            ? import('../internal/Actions.js')
+                .then((Actions) =>
+                  Actions.authorize(config, {
+                    accessKey,
+                    account: onChain?.account,
+                    // The session's user most likely still holds the browser's Tempo ID session, so the
+                    // renewal sends the authorization alone.
+                    check: false,
+                    // The renewed account's passkey signs through the instance's ceremony, as a restore's does.
+                    getFn: config.getFn,
+                  }),
+                )
+                .catch(() => undefined)
             : undefined
           /**
            * Ends a renewal that the retry does not keep. After a change that overtook it, the renewal's own
@@ -3007,8 +3010,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            */
           accessKey: {
             // A fixed session's access key is no access key of the instance's session.
-            revoke: (parameters: AccessKey.revoke.Parameters) =>
-              session
+            revoke: async (parameters: AccessKey.revoke.Parameters) => {
+              const AccessKey = await import('../internal/viem/AccessKey.js')
+              return session
                 ? AccessKey.revoke(client as never, { config, parameters })
                 : revokeOwn(parameters.accessKey, (accessToken) =>
                     AccessKey.revoke(client as never, {
@@ -3016,9 +3020,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       config,
                       parameters,
                     }),
-                  ),
-            revokeSync: (parameters: AccessKey.revoke.Parameters) =>
-              session
+                  )
+            },
+            revokeSync: async (parameters: AccessKey.revoke.Parameters) => {
+              const AccessKey = await import('../internal/viem/AccessKey.js')
+              return session
                 ? AccessKey.revokeSync(client as never, { config, parameters })
                 : revokeOwn(parameters.accessKey, (accessToken) =>
                     AccessKey.revokeSync(client as never, {
@@ -3026,17 +3032,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       config,
                       parameters,
                     }),
-                  ),
-            updateLimit: (parameters: AccessKey.updateLimit.Parameters) =>
-              AccessKey.updateLimit(client as never, {
-                config,
-                parameters,
-              }),
-            updateLimitSync: (parameters: AccessKey.updateLimit.Parameters) =>
-              AccessKey.updateLimitSync(client as never, {
-                config,
-                parameters,
-              }),
+                  )
+            },
+            updateLimit: async (parameters: AccessKey.updateLimit.Parameters) =>
+              (await import('../internal/viem/AccessKey.js')).updateLimit(
+                client as never,
+                { config, parameters },
+              ),
+            updateLimitSync: async (
+              parameters: AccessKey.updateLimit.Parameters,
+            ) =>
+              (await import('../internal/viem/AccessKey.js')).updateLimitSync(
+                client as never,
+                { config, parameters },
+              ),
           },
         })) as viem.Client
         // Outside a page, Viem wraps the refusal of `refuse` or `expiring` in its own error, so each
@@ -3196,6 +3205,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 kind === 'accessKey' ||
                 kind === 'limit'))
           if (!signIn) throw error
+          const AccountActions = await import('../actions/account.js')
           throw new AccountActions.PageRequiredError({
             cause: error,
             payment: true,
@@ -3817,13 +3827,14 @@ export declare namespace viem {
  * The key of `accounts.viem` that returns the plugin's {@link viem.Settings}. The entries of the
  * package do not export it, so only the package's own plugins read it.
  */
-export const settings = Symbol('viem.settings')
+export const settings: typeof ViemSettings.settings = ViemSettings.settings
 
 /**
  * The key of a `viem` plugin that holds the options it was created with. The entries of the package
  * do not export it, so only the package's own plugins read it.
  */
-export const pluginOptions = Symbol('viem.options')
+export const pluginOptions: typeof ViemSettings.pluginOptions =
+  ViemSettings.pluginOptions
 
 /**
  * Returns the retries of a client: the plugin's `retry`, with the call's `retry` over it. A call's
@@ -4192,14 +4203,30 @@ function build(
   const read = () =>
     (reader ??= createClient({ ...parameters, account: undefined }))
   return client.extend(() => ({
-    verifyHash: (parameters: Omit<Verify.hash.Options, 'verifier'>) =>
-      Verify.hash(read(), { ...parameters, verifier }),
-    verifyMessage: (parameters: Omit<Verify.message.Options, 'verifier'>) =>
-      Verify.message(read(), { ...parameters, verifier }),
-    verifySiweMessage: (parameters: Verify.siweMessage.Options) =>
-      Verify.siweMessage(read(), parameters),
-    verifyTypedData: (parameters: Omit<Verify.typedData.Options, 'verifier'>) =>
-      Verify.typedData(read(), { ...parameters, verifier }),
+    verifyHash: async (parameters: Omit<Verify.hash.Options, 'verifier'>) =>
+      (await import('../internal/viem/Verify.js')).hash(read(), {
+        ...parameters,
+        verifier,
+      }),
+    verifyMessage: async (
+      parameters: Omit<Verify.message.Options, 'verifier'>,
+    ) =>
+      (await import('../internal/viem/Verify.js')).message(read(), {
+        ...parameters,
+        verifier,
+      }),
+    verifySiweMessage: async (parameters: Verify.siweMessage.Options) =>
+      (await import('../internal/viem/Verify.js')).siweMessage(
+        read(),
+        parameters,
+      ),
+    verifyTypedData: async (
+      parameters: Omit<Verify.typedData.Options, 'verifier'>,
+    ) =>
+      (await import('../internal/viem/Verify.js')).typedData(read(), {
+        ...parameters,
+        verifier,
+      }),
   }))
 }
 
