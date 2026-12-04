@@ -231,39 +231,40 @@ export function create(
       const restored = issuedAt(current.accessToken)
       // A logout token of the `sid` can close the index between the removal and this write, and
       // miss the session. As in `link`, a closed index or a logout key then ends the session.
-      const closed = await rewriteIndex(sid, (index) => ({
+      const linked = await rewriteIndex(sid, (index) => ({
         index: withEntry(index, {
           expiresAt: expiresAt(current),
           id,
           issuedAt: restored,
         }),
-        result: !!index.closed && !issuedAfter(restored, index.closedAt),
+        result: {
+          closed: !!index.closed && !issuedAfter(restored, index.closedAt),
+          closedAt: index.closedAt,
+        },
       }))
-      const [logout, closedAt] = closed
-        ? [true, undefined]
+      const [logout, closedAt] = linked.closed
+        ? [true, linked.closedAt]
         : await Promise.all([
             store.getItem(logoutKey(sid)),
             store.getItem(logoutIssuedAtKey(sid)),
           ])
-      if (
-        logout !== true ||
-        issuedAfter(
-          restored,
-          typeof closedAt === 'number' ? closedAt : undefined,
-        )
-      )
-        return
+      const cutoff = typeof closedAt === 'number' ? closedAt : undefined
+      if (logout !== true || issuedAfter(restored, cutoff)) return
       // Tempo ID revoked the session's refresh token at the logout, and reads a second revocation
       // as reuse. So the session goes without a revocation, and the closed index keeps its ID.
-      // Another process can save a session under the ID after the read, which stays.
-      const examined = (value: unknown) =>
+      // Another process can write the ID after the read: a refresh of the session's tokens ends
+      // too, and a session of another `sid` or with tokens after the logout token stays.
+      const ends = (value: unknown) =>
         !!value &&
         typeof value === 'object' &&
+        'sid' in value &&
+        value.sid === sid &&
         'accessToken' in value &&
-        value.accessToken === current.accessToken
+        typeof value.accessToken === 'string' &&
+        !issuedAfter(issuedAt(value.accessToken), cutoff)
       if (store.update)
         await store.update(sessionKey(id), (value) =>
-          examined(value)
+          ends(value)
             ? { result: undefined, value: undefined }
             : {
                 ...(value ? lifetime(value as Stored) : {}),
@@ -271,7 +272,7 @@ export function create(
                 value,
               },
         )
-      else if (examined(await store.getItem(sessionKey(id))))
+      else if (ends(await store.getItem(sessionKey(id))))
         await store.removeItem(sessionKey(id))
     }).catch(() => undefined)
   }
