@@ -3,8 +3,8 @@
  * @module
  */
 import * as Accounts from '../Accounts.js'
-import * as PasskeyActions from '../actions/passkey.js'
-import type * as Api from '../internal/Api.js'
+import type * as PasskeyActions from '../actions/passkey.js'
+import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -58,7 +58,9 @@ export function passkey(options: passkey.Options = {}) {
           return reading.promise
 
         const entry = {
-          promise: PasskeyActions.available(config),
+          promise: import('../actions/passkey.js').then((PasskeyActions) =>
+            PasskeyActions.available(config),
+          ),
           startedAt,
         }
         reading = entry
@@ -165,13 +167,14 @@ export function passkey(options: passkey.Options = {}) {
       // Returns whether the browser offers every passkey. A sign-out without `everywhere` keeps the
       // browser's Tempo ID session, for whose user alone Tempo ID offers passkeys, so another user of
       // the page could pick none. Until the next sign-in, the browser thus offers every passkey.
+      // An instance that holds a session reads the mark too, since another process on the store,
+      // such as a replica on one `Store.postgres` table, posts it no message of its sign-out.
       async function select(
         parameters: Pick<passkey.signIn.Parameters, 'credentialId' | 'select'>,
       ): Promise<boolean | undefined> {
         if (parameters.select !== undefined) return parameters.select
         // `credentialId` names the passkeys to offer, which `select` would replace.
         if (parameters.credentialId !== undefined) return undefined
-        if (context.session.get()) return undefined
         return (await context.session.signedOut()) || undefined
       }
 
@@ -337,14 +340,17 @@ export function passkey(options: passkey.Options = {}) {
             if (change.overtaken()) throw new Accounts.SupersededError()
             throw error
           }
-          if (input.accessKey === undefined)
+          if (input.accessKey === undefined) {
+            const PasskeyActions = await import('../actions/passkey.js')
             return (await PasskeyActions.register(config, {
               ...input,
               ...ceremonies,
             }).catch(superseded)) as passkey.register.ReturnType<parameters>
+          }
 
           const { accessKey: requested, ...rest } = input
           const accessKey = SignIn.accessKey(context, requested)
+          const PasskeyActions = await import('../actions/passkey.js')
           // A function that returns no access key registers without one, as the action checks.
           if (!accessKey)
             return (await PasskeyActions.register(config, {
@@ -387,9 +393,11 @@ export function passkey(options: passkey.Options = {}) {
          * `signOut` completes here or in another tab, after the options request, the handle's next
          * `signIn` requests options of its own before the ceremony. Their `select` defaults as
          * `passkey.signIn` defaults it, so after a `signOut` without `everywhere` they offer
-         * every passkey. Prepare a new handle after a `signOut` to keep that request out of the
-         * gesture. A `signIn` during the passkey prompt of the handle's sign-in, such as at a double
-         * click, returns that sign-in's promise, with no request or prompt of its own.
+         * every passkey. If `switchChain` selects another chain after the options request, the
+         * handle's next `signIn` also requests options on that chain. Prepare a new handle after a
+         * `signOut` or `switchChain` to keep that request out of the gesture. A `signIn` during
+         * the passkey prompt of the handle's sign-in, such as at a double click, returns that
+         * sign-in's promise, with no request or prompt of its own.
          *
          * @example
          * ```ts
@@ -405,12 +413,15 @@ export function passkey(options: passkey.Options = {}) {
         ): passkey.prepare.ReturnType {
           // The handle's requests name the instance's chain once the stored selection loads, so a
           // handle that a page prepares at its mount names the chain that another tab selected. A
-          // failed read keeps the chain. The first load sets the chain of every later request.
-          let chainId: number | undefined
+          // failed read keeps the chain.
+          let chain: number | undefined
           const loaded = context.chain
             .load()
             .catch(() => undefined)
-            .then(() => (chainId ??= config.chainId))
+            .then(() => {
+              chain = config.chainId
+              return chain
+            })
           // A refused access key, such as for a store with `json` on a page, prepares no options, and
           // the handle's `signIn` throws it, so the call itself never throws.
           const resolved = (() => {
@@ -443,7 +454,10 @@ export function passkey(options: passkey.Options = {}) {
             const session = context.session.get()
             return session ? Session.subject(session) : undefined
           }
-          const request = (available: boolean | Promise<boolean>) => {
+          const request = (
+            available: boolean | Promise<boolean>,
+            chainId?: number,
+          ) => {
             const requested = subject()
             // The change commits nothing. It reports a sign-out since the request, here or in
             // another tab, also one between a sign-in and now, whose user before and after is none.
@@ -451,17 +465,25 @@ export function passkey(options: passkey.Options = {}) {
             // The read of the mark runs beside the realms read and the chain's, and only the options
             // request awaits it.
             const selecting = select(parameters)
-            const handle = loaded.then((chainId) =>
-              PasskeyActions.prepare(config, {
-                accessKey: resolved.accessKey,
-                account: resolved.account,
-                available,
-                chainId,
-                challenge: parameters.challenge,
-                credentialId: parameters.credentialId,
-                mediation: parameters.mediation,
-                select: selecting,
-              }),
+            const target =
+              chainId === undefined ? loaded : Promise.resolve(chainId)
+            const handle = Promise.all([
+              target,
+              import('../actions/passkey.js'),
+            ]).then(([named, PasskeyActions]) =>
+              PasskeyActions.prepare(
+                { ...config, chainId: named },
+                {
+                  accessKey: resolved.accessKey,
+                  account: resolved.account,
+                  available,
+                  chainId: named,
+                  challenge: parameters.challenge,
+                  credentialId: parameters.credentialId,
+                  mediation: parameters.mediation,
+                  select: selecting,
+                },
+              ),
             )
             return {
               // Whether passkeys run on the page needs no chain, so only the options request waits
@@ -469,8 +491,13 @@ export function passkey(options: passkey.Options = {}) {
               available: Promise.resolve(available).catch(() => false),
               handle,
               // The handle's own later requests, such as after its options expire, keep this
-              // request's `select`, so a change since then needs a new handle.
-              stale: () => subject() !== requested || overtaken(),
+              // request's chain and `select`, so a change since then needs a new handle.
+              stale: (next: number | undefined) => {
+                if (next !== undefined && (chainId ?? chain) !== next)
+                  return true
+                if (fixed) return false
+                return subject() !== requested || overtaken()
+              },
             }
           }
           // Without `available`, the handle shares the read of `available` that runs, such as the
@@ -486,14 +513,15 @@ export function passkey(options: passkey.Options = {}) {
             signIn() {
               if (running) return running
               const current = (async (): Promise<passkey.signIn.ReturnType> => {
-                // The prepared request names its chain, which a switch since can leave. Until the
-                // stored selection loads, the change starts on the chain that it loads.
+                // The prepared request and the session change bind to the same chain at the start
+                // of sign-in. Until the stored selection loads, both wait on it.
+                const next = chain === undefined ? undefined : config.chainId
                 const change = context.session.change(
-                  chainId === undefined ? { loading: loaded } : { chainId },
+                  next === undefined ? { loading: loaded } : { chainId: next },
                 )
-                if (!fixed && prepared.stale())
+                if (prepared.stale(next))
                   // The realms read of the handle answered already, so the new options need none.
-                  prepared = request(await prepared.available)
+                  prepared = request(prepared.available, next)
                 const handle = await prepared.handle
                 const getFn = ceremony(change)
                 let call: 'account' | 'assertion' = 'assertion'
@@ -627,6 +655,7 @@ export function passkey(options: passkey.Options = {}) {
           // An abort during the read of the chain sends no options request.
           if (signal?.aborted) throw reason()
           const account = SignIn.withAccount(context, parameters)
+          const PasskeyActions = await import('../actions/passkey.js')
           const result = await PasskeyActions.signIn(config, {
             accessKey: SignIn.accessKey(context, parameters.accessKey, {
               account: parameters.account,
@@ -675,7 +704,7 @@ export declare namespace passkey {
      * assertion must report the page's origin. It is also the instance's default `getFn`, which a
      * restored session's account uses.
      */
-    getFn?: Api.tempoAccount.Options['getFn'] | undefined
+    getFn?: ApiAccount.tempoAccount.Options['getFn'] | undefined
   }
 
   namespace prepare {

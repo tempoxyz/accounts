@@ -13,7 +13,6 @@ import {
 } from 'viem'
 import { toAccount } from 'viem/accounts'
 import { Account } from 'viem/tempo'
-import * as AccountActions from '../actions/account.js'
 import {
   ChainUnavailableError,
   type Config,
@@ -262,6 +261,7 @@ function deferred(
   const load = () => {
     pending ??= (async () => {
       const token = await accessToken?.()
+      const AccountActions = await import('../actions/account.js')
       const account = await AccountActions.get(config, {
         ...(token ? { accessToken: token } : {}),
         chain: chainId,
@@ -320,17 +320,21 @@ function tempoId(
     throw error
   }
   return {
-    signMessage: (parameters) =>
-      AccountActions.signMessage(config, {
-        account: address,
-        chain: chainId,
-        message: parameters.message,
-      }).catch(refused),
-    signTypedData: (typedData) =>
-      AccountActions.signTypedData(config, {
-        account: address,
-        chain: chainId,
-        typedData,
-      }).catch(refused),
+    signMessage: async (parameters) =>
+      (await import('../actions/account.js'))
+        .signMessage(config, {
+          account: address,
+          chain: chainId,
+          message: parameters.message,
+        })
+        .catch(refused),
+    signTypedData: async (typedData) =>
+      (await import('../actions/account.js'))
+        .signTypedData(config, {
+          account: address,
+          chain: chainId,
+          typedData,
+        })
+        .catch(refused),
   }
 }

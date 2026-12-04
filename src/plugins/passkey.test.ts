@@ -1098,4 +1098,229 @@ describe('passkey', () => {
       ]
     `)
   })
+
+  test('prepare requests new options on the switched chain at signIn after switchChain, also with select: true', async () => {
+    const requests: { allow: unknown; chainId: number }[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : input)
+          .pathname
+        if (
+          path === '/v1/auth/passkey/options' &&
+          typeof init?.body === 'string'
+        ) {
+          const body = JSON.parse(init.body) as {
+            allow?: unknown
+            continue?: {
+              authorize?: { key_authorization?: { chainId?: string } }
+            }
+          }
+          requests.push({
+            allow: body.allow ?? null,
+            chainId: Number(
+              body.continue?.authorize?.key_authorization?.chainId,
+            ),
+          })
+        }
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const prepared = accounts.passkey.prepare({
+      accessKey: { expiry: '1h' },
+      available: true,
+    })
+    await expect.poll(() => requests.length).toBe(1)
+    const beforeFirst = requests.length
+    await accounts.switchChain({ chainId: 1337 })
+    await prepared.signIn().catch(() => undefined)
+    const afterFirst = requests.slice(beforeFirst)
+
+    const fixed = accounts.passkey.prepare({
+      accessKey: { expiry: '1h' },
+      available: true,
+      select: true,
+    })
+    await expect
+      .poll(() => requests.length)
+      .toBeGreaterThan(beforeFirst + afterFirst.length)
+    const beforeFixed = requests.length
+    await accounts.switchChain({ chainId: 42431 })
+    await fixed.signIn().catch(() => undefined)
+    const afterFixed = requests.slice(beforeFixed)
+
+    expect({
+      afterFirst: [...new Set(afterFirst.map((r) => JSON.stringify(r)))].map(
+        (s) => JSON.parse(s),
+      ),
+      afterFixed: [...new Set(afterFixed.map((r) => JSON.stringify(r)))].map(
+        (s) => JSON.parse(s),
+      ),
+      initial: requests[0],
+      initialFixed: requests[beforeFixed - 1],
+    }).toMatchInlineSnapshot(`
+      {
+        "afterFirst": [
+          {
+            "allow": null,
+            "chainId": 1337,
+          },
+        ],
+        "afterFixed": [
+          {
+            "allow": {
+              "type": "all",
+            },
+            "chainId": 42431,
+          },
+        ],
+        "initial": {
+          "allow": null,
+          "chainId": 42431,
+        },
+        "initialFixed": {
+          "allow": {
+            "type": "all",
+          },
+          "chainId": 1337,
+        },
+      }
+    `)
+  })
+
+  test('prepare binds a refreshed signIn to the chain at its start when switchChain runs before available resolves', async () => {
+    const chains: number[] = []
+    let releaseRealms!: () => void
+    const realmsGate = new Promise<void>((resolve) => {
+      releaseRealms = resolve
+    })
+    let realmsReached!: () => void
+    const reachedRealms = new Promise<void>((resolve) => {
+      realmsReached = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: async (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : input)
+          .pathname
+        if (path === '/v1/realms') {
+          realmsReached()
+          await realmsGate
+        }
+        if (
+          path === '/v1/auth/passkey/options' &&
+          typeof init?.body === 'string'
+        ) {
+          const body = JSON.parse(init.body) as {
+            continue?: {
+              authorize?: { key_authorization?: { chainId?: string } }
+            }
+          }
+          chains.push(
+            Number(body.continue?.authorize?.key_authorization?.chainId),
+          )
+        }
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const prepared = accounts.passkey.prepare({
+      accessKey: { expiry: '1h' },
+    })
+    await reachedRealms
+    // Settle the handle's initial chain load on 42431 while GET /v1/realms is still open.
+    await accounts.session.get()
+    await accounts.switchChain({ chainId: 1337 })
+    const pending = prepared.signIn().catch(() => undefined)
+    // Switch back to 42431 before GET /v1/realms settles; the started signIn stays on 1337.
+    await accounts.switchChain({ chainId: 42431 })
+    releaseRealms()
+    await pending
+
+    expect([...new Set(chains)]).toMatchInlineSnapshot(`
+      [
+        1337,
+      ]
+    `)
+  })
+
+  test('signIn and prepare offer every passkey in an instance that holds the session once another process on the store signs out', async () => {
+    const allows: unknown[] = []
+    const store = Store.memory()
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input)
+          if (url.pathname === '/v1/auth/passkey/options')
+            allows.push(
+              (JSON.parse(String(init?.body)) as { allow?: unknown }).allow ??
+                null,
+            )
+          return fetch(input, init)
+        },
+        plugins: [
+          passkey(),
+          // Commits a session, as a sign-in does.
+          Plugin.from({
+            actions: (context) => ({
+              commit: () =>
+                context.session.change().commit(
+                  Session.from({
+                    accessToken: 'access-token',
+                    expiresAt: Date.now() + 60 * 60 * 1000,
+                    refreshToken: 'refresh-token',
+                    user: { email: 'user@example.com', id: 'user_1' },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create(store)
+    // Another process on the same entries, such as a replica on one `Store.postgres` table, whose
+    // messages never reach this one.
+    const other = create(
+      Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    )
+    await other.test.commit()
+    // This process reads the stored session, then the other process signs it out.
+    const held = (await accounts.session.get())?.user?.id
+    await other.signOut().catch(() => undefined)
+
+    await accounts.passkey.signIn({ accessKey: false }).catch(() => undefined)
+    accounts.passkey.prepare({ accessKey: false, available: true })
+    await expect.poll(() => allows.length).toBe(2)
+
+    expect({ allows, held }).toMatchInlineSnapshot(`
+      {
+        "allows": [
+          {
+            "type": "all",
+          },
+          {
+            "type": "all",
+          },
+        ],
+        "held": "user_1",
+      }
+    `)
+  })
 })

@@ -3,13 +3,13 @@
  * `Actions.passkey.signIn`.
  * @module
  */
-import { KeyAuthorization } from 'ox/tempo'
-import { Authentication, type Types } from 'ox/webauthn'
+import type { Authentication, Types } from 'ox/webauthn'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import type { WithAccount } from '../Permissions.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
 import { request } from './Request.js'
 import type { Tokens } from './Tokens.js'
 
@@ -60,7 +60,7 @@ export async function authorize(
       body,
       fn: () => {
         const authorization = resolved
-          ? Api.authorization(body, {
+          ? ApiAccount.authorization(body, {
               ...resolved,
               challenged: challenge !== undefined,
               sentAt,
@@ -134,7 +134,7 @@ export async function complete(
       body: signed,
       fn: () => {
         const authorization = resolved
-          ? Api.authorization(signed, {
+          ? ApiAccount.authorization(signed, {
               ...resolved,
               challenged: options.request.challenge !== undefined,
               sentAt,
@@ -257,9 +257,8 @@ export function withLifetime<
 >(authorization: authorization, options: withLifetime.Options): authorization {
   const { lifetime: span } = options
   if (!span || !('accessKey' in authorization)) return authorization
-  const granted = KeyAuthorization.fromRpc(
-    authorization.accessKey.keyAuthorization,
-  ).expiry
+  const { expiry: raw } = authorization.accessKey.keyAuthorization
+  const granted = raw != null ? Number(raw) : undefined
   if (!granted || granted < span.expiry) return authorization
   return {
     ...authorization,
@@ -401,6 +400,7 @@ export async function sign(
   options: sign.Options,
 ): Promise<sign.ReturnType> {
   const { getFn, json, step } = options
+  const { Authentication } = await import('./WebAuthn.js')
   const deserialized = Authentication.deserializeOptions(step.next.options)
   const signed = await Authentication.sign(
     // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.

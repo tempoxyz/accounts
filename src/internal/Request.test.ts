@@ -221,6 +221,7 @@ describe('authorizeUrl', () => {
         "clientId",
         "issuer",
         "redirectUri",
+        "silent",
         "state",
         "verifier",
       ]

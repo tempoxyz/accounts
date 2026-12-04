@@ -2,80 +2,16 @@
  * Calls Tempo ID's API, and reads its responses into what the actions return.
  * @module
  */
-import { Address, Base64, PublicKey } from 'ox'
+import { Base64 } from 'ox'
 import type { KeyAuthorization } from 'ox/tempo'
-import { Account } from 'viem/tempo'
 import type * as Accounts from '../Accounts.js'
 import { RequestError } from '../Accounts.js'
+import type * as AccessKey from './AccessKey.js'
 import type { Authorization } from './Authorization.js'
 import * as Dpop from './Dpop.js'
-import * as AccessKey from './AccessKey.js'
-import * as TempoAccount from './TempoAccount.js'
+import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
 import type { User } from './User.js'
-
-/**
- * Builds an authorization from Tempo ID's response and the sign-in's access key: generated material, or
- * the app's `accessKey`. Throws `server_error` with status 200 for a response without the key
- * authorization, with one that does not parse, or with an account that is no address.
- */
-export function authorization<chainId extends number = number>(
-  body: Omit<Headless, 'type'>,
-  options: {
-    /** Whether the request sent a challenge, whose signature the response then carries. */
-    challenged?: boolean | undefined
-    material: AccessKey.Material
-    /** When the request that issued the tokens started, in milliseconds, as for {@link tokens}. */
-    sentAt?: number | undefined
-    signer?: Account.Account | undefined
-  },
-): Authorization<chainId> {
-  const { material, sentAt, signer } = options
-  // A response to a request with an access key always carries one, so its absence is a fault.
-  if (!body.account || !body.key_authorization)
-    throw new RequestError({
-      code: 'server_error',
-      message:
-        'Missing key authorization in the response to a request with an access key. Sign in again.',
-      status: 200,
-    })
-  // The access key's account binds `account`, whose parser's error quotes it. The refusal has no
-  // `cause`, and keeps the status of the response that arrived.
-  if (!Address.validate(body.account, { strict: false }))
-    throw new RequestError({
-      code: 'server_error',
-      message:
-        'Invalid account: the response to a request with an access key holds an account that is no address. Sign in again.',
-      status: 200,
-    })
-  // A key authorization that does not parse, such as one of a newer signature type, is a fault of
-  // the response. The parser's error quotes the key authorization, so the refusal has no `cause`.
-  const accessKey = (() => {
-    try {
-      return AccessKey.from<chainId>({
-        ...material,
-        account: body.account,
-        keyAuthorization: body.key_authorization,
-      })
-    } catch {
-      throw new RequestError({
-        code: 'server_error',
-        message:
-          'Invalid key authorization: the response holds a key authorization that does not parse, such as of a newer signature type. Update the package, then sign in again.',
-        status: 200,
-      })
-    }
-  })()
-  const tokens_ =
-    'accessToken' in body.tokens ? body.tokens : tokens(body.tokens, { sentAt })
-  return {
-    ...tokens_,
-    signer: AccessKey.toAccount(accessKey, { signer }),
-    ...challengeSignature(body, { challenged: options.challenged }),
-    accessKey,
-    user: user(tokens_),
-  }
-}
 
 /**
  * Returns the account's signature of the request's challenge from Tempo ID's response, as
@@ -558,6 +494,48 @@ export function jkt(token: string) {
 }
 
 /**
+ * Returns the sorted unique string `aud` entries of a JWT access token, or `undefined` when the
+ * token does not decode as a JWT or carries no string `aud` claim.
+ */
+export function audience(token: string): readonly string[] | undefined {
+  try {
+    const payload = token.split('.')[1] ?? ''
+    if (!segment.test(payload)) return undefined
+    const claims = JSON.parse(Base64.toString(payload)) as { aud?: unknown }
+    const entries = [claims.aud]
+      .flat()
+      .filter((entry): entry is string => typeof entry === 'string')
+    if (entries.length === 0) return undefined
+    return [...new Set(entries)].sort()
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Returns whether two access tokens name the same `aud` entries. Two tokens that neither decode
+ * with a string `aud` claim match.
+ */
+export function sameAudience(
+  token: string,
+  options: sameAudience.Options,
+): boolean {
+  const left = audience(token)
+  const right = audience(options.other)
+  if (left === undefined && right === undefined) return true
+  if (left === undefined || right === undefined) return false
+  if (left.length !== right.length) return false
+  return left.every((entry, index) => entry === right[index])
+}
+
+export declare namespace sameAudience {
+  type Options = {
+    /** The other access token to compare against. */
+    other: string
+  }
+}
+
+/**
  * Returns the audiences outside Tempo ID of an access token as `resource`, so a new grant requests
  * them again. Adds the token's `scope` if it holds scopes beyond the instance's, such as an API's
  * own. Returns `{}` for a token of Tempo ID alone, or one that does not decode.
@@ -617,6 +595,12 @@ export declare namespace grant {
  */
 const expirySkew = 60_000
 
+/** The most bytes of a refused response's body that `refusesToken` reads. */
+const refusalBodyLimit = 64 * 1_024
+
+/** The most milliseconds that `refusesToken` waits for a refused response's body. */
+const refusalBodyTimeout = 2_000
+
 /**
  * Returns whether the JWT `token` names an `exp` that passed more than `expirySkew` ago. A token
  * without one that decodes returns `false`, so the caller still sends it, and the issuer or API
@@ -638,7 +622,8 @@ export function expired(token: string) {
  * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1). Without a readable
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
  * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`. The read takes a clone, so
- * the caller still reads the body.
+ * the caller still reads the body. A body larger than 64 KiB, or one that does not end in 2 seconds,
+ * does not refuse the access token, so a slow body never holds the caller.
  */
 export async function refusesToken(response: Response) {
   if (response.status !== 401) return false
@@ -650,15 +635,76 @@ export async function refusesToken(response: Response) {
     return /\berror="?invalid_token"?/i.test(challenge)
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
-  const body: unknown = await response
-    .clone()
-    .json()
-    .catch(() => undefined)
+  const body = await readBody(response)
   return (
     typeof body === 'object' &&
     body !== null &&
     (body as { error?: unknown }).error === 'invalid_token'
   )
+}
+
+/**
+ * Reads the JSON body of a clone of `response`, up to `refusalBodyLimit` bytes and for `refusalBodyTimeout`
+ * milliseconds. Returns `undefined` for a body that is larger, slower, or not JSON. The cancel of
+ * the reader is not awaited, since the cancel of a clone settles only with its other branch.
+ */
+async function readBody(response: Response): Promise<unknown> {
+  // A fetch without streams, such as the polyfill of React Native, holds the whole body already.
+  if (!response.body) {
+    // React Native's AbortSignal has no `timeout`, so a timer bounds the wait.
+    const text = await new Promise<string | undefined>((resolve) => {
+      const timer = setTimeout(() => resolve(undefined), refusalBodyTimeout)
+      // The executor settles the outer promise, so it awaits none.
+      void response
+        .clone()
+        .text()
+        .then(resolve, () => resolve(undefined))
+        .finally(() => clearTimeout(timer))
+    })
+    if (text === undefined) return undefined
+    if (new TextEncoder().encode(text).byteLength > refusalBodyLimit)
+      return undefined
+    try {
+      return JSON.parse(text) as unknown
+    } catch {
+      return undefined
+    }
+  }
+
+  // Reading a clone pulls the shared source, so the caller still reads the body.
+  const reader = response.clone().body?.getReader()
+  if (!reader) return undefined
+
+  let cut = false
+  const cancel = () => {
+    cut = true
+    // The cancel settles only with the other branch of the clone. Its result does not matter.
+    void reader.cancel().catch(() => {})
+  }
+  const timer = setTimeout(cancel, refusalBodyTimeout)
+  const decoder = new TextDecoder()
+  let size = 0
+  let text = ''
+  try {
+    while (!cut) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > refusalBodyLimit) cancel()
+      else text += decoder.decode(value, { stream: true })
+    }
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+  if (cut) return undefined
+
+  try {
+    return JSON.parse(text + decoder.decode())
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -860,82 +906,6 @@ export declare namespace refresh {
   }
 }
 
-/**
- * Builds the Viem account of a Tempo Account from Tempo ID's response, with its keys, the type of
- * the owner that signs its access keys, and its realm. On a chain with configurable accounts, a passkey of
- * the user's signs as an owner, through `getFn`. Elsewhere, the account holds its address alone.
- * Throws `server_error` for a configuration that does not derive the account's address.
- */
-export function tempoAccount(
-  account: TempoAccountResponse,
-  options: tempoAccount.Options = {},
-): TempoAccount.TempoAccount {
-  // A configuration sorts its owners by address. A cloud wallet signs the account's access keys whenever it
-  // is an owner, so it names the account's owner before a passkey does.
-  const owner =
-    account.config.owners.find((entry) => entry.type !== 'webAuthn') ??
-    account.config.owners[0]
-  const keys = account.config.owners.map((entry) => ({
-    address: entry.owner,
-    // A credential whose key derives another address signs for no owner.
-    ...(entry.credential && matches(entry.credential, entry.owner)
-      ? { credential: entry.credential }
-      : {}),
-    type: entry.type,
-  }))
-  const { chainId, owners, salt, threshold, version } = account.config
-  try {
-    return TempoAccount.deserialize(
-      {
-        address: account.address,
-        // The configuration applies only on a chain with configurable accounts.
-        ...(chainId !== undefined
-          ? {
-              config: {
-                owners: owners.map((entry) => ({
-                  owner: entry.owner,
-                  weight: entry.weight,
-                })),
-                salt,
-                threshold,
-                version,
-              },
-            }
-          : {}),
-        keys,
-        owner: owner.type,
-        realm: { id: account.realm.id, name: account.realm.name },
-      },
-      { getFn: options.getFn },
-    )
-  } catch (error) {
-    if (!(error instanceof TempoAccount.AddressMismatchError)) throw error
-    throw new RequestError({
-      code: 'server_error',
-      message: `Invalid account configuration: it derives ${error.derived}, not ${account.address}. Retry the request.`,
-      status: 0,
-    })
-  }
-}
-
-export declare namespace tempoAccount {
-  type Options = {
-    /** Runs the ceremony of a passkey owner in place of `navigator.credentials.get`. */
-    getFn?: Account.fromWebAuthnP256.Options['getFn'] | undefined
-  }
-}
-
-/** Returns whether the public key of `credential` derives `owner`. */
-function matches(
-  credential: TempoAccount.TempoAccount.Key.Credential,
-  owner: `0x${string}`,
-) {
-  return Address.isEqual(
-    Address.fromPublicKey(PublicKey.fromHex(credential.publicKey)),
-    owner,
-  )
-}
-
 /** A Tempo Account as the API returns it, with the fields that the package reads. */
 export type TempoAccountResponse = {
   /** The account's address on the chain of the request. */
@@ -1126,6 +1096,35 @@ export function withoutAccessKey(
 
 /** An authorization without an access key: the tokens and the user. */
 export type WithoutAccessKey = Omit<Authorization, 'accessKey' | 'signer'>
+
+/**
+ * Throws `Accounts.RequestError` with `server_error` and status 0 for a lazy chunk load that fails
+ * in a browser without a connection, as the loaded action throws offline, with the failure as its
+ * `cause`. Rethrows any other failure.
+ */
+export function unloaded(
+  error: unknown,
+  options: unloaded.Options = {},
+): never {
+  const { noun } = options
+  if (globalThis.navigator?.onLine !== false) throw error
+  throw new RequestError({
+    cause: error,
+    code: 'server_error',
+    message:
+      noun === undefined
+        ? 'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.'
+        : `The browser is offline, so the ${noun} receives no response. Check the connection, then try again.`,
+    status: 0,
+  })
+}
+
+export declare namespace unloaded {
+  type Options = {
+    /** The action that failed to load, such as `revocation`, `change`, or `payment`. Absent for a sign-in. */
+    noun?: string | undefined
+  }
+}
 
 /** One owner of a Tempo Account, as the API returns it. */
 type Owner = {

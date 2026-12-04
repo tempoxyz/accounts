@@ -51,8 +51,8 @@ export type Accounts<
  *
  * Every instance holds the `funding` plugin, which opens Tempo ID's deposit page, and the `mpp`
  * plugin of `accounts/mpp`, which adds `accounts.fetch` and `accounts.mpp`. An instance without one
- * of them receives it with its default options. The `mpp` plugin's code loads from a chunk of its
- * own at the first payment. An app passes `funding()` or `mpp()` only to set its options.
+ * of them receives it with its default options. The `mpp` plugin's code loads at the first payment.
+ * An app passes `funding()` or `mpp()` only to set its options.
  *
  * Without `accessKey`, each sign-in without a challenge requests an access key that may transfer up
  * to 5 OUSD, and expires a day after the sign-in. `accessKey: false` requests none.
