@@ -932,6 +932,53 @@ describe('Store.file', () => {
     `)
   })
 
+  test('behavior: the store of a `cli:` instance under a relative `TEMPO_HOME` and a working directory whose name is not UTF-8 fails each call, also after the CLI changes the working directory', async () => {
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    // The working directory is the byte 0xff, which decodes as U+FFFD, beside a folder that U+FFFD names.
+    const bad = Buffer.concat([
+      Buffer.from(`${directory}/`),
+      Buffer.from([0xff]),
+    ])
+    await Fs.mkdir(bad)
+    await Fs.mkdir(Path.join(directory, '\uFFFD'))
+    await Fs.symlink(bad, Path.join(directory, 'link'))
+    const before = process.env.TEMPO_HOME
+    const cwd = process.cwd()
+    process.chdir(Path.join(directory, 'link'))
+    process.env.TEMPO_HOME = '.tempo'
+    const error = await (async () => {
+      try {
+        const store = CliStore.get('cli:acme-deploy')!
+        process.chdir(other)
+        await store.setItem('session', 'session-1')
+        return undefined
+      } catch (error) {
+        return error
+      } finally {
+        process.chdir(cwd)
+        if (before === undefined) delete process.env.TEMPO_HOME
+        else process.env.TEMPO_HOME = before
+      }
+    })()
+    const files = {
+      bad: await Fs.readdir(bad),
+      other: await Fs.readdir(other),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+    await Fs.rm(other, { force: true, recursive: true })
+
+    expect(error).toBeInstanceOf(File.WorkingDirectoryError)
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "bad": [],
+        "other": [],
+      }
+    `)
+  })
+
   test('behavior: a path keeps its `..` after a symlink, so the OS follows the symlink first', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     await Fs.mkdir(Path.join(directory, 'p'))
