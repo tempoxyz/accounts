@@ -3,7 +3,6 @@
  * @module
  */
 import { AbiFunction, Address, Base64, Bytes, Hash, Hex } from 'ox'
-import { zeroAddress } from 'viem'
 import type { Account } from 'viem/tempo'
 import {
   type Config,
@@ -13,11 +12,13 @@ import {
 import type * as Funding from './Funding.js'
 import * as Pending from './Pending.js'
 import * as Permissions from '../Permissions.js'
-import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
 
 /** Unpadded URL-safe Base64, as PKCE and `key_authorization` use. */
 const base64url = { pad: false, url: true } as const
+
+/** The zero address. */
+const zeroAddress = '0x0000000000000000000000000000000000000000'
 
 /**
  * The amount of a funding hint: a decimal string of up to 18 digits and 18 decimals, as Tempo ID
@@ -54,7 +55,7 @@ export async function authorizeUrl(
   // Another party holds an access key named by its address, so the page keeps no material for it.
   const resolved =
     accessKey && !('address' in accessKey)
-      ? await AccessKey.resolve(accessKey)
+      ? await (await import('./AccessKey.js')).resolve(accessKey)
       : undefined
   const authorization = (() => {
     if (!accessKey) return undefined

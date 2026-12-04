@@ -564,11 +564,25 @@ export function redirect(options: redirect.Options = {}) {
         if (open || typeof location === 'undefined') return Promise.resolve()
         const pending = completing.get(context.config)
         if (pending) return pending
+        // Skip loading the redirect actions on page loads that carry no callback parameters.
+        if (!redirectActionsLoaded) {
+          const params = new URLSearchParams(location.search)
+          if (
+            !params.has('code') &&
+            !params.has('error') &&
+            !params.has('guest') &&
+            !params.has('state')
+          ) {
+            completing.set(context.config, Promise.resolve())
+            return Promise.resolve()
+          }
+        }
         const completion = (async () => {
           const change = context.session.change()
           const config = configOf(context)
           // A page holds one result for each app and chain, a failure too, which applies once.
           const RedirectActions = await import('../actions/redirect.js')
+          redirectActionsLoaded = true
           const result = await RedirectActions.complete(config).catch(
             (error: unknown) => {
               if (typeof error === 'object' && error !== null) {
@@ -724,3 +738,6 @@ function signedOutKey(config: Plugin.Context['config']) {
 
 /** The results and failures of `Actions.redirect.complete` that an instance applied, of every instance on the page. */
 const applied = new WeakSet<object>()
+
+/** Whether the page has loaded the redirect actions to inspect or apply a callback. */
+let redirectActionsLoaded = false
