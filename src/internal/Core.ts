@@ -495,6 +495,9 @@ export function refresh(
     let refusedAt: number | undefined
     // Tempo ID's first refusal of the sent token.
     let refusalError: unknown
+    // Whether Tempo ID refused each attempt that reached the network with a client error, such as
+    // `invalid_client`, so no attempt rotated the token.
+    let rotatedNothing = true
     const tokens = await (async () => {
       for (const delay of retryDelays) {
         const result = await send().then(
@@ -517,6 +520,14 @@ export function refresh(
                 }))
           )
         lastError = result.error
+        if (
+          !(
+            result.error instanceof RequestError &&
+            result.error.status >= 400 &&
+            result.error.status < 500
+          )
+        )
+          rotatedNothing = false
         if (unanswered(result.error)) lastUnanswered = result.error
         // A server error carries no answer, also with `invalid_grant`, so it never counts as a refusal.
         const refusal =
@@ -580,9 +591,12 @@ export function refresh(
       }
       throw new Error('Unreachable.')
     })().catch(async (error: unknown) => {
-      // A refresh whose attempts reached no network rotated nothing, so the window that its record
-      // opened guards no rotation, and a later refresh of the token starts its own.
-      if (firstSentAt === undefined && earlier === undefined)
+      // A refresh whose attempts reached no network, or met only client errors, rotated nothing, so
+      // the window that its record opened guards no rotation, and a later refresh starts its own.
+      if (
+        (firstSentAt === undefined || rotatedNothing) &&
+        earlier === undefined
+      )
         await change.unsent().catch(() => undefined)
       // A refused refresh token never refreshes again, so the session ends. A device that stays
       // offline keeps its token, so it signs in again only when Tempo ID refuses the token.

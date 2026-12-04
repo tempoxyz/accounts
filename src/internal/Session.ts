@@ -175,8 +175,8 @@ export type Change = {
   prepare: () => Promise<void>
   /**
    * Removes the start of the replay window from the pending rotation that `prepare` recorded, after
-   * a refresh whose attempts reached no network. A later refresh of the token then starts its own
-   * window. Rejects when the write fails.
+   * a refresh whose attempts rotated nothing, such as attempts that reached no network. A later
+   * refresh of the token then starts its own window. Rejects when the write fails.
    */
   unsent: () => Promise<void>
 }

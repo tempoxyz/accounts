@@ -5405,6 +5405,83 @@ describe('session.refresh', () => {
     `)
   }, 60_000)
 
+  test("gives a refresh its own replay window after Tempo ID refused another instance's refresh of the token with a client error", async () => {
+    // Tempo ID refuses the first instance's client, and then answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      if (sends.length === 1) {
+        response.writeHead(401, { 'content-type': 'application/json' })
+        return response.end('{"error":"invalid_client"}')
+      }
+      setTimeout(() => {
+        response.writeHead(503, { 'content-type': 'application/json' })
+        response.end('{"error":"temporarily_unavailable"}')
+      }, 100)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const first = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    const second = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await Promise.all([first.session.get(), second.session.get()])
+
+    await first.session.refresh().catch(() => undefined)
+    const rotations = (await store.getItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]:rotated`,
+    )) as readonly { sentAt?: number | undefined; to?: string | undefined }[]
+    const error = await second.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      rotations: rotations.map((entry) => ({
+        sentAt: entry.sentAt !== undefined,
+        to: entry.to !== undefined,
+      })),
+      sends: sends.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "rotations": [
+          {
+            "sentAt": false,
+            "to": false,
+          },
+        ],
+        "sends": 5,
+      }
+    `)
+  }, 60_000)
+
   test("sends no first attempt whose slow client assertion ends past the replay window of another instance's unanswered sends", async () => {
     // Tempo ID answers no send, as during an outage.
     const sends: number[] = []
