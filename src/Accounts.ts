@@ -713,7 +713,8 @@ export type Accounts<
        * ID refuses the refresh token too, the session ends, and the status is `signedOut`.
        *
        * @throws {SignedOutError} Outside a page, without a session, such as after a sign-out. The
-       *   call sends no request, since no session cookie reaches Tempo ID there.
+       *   call sends no request, since no session cookie reaches Tempo ID there, and waits for no
+       *   authorization in progress, which can wait for the read.
        * @throws {SignedOutError} Outside a page, when Tempo ID refuses the access token and the
        *   refresh token. `cause` holds the refresh's `RequestError`. On a page, the read sends the
        *   session cookie instead.
@@ -2349,7 +2350,8 @@ export function create<
    * CORS preflight. A DPoP token that the instance's key does not bind, such as in a worker that
    * shares the page's session without its DPoP key, leaves the read to the cookie, as does a page whose
    * session holds no live access token. Returns `undefined` then, and on a page without a session.
-   * Outside a page, an instance without a session throws `SignedOutError`, and sends no request.
+   * Outside a page, an instance without a session throws `SignedOutError` after one load of the
+   * session, and sends no request.
    */
   async function ownAccessToken() {
     const page = Api.page()
@@ -2357,8 +2359,11 @@ export function create<
     await context.session.load()
     const current = context.session.get()
     // Outside a page, no session cookie reaches Tempo ID, so a read without a session's token can
-    // only be refused. `accessToken` throws `SignedOutError` without a request instead.
-    if (!current) return page === undefined ? accessToken() : undefined
+    // only be refused, and the call throws without a request. It waits for no authorization in
+    // progress, which can itself wait for the read, such as from the instance's `fetch`, and the
+    // one load above is its only read of the store.
+    if (!current && page === undefined) throw new SignedOutError()
+    if (!current) return undefined
     // Tempo ID holds no account of a local or guest session, so a read without its token never
     // reaches it.
     if (Session.guest(current)) throw new GuestSessionError()
