@@ -1191,10 +1191,12 @@ describe('Store.postgres', () => {
     expect({
       error,
       refreshToken: (await accounts.session.get())?.refreshToken,
+      rotations: await store.getItem(`${name}:rotated`),
     }).toMatchInlineSnapshot(`
       {
         "error": "Refused row.",
         "refreshToken": "refresh-token",
+        "rotations": undefined,
       }
     `)
   })

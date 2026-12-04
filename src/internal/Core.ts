@@ -373,6 +373,10 @@ export function refresh(
         .commit(current)
       return context.session.get()
     }
+    // A run outside the store's lock that failed to mark the store can rotate the token unseen by
+    // the holder, whose refusal is then final. So it sends nothing, and records no pending rotation,
+    // which a later sign-in reads as a rotation and skips the revocation of the token.
+    if (hold.unmarked !== undefined) throw hold.unmarked
     // Another context saved other tokens during the reads, so its rotation can have completed
     // after the read of the rotations. The change then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation.
@@ -446,9 +450,6 @@ export function refresh(
     // Tempo ID's first refusal of the sent token.
     let refusalError: unknown
     const tokens = await (async () => {
-      // A run outside the store's lock that failed to mark the store can rotate the token unseen by
-      // the holder, whose refusal is then final. So it sends nothing.
-      if (hold.unmarked !== undefined) throw hold.unmarked
       for (const delay of retryDelays) {
         const result = await send().then(
           (tokens) => ({ tokens }),
