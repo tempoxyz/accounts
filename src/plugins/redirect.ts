@@ -331,23 +331,32 @@ export function redirect(options: redirect.Options = {}) {
             // sign-in after it would sign the user straight back in.
             if (silent && (await context.session.signedOut())) return undefined
             // A refused silent sign-in returns to the page, which would start another one, so a tab
-            // tries once an hour.
-            if (silent && !silentAllowed(context.config)) return undefined
-            // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
-            // that runs, such as at a switch of account, revokes its refresh token first. The
-            // revocation and the logout each settle within their own deadline.
-            const [loginHint] = await Promise.all([
-              hint(),
-              context.session.ended(),
-              kept,
-            ])
-            // A sign-out that started during the reads holds requests in flight too. Without one,
-            // `ended` resolves at once.
-            await context.session.ended()
-            // A sign-out that started during the reads keeps the Tempo ID session too.
-            if (silent && (await context.session.signedOut())) return undefined
-            await RedirectActions.start(config, { ...request(), loginHint })
-            return undefined
+            // tries once an hour. If no redirect leaves, the mark rolls back.
+            const rollback = silent ? markSilent(context.config) : undefined
+            if (silent && !rollback) return undefined
+            try {
+              // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
+              // that runs, such as at a switch of account, revokes its refresh token first. The
+              // revocation and the logout each settle within their own deadline.
+              const [loginHint] = await Promise.all([
+                hint(),
+                context.session.ended(),
+                kept,
+              ])
+              // A sign-out that started during the reads holds requests in flight too. Without one,
+              // `ended` resolves at once.
+              await context.session.ended()
+              // A sign-out that started during the reads keeps the Tempo ID session too.
+              if (silent && (await context.session.signedOut())) {
+                rollback?.()
+                return undefined
+              }
+              await RedirectActions.start(config, { ...request(), loginHint })
+              return undefined
+            } catch (error) {
+              rollback?.()
+              throw error
+            }
           }
 
           // The system browser keeps its Tempo ID session after the app signs out, so the first
@@ -601,20 +610,32 @@ export function redirect(options: redirect.Options = {}) {
 const silentInterval = 60 * 60 * 1000
 
 /**
- * Returns whether the tab may start a silent sign-in of the app of `config`, and marks its start in
- * `sessionStorage`. A tab that cannot read or write the mark never may, since each load of its
- * page would start another one.
+ * Marks the start of a silent sign-in of the app of `config` in `sessionStorage`, and returns a
+ * function that restores the previous value if no redirect leaves the page. Returns `undefined`
+ * when the tab tried within {@link silentInterval}, or cannot read or write `sessionStorage`.
  */
-function silentAllowed(config: Plugin.Context['config']) {
-  const key = `tempo-id:silent:${config.clientId}`
+function markSilent(
+  config: Plugin.Context['config'],
+): (() => void) | undefined {
+  const key = `tempo-id:silent:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
   try {
-    const last = Number(sessionStorage.getItem(key))
-    if (last && Date.now() - last < silentInterval) return false
+    const previous = sessionStorage.getItem(key)
+    const last = Number(previous)
+    if (last && Date.now() - last < silentInterval) return undefined
     const now = String(Date.now())
     sessionStorage.setItem(key, now)
-    return sessionStorage.getItem(key) === now
+    if (sessionStorage.getItem(key) !== now) return undefined
+    return () => {
+      try {
+        if (sessionStorage.getItem(key) !== now) return
+        if (previous === null) sessionStorage.removeItem(key)
+        else sessionStorage.setItem(key, previous)
+      } catch {
+        // Storage became unavailable before the rollback.
+      }
+    }
   } catch {
-    return false
+    return undefined
   }
 }
 
