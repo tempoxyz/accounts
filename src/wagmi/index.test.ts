@@ -2300,6 +2300,106 @@ describe('tempoId', () => {
       }
     `)
   })
+  test('refreshes once when Tempo ID refuses the live access token of the Tempo Account read on another configured chain within the window of a recovery, on a local chain', async () => {
+    const store = Store.memory()
+    const sessions = [
+      ['access-token-a', 1337, 30],
+      ['access-token-b', tempoModerato.id, 40],
+    ] as const
+    await Promise.all(
+      sessions.map(([accessToken, chainId, minutes]) =>
+        store.setItem(
+          `tempo-id:session:["http://127.0.0.1:9","client_1",${chainId}]`,
+          {
+            state: {
+              session: Session.from({
+                accessToken,
+                expiresAt: Date.now() + minutes * 60 * 1000,
+                refreshToken: `refresh-${accessToken}`,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        ),
+      ),
+    )
+    // Tempo ID refuses each access token of the read, and each refresh issues new tokens.
+    const requests: string[] = []
+    let refreshes = 0
+    const fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const { pathname } = new URL(request.url)
+      requests.push(
+        `${request.method} ${pathname} ${request.headers.get('authorization') ?? ''}`.trim(),
+      )
+      if (pathname === '/oauth2/token') {
+        refreshes++
+        return Promise.resolve(
+          Response.json({
+            access_token: `access-token-${refreshes}`,
+            expires_in: 3600,
+            refresh_token: `refresh-token-${refreshes}`,
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      return Promise.resolve(
+        Response.json(
+          { error: 'invalid_token', reason: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        ),
+      )
+    }) as typeof globalThis.fetch
+    // Each config holds its own instance on the store, with its own configured chain.
+    const connector = () =>
+      tempoId({
+        clientId: 'client_1',
+        fetch,
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const configs = [
+      createConfig({
+        chains: [tempoLocalnet],
+        connectors: [connector()],
+        transports: { [tempoLocalnet.id]: http() },
+      }),
+      createConfig({
+        chains: [tempoModerato],
+        connectors: [connector()],
+        transports: { [tempoModerato.id]: http() },
+      }),
+    ]
+
+    const results = []
+    for (const config of configs)
+      results.push(
+        await config.connectors[0]!.connect().catch((error: unknown) =>
+          error instanceof Accounts.RequestError ? error.reason : error,
+        ),
+      )
+
+    expect({ requests, results }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /v1/account Bearer access-token-a",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-1",
+          "GET /v1/account Bearer access-token-b",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-2",
+        ],
+        "results": [
+          "invalid_token",
+          "invalid_token",
+        ],
+      }
+    `)
+  })
 })
 
 describe('wagmi', () => {

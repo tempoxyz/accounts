@@ -813,8 +813,10 @@ const recoveryWindow = 60_000
 /**
  * The record of the last refresh after a refused account read of the app, which every context on
  * the store reads, such as another tab. `expiresAt` is the expiry of the refused session, so a
- * session with another expiry came from the refresh, or from a later one. The record holds no
- * user ID, since a store can keep it after its expiry, such as IndexedDB.
+ * session with another expiry came from the refresh, or from a later one. The key names the
+ * configured chain, as the session's name does, so the record of one chain never blocks the
+ * refresh of another chain's session. The record holds no user ID, since a store can keep it after
+ * its expiry, such as IndexedDB.
  */
 type Recovery = { at: number; expiresAt: number }
 
@@ -1659,7 +1661,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             // sessions never refresh without end, also across tabs.
             const { config } = context!
             const store = DefaultStore.get(config.store)
-            const key = `tempo-id:recovery:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
+            const key = `tempo-id:recovery:${JSON.stringify([new URL(config.url).origin, config.clientId, config.chainId])}`
             const stored = await store?.getItem(key).catch(() => undefined)
             const now = Date.now()
             const last = [recoveries.get(key), stored]
