@@ -12,7 +12,10 @@
  * each page load first. With `redis`, the instance keeps its state in `Store.redis`, whose client
  * runs each command in the origin's `localStorage` under one lock of all its tabs, so a `GETDEL` of
  * one tab is atomic. With `1` under `tempo-id-test:par` in the tab's `sessionStorage`, the
- * redirect plugin pushes each authorization request through `/oauth2/par`.
+ * redirect plugin pushes each authorization request through `/oauth2/par`. "Sign in silently, then
+ * move Tempo ID" changes the instance's `url` to a closed port once the tab marks the silent
+ * sign-in. "Sign in silently, then change the redirect URI" adds `?moved=1` to the instance's
+ * `redirectUri` while the sign-in reads the store.
  * @module
  */
 import { Accounts, Store } from 'accounts'
@@ -53,6 +56,35 @@ export async function start() {
         ),
       'Sign in silently': async () =>
         App.describe(await accounts.redirect.signIn({ prompt: 'none' })),
+      // Changes the redirect URI while the silent sign-in reads the store.
+      'Sign in silently, then change the redirect URI': async () => {
+        const signIn = accounts.redirect.signIn({ prompt: 'none' })
+        accounts.config.redirectUri = `${accounts.config.redirectUri}?moved=1`
+        return App.describe(await signIn)
+      },
+      // Moves Tempo ID to a closed port once the tab marks the silent sign-in, before the request
+      // leaves the page.
+      'Sign in silently, then move Tempo ID': async () => {
+        const signIn = accounts.redirect.signIn({ prompt: 'none' })
+        const settled = signIn.then(
+          () => true,
+          () => true,
+        )
+        while (
+          !Object.keys(sessionStorage).some((key) =>
+            key.startsWith('tempo-id:silent:'),
+          )
+        )
+          if (
+            await Promise.race([
+              settled,
+              new Promise((resolve) => setTimeout(() => resolve(false))),
+            ])
+          )
+            break
+        accounts.config.url = 'http://127.0.0.1:9'
+        return App.describe(await signIn)
+      },
       'Switch to the second chain': () =>
         accounts.switchChain({ chainId: tempoDevnet.id }),
     },

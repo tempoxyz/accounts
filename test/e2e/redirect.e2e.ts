@@ -257,6 +257,76 @@ test.describe('redirect', () => {
     })
   })
 
+  test('marks the silent sign-in throttle at the issuer that the request goes to when the app changes url during the start', async ({
+    capture,
+    page,
+  }) => {
+    const navigations: string[] = []
+    page.on('request', (request) => {
+      if (request.isNavigationRequest() && !request.url().startsWith(url))
+        navigations.push(request.url())
+    })
+    await page.goto(url)
+
+    await test.step('leaves for the Tempo ID of the mark, and returns signed out', async () => {
+      await Playwright.start(page, {
+        name: 'Sign in silently, then move Tempo ID',
+      })
+
+      await page.waitForURL(`${url}?*`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(page.locator('#failure')).toHaveCount(0)
+      expect(page.url()).toBe(url)
+      expect(
+        navigations.map((navigation) => new URL(navigation).origin),
+      ).toEqual([new URL(TempoId.url).origin])
+      await capture('signed out')
+    })
+
+    await test.step('holds the mark only at that Tempo ID', async () => {
+      const keys = await page.evaluate(() =>
+        Object.keys(sessionStorage).filter((key) =>
+          key.startsWith('tempo-id:silent:'),
+        ),
+      )
+
+      expect(
+        keys.map((key) => JSON.parse(key.slice('tempo-id:silent:'.length))[0]),
+      ).toEqual([new URL(TempoId.url).origin])
+    })
+  })
+
+  test('sends the redirect URI that the app sets while a silent sign-in reads the store', async ({
+    capture,
+    page,
+  }) => {
+    const authorizations: URL[] = []
+    await page.goto(url)
+    await page.route(
+      (requested) =>
+        requested.href.startsWith(`${TempoId.url}/oauth2/authorize?`),
+      (route) => {
+        authorizations.push(new URL(route.request().url()))
+        return route.abort()
+      },
+    )
+
+    await test.step('leaves for Tempo ID with the changed redirect URI', async () => {
+      await Playwright.start(page, {
+        name: 'Sign in silently, then change the redirect URI',
+      })
+
+      await expect.poll(() => authorizations.length).toBe(1)
+      expect(
+        authorizations.map((authorization) => [
+          authorization.searchParams.get('prompt'),
+          authorization.searchParams.get('redirect_uri'),
+        ]),
+      ).toEqual([['none', `${url}?moved=1`]])
+      await capture('authorization')
+    })
+  })
+
   test('surfaces login_required at the return of an interactive redirect, even with another silent ticket in sessionStorage', async ({
     capture,
     page,

@@ -370,74 +370,71 @@ export function redirect(options: redirect.Options = {}) {
             // sign-in after it would sign the user straight back in.
             if (silent && (await context.session.signedOut())) return undefined
             // A refused silent sign-in returns to the page, which would start another one, so a tab
-            // tries once an hour. A start that sends no request rolls the mark back, and a failed
-            // pushed request waits a minute.
+            // tries once an hour. A throttled tab returns before the reads.
+            if (silent && !silentAllowed(config)) return undefined
+            // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
+            // that runs, such as at a switch of account, revokes its refresh token first. The
+            // revocation and the logout each settle within their own deadline.
+            const [loginHint] = await Promise.all([
+              hint(),
+              context.session.ended(),
+              kept,
+            ])
+            // A sign-out that started during the reads holds requests in flight too. Without one,
+            // `ended` resolves at once.
+            await context.session.ended()
+            const RedirectActions = await import('../actions/redirect.js')
+            // A sign-out that started during the reads keeps the Tempo ID session too.
+            if (silent && (await context.session.signedOut())) return undefined
+            if (!silent) {
+              await RedirectActions.start(config, { ...request(), loginHint })
+              return undefined
+            }
+            // The copy and the mark read the configuration in one tick, after the last await, so an
+            // app that changes it during the reads, such as its `redirectUri` or `url`, starts with
+            // its current values and marks the issuer that the request goes to. Of starts that
+            // overlap, only the first marks. A start that sends no request rolls the mark back, and
+            // a failed pushed request waits a minute.
             let pushed = false
-            const silentTarget = silent
-              ? { clientId: config.clientId, url: config.url }
-              : undefined
-            const silentMark = silentTarget
-              ? markSilent(silentTarget)
-              : undefined
-            if (silent && !silentMark) return undefined
+            const startConfig = Object.defineProperties(
+              Object.create(Object.getPrototypeOf(config)),
+              {
+                ...Object.getOwnPropertyDescriptors(config),
+                clientId: {
+                  configurable: true,
+                  enumerable: true,
+                  value: config.clientId,
+                  writable: true,
+                },
+                fetch: {
+                  configurable: true,
+                  enumerable: true,
+                  value: ((...args: Parameters<typeof fetch>) => {
+                    const response = (config.fetch ?? globalThis.fetch)(...args)
+                    pushed = true
+                    return response
+                  }) as typeof fetch,
+                  writable: true,
+                },
+                url: {
+                  configurable: true,
+                  enumerable: true,
+                  value: config.url,
+                  writable: true,
+                },
+              },
+            ) as typeof config
+            const silentMark = markSilent(startConfig)
+            if (!silentMark) return undefined
             try {
-              // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
-              // that runs, such as at a switch of account, revokes its refresh token first. The
-              // revocation and the logout each settle within their own deadline.
-              const [loginHint] = await Promise.all([
-                hint(),
-                context.session.ended(),
-                kept,
-              ])
-              // A sign-out that started during the reads holds requests in flight too. Without one,
-              // `ended` resolves at once.
-              await context.session.ended()
-              // A sign-out that started during the reads keeps the Tempo ID session too.
-              if (silent && (await context.session.signedOut())) {
-                silentMark?.rollback()
-                return undefined
-              }
-              const RedirectActions = await import('../actions/redirect.js')
-              const startConfig = silentTarget
-                ? (Object.defineProperties(
-                    Object.create(Object.getPrototypeOf(config)),
-                    {
-                      ...Object.getOwnPropertyDescriptors(config),
-                      clientId: {
-                        configurable: true,
-                        enumerable: true,
-                        value: silentTarget.clientId,
-                        writable: true,
-                      },
-                      fetch: {
-                        configurable: true,
-                        enumerable: true,
-                        value: ((...args: Parameters<typeof fetch>) => {
-                          const response = (config.fetch ?? globalThis.fetch)(
-                            ...args,
-                          )
-                          pushed = true
-                          return response
-                        }) as typeof fetch,
-                        writable: true,
-                      },
-                      url: {
-                        configurable: true,
-                        enumerable: true,
-                        value: silentTarget.url,
-                        writable: true,
-                      },
-                    },
-                  ) as typeof config)
-                : config
               await RedirectActions.start(startConfig, {
                 ...request(),
                 loginHint,
               })
               return undefined
             } catch (error) {
-              if (pushed) silentMark?.retry()
-              else silentMark?.rollback()
+              if (pushed) silentMark.retry()
+              else silentMark.rollback()
               throw error
             }
           }
@@ -726,7 +723,7 @@ function markSilent(
       rollback: () => void
     }
   | undefined {
-  const key = `tempo-id:silent:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
+  const key = silentKey(config)
   try {
     const previous = sessionStorage.getItem(key)
     const now = Date.now()
@@ -757,6 +754,26 @@ function markSilent(
   } catch {
     return undefined
   }
+}
+
+/**
+ * Returns whether the tab's mark of a silent sign-in of the app of `config` has expired, without
+ * marking. A tab that cannot read `sessionStorage` never may.
+ */
+function silentAllowed(
+  config: Pick<Plugin.Context['config'], 'clientId' | 'url'>,
+) {
+  const key = silentKey(config)
+  try {
+    return !(Number(sessionStorage.getItem(key)) > Date.now())
+  } catch {
+    return false
+  }
+}
+
+/** Returns the `sessionStorage` key of the silent sign-in mark of the app of `config` at its issuer. */
+function silentKey(config: Pick<Plugin.Context['config'], 'clientId' | 'url'>) {
+  return `tempo-id:silent:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
 }
 
 export declare namespace redirect {
