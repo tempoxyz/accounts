@@ -682,7 +682,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             if (writes.get(name) === run) writes.delete(name)
           })
         writes.set(name, run)
-        config.keySet?.defer?.(run)
+        // A caller's `defer` can throw synchronously, such as outside a request scope; the mark
+        // write still runs without turning a completed transaction or sign-out into an error.
+        try {
+          config.keySet?.defer?.(run)
+        } catch {}
       }
 
       /**
