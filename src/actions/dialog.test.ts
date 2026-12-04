@@ -235,6 +235,94 @@ describe('machines.dialog', () => {
       })
   })
 
+  describe('prompts', () => {
+    const openWindow = {} as Window
+    const rows = [
+      {
+        expected: true,
+        name: 'offers Continue for an implicit popup fallback after activation expires with no reservation',
+        options: {
+          activated: false,
+          mode: 'popup' as const,
+          requested: undefined,
+          reserved: undefined,
+          retried: false,
+        },
+      },
+      {
+        expected: true,
+        name: 'offers Continue for an implicit popup fallback when a reserved popup was blocked and activation expired',
+        options: {
+          activated: false,
+          mode: 'popup' as const,
+          requested: undefined,
+          reserved: { popup: null },
+          retried: false,
+        },
+      },
+      {
+        expected: false,
+        name: 'uses an already-opened reserved popup even after activation expires',
+        options: {
+          activated: false,
+          mode: 'popup' as const,
+          requested: undefined,
+          reserved: { popup: openWindow },
+          retried: false,
+        },
+      },
+      {
+        expected: false,
+        name: 'does not offer Continue for an explicit popup request whose reserved popup was blocked',
+        options: {
+          activated: false,
+          mode: 'popup' as const,
+          requested: 'popup' as const,
+          reserved: { popup: null },
+          retried: false,
+        },
+      },
+      {
+        expected: true,
+        name: 'offers Continue for a retried explicit popup request after activation expires',
+        options: {
+          activated: false,
+          mode: 'popup' as const,
+          requested: 'popup' as const,
+          reserved: { popup: null },
+          retried: true,
+        },
+      },
+      {
+        expected: false,
+        name: 'does not offer Continue when activation is still active after a blocked reservation',
+        options: {
+          activated: true,
+          mode: 'popup' as const,
+          requested: undefined,
+          reserved: { popup: null },
+          retried: false,
+        },
+      },
+      {
+        expected: false,
+        name: 'does not offer Continue when the resolved mode is iframe',
+        options: {
+          activated: false,
+          mode: 'iframe' as const,
+          requested: undefined,
+          reserved: { popup: null },
+          retried: false,
+        },
+      },
+    ] as const
+
+    for (const row of rows)
+      test(row.name, () => {
+        expect(machines.prompts(row.options)).toBe(row.expected)
+      })
+  })
+
   /** Returns a preloaded frame of `redirectUri`, whose sheet the machine never calls. */
   function entry(redirectUri: string): machines.dialog.Entry {
     const sheet = {} as Sheet.create.ReturnType

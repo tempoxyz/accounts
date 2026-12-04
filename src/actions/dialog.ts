@@ -562,11 +562,13 @@ async function authorize<
           })
             ? 'iframe'
             : 'popup'
-        const prompt =
-          reserved === undefined &&
-          (requested !== 'popup' || retried) &&
-          mode === 'popup' &&
-          !Popup.activated()
+        const prompt = machines.prompts({
+          activated: Popup.activated(),
+          mode,
+          requested,
+          reserved,
+          retried,
+        })
         if (prompt)
           return {
             actor,
@@ -1783,5 +1785,34 @@ export namespace machines {
   /** Returns the preloaded frame, or `undefined` without one. */
   export function entry(snapshot: machines.dialog.Snapshot) {
     return snapshot.context.entry
+  }
+
+  /**
+   * Returns whether an authorization that resolved to `popup` offers a Continue prompt instead of
+   * opening a popup directly: no open popup was reserved ahead of time, the call fell back to a
+   * popup implicitly (or is retrying), and the page no longer holds user activation.
+   */
+  export function prompts(options: machines.prompts.Options): boolean {
+    return (
+      !options.reserved?.popup &&
+      (options.requested !== 'popup' || Boolean(options.retried)) &&
+      options.mode === 'popup' &&
+      !options.activated
+    )
+  }
+
+  export declare namespace prompts {
+    type Options = {
+      /** Whether the page still holds user activation. */
+      activated: boolean
+      /** The resolved presentation mode. */
+      mode: 'iframe' | 'popup'
+      /** The caller's requested mode, if any. */
+      requested: 'iframe' | 'popup' | undefined
+      /** The popup reserved ahead of time, if any. */
+      reserved: PopupWindow.Reserved | undefined
+      /** Whether this attempt retries after a failed frame or popup. */
+      retried?: boolean | undefined
+    }
   }
 }

@@ -2300,7 +2300,7 @@ async function approve<held = never>(
       // frame reports the app as trusted. A plugin's send that outlasts the gesture leaves no popup to
       // open, so the frame's page offers it, and the user's click on Continue opens it.
       const direct =
-        reserved !== undefined ||
+        Boolean(reserved?.popup) ||
         mode === 'popup' ||
         (Popup.activated() && !FrameTrust.frames(auth))
       if (direct) {
@@ -2314,7 +2314,7 @@ async function approve<held = never>(
         // An abort while `hold` runs fired before the listener of `watch`, so it rejects here, and
         // no popup opens.
         signal?.throwIfAborted()
-        if (reserved !== undefined || mode === 'popup' || Popup.activated()) {
+        if (Boolean(reserved?.popup) || mode === 'popup' || Popup.activated()) {
           const { popup, shown } = open()
           if (popup === null) throw new BlockedError()
           return await watch(popup, shown)
