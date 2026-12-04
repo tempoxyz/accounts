@@ -8,6 +8,7 @@
  * @module
  */
 import { Address, Value } from 'ox'
+import { TokenId } from 'ox/tempo'
 import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
 import * as FeeAllowance from '../FeeAllowance.js'
@@ -620,6 +621,92 @@ export declare namespace within {
     fees?: bigint | undefined
     /** The call's first argument, or the amount and token that {@link refused} returns. */
     parameters: unknown
+  }
+}
+
+/**
+ * Returns the address of the fee token that the transaction request of `parameters` picks:
+ * `parameters.feeToken`, else `parameters.chain?.feeToken` when `parameters.chain` is passed
+ * (which overrides the client's chain in Viem), else `options.fallback`. Returns `undefined` when
+ * the resolved value names no token.
+ *
+ * @example
+ * ```ts
+ * const token = Retry.feeToken(parameters, { fallback })
+ * ```
+ */
+export function feeToken(
+  parameters: unknown,
+  options: feeToken.Options = {},
+): `0x${string}` | undefined {
+  const request =
+    parameters && typeof parameters === 'object'
+      ? (parameters as {
+          chain?: { feeToken?: unknown } | null | undefined
+          feeToken?: unknown
+        })
+      : undefined
+  const token =
+    request?.feeToken !== undefined
+      ? request.feeToken
+      : request?.chain !== undefined
+        ? request.chain?.feeToken
+        : options.fallback
+  if (typeof token === 'bigint') return TokenId.toAddress(token)
+  if (typeof token === 'string' && Address.validate(token)) return token
+  return undefined
+}
+
+export declare namespace feeToken {
+  type Options = {
+    /** The fee token of the client, plugin options, or default chain. */
+    fallback?: unknown
+  }
+}
+
+/**
+ * Returns whether a relay or another fee payer sponsors the transaction of `parameters`, so the
+ * sender's access key limit pays no network fee. A `feePayer` equal to `options.account` is the
+ * sender itself and is not externally sponsored.
+ *
+ * @example
+ * ```ts
+ * const free = Retry.sponsored(parameters, {
+ *   account: '0x0000000000000000000000000000000000000001',
+ *   relayed: false,
+ * })
+ * ```
+ */
+export function sponsored(
+  parameters: unknown,
+  options: sponsored.Options,
+): boolean {
+  if (options.relayed) return true
+  if (!parameters || typeof parameters !== 'object') return false
+  const { feePayer, feePayerSignature } = parameters as {
+    feePayer?: unknown
+    feePayerSignature?: unknown
+  }
+  if (feePayer === true || feePayerSignature !== undefined) return true
+  const address =
+    typeof feePayer === 'string'
+      ? feePayer
+      : feePayer && typeof feePayer === 'object' && 'address' in feePayer
+        ? feePayer.address
+        : undefined
+  return (
+    typeof address === 'string' &&
+    Address.validate(address) &&
+    !Address.isEqual(address, options.account)
+  )
+}
+
+export declare namespace sponsored {
+  type Options = {
+    /** The sender account's address. */
+    account: `0x${string}`
+    /** Whether the plugin's relay route sponsors the call's transactions. */
+    relayed: boolean
   }
 }
 

@@ -2404,20 +2404,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           named !== undefined && Retry.refused(error) === undefined
         // The amount that the new access key's limit of its token adds to the old limit.
         let raise: Retry.Spend | undefined
-        const feeToken = feeTokenOf(
-          chainId,
-          (parameters as { feeToken?: unknown } | undefined)?.feeToken ??
-            options.feeToken,
-        )
+        const feeToken = Retry.feeToken(parameters, {
+          fallback: feeTokenOf(chainId, options.feeToken),
+        })
+        const sponsored = Retry.sponsored(parameters, {
+          account: address,
+          relayed: options.relayed,
+        })
         // Whether `limits` hold a named spend within a fee allowance of its whole limit, which the
         // fee takes. The limit of a token that pays the transaction's fee pays the fee too: the
-        // call's `feeToken` or the client's, else the token of the spend if it is a `USD`
-        // stablecoin. The relay's fee payer pays each fee of a chain with a relay route. Only that
-        // band reads the token.
+        // call's `feeToken`, its `chain.feeToken`, or the client's, else the token of the spend if
+        // it is a `USD` stablecoin. A relay or distinct `feePayer` pays no fee from the account.
+        // Only that band reads the token.
         let paying = options.paying
         const band = async (limits: Parameters<typeof Retry.within>[0]) =>
           !!named &&
-          !options.relayed &&
+          !sponsored &&
           !Retry.within(limits, { fees: Retry.fees, parameters: named }) &&
           (feeToken
             ? Address.isEqual(feeToken, named.token)
@@ -2543,14 +2545,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // send between the refusal and the read changes the balance. The read runs beside the
         // screen, so it adds no round trip to a deposit page.
         // The fee that the deposit holds besides the balance that the node names, which names the
-        // call alone. The fee token pays the fee: the call's `feeToken` or the client's, else the
-        // token of the refusal if it is a `USD` stablecoin. The relay's fee payer pays no fee from
-        // the account. A shortfall that a shared deposit left holds the fee already. The read runs
-        // beside the balance read and the screen's chunk.
+        // call alone. The fee token pays the fee: the call's `feeToken`, its `chain.feeToken`, or
+        // the client's, else the token of the refusal if it is a `USD` stablecoin. A relay or
+        // distinct `feePayer` pays no fee from the account. A shortfall that a shared deposit left
+        // holds the fee already. The read runs beside the balance read and the screen's chunk.
         const allowance =
           failure.kind === 'balance' &&
           failure.token &&
-          !options.relayed &&
+          !sponsored &&
           !options.inclusive
             ? fee(failure.token, {
                 chainId,
