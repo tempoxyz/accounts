@@ -149,6 +149,7 @@ export {
   create as file,
   InvalidFileError,
   NodeRequiredError,
+  WorkingDirectoryError,
 } from './stores/File.js'
 export { InvalidValueError } from './internal/StoreValue.js'
 export { create as memory } from './stores/Memory.js'

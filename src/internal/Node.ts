@@ -66,9 +66,9 @@ export function modules() {
  * as `Store.file` reads and writes it. The working directory goes in front of another path, which
  * keeps its `..` and its separators, so the OS follows a symlink before a `..` as for the path
  * itself. A `~/` path joins the home directory and folds its `..` there, as it always has, so an
- * existing file keeps its path. A path stays relative under a working directory whose name is not
- * UTF-8, since its decoded name may name another folder. Throws when the home directory cannot be read, such as for a user
- * without a passwd entry and without `HOME`.
+ * existing file keeps its path. Throws when the home directory cannot be read, such as for a user
+ * without a passwd entry and without `HOME`, and for a relative path under a working directory whose
+ * name is not UTF-8, since its decoded name may name another folder.
  */
 export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const { Os, Path } = node
@@ -81,9 +81,21 @@ export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   if (Path.parse(full).root) return Path.resolve(full)
   const cwd = process.cwd()
   // A working directory whose name is not UTF-8 decodes with U+FFFD, which may name another
-  // folder, so the path stays relative there, for the OS to read against the real one.
-  if (cwd.includes('\uFFFD') && !same(cwd, '.')) return full
+  // folder. A relative path there would follow each later change of the working directory.
+  if (cwd.includes('\uFFFD') && !same(cwd, '.'))
+    throw new WorkingDirectoryError({ path: full })
   return `${cwd}${Path.sep}${full}`
+}
+
+/** Thrown for a relative path under a working directory whose name is not UTF-8. */
+export class WorkingDirectoryError extends Error {
+  override readonly name = 'Store.WorkingDirectoryError'
+
+  constructor(options: { path: string }) {
+    super(
+      `Relative path: ${options.path} needs an absolute path, since the name of the working directory is not UTF-8.`,
+    )
+  }
 }
 
 /** Whether `a` and `b` name one existing file. */
@@ -127,10 +139,7 @@ export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const name = segments.pop()!
   // `folder` is a real path, or one under it that does not exist yet, so a `..` after it names its
   // parent.
-  // A relative path is one whose working directory has no UTF-8 name, which `realpath` reads.
-  let folder = root
-    ? bytes(root)
-    : realpath(Buffer.from('.'), { encoding: 'buffer' }).toString('latin1')
+  let folder = bytes(root)
   for (const segment of segments) {
     if (segment === '' || segment === '.') continue
     if (segment === '..') {

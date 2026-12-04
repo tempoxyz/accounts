@@ -570,7 +570,7 @@ describe('Store.file', () => {
     ).toMatchInlineSnapshot(`[]`)
   })
 
-  test('behavior: a relative path under a working directory whose name is not UTF-8 names the file of that directory', async () => {
+  test('behavior: a relative path under a working directory whose name is not UTF-8 throws, and writes no file', async () => {
     const directory = await Fs.realpath(
       await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
     )
@@ -584,21 +584,29 @@ describe('Store.file', () => {
     await Fs.symlink(bad, Path.join(directory, 'link'))
     const cwd = process.cwd()
     process.chdir(Path.join(directory, 'link'))
-    try {
-      const store = File.create('store.json')
-      await store.setItem('session', 'session-1')
-    } finally {
-      process.chdir(cwd)
-    }
+    const error = (() => {
+      try {
+        File.create('store.json')
+        return undefined
+      } catch (error) {
+        return error
+      } finally {
+        process.chdir(cwd)
+      }
+    })()
     const files = {
-      bad: (await Fs.readdir(bad)).length,
+      bad: await Fs.readdir(bad),
       other: await Fs.readdir(Path.join(directory, '\uFFFD')),
     }
     await Fs.rm(directory, { force: true, recursive: true })
 
+    expect(error).toBeInstanceOf(File.WorkingDirectoryError)
+    expect((error as Error).message).toMatchInlineSnapshot(
+      `"Relative path: store.json needs an absolute path, since the name of the working directory is not UTF-8."`,
+    )
     expect(files).toMatchInlineSnapshot(`
       {
-        "bad": 1,
+        "bad": [],
         "other": [],
       }
     `)

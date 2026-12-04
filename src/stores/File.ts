@@ -8,6 +8,8 @@ import * as Node from '../internal/Node.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 
+export { WorkingDirectoryError } from '../internal/Node.js'
+
 /**
  * Thrown by a read or a write of `Store.file` for a file that holds no valid JSON or no JSON
  * object, such as after a hand edit. Its message names the path and the fix, and quotes none of the
@@ -108,6 +110,8 @@ export class NodeRequiredError extends Error {
  * @throws {InvalidFileError} When a read or a write finds a file that holds no valid JSON object.
  * @throws {NodeRequiredError} When the runtime has no file system that persists, such as a browser
  *   or a Cloudflare Worker.
+ * @throws {WorkingDirectoryError} For a relative path under a working directory whose name is not
+ *   UTF-8, which the path would not keep. Pass an absolute path there.
  * @throws {TypeError} From `setItem`, for a value that holds a `CryptoKey`, which JSON keeps as `{}`. The
  *   write takes no lock and leaves the file as it was.
  *
