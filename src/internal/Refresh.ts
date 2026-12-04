@@ -198,13 +198,21 @@ export function refresh(
                 : {
                     // Another context can record its send of the token during the client
                     // assertion, so its window, as the record reads it again, bounds this send.
+                    // A window that this refresh joined keeps bounding it, also once the second
+                    // read finds it past, so the check below refuses the send.
                     join(entry) {
-                      earlier = InternalSession.machines.replayStart({
+                      const start = InternalSession.machines.replayStart({
                         entry,
                         now: Date.now(),
                         shared,
                       })
-                      return earlier === undefined ? undefined : entry?.sentAt
+                      const kept = Math.min(
+                        earlier ?? Number.POSITIVE_INFINITY,
+                        start ?? Number.POSITIVE_INFINITY,
+                      )
+                      if (kept === Number.POSITIVE_INFINITY) return undefined
+                      earlier = kept
+                      return kept === start ? entry?.sentAt : joined?.sentAt
                     },
                   },
             )

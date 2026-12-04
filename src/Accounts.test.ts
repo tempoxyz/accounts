@@ -6354,6 +6354,75 @@ describe('session.refresh', () => {
     `)
   }, 60_000)
 
+  test('keeps the replay window that it joined when the rotations read again at the first fetch hold an expired window, on a store without a lock', async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, such as a database, without a lock.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Another process sent the token 19 seconds ago. While the first client assertion runs, the
+    // store's record of that send reads as past its replay window, as after a slow assertion.
+    const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })
+    const sentAt = Date.now() - 19_000
+    await store.setItem(`${name}:rotated`, [{ at: sentAt, from, sentAt }])
+    let aged = false
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        if (aged) return 'client-assertion'
+        aged = true
+        const expired = Date.now() - 40_000
+        await store.setItem(`${name}:rotated`, [
+          { at: expired, from, sentAt: expired },
+        ])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    // The other host's clock can run 1 second behind, so the window ends 21 seconds after its send.
+    expect({
+      withinWindow: sends.every((at) => at - sentAt <= 21_000),
+    }).toMatchInlineSnapshot(`
+      {
+        "withinWindow": true,
+      }
+    `)
+  }, 60_000)
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
