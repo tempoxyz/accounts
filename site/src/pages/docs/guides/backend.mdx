@@ -483,6 +483,8 @@ export const accounts = Accounts.create({
 
 Each cookie keeps `__Host-` and the path `/`, so a sibling host cannot set one. The browser sends the cookies to each path of the origin, so each app there reads only its own prefix.
 
+The routes return to `/` after a sign-in without a valid `returnTo`, such as a callback in a tab that no script opened. An app under a path passes `returnTo` on each sign-in, such as `/console/api/auth/login?returnTo=/console`.
+
 ### Write sign-in routes
 
 An app with its own paths or cookie names calls the plugin's actions in place of <SourceLink name="handler" path="src/Accounts.ts">`accounts.handler`</SourceLink>, and sets the cookie itself.
