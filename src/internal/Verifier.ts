@@ -34,6 +34,8 @@ export type Ticket = {
   redirectUri: string
   /** The normalized configured resources of the instance that started the redirect, if any. */
   resources?: readonly string[] | undefined
+  /** `true` when the redirect requested `prompt=none`. */
+  silent?: true | undefined
   /** The value that the callback must echo. */
   state: string
   /** The PKCE verifier that redeems the code. */
@@ -62,6 +64,7 @@ export function save(
           issuer: pending.issuer,
           redirectUri: pending.redirectUri,
           ...(resources.length > 0 ? { resources } : {}),
+          ...(pending.silent ? { silent: true as const } : {}),
           state: pending.state,
         } satisfies Mark),
       )
@@ -182,6 +185,7 @@ function ticket(
     issuer: pending.issuer,
     redirectUri: pending.redirectUri,
     ...(resources.length > 0 ? { resources } : {}),
+    ...(pending.silent ? { silent: true as const } : {}),
     state: pending.state,
     verifier: pending.verifier,
   }
@@ -225,6 +229,8 @@ export type Mark = {
   redirectUri?: string | undefined
   /** The normalized configured resources of the instance that started the redirect, if any. */
   resources?: readonly string[] | undefined
+  /** `true` when the redirect requested `prompt=none`. */
+  silent?: true | undefined
   /** The value that the callback must echo. */
   state: string
 }

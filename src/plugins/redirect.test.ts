@@ -542,6 +542,98 @@ describe('redirect', () => {
     `)
   })
 
+  test('restore surfaces login_required for an interactive redirect and suppresses it only for prompt none', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { redirect } from './index.ts'",
+          'const storage = new Map()',
+          'globalThis.document = {}',
+          'globalThis.sessionStorage = {',
+          '  getItem: (k) => storage.get(k) ?? null,',
+          '  removeItem: (k) => storage.delete(k),',
+          '  setItem: (k, v) => storage.set(k, String(v)),',
+          '}',
+          'const location = {',
+          '  assign(url) {',
+          '    location.last = url',
+          '  },',
+          "  href: 'https://app.example.com/',",
+          "  last: '',",
+          "  origin: 'https://app.example.com',",
+          '}',
+          'globalThis.location = location',
+          'globalThis.window = {',
+          '  history: {',
+          '    replaceState(_state, _title, next) {',
+          '      location.href = new URL(next, location.origin).href',
+          '    },',
+          '  },',
+          '  location,',
+          '}',
+          `const dir = ${JSON.stringify(directory)}`,
+          'async function roundTrip(name, options) {',
+          '  const store = Store.file(`${dir}/${name}.json`)',
+          "  location.href = 'https://app.example.com/'",
+          '  const starter = Accounts.create({',
+          '    accessKey: false,',
+          '    chain: 42431,',
+          "    clientId: 'https://app.example.com',",
+          '    plugins: [redirect()],',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await starter.redirect.signIn(options)',
+          "  const state = new URL(location.last).searchParams.get('state')",
+          '  location.href = `https://app.example.com/?error=login_required&state=${state}`',
+          '  const receiver = Accounts.create({',
+          '    accessKey: false,',
+          '    chain: 42431,',
+          "    clientId: 'https://app.example.com',",
+          '    plugins: [redirect()],',
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  return await receiver.session.get().then(',
+          '    (session) => ({ session }),',
+          '    (error) => ({ code: error.code, name: error.name }),',
+          '  )',
+          '}',
+          "const interactive = await roundTrip('interactive', {})",
+          "const silent = await roundTrip('silent', { prompt: 'none' })",
+          'console.log(JSON.stringify({ interactive, silent }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "interactive": {
+          "code": "login_required",
+          "name": "Accounts.RequestError",
+        },
+        "silent": {},
+      }
+    `)
+  }, 20_000)
+
   test('opens the browser with prompt=login while a sign-out at the call still runs', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","example-mobile",42431]'

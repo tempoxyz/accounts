@@ -18,6 +18,7 @@ import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
+import * as SignIn from '../internal/SignIn.js'
 import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
 import type {
@@ -188,6 +189,11 @@ export function complete(
     const error = Callback.error(url, { redirectUri })
     if (mine && error) {
       await removed
+      if (
+        (stored?.silent || ticket?.silent || started?.silent) &&
+        SignIn.interactive(error)
+      )
+        SignIn.markSilent(error)
       throw error
     }
     if (!url.searchParams.has('code') || !stored) {
@@ -746,6 +752,7 @@ function finish(
       redirectUri: _redirectUri,
       resources: _resources,
       state: _state,
+      silent: _silent,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {

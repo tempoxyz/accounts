@@ -41,6 +41,8 @@ type Base = {
   lifetime?: { expiry: number; seconds: number } | undefined
   /** Where Tempo ID redirects back to. The code exchange repeats it. */
   redirectUri: string
+  /** `true` when the redirect requested `prompt=none`, so an interactive refusal restores no error. */
+  silent?: true | undefined
   /** The value that the callback must echo, so a forged callback fails. */
   state: string
   /** The PKCE verifier that redeems the code. */

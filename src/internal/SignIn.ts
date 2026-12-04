@@ -246,6 +246,21 @@ export function interactive(error: unknown): boolean {
   )
 }
 
+/** Interactive OIDC refusals produced by a `prompt=none` redirect. */
+const silentRefusals = new WeakSet<Error>()
+
+/** Marks `error` as an interactive refusal of a `prompt=none` redirect. */
+export function markSilent(error: Error): void {
+  silentRefusals.add(error)
+}
+
+/** Returns whether `error` is an interactive refusal of a `prompt=none` redirect. */
+export function silentRefusal(error: unknown): boolean {
+  return (
+    error instanceof Error && silentRefusals.has(error) && interactive(error)
+  )
+}
+
 /**
  * Throws the reason of `signal` once it aborted. React Native's `AbortSignal` has no reason, so an
  * abort without one throws an `AbortError`.
