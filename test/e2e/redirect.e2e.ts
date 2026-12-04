@@ -293,6 +293,7 @@ test.describe('redirect', () => {
       expect(
         keys.map((key) => JSON.parse(key.slice('tempo-id:silent:'.length))[0]),
       ).toEqual([new URL(TempoId.url).origin])
+      await capture('marked')
     })
   })
 
