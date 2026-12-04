@@ -3003,7 +3003,7 @@ describe('authenticate', () => {
       `)
   })
 
-  test('returns to the page once with the mark saved after the start of a check fails, and then renders the session', async () => {
+  test("returns to the page once with the mark saved after the start of a check fails, ends an earlier check's switch cookie, and then renders the session", async () => {
     const memory = Store.memory()
     const accounts = instance({
       store: Store.from({
@@ -3015,7 +3015,7 @@ describe('authenticate', () => {
       }),
     })
     const { id } = await accounts.backend.save({ session: session() })
-    const cookie = `__Host-tempo-id.sid=${id}; tempo-id-signed-in=b`
+    const cookie = `__Host-tempo-id.sid=${id}; tempo-id-signed-in=b; __Host-tempo-id.switch=earlier`
 
     const [start, foreign] = await Promise.all(
       [page, `${origin}//evil.example/x`].map((url) =>
@@ -3040,6 +3040,7 @@ describe('authenticate', () => {
         302,
         "/notes?tab=1",
         "__Host-tempo-id.presence=b; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60",
+        "__Host-tempo-id.switch=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
     `)
     expect(again.type).toMatchInlineSnapshot(`"session"`)

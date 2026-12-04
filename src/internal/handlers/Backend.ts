@@ -406,6 +406,12 @@ export function create(options: create.Options): create.ReturnType {
         'set-cookie',
         presenceCookie({ maxAge: retryMaxAge, value: presence }),
       )
+      // An earlier check observed another mark, so its callback must not extend this one.
+      if (BackendCookie.get(request, { name: BackendCookie.names.switch }))
+        answer.headers.append(
+          'set-cookie',
+          BackendCookie.serialize({ name: BackendCookie.names.switch }),
+        )
       return { response: answer, type: 'response' }
     }
     // A refusal that can pass at the next request keeps the session, so a page that requires one
