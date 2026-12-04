@@ -3,10 +3,12 @@
  * chunk, so an app that names its sign-in plugins bundles none of the dialog's code.
  * @module
  */
+import { SupersededError } from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import type { dialog } from '../plugins/dialog.js'
 import * as Session from '../Session.js'
 import * as Api from './Api.js'
+import * as PopupWindow from './PopupWindow.js'
 
 /** The IDs of the plugins that sign the user in. An instance with none receives {@link plugin}. */
 export const signInIds = new Set([
@@ -41,15 +43,22 @@ export type Dialog = ReturnType<typeof dialog<{}>>
  * a browser without a connection throws as the loaded sign-in does offline. A revocation or a change
  * of an access key throws the same way.
  */
-export function plugin(): Dialog {
+export function plugin(options: plugin.Options = {}): Dialog {
+  const {
+    browser = typeof document !== 'undefined',
+    load: loadPlugin = () =>
+      import('./DefaultDialogLoader.js').then((module) => module.create()),
+    reserve: reservePopup = PopupWindow.reserve,
+    visibility: hasVisibility = visibility,
+  } = options
   let loading: Promise<Dialog> | undefined
   // The loaded plugin, whose hooks run without a wait. A sign-in registers only once it loads.
   let loaded_plugin: Dialog | undefined
 
   /** Loads the dialog plugin once. A failed load, such as offline, lets the next call try again. */
   function load() {
-    loading ??= import('./DefaultDialogLoader.js')
-      .then((module) => (loaded_plugin = module.create()))
+    loading ??= loadPlugin()
+      .then((loaded) => (loaded_plugin = loaded))
       .catch((error: unknown) => {
         loading = undefined
         throw error
@@ -76,12 +85,42 @@ export function plugin(): Dialog {
         callback: async () => (await get()).callback(),
         revokeAccessKey: async (
           parameters?: dialog.revokeAccessKey.Parameters,
-        ) =>
-          (
-            await get().catch((error: unknown) =>
-              Api.unloaded(error, { noun: 'revocation' }),
+        ) => {
+          const signal = browser ? parameters?.signal : undefined
+          if (signal?.aborted)
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          const canReserve =
+            browser &&
+            !loaded_plugin &&
+            Boolean(
+              (parameters?.accessKey && parameters?.account) ||
+              context.session.get(),
             )
-          ).revokeAccessKey(parameters),
+          const reserved = canReserve
+            ? reservePopup(context.config, {
+                mode: parameters?.mode,
+                redirectUri: parameters?.redirectUri,
+                signal,
+              })
+            : undefined
+          let handed = false
+          try {
+            const loaded = await PopupWindow.until(
+              get().catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'revocation' }),
+              ),
+              signal,
+            )
+            handed = true
+            return await loaded.revokeAccessKey(
+              reserved
+                ? PopupWindow.attach(parameters ?? {}, reserved)
+                : parameters,
+            )
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
+        },
         // Without `backend`, the session is the stored one, so the read loads no dialog code. The
         // dialog shows a Tempo ID session, not a `local` plugin's or a guest session beside it, as
         // the loaded plugin does.
@@ -89,29 +128,109 @@ export function plugin(): Dialog {
           const stored = await context.session.load()
           return stored && Session.tempoId(stored) ? stored : null
         },
-        signIn: (async (parameters?: dialog.signIn.Parameters) =>
-          (await get().catch((error: unknown) => Api.unloaded(error))).signIn(
-            parameters,
-          )) as dialog.signIn.Fn,
-        signMessage: async (parameters: dialog.signMessage.Parameters) =>
-          (
-            await get().catch((error: unknown) => Api.unloaded(error))
-          ).signMessage(parameters),
+        signIn: (async (parameters?: dialog.signIn.Parameters) => {
+          const signal = browser ? parameters?.signal : undefined
+          if (signal?.aborted)
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          const change = browser ? context.session.change() : undefined
+          const reserved =
+            browser && !loaded_plugin
+              ? reservePopup(context.config, {
+                  mode: popupMode(context.config, {
+                    mode: parameters?.mode,
+                    pushes: true,
+                  }),
+                  signal,
+                })
+              : undefined
+          let handed = false
+          try {
+            const loaded = await PopupWindow.until(
+              get().catch((error: unknown) => Api.unloaded(error)),
+              signal,
+            )
+            if (change?.overtaken()) throw new SupersededError()
+            handed = true
+            return await loaded.signIn(
+              reserved
+                ? PopupWindow.attach(parameters ?? {}, reserved)
+                : parameters,
+            )
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
+        }) as dialog.signIn.Fn,
+        signMessage: async (parameters: dialog.signMessage.Parameters) => {
+          const signal = browser ? parameters.signal : undefined
+          if (signal?.aborted)
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          const reserved =
+            browser && !loaded_plugin
+              ? reservePopup(context.config, {
+                  mode: popupMode(context.config, {
+                    mode: parameters.mode,
+                    pushes: false,
+                  }),
+                  signal,
+                })
+              : undefined
+          let handed = false
+          try {
+            const loaded = await PopupWindow.until(
+              get().catch((error: unknown) => Api.unloaded(error)),
+              signal,
+            )
+            handed = true
+            return await loaded.signMessage(
+              reserved ? PopupWindow.attach(parameters, reserved) : parameters,
+            )
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
+        },
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
-        ) =>
-          (
-            await get().catch((error: unknown) =>
-              Api.unloaded(error, { noun: 'change' }),
+        ) => {
+          const signal = browser ? parameters.signal : undefined
+          if (signal?.aborted)
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          const canReserve =
+            browser &&
+            !loaded_plugin &&
+            Boolean(
+              (parameters.accessKey && parameters.account) ||
+              context.session.get(),
             )
-          ).updateAccessKey(parameters),
+          const reserved = canReserve
+            ? reservePopup(context.config, {
+                mode: parameters.mode,
+                redirectUri: parameters.redirectUri,
+                signal,
+              })
+            : undefined
+          let handed = false
+          try {
+            const loaded = await PopupWindow.until(
+              get().catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'change' }),
+              ),
+              signal,
+            )
+            handed = true
+            return await loaded.updateAccessKey(
+              reserved ? PopupWindow.attach(parameters, reserved) : parameters,
+            )
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
+        },
       } satisfies Actions
     },
     // The loaded plugin adds no member, so its `extend` runs once the module loads, and this one
     // adds none either.
     extend(instance, context) {
       // The instance can be created outside a browser, such as on a server that renders the page.
-      if (typeof document === 'undefined') return {}
+      if (!browser) return {}
 
       // The run of the loaded plugin's `extend`, which preloads the frame, once for this instance.
       let extending: Promise<void> | undefined
@@ -146,7 +265,7 @@ export function plugin(): Dialog {
       }
 
       // A browser without IntersectionObserver v2 loads the frame on every page, also with a session.
-      if (!visibility()) {
+      if (!hasVisibility()) {
         extend()
         return {}
       }
@@ -196,8 +315,48 @@ export function plugin(): Dialog {
   }) as Dialog
 }
 
+export declare namespace plugin {
+  type Options = {
+    /** Whether the instance runs in a browser page. Defaults to `typeof document !== 'undefined'`. */
+    browser?: boolean | undefined
+    /** Loads the dialog plugin chunk. Defaults to importing `DefaultDialogLoader`. */
+    load?: (() => Promise<Dialog>) | undefined
+    /** Reserves a popup window synchronously before loading the dialog chunk. */
+    reserve?: typeof PopupWindow.reserve | undefined
+    /** Returns whether IntersectionObserver v2 visibility is available. */
+    visibility?: (() => boolean) | undefined
+  }
+}
+
 /** The actions of the dialog plugin. */
 type Actions = ReturnType<NonNullable<Dialog['actions']>>
+
+/**
+ * Returns `'popup'` when the dialog opens in a popup directly: explicit popup mode, an `http:`
+ * page against an `https:` Tempo ID, or a pushed sign-in request.
+ */
+function popupMode(
+  config: Plugin.Context['config'],
+  options: { mode?: 'iframe' | 'popup' | undefined; pushes: boolean },
+): 'iframe' | 'popup' | undefined {
+  if (options.mode === 'popup') return 'popup'
+  if (
+    options.pushes &&
+    (config.par ?? Boolean(config.clientSecret || config.clientAssertion))
+  )
+    return 'popup'
+  try {
+    if (
+      typeof location !== 'undefined' &&
+      location.protocol === 'http:' &&
+      new URL(config.url).protocol === 'https:'
+    )
+      return 'popup'
+  } catch {
+    // Ignore unreadable location or URL.
+  }
+  return options.mode
+}
 
 /**
  * Returns whether the browser reports whether anything covers an element, with IntersectionObserver

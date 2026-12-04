@@ -296,6 +296,8 @@ export function dialog<const options extends dialog.Options = {}>(
       async function signIn(
         parameters: dialog.signIn.Parameters<options> = {},
       ): Promise<unknown> {
+        const reserved = PopupWindow.read(parameters)
+        let handed = false
         if (backend !== undefined) {
           const { method, mode, signal } = parameters as dialog.signIn.Backend
           // The sign-in changes the backend's session, so the preload releases its read, and a later
@@ -305,14 +307,22 @@ export function dialog<const options extends dialog.Options = {}>(
           const coordinator = backendOf(context, { backend })
           coordinator.send({ type: 'signIn.start' })
           try {
-            return await DialogActions.signIn(config, {
-              backend,
-              crossOriginOpenerPolicy,
-              method,
-              mode: mode ?? (popup ? 'popup' : 'iframe'),
-              signal,
-            })
+            handed = true
+            return await DialogActions.signIn(
+              config,
+              PopupWindow.attach(
+                {
+                  backend,
+                  crossOriginOpenerPolicy,
+                  method,
+                  mode: mode ?? (popup ? 'popup' : 'iframe'),
+                  signal,
+                },
+                reserved,
+              ),
+            )
           } finally {
+            if (!handed) reserved?.popup?.close()
             coordinator.send({ type: 'signIn.end' })
           }
         }
@@ -355,43 +365,50 @@ export function dialog<const options extends dialog.Options = {}>(
             challenge: page.challenge !== undefined || source !== undefined,
           })
           let message: string | undefined
-          const result = await DialogActions.signIn(config, {
-            accessKey,
-            challenge: source
-              ? async (signal) =>
-                  (message = await source.message({
-                    chainId: context.config.chainId,
-                    signal,
-                  }))
-              : page.challenge,
-            crossOriginOpenerPolicy,
-            // The plugin's challenge comes from the app's server, so the dialog shows at the click.
-            deferred: source !== undefined,
-            funding: page.funding,
-            // The guest key pair signs a plugin's challenge that accepts it, so an instance with
-            // `guest` offers a guest with it too. Otherwise, the request decides the offer itself.
-            ...(source?.guest ? { guest: true } : {}),
-            loginHint: page.loginHint,
-            mode: page.mode ?? (popup ? 'popup' : 'iframe'),
-            resource: page.resource,
-            // Each ID token needs `openid` and `email`, so the call's scopes add to the instance's,
-            // as the device grant's do.
-            scope:
-              page.scope === undefined
-                ? undefined
-                : [
-                    ...new Set([
-                      ...context.config.scope.split(' '),
-                      ...page.scope.split(' '),
-                    ]),
-                  ]
-                    .filter(Boolean)
-                    .join(' '),
-            // A sign-out cancels only the wait for the approval. Tokens that Tempo ID issued before
-            // it reach the commit, whose cleanup of the overtaken change revokes them.
-            cancel: controller.signal,
-            signal: page.signal,
-          }).catch((error: unknown) => {
+          handed = true
+          const result = await DialogActions.signIn(
+            config,
+            PopupWindow.attach(
+              {
+                accessKey,
+                challenge: source
+                  ? async (signal) =>
+                      (message = await source.message({
+                        chainId: context.config.chainId,
+                        signal,
+                      }))
+                  : page.challenge,
+                crossOriginOpenerPolicy,
+                // The plugin's challenge comes from the app's server, so the dialog shows at the click.
+                deferred: source !== undefined,
+                funding: page.funding,
+                // The guest key pair signs a plugin's challenge that accepts it, so an instance with
+                // `guest` offers a guest with it too. Otherwise, the request decides the offer itself.
+                ...(source?.guest ? { guest: true } : {}),
+                loginHint: page.loginHint,
+                mode: page.mode ?? (popup ? 'popup' : 'iframe'),
+                resource: page.resource,
+                // Each ID token needs `openid` and `email`, so the call's scopes add to the instance's,
+                // as the device grant's do.
+                scope:
+                  page.scope === undefined
+                    ? undefined
+                    : [
+                        ...new Set([
+                          ...context.config.scope.split(' '),
+                          ...page.scope.split(' '),
+                        ]),
+                      ]
+                        .filter(Boolean)
+                        .join(' '),
+                // A sign-out cancels only the wait for the approval. Tokens that Tempo ID issued before
+                // it reach the commit, whose cleanup of the overtaken change revokes them.
+                cancel: controller.signal,
+                signal: page.signal,
+              },
+              reserved,
+            ),
+          ).catch((error: unknown) => {
             // A sign-in that a sign-out cancelled received no tokens, and that sign-out ended the
             // session already, so it fails without the cleanup of an overtaken change, which would
             // send a second logout after a sign-out with `everywhere`.
@@ -454,6 +471,7 @@ export function dialog<const options extends dialog.Options = {}>(
           await change.commit(session)
           return auth ? { ...session, auth } : session
         } finally {
+          if (!handed) reserved?.popup?.close()
           entries.delete(entry)
         }
       }
@@ -528,20 +546,22 @@ export function dialog<const options extends dialog.Options = {}>(
         revokeAccessKey: async (
           parameters: dialog.revokeAccessKey.Parameters = {},
         ): Promise<dialog.revokeAccessKey.ReturnType> => {
-          const revoked = target(
-            context.session.get() ?? (await sessionOf(parameters)),
-            parameters,
-          )
-          const mode = modeOf(parameters.mode)
-          const redirectUri =
-            parameters.redirectUri ?? backendRedirectUri(config)
-          const reserved = PopupWindow.reserve(config, {
-            mode,
-            redirectUri,
-            signal: parameters.signal,
-          })
+          const existing = PopupWindow.read(parameters)
+          let reserved = existing
           let handed = false
           try {
+            const revoked = target(
+              context.session.get() ?? (await sessionOf(parameters)),
+              parameters,
+            )
+            const mode = modeOf(parameters.mode)
+            const redirectUri =
+              parameters.redirectUri ?? backendRedirectUri(config)
+            reserved ??= PopupWindow.reserve(config, {
+              mode,
+              redirectUri,
+              signal: parameters.signal,
+            })
             const AccountActions = await PopupWindow.until(
               import('../actions/account.js').catch((error: unknown) =>
                 Api.unloaded(error, { noun: 'revocation' }),
@@ -773,15 +793,21 @@ export function dialog<const options extends dialog.Options = {}>(
         signMessage: async (
           parameters: dialog.signMessage.Parameters,
         ): Promise<dialog.signMessage.ReturnType> =>
-          DialogActions.signMessage(config, {
-            crossOriginOpenerPolicy,
-            message: parameters.message,
-            mode: parameters.mode ?? (popup ? 'popup' : 'iframe'),
-            // With `backend`, the sign-in takes the frame that the plugin preloads for its callback
-            // route, which is also the redirect URI that the app registers.
-            redirectUri: backendRedirectUri(config),
-            signal: parameters.signal,
-          }),
+          DialogActions.signMessage(
+            config,
+            PopupWindow.attach(
+              {
+                crossOriginOpenerPolicy,
+                message: parameters.message,
+                mode: parameters.mode ?? (popup ? 'popup' : 'iframe'),
+                // With `backend`, the sign-in takes the frame that the plugin preloads for its callback
+                // route, which is also the redirect URI that the app registers.
+                redirectUri: backendRedirectUri(config),
+                signal: parameters.signal,
+              },
+              PopupWindow.read(parameters),
+            ),
+          ),
         /**
          * Changes the limits, the scopes, or both of the app's own access key on Tempo ID's approval
          * page, in the dialog or a popup, and returns the hash of the transaction. Defaults to the
@@ -808,34 +834,40 @@ export function dialog<const options extends dialog.Options = {}>(
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
         ): Promise<dialog.updateAccessKey.ReturnType> => {
-          const updated = target(
-            context.session.get() ?? (await sessionOf(parameters)),
-            parameters,
-          )
-          const mode = modeOf(parameters.mode)
-          const redirectUri =
-            parameters.redirectUri ?? backendRedirectUri(config)
-          const limits = parameters.limits ?? []
-          const validLimits =
-            limits.every((entry) => entry.limit >= 0n) &&
-            limits.every(
-              (entry, index) =>
-                !limits
-                  .slice(0, index)
-                  .some(
-                    (earlier) =>
-                      earlier.token.toLowerCase() === entry.token.toLowerCase(),
-                  ),
+          const existing = PopupWindow.read(parameters)
+          let reserved = existing
+          let handed = false
+          try {
+            const updated = target(
+              context.session.get() ?? (await sessionOf(parameters)),
+              parameters,
             )
-          const reserved = validLimits
-            ? PopupWindow.reserve(config, {
+            const mode = modeOf(parameters.mode)
+            const redirectUri =
+              parameters.redirectUri ?? backendRedirectUri(config)
+            const limits = parameters.limits ?? []
+            const validLimits =
+              limits.every((entry) => entry.limit >= 0n) &&
+              limits.every(
+                (entry, index) =>
+                  !limits
+                    .slice(0, index)
+                    .some(
+                      (earlier) =>
+                        earlier.token.toLowerCase() ===
+                        entry.token.toLowerCase(),
+                    ),
+              )
+            if (validLimits)
+              reserved ??= PopupWindow.reserve(config, {
                 mode,
                 redirectUri,
                 signal: parameters.signal,
               })
-            : undefined
-          let handed = false
-          try {
+            else if (reserved) {
+              reserved.popup?.close()
+              reserved = undefined
+            }
             const AccountActions = await PopupWindow.until(
               import('../actions/account.js').catch((error: unknown) =>
                 Api.unloaded(error, { noun: 'change' }),
