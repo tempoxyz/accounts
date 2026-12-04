@@ -500,7 +500,8 @@ async function sweep(target: string) {
           temporaryName.test(name.slice(prefix.length)),
       )
       .map(async (name) => {
-        const file = Path.join(folder, name)
+        // The name joins the folder as a string, which keeps a `..` after a symlink of the path.
+        const file = `${folder}${Path.sep}${name}`
         const stat = await Fs.stat(file).catch(() => undefined)
         if (stat && Date.now() - stat.mtimeMs > staleLock)
           // A file that stays, such as one that another program holds open, fails no write.

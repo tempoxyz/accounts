@@ -954,4 +954,32 @@ describe('Store.file', () => {
       }
     `)
   })
+
+  test('behavior: a write removes a stale temporary file of a path with a `..` after a symlink', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.mkdir(Path.join(directory, 'q', 'sub'), { recursive: true })
+    await Fs.symlink(
+      Path.join(directory, 'q', 'sub'),
+      Path.join(directory, 'p', 'link'),
+    )
+    const temporary = Path.join(
+      directory,
+      'q',
+      `store.json.${crypto.randomUUID()}.tmp`,
+    )
+    await Fs.writeFile(temporary, '{}')
+    await Fs.utimes(temporary, new Date(0), new Date(0))
+    const store = File.create(`${directory}/p/link/../store.json`)
+    await store.setItem('session', 'session-1')
+    const names = (await Fs.readdir(Path.join(directory, 'q'))).sort()
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(names).toMatchInlineSnapshot(`
+      [
+        "store.json",
+        "sub",
+      ]
+    `)
+  })
 })
