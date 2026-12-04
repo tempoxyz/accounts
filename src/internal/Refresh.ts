@@ -29,6 +29,7 @@ export function refresh(
   // One refresh runs at a time, also across a browser's tabs, and each reads the stored session
   // first, so it never sends a refresh token that another tab rotated.
   return context.session.exclusive(async (hold) => {
+    const waited = Date.now() - startedAt
     // A change that is no update yields only to a sign-out that empties this instance's session at
     // once, as its own does. Another tab's sign-out waits for the lock that the refresh holds, so
     // only the refresh's read of the store sets it, which the refresh's own change yields to.
@@ -119,9 +120,18 @@ export function refresh(
     const sentDigest = Hash.sha256(Bytes.fromString(refreshToken), {
       as: 'Hex',
     })
-    const pending =
-      !rotations ||
-      rotations.some((entry) => entry.from === sentDigest && !entry.to)
+    // Another context recorded a pending rotation of this token, and its sends can have rotated it
+    // since this call started, also while the call waited for the lock.
+    const recorded = !!rotations?.some(
+      (entry) => entry.from === sentDigest && !entry.to,
+    )
+    const pending = !rotations || recorded
+    // A call that waited for the lock behind another context's retries shares a window from its
+    // own start, so calls that start together on one store end together, while each still retries
+    // its own unanswered send. A call that got the lock at once keeps its full retry schedule, also
+    // after an earlier failed refresh or a pending rotation from another clock.
+    const deadline =
+      recorded && waited >= retryDelays[0] ? startedAt + retryWindow : undefined
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
@@ -253,6 +263,17 @@ export function refresh(
         // After Tempo ID refused the token, the refresh ends with that refusal, whatever answered
         // the attempts after it, so the session never keeps the token.
         if (!retry || delay === undefined) throw refusalError ?? result.error
+        // Before any refusal, a wait that ends past the deadline ends the refresh, once this call
+        // has retried its own unanswered attempt. After a refusal, the schedule keeps its store
+        // checks, which can still recover the rotated tokens.
+        if (
+          !refusal &&
+          !refused &&
+          rotating &&
+          deadline !== undefined &&
+          Date.now() + delay > deadline
+        )
+          throw result.error
         if (!refusal) rotating = true
         // A retry of a refusal after an unanswered attempt keeps the refusal, also on a local store.
         if (refusal && !spansContexts && refusedAt === undefined) {
@@ -303,9 +324,12 @@ export function refresh(
       throw new Error('Unreachable.')
     })().catch(async (error: unknown) => {
       // A refused refresh token never refreshes again, so the session ends. A device that stays
-      // offline keeps its token, so it signs in again only when Tempo ID refuses the token.
+      // offline keeps its token, so it signs in again only when Tempo ID refuses the token. A server
+      // error carries no answer, also with `invalid_grant`, so it ends no session.
       const refusal =
-        error instanceof RequestError && error.code === 'invalid_grant'
+        !unanswered(error) &&
+        error instanceof RequestError &&
+        error.code === 'invalid_grant'
       // Another tab's sign-in or refresh can have saved other tokens since this one was sent. After
       // a resend, another process can also have saved its rotation, whatever the resend's error.
       // The failure then ends nothing, and the refresh returns the stored session.
@@ -385,6 +409,14 @@ const resendWindow = 10_000
  * token returns the same tokens.
  */
 const replayWindow = 20_000
+
+/**
+ * The most milliseconds after the start of a refresh in which it waits to retry an unanswered
+ * attempt, after it waited for the lock behind another context's pending rotation of the same
+ * token. Calls that start together then send the token well within the 30 seconds in which a
+ * rotated token returns the same tokens.
+ */
+const retryWindow = 15_000
 
 /**
  * Returns whether a request failed without Tempo ID's answer: a network error, or a server error. A
