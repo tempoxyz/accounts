@@ -81,9 +81,19 @@ export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
 }
 
 /**
- * Returns the normalized absolute form of `path`, which names the file of `absolute` in the
- * registry that connects the stores of one file.
+ * Returns the key of `path` in the registry that connects the stores of one file: its absolute
+ * form without repeated separators and `.` segments. It keeps each `..`, which names another
+ * file after a symlink, as for the file itself.
  */
 export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
-  return node.Path.resolve(absolute(path, node))
+  const { Path } = node
+  const full = absolute(path, node)
+  const { root } = Path.parse(full)
+  // Windows reads `/` as a separator too.
+  const separator = Path.sep === '\\' ? /[\\/]+/ : /\/+/
+  const segments = full
+    .slice(root.length)
+    .split(separator)
+    .filter((segment) => segment !== '' && segment !== '.')
+  return `${root}${segments.join(Path.sep)}`
 }

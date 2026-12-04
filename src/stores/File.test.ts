@@ -982,4 +982,23 @@ describe('Store.file', () => {
       ]
     `)
   })
+
+  test('behavior: the connection key of a path drops repeated separators and `.` but keeps a `..`, which can follow a symlink', () => {
+    const node = { Os, Path }
+    const home = Os.homedir()
+
+    expect({
+      dot:
+        Node.resolve('~//a/./store.json', node) ===
+        Path.join(home, 'a', 'store.json'),
+      parent:
+        Node.resolve('~/link/../store.json', node) ===
+        Path.join(home, 'store.json'),
+    }).toMatchInlineSnapshot(`
+      {
+        "dot": true,
+        "parent": false,
+      }
+    `)
+  })
 })
