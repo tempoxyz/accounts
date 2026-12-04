@@ -104,6 +104,73 @@ describe('Sessions.durableObject', () => {
     `)
   })
 
+  test('behavior: opens no object for a refused silent callback or a non-matching sealed callback', async () => {
+    const result = await run([
+      'const sealing = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      "  plugins: [backend({ secret: 'a-secret-of-at-least-32-characters!', sessions: Sessions.durableObject(namespace) })],",
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const first = await sealing.backend.start({ accessKey: false, par: false, prompt: "none" })',
+      'const second = await sealing.backend.start({ accessKey: false, par: false })',
+      "const firstState = new URL(first.url).searchParams.get('state')",
+      "const secondState = new URL(second.url).searchParams.get('state')",
+      'const refused = await sealing.backend',
+      '  .complete({ id: first.id, sealed: first.sealed, url: `https://app.example.com/callback?error=login_required&state=${firstState}` })',
+      '  .catch((e) => ({ code: e.code, name: e.name, status: e.status }))',
+      'const afterRefusal = names.length',
+      'const missingCode = await sealing.backend',
+      '  .complete({ id: first.id, sealed: first.sealed, url: `https://app.example.com/callback?state=${firstState}` })',
+      '  .catch((e) => ({ code: e.code, field: e.field, name: e.name, status: e.status }))',
+      'const afterMissingCode = names.length',
+      // A multi-tab callback checks every sealed cookie, so the non-matching tab opens no object.
+      'const mismatched = await sealing.backend',
+      '  .complete({ id: second.id, sealed: second.sealed, url: `https://app.example.com/callback?code=1&state=${firstState}` })',
+      '  .catch((e) => ({ code: e.code, field: e.field, name: e.name, status: e.status }))',
+      'const afterMismatch = names.length',
+      // Only the matching callback with a code reaches its object to redeem.
+      'const matched = await sealing.backend',
+      '  .complete({ id: second.id, sealed: second.sealed, url: `https://app.example.com/callback?code=1&state=${secondState}` })',
+      '  .catch((e) => ({ name: e.name, status: e.status }))',
+      'return Response.json({ matched, mismatched, missingCode, objects: [afterRefusal, afterMissingCode, afterMismatch, names.length], refused })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "matched": {
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "mismatched": {
+          "code": "invalid_request",
+          "field": "state",
+          "name": "Accounts.RequestError",
+          "status": 400,
+        },
+        "missingCode": {
+          "code": "invalid_request",
+          "field": "code",
+          "name": "Accounts.RequestError",
+          "status": 400,
+        },
+        "objects": [
+          0,
+          0,
+          0,
+          1,
+        ],
+        "refused": {
+          "code": "login_required",
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+      }
+    `)
+  })
+
   test('behavior: refuses the callback of a sealed start in an object whose configuration names another scope, before the code exchange', async () => {
     const result = await run(
       [

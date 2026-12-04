@@ -21,8 +21,10 @@ import * as Api from '../internal/Api.js'
 import * as BackendCookie from '../internal/BackendCookie.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
+import * as Callback from '../internal/Callback.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as Seal from '../internal/Seal.js'
+import * as Verifier from '../internal/Verifier.js'
 import * as LogoutToken from '../LogoutToken.js'
 import * as SignIn from '../internal/SignIn.js'
 import type * as Pending from '../internal/Pending.js'
@@ -703,6 +705,26 @@ export function backend(options: backend.Options) {
           : undefined
         if (!opened || opened.createdAt + opened.lifetime <= Date.now())
           throw new PendingNotFoundError()
+        // Validate the callback before calling `sessions.complete`, so a refused silent sign-in,
+        // a callback without a code, or a non-matching pending cookie wakes no session store.
+        const callback = Callback.url(url)
+        Callback.checkState(callback, { state: opened.pending.state })
+        if (
+          opened.pending.issuer !== undefined &&
+          opened.pending.issuer !== Verifier.issuerOf(config)
+        )
+          throw new PendingNotFoundError()
+        const denial = Callback.error(callback, {
+          redirectUri: opened.pending.redirectUri,
+        })
+        if (denial) throw denial
+        if (!callback.searchParams.getAll('code').at(-1))
+          throw new RequestError({
+            code: 'invalid_request',
+            field: 'code',
+            message: 'Missing `code` in the callback URL. Start sign-in again.',
+            status: 400,
+          })
         // The sessions redeem the code in the same order with a sign-out as a stored sign-in's.
         return sessions.complete({ id, pending: opened.pending, url })
       }
