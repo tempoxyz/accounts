@@ -50,7 +50,6 @@ import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
-import * as InternalCore from '../internal/Core.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
 import * as InternalSession from '../internal/Session.js'
 import type * as SignIn from '../internal/SignIn.js'
@@ -1680,6 +1679,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             // A refused refresh token ends the session, and the read throws its own refusal. Any
             // other failure of the refresh, such as a network error, keeps the session, and the
             // read throws that failure.
+            // The initial load holds no flow of an action, so the refresh loads its module now.
+            const InternalCore = await import('../internal/Core.js')
             const latest = await InternalCore.refresh(context!).then(
               () => context!.session.get(),
               (refusal: unknown) => {
