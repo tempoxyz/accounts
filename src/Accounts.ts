@@ -2411,6 +2411,11 @@ export function create<
   >()
   // The exchange after a refusal of adopted tokens in progress, by the refused access token.
   const exchanging_last = new Map<string, Promise<Recovery>>()
+  // The refresh of the `session.refresh` call in progress, with the access token that the instance
+  // held when it started, so a refusal of that access token shares the tokens that it received.
+  let exchanging_recovery:
+    | { accessToken: string | undefined; promise: Promise<Recovery> }
+    | undefined
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
@@ -2617,17 +2622,38 @@ export function create<
         ? undefined
         : (exchanging_last.get(accessToken) ??
           recovering.get(accessToken)?.at(-1)?.promise)
-    const exchange = () =>
+    const own = async (): Promise<Recovery> => {
+      let issued: string | undefined
+      const session = await Refresh.refresh(context, {
+        received(accessToken) {
+          issued = accessToken
+        },
+      })
+      return {
+        received: issued !== undefined && session?.accessToken === issued,
+        session,
+      }
+    }
+    const exchange = (): Promise<Recovery> =>
       pending
         ? pending.then(
-            ({ received, session }) =>
-              received && session ? session : Refresh.refresh(context),
-            () => Refresh.refresh(context),
+            (result) => (result.received && result.session ? result : own()),
+            () => own(),
           )
-        : Refresh.refresh(context)
-    return (exchanging ??= exchange().finally(() => {
-      exchanging = undefined
-    }))
+        : own()
+    if (exchanging) return exchanging
+    const promise = exchange()
+    exchanging_recovery = {
+      accessToken: context.session.get()?.accessToken,
+      promise,
+    }
+    exchanging = promise
+      .then(({ session }) => session)
+      .finally(() => {
+        exchanging = undefined
+        exchanging_recovery = undefined
+      })
+    return exchanging
   }
 
   /**
@@ -2683,8 +2709,14 @@ export function create<
     // its access token. After it, this refresh keeps the tokens that Tempo ID issued after the
     // refusal, and checks others against its own read time, as the refresh under the lock does.
     // A failure is shared. The exchange after a refusal of adopted tokens holds Tempo ID's newest
-    // tokens, so it comes first.
-    const pending = exchanging_last.get(refusedToken) ?? entries.at(-1)?.promise
+    // tokens, so it comes first, and then a `session.refresh` that started with the refused access
+    // token.
+    const pending =
+      exchanging_last.get(refusedToken) ??
+      (exchanging_recovery?.accessToken === refusedToken
+        ? exchanging_recovery.promise
+        : undefined) ??
+      entries.at(-1)?.promise
     const promise: Promise<Recovery> = (
       pending
         ? pending.then((result) => {
