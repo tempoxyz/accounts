@@ -6317,6 +6317,113 @@ describe('session.refresh', () => {
     `)
     expect(await stored()).toMatchInlineSnapshot(`undefined`)
   })
+
+  test('empties the session, revokes the rotated refresh token, and never flashes signedIn when the access key expires while refresh is in flight', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const store = Store.memory()
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const expiry = Math.floor(Date.now() / 1000) + 2
+    await store.setItem(key, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 1337,
+            keyAuthorization: KeyAuthorization.toRpc(
+              await owner.signKeyAuthorization(
+                { address: accessKey.address, type: 'secp256k1' },
+                { chainId: 1337n, expiry },
+              ),
+            ),
+            privateKey:
+              '0x0123456789012345678901234567890123456789012345678901234567890124',
+          },
+          accessToken: 'access-token-1',
+          expiresAt: Date.now() + 60_000,
+          refreshToken: 'refresh-token-1',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      async fetch(input, init) {
+        const { pathname } = new URL(String(input))
+        const params = new URLSearchParams(String(init?.body ?? ''))
+        const token = params.get('refresh_token') ?? params.get('token') ?? ''
+        requests.push(`${pathname} ${token}`)
+        if (pathname === '/oauth2/token') {
+          await held
+          return Response.json({
+            access_token: 'access-token-2',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          })
+        }
+        return new Response(null, { status: 200 })
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const transitions: string[] = []
+    accounts.session.status.subscribe((status, previous) => {
+      transitions.push(`${previous.status} -> ${status.status}`)
+    })
+    await accounts.session.get()
+
+    const refreshing = accounts.session.refresh()
+    await expect.poll(() => requests).toContain('/oauth2/token refresh-token-1')
+    // Wait until the access key expires and the status transitions to signedOut before the
+    // token endpoint responds.
+    await expect
+      .poll(() => accounts.session.status.get().status, { timeout: 5_000 })
+      .toBe('signedOut')
+    release()
+
+    const refreshed = await refreshing
+    await expect
+      .poll(() => requests, { timeout: 2_000 })
+      .toContain('/oauth2/revoke refresh-token-2')
+    const saved = (await store.getItem(key)) as
+      | { state?: { session?: Session.Any } }
+      | undefined
+
+    expect({
+      refreshed,
+      requests,
+      saved: saved?.state?.session,
+      status: accounts.session.status.get().status,
+      transitions,
+    }).toMatchInlineSnapshot(`
+      {
+        "refreshed": undefined,
+        "requests": [
+          "/oauth2/token refresh-token-1",
+          "/oauth2/revoke refresh-token-2",
+        ],
+        "saved": undefined,
+        "status": "signedOut",
+        "transitions": [
+          "pending -> signedIn",
+          "signedIn -> signedOut",
+        ],
+      }
+    `)
+  })
 })
 
 describe('signOut', () => {

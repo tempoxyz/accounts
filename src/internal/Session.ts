@@ -2014,6 +2014,31 @@ export function create(options: create.Options): create.ReturnType {
             startedChain,
             update: !!options.update,
           })
+          // An update whose access keys expired while its request ran, such as a refresh, never
+          // commits an expired session back to `signedIn` or writes it to the store. It empties
+          // the session for renewal, records any rotation, and revokes the unused refresh token.
+          if (options.update && kept && Session.expired(kept)) {
+            set(undefined, { renewing: kept })
+            const rotation =
+              options.sent && kept.refreshToken && history
+                ? (async () =>
+                    rotations.write(await history, {
+                      expiresAt: kept.expiresAt,
+                      from: options.sent!,
+                      to: kept.refreshToken,
+                    }))().catch(() => undefined)
+                : undefined
+            const [saved] = await Promise.all([
+              writes?.flush().then(
+                () => undefined,
+                (error: unknown) => ({ error }),
+              ),
+              rotation,
+            ])
+            void revokeExpired(kept, { unsaved: !options.stored })
+            if (saved) throw saved.error
+            return
+          }
           // A sign-in that a switch overtook holds no access key or account on the instance's chain, so
           // the instance reads the account there.
           const unread =

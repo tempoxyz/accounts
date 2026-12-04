@@ -131,7 +131,9 @@ export function refresh(
     // its own unanswered send. A call that got the lock at once keeps its full retry schedule, also
     // after an earlier failed refresh or a pending rotation from another clock.
     const deadline =
-      recorded && waited >= retryDelays[0] ? startedAt + retryWindow : undefined
+      recorded && waited >= retryDelays[0]
+        ? startedAt + retryWindow
+        : undefined
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
@@ -372,7 +374,7 @@ export function refresh(
       idToken: tokens.idToken ?? current.idToken,
     }
     return change.commit(session).then(
-      () => session,
+      () => context.session.get(),
       (error: unknown) => {
         if (error instanceof SupersededError) return context.session.get()
         throw error
