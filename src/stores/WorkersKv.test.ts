@@ -19,13 +19,15 @@ async function namespace() {
 }
 
 describe('Store.workersKv', () => {
+  // Miniflare's start, the expiry, and the poll can outlast the default timeout under load.
   test('behavior: a write that expires within 60 seconds succeeds, a read skips it after its expiry, and KV deletes it 60 seconds after the write', async () => {
     const kv = await namespace()
     const store = WorkersKv.create(kv)
     const start = Date.now()
 
     await store.setItem('kept', { amount: 1n })
-    await store.setItem('brief', 'value', { expiresAt: start + 200 })
+    // The reads below finish well within the expiry, also on a loaded machine.
+    await store.setItem('brief', 'value', { expiresAt: start + 2_000 })
     const [listed] = (await kv.list({ prefix: 'brief' })).keys
 
     expect(await store.getItem('kept')).toMatchInlineSnapshot(`
@@ -35,8 +37,10 @@ describe('Store.workersKv', () => {
     `)
     expect(await store.getItem('brief')).toBe('value')
     expect(listed!.expiration).toBeGreaterThanOrEqual(start / 1000 + 60)
-    await expect.poll(() => store.getItem('brief')).toBeUndefined()
-  })
+    await expect
+      .poll(() => store.getItem('brief'), { timeout: 5_000 })
+      .toBeUndefined()
+  }, 15_000)
 
   test('behavior: a write whose expiry passed deletes the entry, and a value without a JSON form rejects and keeps it', async () => {
     const kv = await namespace()

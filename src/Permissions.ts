@@ -3,10 +3,10 @@
  * requests, with the fee allowance of an access key whose limits cannot pay its network fees.
  * @module
  */
-import { Address, type Hex, Value } from 'ox'
-import { KeyAuthorization } from 'ox/tempo'
+import { Address, Hex, Value } from 'ox'
+import type { KeyAuthorization } from 'ox/tempo'
 import type { OneOf } from 'viem'
-import { type Account, Addresses, Scopes, Selectors } from 'viem/tempo'
+import type { Account } from 'viem/tempo'
 import { defineToken, tokens } from 'viem/tokens'
 import type { AccessKey } from './internal/AccessKey.js'
 import * as Chains from './internal/Chains.js'
@@ -369,15 +369,33 @@ export function from<const chainId extends number = number>(
 export function fromAccessKey(
   accessKey: Pick<AccessKey, 'keyAuthorization'>,
 ): Permissions {
-  const authorization = KeyAuthorization.fromRpc(accessKey.keyAuthorization)
+  const { allowedCalls, chainId, limits } = accessKey.keyAuthorization
+  const scopes = allowedCalls
+    ? allowedCalls.flatMap((callScope) => {
+        if (!callScope.selectorRules || callScope.selectorRules.length === 0)
+          return [{ address: callScope.target }]
+        return callScope.selectorRules.map((rule) => ({
+          address: callScope.target,
+          ...(rule.recipients && rule.recipients.length > 0
+            ? { recipients: rule.recipients }
+            : {}),
+          selector: Array.isArray(rule.selector)
+            ? Hex.fromBytes(new Uint8Array(rule.selector))
+            : (rule.selector as Hex.Hex),
+        }))
+      })
+    : undefined
   return {
-    chainId: Number(authorization.chainId),
-    limits: authorization.limits?.map((entry) => ({
-      limit: entry.limit,
-      period: entry.period || undefined,
+    chainId: chainId === '0x' ? 0 : Number(chainId),
+    limits: limits?.map((entry) => ({
+      limit: BigInt(entry.limit),
+      period:
+        entry.period && Number(entry.period) > 0
+          ? Number(entry.period)
+          : undefined,
       token: entry.token,
     })),
-    scopes: authorization.scopes ?? 'any',
+    scopes: scopes ?? 'any',
   }
 }
 
@@ -448,23 +466,29 @@ export function resolve(
   const scopes = (() => {
     if (permissions.scopes === 'any') return undefined
     if (permissions.scopes || !limits) return permissions.scopes
-    const reserve = Scopes.contract(
-      Addresses.tip20ChannelReserve,
-      Selectors.tip20ChannelReserve,
-    )
+    const tip20ChannelReserve =
+      '0x4d50500000000000000000000000000000000000' as const
     return [
-      ...limits.flatMap((entry) => {
-        const tip20 = Scopes.tip20(entry.address)
-        return [
-          tip20.transfer(),
-          tip20.transferWithMemo(),
-          ...(entry.spenders?.length
-            ? [tip20.approve({ recipients: entry.spenders })]
-            : []),
-        ]
-      }),
-      reserve.open(),
-      reserve.topUp(),
+      ...limits.flatMap((entry) => [
+        // TIP-20 transfer(address,uint256)
+        { address: entry.address, selector: '0xa9059cbb' as const },
+        // TIP-20 transferWithMemo(address,uint256,bytes32)
+        { address: entry.address, selector: '0x95777d59' as const },
+        ...(entry.spenders?.length
+          ? [
+              // TIP-20 approve(address,uint256)
+              {
+                address: entry.address,
+                recipients: entry.spenders,
+                selector: '0x095ea7b3' as const,
+              },
+            ]
+          : []),
+      ]),
+      // TIP-20 channel reserve open(...)
+      { address: tip20ChannelReserve, selector: '0xedc53b00' as const },
+      // TIP-20 channel reserve topUp(...)
+      { address: tip20ChannelReserve, selector: '0xdc48471e' as const },
     ]
   })()
 

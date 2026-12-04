@@ -65,7 +65,7 @@ export const accounts = Accounts.create({
 
 ### Keep the session in memory
 
-<SourceLink name="create" path="src/stores/Memory.ts">`Store.memory`</SourceLink> keeps the session until the page unloads, such as for a test. A reload leaves no session to sign out, so request no refresh token.
+<SourceLink name="create" path="src/stores/Memory.ts">`Store.memory`</SourceLink> keeps the session until the page unloads, such as for a test. A reload leaves no session to sign out, so request no refresh token. If the access token expires, <SourceLink name="session.fetch" path="src/Accounts.ts">`session.fetch`</SourceLink> throws <SourceLink name="SignedOutError" path="src/Accounts.ts">`Accounts.SignedOutError`</SourceLink>, and the access key still signs transactions.
 
 ```ts [tempo.config.ts]
 import { Accounts, Store } from 'accounts'

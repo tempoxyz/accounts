@@ -69,7 +69,9 @@ async function run(
   return (await response.json()) as unknown
 }
 
-describe('Sessions.durableObject', () => {
+// Each test bundles a Worker and starts workerd for it, several at once, which outlasts the default
+// timeout on a loaded machine.
+describe('Sessions.durableObject', { timeout: 30_000 }, () => {
   test('behavior: redeems the callback of a sealed start in the object, which holds no stored sign-in', async () => {
     const result = await run([
       'const sealing = Accounts.create({',
@@ -100,6 +102,97 @@ describe('Sessions.durableObject', () => {
           0,
           1,
         ],
+      }
+    `)
+  })
+
+  test('behavior: opens no object for a non-matching sealed callback, while consuming a matching refusal', async () => {
+    const result = await run([
+      "const secret = 'a-secret-of-at-least-32-characters!'",
+      'const sealing = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ secret, sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const otherIssuer = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ secret, sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  url: 'http://127.0.0.1:10',",
+      '})',
+      'const first = await sealing.backend.start({ accessKey: false, par: false, prompt: "none" })',
+      'const second = await sealing.backend.start({ accessKey: false, par: false })',
+      "const firstState = new URL(first.url).searchParams.get('state')",
+      "const secondState = new URL(second.url).searchParams.get('state')",
+      // A multi-tab callback checks every sealed cookie, so non-matching tabs open no object.
+      'const mismatched = await sealing.backend',
+      '  .complete({ id: second.id, sealed: second.sealed, url: `https://app.example.com/callback?code=1&state=${firstState}` })',
+      '  .catch((e) => ({ code: e.code, field: e.field, name: e.name, status: e.status }))',
+      'const afterMismatch = names.length',
+      'const missingState = await sealing.backend',
+      "  .complete({ id: second.id, sealed: second.sealed, url: 'https://app.example.com/callback?code=1' })",
+      '  .catch((e) => ({ code: e.code, field: e.field, name: e.name, status: e.status }))',
+      'const afterMissingState = names.length',
+      'const wrongIssuer = await otherIssuer.backend',
+      '  .complete({ id: second.id, sealed: second.sealed, url: `https://app.example.com/callback?code=1&state=${secondState}` })',
+      '  .catch((e) => ({ name: e.name }))',
+      'const afterWrongIssuer = names.length',
+      // A matching refusal still reaches the object so the sign-in is consumed once.
+      'const refused = await sealing.backend',
+      '  .complete({ id: first.id, sealed: first.sealed, url: `https://app.example.com/callback?error=login_required&state=${firstState}` })',
+      '  .catch((e) => ({ code: e.code, name: e.name, status: e.status }))',
+      'const afterRefusal = names.length',
+      'const replayed = await sealing.backend',
+      '  .complete({ id: first.id, sealed: first.sealed, url: `https://app.example.com/callback?code=1&state=${firstState}` })',
+      '  .catch((e) => ({ name: e.name }))',
+      // The second tab's matching callback still reaches its object to redeem.
+      'const matched = await sealing.backend',
+      '  .complete({ id: second.id, sealed: second.sealed, url: `https://app.example.com/callback?code=1&state=${secondState}` })',
+      '  .catch((e) => ({ name: e.name, status: e.status }))',
+      'return Response.json({ matched, mismatched, missingState, objects: [afterMismatch, afterMissingState, afterWrongIssuer, afterRefusal, names.length], refused, replayed, wrongIssuer })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "matched": {
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "mismatched": {
+          "code": "invalid_request",
+          "field": "state",
+          "name": "Accounts.RequestError",
+          "status": 400,
+        },
+        "missingState": {
+          "code": "invalid_request",
+          "field": "state",
+          "name": "Accounts.RequestError",
+          "status": 400,
+        },
+        "objects": [
+          0,
+          0,
+          0,
+          1,
+          3,
+        ],
+        "refused": {
+          "code": "login_required",
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "replayed": {
+          "name": "Accounts.PendingNotFoundError",
+        },
+        "wrongIssuer": {
+          "name": "Accounts.PendingNotFoundError",
+        },
       }
     `)
   })

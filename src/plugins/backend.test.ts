@@ -1920,6 +1920,74 @@ describe('session.get', () => {
       ]
     `)
   })
+
+  test('consumes a matching sealed refusal so a resubmitted seal with a code sends no token request', async () => {
+    let fetches = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      clientSecret: 'secret',
+      fetch(...args) {
+        fetches += 1
+        return globalThis.fetch(...args)
+      },
+      plugins: [
+        backend({
+          secret: 'a-secret-of-at-least-32-characters!',
+          store: Store.memory(),
+        }),
+      ],
+      redirectUri: 'https://app.example.com/callback',
+      url: 'http://127.0.0.1:9',
+    })
+
+    const started = await accounts.backend.start({
+      accessKey: false,
+      par: false,
+      prompt: 'none',
+    })
+    const state = new URL(started.url).searchParams.get('state')!
+
+    const mismatched = await accounts.backend
+      .complete({
+        id: started.id,
+        sealed: started.sealed,
+        url: 'https://app.example.com/callback?code=1&state=wrong',
+      })
+      .catch((error: unknown) => error)
+    const refused = await accounts.backend
+      .complete({
+        id: started.id,
+        sealed: started.sealed,
+        url: `https://app.example.com/callback?error=login_required&state=${state}`,
+      })
+      .catch((error: unknown) => error)
+    const replayed = await accounts.backend
+      .complete({
+        id: started.id,
+        sealed: started.sealed,
+        url: `https://app.example.com/callback?code=1&state=${state}`,
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      fetches,
+      mismatched:
+        mismatched instanceof Accounts.RequestError
+          ? `${mismatched.code} ${mismatched.field}`
+          : mismatched,
+      refused:
+        refused instanceof Accounts.RequestError ? refused.code : refused,
+      replayed: replayed instanceof Accounts.PendingNotFoundError,
+    }).toMatchInlineSnapshot(`
+      {
+        "fetches": 0,
+        "mismatched": "invalid_request state",
+        "refused": "login_required",
+        "replayed": true,
+      }
+    `)
+  })
 })
 
 /** Returns an unsigned access token whose `cnf.jkt` names `dpop`, as a DPoP token of Tempo ID's does. */
