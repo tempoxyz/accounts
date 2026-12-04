@@ -3369,12 +3369,42 @@ export function create<
             // An authorization that runs now, such as `accounts.authorize` beside a sign-in, sets
             // the session that the read returns, so a read without a session waits for it, in place
             // of a second authorization.
+            // A third-party app signs in only on an approval page, so the visitor stays signed out,
+            // and the page shows its sign-in. Outside a browser without `redirectUri`, such as a
+            // CLI or a server, no page origin can serve as the redirect URI, so Tempo ID would
+            // refuse the authorization. `Api.page` counts a `location` getter that throws, as in
+            // Deno without `--location`, as no page. A redirect URI without a web origin, such as
+            // `myapp://callback`, names a native app, whose headless authorization Tempo ID refuses
+            // without a client attestation, which the instance never sends. Skipping the
+            // authorization before it starts avoids flashing `reauthorizing` or `pending` and
+            // avoids reading the signed-out mark from the store, while still serializing restore
+            // hooks under the authorization lock and tracking them in `settled`.
+            const ineligible = () =>
+              reauthorize &&
+              typeof reauthorize !== 'function' &&
+              (ClientId.thirdParty(context.config.clientId) ||
+                (Api.page() === undefined &&
+                  (context.config.redirectUri === undefined ||
+                    Callback.native(context.config.redirectUri))))
             if (!reauthorize) {
               await restore()
               const loaded = await context.session.load()
               if (loaded || !(await context.session.settled())) return loaded
               return await context.session.load()
             }
+            // A sign-out without `everywhere`, in this instance or in another tab, stops the
+            // authorization, so a signed-out instance holds no authorization, and its status stays
+            // `signedOut`. The check reads no store.
+            if (
+              session.actor !== undefined &&
+              InternalSession.machines.declined(session.actor.getSnapshot())
+            ) {
+              await restore()
+              return await context.session.load()
+            }
+
+            // A session that an authorization in flight sets needs no second authorization.
+            await context.session.settled()
 
             const fn = (() => {
               if (typeof reauthorize === 'function')
@@ -3382,23 +3412,6 @@ export function create<
               const authorizeParameters =
                 reauthorize === true ? {} : reauthorize
               return async () => {
-                // A third-party app signs in only on an approval page, so the visitor stays signed
-                // out, and the page shows its sign-in.
-                if (ClientId.thirdParty(context.config.clientId))
-                  return undefined
-                // Outside a browser without `redirectUri`, such as a CLI or a server, no page origin
-                // can serve as the redirect URI, so Tempo ID would refuse the authorization. The
-                // program signs in again, such as with the device grant. `Api.page` counts a
-                // `location` getter that throws, as in Deno without `--location`, as no page. A
-                // redirect URI without a web origin, such as `myapp://callback`, names a native app,
-                // whose headless authorization Tempo ID refuses without a client attestation, which
-                // the instance never sends. The app signs in again in an authentication sheet.
-                if (
-                  Api.page() === undefined &&
-                  (context.config.redirectUri === undefined ||
-                    Callback.native(context.config.redirectUri))
-                )
-                  return undefined
                 const change = context.session.change({ restore: true })
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'authorization' }),
@@ -3427,29 +3440,37 @@ export function create<
                 return next
               }
             })()
-
-            // A sign-out without `everywhere`, in this instance or in another tab, stops the
-            // authorization, so a signed-out instance holds no authorization, and its status stays
-            // `signedOut`. The check reads no store.
-            if (
-              session.actor !== undefined &&
-              InternalSession.machines.declined(session.actor.getSnapshot())
-            ) {
-              await restore()
-              return await context.session.load()
+            const authorizeAfterRestore = async () => {
+              const loaded = await context.session.load()
+              if (loaded || ineligible()) return loaded
+              // The mark is read after the restore, so a sign-out during a slow hook still applies.
+              if (await session.signedOut()) return undefined
+              if (ineligible()) return undefined
+              return await fn()
             }
-
-            // A session that an authorization in flight sets needs no second authorization.
-            await context.session.settled()
+            if (ineligible())
+              return await session.authorize(
+                async () => {
+                  await restore(() => session.delegate(runRestore))
+                  if (
+                    ineligible() ||
+                    (session.actor !== undefined &&
+                      InternalSession.machines.declined(
+                        session.actor.getSnapshot(),
+                      ))
+                  )
+                    return await context.session.load()
+                  // Keep the outer lock across the eligibility upgrade and enter the statusful
+                  // scope before `load`, so an empty store publishes no `signedOut` first.
+                  return await context.session.authorize(authorizeAfterRestore)
+                },
+                { status: false },
+              )
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
               await restore(() => session.delegate(runRestore))
-              const loaded = await context.session.load()
-              if (loaded) return loaded
-              // The mark is read after the restore, so a sign-out during a slow hook still applies.
-              if (await session.signedOut()) return undefined
-              return await fn()
+              return await authorizeAfterRestore()
             })
           })
         // Only calls with `reauthorize: true` share, since another call's own parameters or

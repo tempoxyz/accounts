@@ -4199,6 +4199,142 @@ describe('session.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('flashes no `reauthorizing` or `pending` status and skips signed-out store reads when `reauthorize` cannot run on a native redirect URI or third-party client ID', async () => {
+    const now = Date.now()
+    const ousd = '0x20c0000000000000000000006a37DA5C996874BE'
+    const expiredSession = Session.from({
+      accessKey: {
+        account: '0x1111111111111111111111111111111111111111',
+        chainId: 42431,
+        keyAuthorization: {
+          address: '0x2222222222222222222222222222222222222222',
+          chainId: '0xa5bf',
+          expiry: `0x${(Math.floor(now / 1000) - 60).toString(16)}`,
+          keyId: '0x2222222222222222222222222222222222222222',
+          keyType: 'secp256k1',
+          limits: [{ limit: '0x5f5e100', token: ousd }],
+          signature: {
+            r: '0x1',
+            s: '0x2',
+            type: 'secp256k1',
+            yParity: '0x0',
+          },
+        },
+        lifetime: 86_400,
+        privateKey:
+          '0x0000000000000000000000000000000000000000000000000000000000000001',
+      },
+      accessToken: 'access-token',
+      expiresAt: now + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const run = async (options: {
+      clientId: string
+      empty?: boolean
+      redirectUri?: string
+    }) => {
+      const memory = Store.memory()
+      const name = `tempo-id:session:${JSON.stringify(['http://127.0.0.1:9', options.clientId, 42431])}`
+      if (!options.empty)
+        await memory.setItem(name, {
+          state: { session: expiredSession },
+          version: 0,
+        })
+      const reads: string[] = []
+      const store = Store.from({
+        getItem(key) {
+          reads.push(key.replace(name, 'session'))
+          return memory.getItem(key)
+        },
+        local: true,
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      })
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: options.clientId,
+        redirectUri: options.redirectUri,
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      const statuses: string[] = []
+      accounts.session.status.subscribe((status, previous) =>
+        statuses.push(`${previous.status} > ${status.status}`),
+      )
+
+      await accounts.session.get({ reauthorize: true })
+      const firstReads = [...reads]
+      const firstStatuses = [...statuses]
+      reads.length = 0
+      statuses.length = 0
+
+      await accounts.session.get({ reauthorize: true })
+      return {
+        firstReads,
+        firstStatuses,
+        secondReads: reads,
+        secondStatuses: statuses,
+      }
+    }
+
+    const native = await run({
+      clientId: 'tempo-example-mobile',
+      redirectUri: 'xyz.tempo.example.mobile:/callback',
+    })
+    const nativeEmpty = await run({
+      clientId: 'tempo-example-mobile',
+      empty: true,
+      redirectUri: 'xyz.tempo.example.mobile:/callback',
+    })
+    const thirdParty = await run({
+      clientId: 'https://app.example',
+    })
+
+    expect({ native, nativeEmpty, thirdParty }).toMatchInlineSnapshot(`
+      {
+        "native": {
+          "firstReads": [
+            "session:chain",
+            "session",
+            "session",
+          ],
+          "firstStatuses": [
+            "pending > signedOut",
+          ],
+          "secondReads": [
+            "session",
+          ],
+          "secondStatuses": [],
+        },
+        "nativeEmpty": {
+          "firstReads": [
+            "session:chain",
+            "session",
+          ],
+          "firstStatuses": [
+            "pending > signedOut",
+          ],
+          "secondReads": [],
+          "secondStatuses": [],
+        },
+        "thirdParty": {
+          "firstReads": [
+            "session:chain",
+            "session",
+            "session",
+          ],
+          "firstStatuses": [
+            "pending > signedOut",
+          ],
+          "secondReads": [
+            "session",
+          ],
+          "secondStatuses": [],
+        },
+      }
+    `)
+  })
+
   test('authorizes once for two instances on one store that restore together, and the later one returns the earlier one’s session', async () => {
     const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
     const store = Store.memory()
@@ -4259,6 +4395,577 @@ describe('session.get', () => {
         "first",
         "second",
       ]
+    `)
+  })
+
+  test('serializes a second independent ineligible restore on the same instance under the authorization lock, so a peer instance waits for its commit', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const lockName = `${name}:authorize`
+    const pendingLocks = async () =>
+      (await navigator.locks.query()).pending?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
+    const store = Store.memory()
+    const owner = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [local()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const saved = await owner.local.create()
+    await store.removeItem(name)
+
+    let call = 0
+    const firstEntered = Promise.withResolvers<void>()
+    const releaseFirst = Promise.withResolvers<void>()
+    const secondEntered = Promise.withResolvers<void>()
+    const releaseSecond = Promise.withResolvers<void>()
+    const first = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            restore: async (context) => {
+              call += 1
+              if (call === 1) {
+                firstEntered.resolve()
+                await releaseFirst.promise
+                return
+              }
+              if (call === 2) {
+                const change = context.session.change({ restore: true })
+                secondEntered.resolve()
+                await releaseSecond.promise
+                await change.commit(saved)
+              }
+            },
+          },
+          id: 'callback',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const peer = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const firstCall = first.session.get({ reauthorize: {} })
+    await firstEntered.promise
+    const secondCall = first.session.get({ reauthorize: {} })
+
+    releaseFirst.resolve()
+    await firstCall
+    await secondEntered.promise
+    const peerCall = peer.session.get({ reauthorize: true })
+    await expect.poll(pendingLocks).toBe(1)
+    releaseSecond.resolve()
+
+    const [secondResult, peerResult] = await Promise.all([secondCall, peerCall])
+
+    expect(secondResult?.accessKey?.keyAuthorization).toEqual(
+      saved.accessKey?.keyAuthorization,
+    )
+    expect(peerResult?.accessKey?.keyAuthorization).toEqual(
+      saved.accessKey?.keyAuthorization,
+    )
+    expect(peer.session.status.get().status).toBe('signedIn')
+  })
+
+  test('resolves an empty ineligible restore without deadlocking a concurrent reauthorize callback that awaits it', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const lockName = `${name}:authorize`
+    const pendingLocks = async () =>
+      (await navigator.locks.query()).pending?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
+    const heldLocks = async () =>
+      (await navigator.locks.query()).held?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example',
+        plugins: [local()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().local.create()
+    await store.removeItem(name)
+
+    const holder = create()
+    const first = create()
+    const holding = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const hold = holder.session.get({
+      reauthorize: async () => {
+        holding.resolve()
+        await release.promise
+        return undefined
+      },
+    })
+    await holding.promise
+
+    const delegatedEntered = Promise.withResolvers<void>()
+    const ineligibleRead = first.session.get({ reauthorize: true })
+    const delegatedRead = first.session.get({
+      reauthorize: async () => {
+        delegatedEntered.resolve()
+        const restored = await ineligibleRead
+        expect(restored).toBeUndefined()
+        return await first.local.signIn()
+      },
+    })
+    await expect.poll(pendingLocks).toBe(1)
+    await delegatedEntered.promise
+
+    const started = Date.now()
+    release.resolve()
+    await hold
+    const [a, b] = await Promise.all([ineligibleRead, delegatedRead])
+    const elapsed = Date.now() - started
+
+    expect(elapsed).toBeLessThan(1000)
+    expect(await heldLocks()).toBe(0)
+    expect(a).toBeUndefined()
+    expect(b?.accessKey?.keyAuthorization).toBeDefined()
+    expect(first.session.status.get().status).toBe('signedIn')
+  })
+
+  test('serializes concurrent restores on one store when `reauthorize` is ineligible, so the later instance returns the earlier one’s session', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const lockName = `${name}:authorize`
+    const pendingLocks = async () =>
+      (await navigator.locks.query()).pending?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
+    const store = Store.memory()
+    const owner = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [local()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const saved = await owner.local.create()
+    await store.removeItem(name)
+
+    let claimed = false
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const restores: string[] = []
+    const signIns: string[] = []
+    const create = (label: string) =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example',
+        plugins: [
+          Plugin.from({
+            hooks: {
+              afterSignIn: () => void signIns.push(label),
+              restore: async (context) => {
+                if (claimed) return
+                claimed = true
+                restores.push(label)
+                const change = context.session.change({ restore: true })
+                entered.resolve()
+                await release.promise
+                await change.commit(saved)
+              },
+            },
+            id: 'callback',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const first = create('first')
+    const second = create('second')
+
+    const firstRead = first.session.get({ reauthorize: true })
+    await entered.promise
+    const secondRead = second.session.get({ reauthorize: true })
+    await expect.poll(pendingLocks).toBe(1)
+    release.resolve()
+
+    const [a, b] = await Promise.all([firstRead, secondRead])
+
+    expect(restores).toMatchInlineSnapshot(`
+      [
+        "first",
+      ]
+    `)
+    expect(a?.accessKey?.keyAuthorization).toEqual(
+      b?.accessKey?.keyAuthorization,
+    )
+    expect([
+      first.session.status.get().status,
+      second.session.status.get().status,
+    ]).toMatchInlineSnapshot(`
+      [
+        "signedIn",
+        "signedIn",
+      ]
+    `)
+    expect(signIns.toSorted()).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+      ]
+    `)
+  })
+
+  test('waits for a restore hook authorization before reading session.accessToken on an ineligible client', async () => {
+    const saved = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            restore: async (context) => {
+              await context.session.authorize(async () => {
+                const change = context.session.change({ restore: true })
+                entered.resolve()
+                await release.promise
+                await change.commit(saved)
+                return saved
+              })
+            },
+          },
+          id: 'callback',
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const restoring = accounts.session.get({ reauthorize: true })
+    await entered.promise
+
+    let settled = false
+    let error: unknown
+    const token = accounts.session
+      .accessToken()
+      .catch((value: unknown) => {
+        error = value
+        return undefined
+      })
+      .finally(() => {
+        settled = true
+      })
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const settledBeforeCommit = settled
+
+    release.resolve()
+    const [session, accessToken] = await Promise.all([restoring, token])
+
+    expect({
+      accessToken,
+      error: error instanceof Error ? error.name : undefined,
+      sessionToken: session?.accessToken,
+      settledBeforeCommit,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token",
+        "error": undefined,
+        "sessionToken": "access-token",
+        "settledBeforeCommit": false,
+      }
+    `)
+  })
+
+  test('waits for a peer session adoption during an ineligible reauthorize before reading session.accessToken', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const lockName = `${name}:authorize`
+    const pendingLocks = async () =>
+      (await navigator.locks.query()).pending?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
+    const saved = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({
+              commit: async () => {
+                const change = context.session.change({ restore: true })
+                await change.commit(saved)
+                return saved
+              },
+            }),
+            id: 'peer',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+
+    const first = create()
+    const second = create()
+    await second.session.get()
+
+    const holding = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const hold = first.session.get({
+      reauthorize: async () => {
+        holding.resolve()
+        await release.promise
+        return await first.peer.commit()
+      },
+    })
+    await holding.promise
+
+    const restoring = second.session.get({ reauthorize: true })
+    await expect.poll(pendingLocks).toBe(1)
+    const statusDuringWait = second.session.status.get().status
+
+    let settled = false
+    let error: unknown
+    const token = second.session
+      .accessToken()
+      .catch((value: unknown) => {
+        error = value
+        return undefined
+      })
+      .finally(() => {
+        settled = true
+      })
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const settledBeforeCommit = settled
+
+    release.resolve()
+    const [, session, accessToken] = await Promise.all([hold, restoring, token])
+
+    expect({
+      accessToken,
+      error: error instanceof Error ? error.name : undefined,
+      sessionToken: session?.accessToken,
+      settledBeforeCommit,
+      statusAfter: second.session.status.get().status,
+      statusDuringWait,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token",
+        "error": undefined,
+        "sessionToken": "access-token",
+        "settledBeforeCommit": false,
+        "statusAfter": "signedIn",
+        "statusDuringWait": "signedOut",
+      }
+    `)
+  })
+
+  test('waits for an in-flight ineligible restore in context.session.settled before settling', async () => {
+    const saved = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let baseline: { session: Session.Any | undefined; settled: boolean } = {
+      session: undefined,
+      settled: false,
+    }
+    let aborted = false
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            restore: async (context) => {
+              const change = context.session.change({ restore: true })
+              entered.resolve()
+              await release.promise
+              await change.commit(saved)
+            },
+          },
+          id: 'callback',
+        }),
+        Plugin.from({
+          actions: (context) => ({
+            observe: async () => {
+              const waited = await context.session.settled()
+              baseline = { session: context.session.get(), settled: true }
+              return waited
+            },
+          }),
+          hooks: {
+            afterSignIn: (_context, session) => {
+              if (baseline.settled && !Session.same(baseline.session, session))
+                aborted = true
+            },
+          },
+          id: 'observer',
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const restoring = accounts.session.get({ reauthorize: true })
+    await entered.promise
+    const observed = accounts.observer.observe()
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const settledBeforeCommit = baseline.settled
+
+    release.resolve()
+    const [session, waited] = await Promise.all([restoring, observed])
+
+    expect({
+      aborted,
+      baselineToken: baseline.session?.accessToken,
+      sessionToken: session?.accessToken,
+      settledBeforeCommit,
+      waited,
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": false,
+        "baselineToken": "access-token",
+        "sessionToken": "access-token",
+        "settledBeforeCommit": false,
+        "waited": true,
+      }
+    `)
+  })
+
+  test('rechecks redirect eligibility after restore when `config.redirectUri` changes across awaits', async () => {
+    const becameIneligibleRequests: string[] = []
+    const becameIneligibleReads: string[] = []
+    const becameIneligibleMemory = Store.memory()
+    const becameIneligibleStore: Store.Store = {
+      getItem(name) {
+        becameIneligibleReads.push(name)
+        return becameIneligibleMemory.getItem(name)
+      },
+      removeItem: (name) => becameIneligibleMemory.removeItem(name),
+      setItem: (name, value) => becameIneligibleMemory.setItem(name, value),
+    }
+    const becameIneligible = Accounts.create({
+      chain: 42431,
+      clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+      fetch: (input, init) => {
+        becameIneligibleRequests.push(String(input))
+        return globalThis.fetch(input, init)
+      },
+      plugins: [
+        Plugin.from({
+          hooks: {
+            async restore(context) {
+              await Promise.resolve()
+              context.config.redirectUri = 'myapp://callback'
+            },
+          },
+          id: 'mutate-ineligible',
+        }),
+      ],
+      redirectUri: 'https://app.example/callback',
+      store: becameIneligibleStore,
+      url: 'http://127.0.0.1:9',
+    })
+    const ineligibleSession = await becameIneligible.session.get({
+      reauthorize: true,
+    })
+
+    const becameEligibleRequests: string[] = []
+    const becameEligibleStatuses: string[] = []
+    let becameEligibleStatusesAtFetch: string[] = []
+    let eligibleRestores = 0
+    const becameEligible = Accounts.create({
+      chain: 42431,
+      clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+      fetch: (input, init) => {
+        becameEligibleRequests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        becameEligibleStatusesAtFetch = [...becameEligibleStatuses]
+        return globalThis.fetch(input, init)
+      },
+      plugins: [
+        Plugin.from({
+          hooks: {
+            async restore(context) {
+              await Promise.resolve()
+              eligibleRestores += 1
+              context.config.redirectUri = 'https://app.example/callback'
+            },
+          },
+          id: 'mutate-eligible',
+        }),
+      ],
+      redirectUri: 'myapp://callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    becameEligible.session.status.subscribe((status, previous) =>
+      becameEligibleStatuses.push(`${previous.status} > ${status.status}`),
+    )
+    // Nothing answers at the URL, so the real authorization attempt rejects with status 0.
+    const eligibleError = await becameEligible.session
+      .get({ reauthorize: true })
+      .then(
+        () => undefined,
+        (error: Accounts.RequestError) => error,
+      )
+
+    expect({
+      becameEligibleRequests,
+      becameEligibleStatuses,
+      becameEligibleStatusesAtFetch,
+      becameIneligibleRequests,
+      becameIneligibleSignedOutReads: becameIneligibleReads.filter((key) =>
+        key.includes(':signed-out:'),
+      ),
+      eligibleError: {
+        code: eligibleError?.code,
+        status: eligibleError?.status,
+      },
+      eligibleRestores,
+      ineligibleSession,
+    }).toMatchInlineSnapshot(`
+      {
+        "becameEligibleRequests": [
+          "GET /v1/auth/session",
+        ],
+        "becameEligibleStatuses": [
+          "pending > signedOut",
+        ],
+        "becameEligibleStatusesAtFetch": [],
+        "becameIneligibleRequests": [],
+        "becameIneligibleSignedOutReads": [],
+        "eligibleError": {
+          "code": "server_error",
+          "status": 0,
+        },
+        "eligibleRestores": 1,
+        "ineligibleSession": undefined,
+      }
     `)
   })
 

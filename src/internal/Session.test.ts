@@ -125,9 +125,10 @@ describe('machines.session', () => {
 
       // A logout in progress is a run of a sign-out in progress, and a run never ends below zero.
       const inconsistent = snapshots.filter((snapshot) => {
-        const { deferred, loaded, logouts, reads, signingOut } =
+        const { deferred, loaded, logouts, reads, restores, signingOut } =
           snapshot.context
         if (reads < 0) return true
+        if (restores < 0) return true
         if (deferred && (loaded || reads === 0)) return true
         if (logouts.running < 0) return true
         if (logouts.running > logouts.started) return true
@@ -427,6 +428,59 @@ describe('machines.session', () => {
           false,
           false,
           true,
+        ]
+      `)
+    })
+
+    test('holds idle false during a status-free restore without changing signedOut status', () => {
+      const actor = createActor(machines.session).start()
+      actor.send({ type: 'load' })
+      const steps: Array<{ idle: boolean; status: unknown }> = []
+      const record = () =>
+        steps.push({
+          idle: machines.idle(actor.getSnapshot()),
+          status: actor.getSnapshot().value,
+        })
+
+      record()
+      actor.send({ type: 'restore.start' })
+      record()
+      actor.send({ type: 'delegate.start' })
+      record()
+      actor.send({ type: 'authorize.start' })
+      record()
+      actor.send({ type: 'authorize.end' })
+      actor.send({ type: 'delegate.end' })
+      record()
+      actor.send({ type: 'restore.end' })
+      record()
+
+      expect(steps).toMatchInlineSnapshot(`
+        [
+          {
+            "idle": true,
+            "status": "signedOut",
+          },
+          {
+            "idle": false,
+            "status": "signedOut",
+          },
+          {
+            "idle": true,
+            "status": "signedOut",
+          },
+          {
+            "idle": false,
+            "status": "pending",
+          },
+          {
+            "idle": false,
+            "status": "signedOut",
+          },
+          {
+            "idle": true,
+            "status": "signedOut",
+          },
         ]
       `)
     })
@@ -2730,7 +2784,8 @@ describe('machines.session', () => {
     'delegate.end': (snapshot) =>
       snapshot.context.delegations > 0 ? [{ type: 'delegate.end' }] : [],
     'delegate.start': (snapshot) =>
-      snapshot.context.delegations < snapshot.context.authorizations
+      snapshot.context.delegations <
+      snapshot.context.authorizations + snapshot.context.restores
         ? [{ type: 'delegate.start' }]
         : [],
     hydrate: () => [
@@ -2777,6 +2832,17 @@ describe('machines.session', () => {
         ? []
         : [{ type: 'refusal.start', userId: 'user_1' }],
     'renewing.move': () => [{ chainId: 4217, type: 'renewing.move' }],
+    'restore.end': (snapshot) =>
+      snapshot.context.restores > 0 ? [{ type: 'restore.end' }] : [],
+    // Status-free authorizations change no value of `select` and affect `idle` only without a session.
+    'restore.start': (snapshot) =>
+      snapshot.context.authorizations === 0 &&
+      snapshot.context.restores < 1 &&
+      !snapshot.context.session &&
+      !snapshot.context.signingOut &&
+      snapshot.context.refusing.length === 0
+        ? [{ type: 'restore.start' }]
+        : [],
     save: () => [{ type: 'save' }],
     set: () => [
       { session: renewed, signIn: true, type: 'set' },
@@ -2859,6 +2925,8 @@ describe('machines.session', () => {
       ...events['refusal.end'](snapshot),
       ...events['refusal.start'](snapshot),
       ...events['renewing.move'](snapshot),
+      ...events['restore.end'](snapshot),
+      ...events['restore.start'](snapshot),
       ...events.save(snapshot),
       ...events.set(snapshot),
       ...events.signOut(snapshot),
@@ -2883,6 +2951,7 @@ describe('machines.session', () => {
         reads,
         refusing,
         renewing,
+        restores,
         session,
         signedOut,
         signingOut,
@@ -2901,6 +2970,9 @@ describe('machines.session', () => {
         !loaded ? reads : 0,
         refusing.length > 0,
         renewing?.refreshToken,
+        authorizations === 0 && !session && !signingOut && refusing.length === 0
+          ? restores
+          : 0,
         session?.refreshToken,
         signedOut === version,
         signingOut,
