@@ -2398,7 +2398,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const current = accessKeyOn(before, { chainId })
         const named = Retry.refused(error, { parameters })
         // Only Viem's error tells a refusal of the fee payment from one of the spend, so a spend
-        // that only the transaction request names raises a limit only above its whole limit.
+        // that only the transaction request names raises a limit only above its whole limit, or
+        // within a fee allowance of it when that token pays fees.
         const requested =
           named !== undefined && Retry.refused(error) === undefined
         // The amount that the new access key's limit of its token adds to the old limit.
@@ -2484,7 +2485,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             parameters: named === undefined ? parameters : named,
           })
           // A named spend within the whole limit, whose fee the limit pays too, needs a higher limit.
-          const fee = within === true && !requested && (await band(limits))
+          const fee = within === true && (await band(limits))
           // Only a spend that Viem's error or a transaction request's transfer names raises a limit,
           // since the call's own `amount` can be that of a mint or a DEX call, which spends none of
           // the limit. A spend within the

@@ -5,9 +5,19 @@
  * passkey owner of a coordinated transaction, the machine of a retry's screen, and the machine of the hold of a registration.
  * @module
  */
-import { Address, P256, Secp256k1 } from 'ox'
+import * as Http from 'node:http'
+import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
-import { type BaseError, custom, encodeErrorResult, http } from 'viem'
+import {
+  type BaseError,
+  custom,
+  decodeFunctionData,
+  encodeErrorResult,
+  encodeFunctionResult,
+  type Hex,
+  http,
+  multicall3Abi,
+} from 'viem'
 import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
@@ -391,6 +401,193 @@ describe('viem', () => {
     expect(error).toMatchInlineSnapshot(
       `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
     )
+  })
+
+  test('raises the limit by the fee allowance for a standalone transfer at the whole limit, without a read of the remaining limit', async () => {
+    const requestedLimits: unknown[] = []
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = new URLSearchParams(Buffer.concat(chunks).toString())
+        const raw = body.get('key_authorization')
+        const details = raw
+          ? (JSON.parse(Base64.toString(raw)) as { limits?: unknown })
+          : undefined
+        requestedLimits.push(details?.limits)
+        response.writeHead(400, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            error: 'invalid_request',
+            error_description: 'Stopped after capturing requested limits.',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address() as { port: number }
+    const url = `http://127.0.0.1:${address.port}`
+    try {
+      const store = Store.memory()
+      const owner = Secp256k1.randomPrivateKey()
+      const token = Tokens.ousd(4217).address
+      const limit = 5_000_000n
+      const accessKey = createAccessKey({
+        chainId: 4217,
+        limits: [{ limit, token }],
+        owner,
+      })
+      await store.setItem(
+        `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 4217])}`,
+        {
+          state: {
+            session: Session.from({
+              accessKey,
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const calls: string[] = []
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'cli:acme-example',
+        plugins: [
+          device({ onCode: () => {} }),
+          viem({
+            transport: custom({
+              request(args: { method: string; params?: unknown }) {
+                if (args.method === 'eth_chainId')
+                  return Promise.resolve('0x1079')
+                if (args.method === 'eth_call') {
+                  const [{ data, to }] = args.params as [
+                    { data: Hex; to?: Hex | undefined },
+                  ]
+                  if (to === undefined) {
+                    calls.push('getMetadata')
+                    const ok = <
+                      const fn extends
+                        | 'currency'
+                        | 'decimals'
+                        | 'logoURI'
+                        | 'name'
+                        | 'paused'
+                        | 'quoteToken'
+                        | 'supplyCap'
+                        | 'symbol'
+                        | 'totalSupply'
+                        | 'transferPolicyId',
+                    >(
+                      functionName: fn,
+                      result: unknown,
+                    ) => ({
+                      returnData: encodeFunctionResult({
+                        abi: Abis.tip20,
+                        functionName,
+                        result: result as never,
+                      }),
+                      success: true,
+                    })
+                    return Promise.resolve(
+                      encodeFunctionResult({
+                        abi: multicall3Abi,
+                        functionName: 'aggregate3',
+                        result: [
+                          ok('currency', 'USD'),
+                          ok('decimals', 6),
+                          ok('logoURI', ''),
+                          ok('quoteToken', token),
+                          ok('name', 'OUSD'),
+                          ok('paused', false),
+                          ok('supplyCap', 0n),
+                          ok('symbol', 'OUSD'),
+                          ok('totalSupply', 0n),
+                          ok('transferPolicyId', 0n),
+                        ],
+                      }),
+                    )
+                  }
+                  const answer = (callData: Hex): Hex | undefined => {
+                    try {
+                      const { functionName } = decodeFunctionData({
+                        abi: Abis.accountKeychain,
+                        data: callData,
+                      })
+                      calls.push(functionName)
+                      if (functionName === 'getKey')
+                        return encodeFunctionResult({
+                          abi: Abis.accountKeychain,
+                          functionName: 'getKey',
+                          result: {
+                            enforceLimits: true,
+                            expiry: BigInt(
+                              Number(accessKey.keyAuthorization.expiry),
+                            ),
+                            isRevoked: false,
+                            keyId: accessKey.keyAuthorization.keyId,
+                            signatureType: 0,
+                          },
+                        })
+                      if (functionName === 'getRemainingLimitWithPeriod')
+                        return encodeFunctionResult({
+                          abi: Abis.accountKeychain,
+                          functionName: 'getRemainingLimitWithPeriod',
+                          result: [limit, 0n],
+                        })
+                    } catch {}
+                    return undefined
+                  }
+                  return Promise.resolve(answer(data) ?? '0x')
+                }
+                return Promise.reject(
+                  Object.assign(
+                    new Error(
+                      'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                    ),
+                    { code: 3, data: '0x8a9e71ea' },
+                  ),
+                )
+              },
+            }),
+          }),
+        ],
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      await Actions.token
+        .transferSync(accounts.viem, {
+          amount: limit,
+          to: '0x000000000000000000000000000000000000dEaD',
+          token,
+        })
+        .catch(() => undefined)
+
+      expect({
+        calls,
+        requestedLimits,
+      }).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "getMetadata",
+          ],
+          "requestedLimits": [
+            [
+              {
+                "limit": "0x4dd1e0",
+                "token": "0x20c0000000000000000000006a37DA5C996874BE",
+              },
+            ],
+          ],
+        }
+      `)
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 
   test('throws SignedOutError that names the `session` override for an instance without a store outside a browser, which keeps no session of a sign-in', async () => {
