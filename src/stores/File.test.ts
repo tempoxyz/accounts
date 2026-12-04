@@ -983,37 +983,58 @@ describe('Store.file', () => {
     `)
   })
 
-  test('behavior: the connection key of a path drops repeated separators and `.` but keeps a `..`, which can follow a symlink', () => {
+  test("behavior: the connection key of a path names the file that the OS opens, after an ordinary folder's `..` and a symlink's", async () => {
     const node = { Os, Path }
-    const home = Os.homedir()
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.mkdir(Path.join(directory, 'q', 'sub'), { recursive: true })
+    await Fs.symlink(
+      Path.join(directory, 'q', 'sub'),
+      Path.join(directory, 'p', 'link'),
+    )
+    const key = (path: string) => Node.resolve(`${directory}/${path}`, node)
+    const keys = {
+      dot: key('p//./store.json') === key('p/store.json'),
+      folder: key('p/../store.json') === key('store.json'),
+      link: key('p/link/../store.json') === key('q/store.json'),
+      linked: key('p/link/store.json') === key('q/sub/store.json'),
+      missing: key('p/new/../store.json') === key('p/store.json'),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
 
-    expect({
-      dot:
-        Node.resolve('~//a/./store.json', node) ===
-        Path.join(home, 'a', 'store.json'),
-      parent:
-        Node.resolve('~/link/../store.json', node) ===
-        Path.join(home, 'store.json'),
-    }).toMatchInlineSnapshot(`
+    expect(keys).toMatchInlineSnapshot(`
       {
         "dot": true,
-        "parent": false,
+        "folder": true,
+        "link": true,
+        "linked": true,
+        "missing": true,
       }
     `)
   })
 
-  test('behavior: on Windows, the connection key of a path names its root with `\\`, as for `/`', () => {
+  test('behavior: on Windows, the connection key of a path folds its `..` and names its root with `\\` for each spelling', () => {
     const node = { Os, Path: Path.win32 }
 
     expect({
       drive:
         Node.resolve('C:/x/store.json', node) ===
         Node.resolve('C:\\x\\store.json', node),
+      parent:
+        Node.resolve('C:\\a\\..\\store.json', node) ===
+        Node.resolve('C:\\store.json', node),
       unc: Node.resolve('//server/share/store.json', node),
+      uncDoubled:
+        Node.resolve('//server//share/store.json', node) ===
+        Node.resolve('//server/share/store.json', node),
     }).toMatchInlineSnapshot(`
       {
         "drive": true,
+        "parent": true,
         "unc": "\\\\server\\share\\store.json",
+        "uncDoubled": true,
       }
     `)
   })

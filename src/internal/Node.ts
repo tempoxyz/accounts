@@ -81,22 +81,29 @@ export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
 }
 
 /**
- * Returns the key of `path` in the registry that connects the stores of one file: its absolute
- * form without repeated separators and `.` segments. It keeps each `..`, which names another
- * file after a symlink, as for the file itself.
+ * Returns the key of `path` in the registry that connects the stores of one file: the file that the
+ * OS opens for it, so each spelling of one file keys one file. Windows folds each `..` before it
+ * reads a folder, so its key is the normalized path. Elsewhere a `..` follows a symlink, so the key
+ * is the real path of the deepest folder of the path that exists, with the rest of the path after
+ * it, which holds no symlink yet.
  */
 export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const { Path } = node
   const full = absolute(path, node)
-  const { root } = Path.parse(full)
-  // Windows reads `/` as a separator too.
-  const separator = Path.sep === '\\' ? /[\\/]+/ : /\/+/
-  const segments = full
-    .slice(root.length)
-    .split(separator)
-    .filter((segment) => segment !== '' && segment !== '.')
-  // A root also keys by `Path.sep`, so `C:/` and `C:\` key one file, as do the spellings of a
-  // UNC root.
-  const base = Path.sep === '\\' ? root.replaceAll('/', '\\') : root
-  return `${base}${segments.join(Path.sep)}`
+  if (Path.sep === '\\') return Path.resolve(full)
+  const process = Reflect.get(globalThis, 'process') as Process | undefined
+  // The native `realpath` of the OS follows a symlink before a `..`, which Node's own folds first.
+  const realpath = process?.getBuiltinModule?.('node:fs')?.realpathSync.native
+  const rest: string[] = []
+  let head = full
+  while (realpath) {
+    try {
+      return Path.join(realpath(head), ...rest)
+    } catch {}
+    const parent = Path.dirname(head)
+    if (parent === head) break
+    rest.unshift(Path.basename(head))
+    head = parent
+  }
+  return Path.resolve(full)
 }
