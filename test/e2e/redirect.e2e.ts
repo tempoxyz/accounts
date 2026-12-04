@@ -205,6 +205,7 @@ test.describe('redirect', () => {
 
   test('throttles a silent sign-in after a failed pushed authorization request', async ({
     capture,
+    errors,
     page,
   }) => {
     let parRequests = 0
@@ -240,6 +241,9 @@ test.describe('redirect', () => {
       })
       expect(parRequests).toBe(1)
       expect(page.url()).toBe(url)
+      expect(errors.splice(0)).toEqual([
+        expect.stringContaining('status of 503'),
+      ])
       await capture('par failed')
     })
 

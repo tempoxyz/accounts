@@ -3,17 +3,17 @@
  * becomes, and the read of the account that Tempo ID selects for the app.
  * @module
  */
-import { KeyAuthorization } from 'ox/tempo'
 import { RequestError } from '../Accounts.js'
 import type { Permissions } from '../Permissions.js'
 import type * as Plugin from '../Plugin.js'
 import type * as InternalSession from './Session.js'
 import * as Session from '../Session.js'
-import * as AccessKey from './AccessKey.js'
+import * as AccessKeyMeta from './AccessKeyMeta.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
 import type { User } from './User.js'
 import * as Api from './Api.js'
+import type * as ApiAccount from './ApiAccount.js'
 
 /**
  * The `accessKey` of a sign-in: what the access key may do, a function that returns it, or `false`
@@ -76,7 +76,7 @@ export function accessKey(
       return context.defaultAccessKey()
     })()
     if (!given || given.expiry !== undefined) return given
-    return { ...given, expiry: AccessKey.defaultExpiry }
+    return { ...given, expiry: AccessKeyMeta.defaultExpiry }
   })()
   // A page generates a non-extractable access key, which the save of the session would refuse after
   // Tempo ID spent the sign-in's code. An access key of `account` or `publicKey` holds no such key.
@@ -298,7 +298,8 @@ export function toSession(
  */
 function withLifetime(accessKey: NonNullable<Session.Any['accessKey']>) {
   if (accessKey.lifetime !== undefined) return accessKey
-  const { expiry } = KeyAuthorization.fromRpc(accessKey.keyAuthorization)
+  const { expiry: raw } = accessKey.keyAuthorization
+  const expiry = raw != null ? Number(raw) : undefined
   if (!expiry) return accessKey
   return { ...accessKey, lifetime: expiry - Math.floor(Date.now() / 1000) }
 }
@@ -341,13 +342,15 @@ export async function account(
   // A sign-in in another tab can change the session after this one.
   if (!listed || listed.id !== options.userId) return undefined
   const [first] = listed.tempo
-  return first && Api.tempoAccount(first, { getFn: options.getFn })
+  if (!first) return undefined
+  const ApiAccount = await import('./ApiAccount.js')
+  return ApiAccount.tempoAccount(first, { getFn: options.getFn })
 }
 
 export declare namespace account {
   type Options = {
     /** Runs the ceremony of a passkey owner in place of `navigator.credentials.get`. */
-    getFn?: Api.tempoAccount.Options['getFn'] | undefined
+    getFn?: ApiAccount.tempoAccount.Options['getFn'] | undefined
     /** The ID of the user whom the sign-in signed in. */
     userId: string
   }
