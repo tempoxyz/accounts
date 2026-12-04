@@ -1865,6 +1865,133 @@ describe('backend', () => {
       await store.getItem('tempo-id:pending:session_1'),
     ).toMatchInlineSnapshot(`undefined`)
   })
+
+  test('disconnect throws Accounts.RequestError with status 0 without a response and keeps the session', async () => {
+    const store = Store.memory()
+    const accounts = instance({ store })
+    const { id } = await accounts.backend.save({
+      session: session({ expiry: 3600 }),
+    })
+
+    const error = await accounts.backend
+      .disconnect({ id })
+      .catch((caught: unknown) =>
+        caught instanceof Accounts.RequestError
+          ? {
+              caused: caught.cause instanceof Error,
+              code: caught.code,
+              name: caught.name,
+              status: caught.status,
+            }
+          : { name: (caught as Error).name },
+      )
+    const kept = await accounts.backend.get({ id })
+
+    expect({ error, kept: kept !== undefined }).toMatchInlineSnapshot(`
+      {
+        "error": {
+          "caused": true,
+          "code": "server_error",
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "kept": true,
+      }
+    `)
+  })
+
+  test('disconnect reads Authorization case-insensitively to keep a newer session', async () => {
+    const token = (iat: number) =>
+      [
+        'e30',
+        Base64.fromString(JSON.stringify({ iat }), { pad: false, url: true }),
+        'sig',
+      ].join('.')
+    const olderToken = token(1_800_000_000)
+    const newerToken = token(1_800_000_010)
+    const store = Store.memory()
+    let id = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      // Replace the session under the same ID with newer tokens while disconnect is in flight.
+      accounts.backend
+        .save({
+          id,
+          session: {
+            ...session({ expiry: 3600 }),
+            accessToken: newerToken,
+          },
+        })
+        .then(() => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ remaining: [], revoked: [] }))
+        })
+        .catch(() => {
+          response.writeHead(500).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          sessions: (app) => {
+            const real = BackendSessions.create(Accounts.from(app), {
+              shared: true,
+              store,
+            })
+            return {
+              complete: (options) => real.complete(options),
+              end: (options) => real.end(options),
+              get: (options) => real.get(options),
+              async headers(options) {
+                const headers = await real.headers(options)
+                if (!headers) return undefined
+                const { authorization, ...rest } = headers
+                return authorization
+                  ? { ...rest, Authorization: authorization }
+                  : rest
+              },
+              issue: (options) => real.issue(options),
+              save: (options) => real.save(options),
+              start: (options) => real.start(options),
+              take: (options) => real.take(options),
+            }
+          },
+        }),
+      ],
+      url,
+    })
+    ;({ id } = await accounts.backend.save({
+      session: {
+        ...session({ expiry: 3600 }),
+        accessToken: olderToken,
+      },
+    }))
+
+    const result = await accounts.backend.disconnect({ id })
+    const kept = await accounts.backend.get({ id })
+
+    expect({
+      keptNewer:
+        !!kept && 'accessToken' in kept && kept.accessToken === newerToken,
+      result,
+    }).toMatchInlineSnapshot(`
+      {
+        "keptNewer": true,
+        "result": {
+          "remaining": [],
+          "revoked": [],
+        },
+      }
+    `)
+  })
 })
 
 describe('session.get', () => {

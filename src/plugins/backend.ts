@@ -213,8 +213,9 @@ export function backend(options: backend.Options) {
          * without a session, and for a SIWE session, and sends no request. The app deletes the
          * session cookie itself.
          * @throws {Accounts.RequestError} With `invalid_token` or `invalid_dpop_proof` for an access
-         *   token that Tempo ID refuses, and `rate_limited` for too many requests. The session stays.
-         *   Also when a refresh fails, as `get` describes.
+         *   token that Tempo ID refuses, `rate_limited` for too many requests, and `server_error`
+         *   with status 0 when the disconnection receives no response. The session stays. Also when a
+         *   refresh fails, as `get` describes.
          *
          * @example
          * ```ts
@@ -236,11 +237,13 @@ export function backend(options: backend.Options) {
           if (!tokenHeaders) return undefined
           // A session that a sign-in stores under the ID during the request holds tokens that Tempo ID
           // issued later, so the end keeps it.
-          const issuedAt = BackendSessions.issuedAt(
-            tokenHeaders.authorization?.split(' ')[1],
-          )
+          const issuedAt = BackendSessions.issuedAt(accessTokenOf(tokenHeaders))
+          const offline = Api.answered(config, {
+            message:
+              'The disconnection received no response. Check the connection, and disconnect again.',
+          })
           const body = await Api.json<AccountActions.disconnect.Response>(
-            await Api.post(config, path, {
+            await Api.post(offline, path, {
               credentials: 'omit',
               headers: tokenHeaders,
               json: { client_id: config.clientId },
