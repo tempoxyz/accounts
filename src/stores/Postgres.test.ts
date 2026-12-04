@@ -1230,6 +1230,48 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: the check of a hold throws after a mark that a run outside the lock wrote just before the hold, whatever the clock of its stamp', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const contexts: Plugin.Context[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          id: 'record',
+          setup(context) {
+            contexts.push(context)
+          },
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    const [context] = contexts
+
+    // Another replica, whose clock is two minutes behind, marks the store just before the hold.
+    const at = Date.now() - 120_000
+    await store.setItem(`${name}:bypassed`, at, {
+      expiresAt: at + 86_400_000,
+    })
+
+    const check = await context!.session.exclusive((hold) =>
+      hold.check!().then(
+        () => 'passed',
+        (error: Error) => error.name,
+      ),
+    )
+
+    expect(check).toMatchInlineSnapshot(`"Session.LockBypassedError"`)
+  })
+
   test('behavior: the check of a hold throws after a mark that a run outside the lock wrote since the hold started, whatever the clock of its stamp', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

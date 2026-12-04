@@ -318,6 +318,9 @@ export function create(options: create.Options): create.ReturnType {
   let lapsed: { run: Promise<void>; version: number } | undefined
   // The read of `signedOut` in progress for a marked instance, which overlapping calls share.
   let marking: Promise<void> | undefined
+  // The last mark of a run without the store's lock that a hold read, and when this instance first
+  // read it, in milliseconds since the epoch.
+  let observed: { at: number; value: unknown } | undefined
   /**
    * Reads the store while the instance holds no session and keeps an expired session for the next
    * authorization. A valid stored session becomes the session. An expired one that another context
@@ -567,7 +570,7 @@ export function create(options: create.Options): create.ReturnType {
     const bypass = async () => {
       const at = Date.now()
       const unmarked = await store
-        ?.setItem(marker, at, { expiresAt: at + markLife })
+        ?.setItem(marker, crypto.randomUUID(), { expiresAt: at + markLife })
         .then(
           () => undefined,
           (error: unknown) => error ?? new Error('Store refused the mark.'),
@@ -577,17 +580,21 @@ export function create(options: create.Options): create.ReturnType {
     }
     /**
      * Runs `fn` under the store's lock, whose check also throws after a `bypass` since the hold
-     * started, or within `bypassWindow` before it.
+     * started, or within `bypassWindow` after this instance first read the mark.
      */
     const held = (check?: () => Promise<void>) => {
-      // Another process stamps its mark on its own clock. So the check compares the mark with the
-      // one that the store held when the hold started, and a mark written since then throws
-      // whatever its stamp. The read runs beside `fn`, so it adds no round trip. A failed read
+      // Each mark is a unique value, and the check measures its age on this instance's clock only,
+      // from the first read of the value. The read runs beside `fn`, so it adds no round trip, and
+      // a mark written after the lease but before the read is new to the instance. A failed read
       // makes the check throw.
       const started =
         check &&
         Promise.resolve(store?.getItem(marker)).then(
-          (at) => ({ at }),
+          (value) => {
+            if (value !== undefined && observed?.value !== value)
+              observed = { at: Date.now(), value }
+            return { value }
+          },
           () => undefined,
         )
       return counted({
@@ -595,13 +602,17 @@ export function create(options: create.Options): create.ReturnType {
           check &&
           (async () => {
             await check()
-            const [initial, at] = await Promise.all([
+            const [initial, value] = await Promise.all([
               started,
               store?.getItem(marker),
             ])
-            if (initial === undefined || initial.at !== at)
+            if (initial === undefined || initial.value !== value)
               throw new LockBypassedError()
-            if (typeof at === 'number' && Date.now() - at < bypassWindow)
+            if (
+              value !== undefined &&
+              (observed?.value !== value ||
+                Date.now() - observed.at < bypassWindow)
+            )
               throw new LockBypassedError()
           }),
         store: true,
@@ -2715,7 +2726,7 @@ const bypassWindow = 60_000
 
 /**
  * Milliseconds that the store keeps the mark of a run without the store's lock. It is longer than
- * `bypassWindow`, so a mark that another clock stamped late stays readable to the check of a hold.
+ * `bypassWindow`, so a mark whose writer's clock is behind stays readable to the check of a hold.
  */
 const markLife = 86_400_000
 
