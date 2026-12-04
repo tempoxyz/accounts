@@ -56,8 +56,14 @@ export function complete(
   options: complete.Options = {},
 ): Promise<complete.ReturnType> {
   // Instances that differ in their app, configured chain, or Tempo ID deployment each complete their
-  // own redirect. The configured chain names the instance also after `switchChain`.
-  const owner = `${auth.clientId}:${Verifier.configuredOf(auth)}:${Verifier.issuerOf(auth)}`
+  // own redirect, and instances with different configured resources stay apart too. The configured
+  // chain names the instance also after `switchChain`.
+  const owner = JSON.stringify([
+    auth.clientId,
+    Verifier.configuredOf(auth),
+    Verifier.issuerOf(auth),
+    Verifier.resourcesOf(auth),
+  ])
   const store = DefaultStore.get(auth.store)!
   let results = completed.get(store)
   if (!results) completed.set(store, (results = new Map()))
@@ -738,12 +744,14 @@ function finish(
       key: earlier,
       lifetime,
       redirectUri: _redirectUri,
+      resources: _resources,
       state: _state,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {
       configured?: number | undefined
       key?: 'address' | false | undefined
+      resources?: readonly string[] | undefined
     }
     const kind = latest ?? earlier
     // `pending.accessKey` decides both the type and the runtime value of the result.
@@ -935,6 +943,7 @@ export async function start(
     ]
     const expired = rows.filter((entry) => entry.expiresAt <= now)
     const kept = rows.filter((entry) => entry.expiresAt > now)
+    const resources = Verifier.resourcesOf(auth)
     // The lock holds until every write settles, so a write that fails first never lets another
     // tab read the index while this tab's index write still runs.
     const results = await Promise.allSettled([
@@ -942,11 +951,15 @@ export async function start(
       store.setItem(indexKey, kept, {
         expiresAt,
       }),
-      // The entry names the instance's configured chain, so the return completes it also after a
-      // `switchChain` in another tab.
+      // The entry names the instance's configured chain and resources, so the return completes it
+      // also after a `switchChain` in another tab, and an instance for another resource leaves it.
       store.setItem(
         storeKey(pending.state),
-        { ...pending, configured: Verifier.configuredOf(auth) },
+        {
+          ...pending,
+          configured: Verifier.configuredOf(auth),
+          ...(resources.length > 0 ? { resources } : {}),
+        },
         { expiresAt },
       ),
     ])
@@ -1001,9 +1014,9 @@ function exclusive<value>(
 }
 
 /**
- * The redirect this page load returns from, for each store, app, configured chain, and Tempo ID
- * deployment, so its code is redeemed once, and only by an instance that started it, also after
- * `switchChain`.
+ * The redirect this page load returns from, for each store, app, configured chain, Tempo ID
+ * deployment, and configured resources, so its code is redeemed once, and only by an instance that
+ * started it, also after `switchChain`.
  */
 const completed = new WeakMap<
   object,
@@ -1047,6 +1060,7 @@ function outdated(auth: Config, stored: NonNullable<Stored>) {
 type Stored =
   | ((Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey) & {
       configured?: number | undefined
+      resources?: readonly string[] | undefined
     })
   | null
   | undefined

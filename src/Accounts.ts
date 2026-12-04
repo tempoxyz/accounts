@@ -2385,6 +2385,23 @@ export function create<
   }
 
   /**
+   * Returns whether two sessions belong to the same user and, when both are Tempo ID sessions,
+   * carry access tokens for the same audience.
+   */
+  function sameSession(
+    session: Session.Any,
+    options: { other: Session.Any },
+  ): boolean {
+    if (Session.subject(session) !== Session.subject(options.other))
+      return false
+    if (!Session.tempoId(session) || !Session.tempoId(options.other))
+      return true
+    return Api.sameAudience(session.accessToken, {
+      other: options.other.accessToken,
+    })
+  }
+
+  /**
    * Returns whether `error`, a failure of a refresh, ended the session: Tempo ID refused the refresh
    * token, and the session is empty. Any other failure, such as a store that refuses the empty
    * session, keeps the session.
@@ -2416,13 +2433,7 @@ export function create<
     if (!current) throw new SignedOutError()
     // A renewal that signs in another user, or for another resource, sends none of that session's
     // tokens to a call that started for the renewed session.
-    if (
-      renewing &&
-      (Session.subject(current) !== Session.subject(renewing) ||
-        (Session.tempoId(renewing) &&
-          Session.tempoId(current) &&
-          !Api.sameAudience(renewing.accessToken, current.accessToken)))
-    )
+    if (renewing && !sameSession(current, { other: renewing }))
       throw new SignedOutError()
     if (Session.guest(current)) throw new GuestSessionError()
     if (Session.local(current)) throw new LocalSessionError()
@@ -2454,7 +2465,7 @@ export function create<
         throw new SignedOutError()
       if (Session.guest(latest)) throw new GuestSessionError()
       if (Session.local(latest)) throw new LocalSessionError()
-      if (!Api.sameAudience(current.accessToken, latest.accessToken))
+      if (!Api.sameAudience(current.accessToken, { other: latest.accessToken }))
         throw new SignedOutError()
       // A session without a refresh token keeps its access token until its expiry. A token that
       // expires within 5 seconds can expire before the request arrives, so the call sends none.
@@ -3030,7 +3041,11 @@ export function create<
         const latest = context.session.get()
         if (!latest || Session.subject(latest) !== subject) return response
         const renewed = latest.accessToken
-        if (!renewed || renewed === token || !Api.sameAudience(token, renewed))
+        if (
+          !renewed ||
+          renewed === token ||
+          !Api.sameAudience(token, { other: renewed })
+        )
           return response
         await response.body?.cancel()
         return Actions.fetch(config, {
