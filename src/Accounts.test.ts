@@ -39,6 +39,135 @@ import { relay } from './plugins/relay.js'
 import { viem } from './plugins/viem.js'
 
 describe('account.get', () => {
+  test('throws SignedOutError outside a page without a session, and sends no account read, since no cookie reaches Tempo ID', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.account.get().catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('throws SignedOutError outside a page without a session, from the `fetch` of an authorization that waits for the read', async () => {
+    const reads: unknown[] = []
+    const requests: string[] = []
+    const accounts = create()
+    function create() {
+      return Accounts.create({
+        chain: 42431,
+        clientId: 'client_1',
+        // The transport reads the account before it forwards each request, so the authorization's
+        // request waits for the read.
+        fetch: async (input, init) => {
+          reads.push(await accounts.account.get().catch((error) => error))
+          requests.push(
+            `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+          )
+          return globalThis.fetch(input, init)
+        },
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      })
+    }
+
+    const error = await accounts.authorize().catch((error) => error)
+
+    expect({ error, reads, requests }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.RequestError: The authorization received no response. Check the connection, then authorize again.],
+        "reads": [
+          [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        ],
+        "requests": [
+          "GET /v1/auth/session",
+        ],
+      }
+    `)
+  })
+
+  test('throws SignedOutError outside a page for a session whose access key expired, after one read of the store, and sends no request', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      async getItem(key) {
+        reads.push(key.slice(name.length) || 'session')
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    // The access key expired a minute ago, so the load empties the session and keeps it to renew.
+    // The session holds no refresh token, so no revocation runs beside the read.
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    reads.length = 0
+
+    const error = await accounts.account.get().catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        "session",
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test('refreshes once when Tempo ID refuses the live access token, and signs out when it refuses the refresh token too', async () => {
     const memory = Store.memory()
     const name =

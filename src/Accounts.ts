@@ -726,10 +726,15 @@ export type Accounts<
        * session ended in another app, the call refreshes the tokens once, and reads again. If Tempo
        * ID refuses the refresh token too, the session ends, and the status is `signedOut`.
        *
-       * @throws {SignedOutError} Outside a page, when Tempo ID refuses the session's access token and
-       *   its refresh token, with the refresh's `RequestError` as `cause`, and when the session
-       *   ends during the refresh, such as at a sign-out in another context, with the read's
-       *   refusal as `cause`. On a page, the read then sends the session cookie.
+       * @throws {SignedOutError} Outside a page, without a session, such as after a sign-out. The
+       *   call sends no account read, since no session cookie reaches Tempo ID there, and waits for
+       *   no authorization in progress, which can wait for the read. If the load finds an expired
+       *   session, it revokes the session's refresh token in the background.
+       * @throws {SignedOutError} Outside a page, when Tempo ID refuses the access token and the
+       *   refresh token. `cause` holds the refresh's `RequestError`. On a page, the read sends the
+       *   session cookie instead.
+       * @throws {SignedOutError} Outside a page, when the session ends during the refresh, such as
+       *   at a sign-out in another context. `cause` holds the read's refusal.
        * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
        *   after it fails without an end of the session, with the refresh's error, as
        *   `session.refresh` throws it, such as `server_error` with status 0 for a refresh without
@@ -2403,13 +2408,20 @@ export function create<
    * browser knows whether the `Lax` cookie reaches Tempo ID from it. A cross-origin page then sends one
    * CORS preflight. A DPoP token that the instance's key does not bind, such as in a worker that
    * shares the page's session without its DPoP key, leaves the read to the cookie, as does a page whose
-   * session holds no live access token. Returns `undefined` then, and for an instance without a session.
+   * session holds no live access token. Returns `undefined` then, and on a page without a session.
+   * Outside a page, an instance without a session throws `SignedOutError` after one load of the
+   * session, and sends no account read. The load revokes an expired session's refresh token.
    */
   async function ownAccessToken() {
     const page = Api.page()
     if (page !== undefined && Api.sameHost(config, { page })) return undefined
     await context.session.load()
     const current = context.session.get()
+    // Outside a page, no session cookie reaches Tempo ID, so a read without a session's token can
+    // only be refused, and the call throws without an account read. It waits for no authorization in
+    // progress, which can itself wait for the read, such as from the instance's `fetch`, and the
+    // one load above is its only read of the store.
+    if (!current && page === undefined) throw new SignedOutError()
     if (!current) return undefined
     // Tempo ID holds no account of a local or guest session, so a read without its token never
     // reaches it.
