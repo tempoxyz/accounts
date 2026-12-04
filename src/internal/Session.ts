@@ -3141,12 +3141,13 @@ function laterByBoth(session: Session.Any, options: { other: Session.Any }) {
 }
 
 /**
- * The clock of the session's actor, whose timers keep no dropped instance alive, such as a server's
- * instance for each request. The actor holds each pending timer, which it receives as the timer's
- * ID, and the platform's timer holds it only weakly when `WeakRef` exists, or directly in a runtime
- * without `WeakRef`, such as JavaScriptCore on Android or an older Cloudflare Worker. A delay above
- * a timer's limit, about 24.8 days, waits in steps, and an infinite one schedules nothing. A Node
- * process, such as a CLI's, exits with a timer pending.
+ * The clock of the session's actor. The actor holds each pending timer, which it receives as the
+ * timer's ID. When `WeakRef` exists, the platform's timer holds it only weakly, so timers keep no
+ * dropped instance alive, such as a server's instance for each request. In a runtime without
+ * `WeakRef`, such as JavaScriptCore on Android or an older Cloudflare Worker, the platform's timer
+ * holds it directly until the timer fires or is cleared. A delay above a timer's limit, about 24.8
+ * days, waits in steps, and an infinite one schedules nothing. A Node process, such as a CLI's,
+ * exits with a timer pending.
  */
 const clock = {
   clearTimeout(timer: clock.Timer | undefined) {
