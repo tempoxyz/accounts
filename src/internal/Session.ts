@@ -16,11 +16,11 @@ import {
 import { RequestError, SupersededError } from '../Accounts.js'
 import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
-import * as AccessKey from './AccessKey.js'
+import * as AccessKeyMeta from './AccessKeyMeta.js'
 import * as Api from './Api.js'
 import * as Lock from './Lock.js'
 import * as StoreValue from './StoreValue.js'
-import * as TempoAccount from './TempoAccount.js'
+import type * as TempoAccount from './TempoAccount.js'
 
 /** Thrown by the check of a hold after a run of another process skipped the store's lock. */
 class LockBypassedError extends Error {
@@ -471,10 +471,10 @@ export function create(options: create.Options): create.ReturnType {
       ])
       // Only a failed read of the store rejects. A record that the library cannot decode holds no
       // session, as before any save, and the next read tries again.
-      const stored = (() => {
+      const stored = await (async () => {
         if (!read) return 'undecodable' as const
         try {
-          return writes.storage.decode(read.value)
+          return await writes.storage.decode(read.value)
         } catch {
           return 'undecodable' as const
         }
@@ -2832,17 +2832,21 @@ function accessKeyIds(session: Session.Any) {
 }
 
 /** Returns the session as the store keeps it. */
-function toSaved(session: Session.Any | undefined): Saved['state']['session'] {
+async function toSaved(
+  session: Session.Any | undefined,
+): Promise<Saved['state']['session']> {
   if (!session) return undefined
   const { account, ...rest } = session
-  return account ? { ...rest, account: TempoAccount.serialize(account) } : rest
+  if (!account) return rest
+  const TempoAccount = await import('./TempoAccount.js')
+  return { ...rest, account: TempoAccount.serialize(account) }
 }
 
 /** Returns the session from the form that the store keeps. */
-function fromSaved(
+async function fromSaved(
   saved: Saved['state']['session'],
   options: TempoAccount.deserialize.Options = {},
-): Session.Any | undefined {
+): Promise<Session.Any | undefined> {
   if (!saved) return undefined
   // A session that an earlier release saved names `accessKey` as `key`, and `accessKeys` as `keys`.
   const {
@@ -2856,17 +2860,16 @@ function fromSaved(
   }
   const accessKey = rest.accessKey ?? earlierAccessKey
   const accessKeys = rest.accessKeys ?? earlierAccessKeys
+  const deserialized = account
+    ? (await import('./TempoAccount.js')).deserialize(account, {
+        getFn: options.getFn,
+      })
+    : undefined
   return Session.from({
     ...(rest as Omit<Session.Any, 'account'>),
     ...(accessKey ? { accessKey } : {}),
     ...(accessKeys ? { accessKeys } : {}),
-    ...(account
-      ? {
-          account: TempoAccount.deserialize(account, {
-            getFn: options.getFn,
-          }),
-        }
-      : {}),
+    ...(deserialized ? { account: deserialized } : {}),
   } as Session.Any)
 }
 
@@ -3000,9 +3003,9 @@ function queue(store: Store, options: queue.Options = {}) {
 
   const storage = {
     /** Decodes a value that `read` returns. Throws for a record that holds no valid session. */
-    decode(value: Saved | null | undefined) {
+    async decode(value: Saved | null | undefined) {
       if (value == null) return undefined
-      const session = fromSaved(value.state?.session, options)
+      const session = await fromSaved(value.state?.session, options)
       // An instance without `guest` reads a guest session that another configuration saved as
       // signed out, so its session never holds a kind that its type excludes.
       if (session && Session.guest(session) && !options.guest)
@@ -3012,7 +3015,7 @@ function queue(store: Store, options: queue.Options = {}) {
     /** Reads the stored session. A custom store may return `null` for a missing item. */
     async getItem(name: string) {
       const value = (await store.getItem(name)) as Saved | null | undefined
-      return storage.decode(value)
+      return await storage.decode(value)
     },
     /** Reads the saved value, without a decode. */
     async read(name: string) {
@@ -3036,9 +3039,9 @@ function queue(store: Store, options: queue.Options = {}) {
     /** Writes `session` after every earlier write. */
     save: (name: string, session: Session.Any | undefined) =>
       enqueue(
-        () =>
+        async () =>
           store.setItem(name, {
-            state: { session: toSaved(session) },
+            state: { session: await toSaved(session) },
             version: 0,
           }),
         session,
@@ -5149,7 +5152,7 @@ export namespace machines {
     const times = [
       ...(session.accessKey ? [session.accessKey] : []),
       ...(session.accessKeys ?? []),
-    ].map((key) => AccessKey.expiry(key) ?? Infinity)
+    ].map((key) => AccessKeyMeta.expiry(key) ?? Infinity)
     // Without an access key, the access token's expiry counts too, unless a refresh token renews it.
     // A guest session's key pair signs as long as the store keeps it.
     if (Session.guest(session)) return Infinity

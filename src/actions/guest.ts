@@ -16,7 +16,16 @@ import {
   WebCryptoP256,
 } from 'ox'
 import { SignatureEnvelope, TokenId, TxEnvelopeTempo } from 'ox/tempo'
-import { type Client, parseUnits, TransactionReceiptNotFoundError } from 'viem'
+import {
+  type Chain,
+  type Client,
+  createClient,
+  defineChain,
+  http,
+  parseUnits,
+  TransactionReceiptNotFoundError,
+  type Transport,
+} from 'viem'
 import { getTransactionReceipt } from 'viem/actions'
 import type { Account } from 'viem/tempo'
 import { token as TokenActions } from 'viem/tempo/actions'
@@ -29,6 +38,37 @@ import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
 
 export { account } from '../internal/GuestKey.js'
+
+/** Creates a plain Viem RPC client for reading the receipt of a guest transfer. */
+export function client(options: {
+  chain: Chain
+  transport: Transport
+}): Client {
+  return createClient(options)
+}
+
+/** Default RPC URLs of Tempo chains for reading a guest transfer receipt without the `viem` plugin. */
+const defaultRpcUrls: Readonly<Record<number, string>> = {
+  1337: 'http://localhost:8545',
+  4217: 'https://rpc.tempo.xyz',
+  31318: 'https://rpc.devnet.tempoxyz.dev',
+  42431: 'https://rpc.moderato.tempo.xyz',
+}
+
+/** Creates a plain Viem RPC client for a Tempo chain when the instance has no `viem` plugin. */
+export function defaultClient(chainId: number): Client | undefined {
+  const url = defaultRpcUrls[chainId]
+  if (!url) return undefined
+  return createClient({
+    chain: defineChain({
+      id: chainId,
+      name: 'Tempo',
+      nativeCurrency: { decimals: 6, name: 'USD', symbol: 'USD' },
+      rpcUrls: { default: { http: [url] } },
+    }),
+    transport: http(url),
+  })
+}
 
 /**
  * A guest payment whose outcome the call did not decide before it stopped: its transfer can still

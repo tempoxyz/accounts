@@ -15,6 +15,7 @@ import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
 
 const owner = Account.fromSecp256k1(
   '0x0123456789012345678901234567890123456789012345678901234567890123',
@@ -248,7 +249,7 @@ describe('getSession', () => {
       url: 'https://id.invalid',
     })
     await memory.setItem(
-      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431,["https://api.example/mcp"]]',
       {
         state: {
           session: await expired({
@@ -496,7 +497,7 @@ describe('getSession', () => {
         url: 'https://id.invalid',
       })
       await memory.setItem(
-        'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+        'tempo-id:session:["https://id.invalid","tempo-example-web",42431,["https://api.example/mcp"]]',
         {
           state: {
             session: {
@@ -547,7 +548,7 @@ describe('getSession', () => {
       url: 'https://id.invalid',
     })
     await memory.setItem(
-      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431,["https://api.example/mcp"]]',
       {
         state: {
           session: await expired({
@@ -1842,7 +1843,7 @@ describe('upgradeAccount', () => {
         privateKey,
       }),
       accessToken: 'b',
-      account: Api.tempoAccount(response(other.address)),
+      account: ApiAccount.tempoAccount(response(other.address)),
       address: other.address,
       expiresAt: Date.now() + 120_000,
       refreshToken: 'refresh-b',

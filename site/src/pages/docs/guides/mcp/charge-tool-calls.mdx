@@ -307,7 +307,7 @@ if (!metadata.authorization_servers?.includes('https://id.tempo.xyz'))
 
 The sign-in names the resource, so each access token of the sign-in is for the server alone. The access key's limit caps what the agent spends.
 
-The instance names no resource, so a sign-out needs no answer from the server. <SourceLink name="signIn" path="src/plugins/device.ts">`device.signIn`</SourceLink> runs the device grant, as the [CLI](/docs/guides/cli) guide describes.
+Setting <SourceLink name="Config.resource" path="src/Accounts.ts">`resource`</SourceLink> on the instance scopes its stored session to that server in the shared store, while a sign-out still needs no answer from the server. <SourceLink name="signIn" path="src/plugins/device.ts">`device.signIn`</SourceLink> runs the device grant, as the [CLI](/docs/guides/cli) guide describes.
 
 :::code-group
 
@@ -347,6 +347,7 @@ export const accounts = Accounts.create({
     }),
     mpp(),
   ],
+  resource: 'https://mcp.example.com/mcp',
 })
 ```
 
@@ -413,6 +414,7 @@ export const accounts = Accounts.create({
     }),
     mpp(),
   ],
+  resource: 'https://mcp.example.com/mcp',
 })
 ```
 
@@ -483,6 +485,7 @@ export const accounts = Accounts.create({
     }),
     mpp(),
   ],
+  resource: 'https://mcp.example.com/mcp',
 })
 ```
 

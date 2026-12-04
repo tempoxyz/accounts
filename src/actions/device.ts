@@ -9,6 +9,7 @@ import type { Authorization } from '../internal/Authorization.js'
 import type * as Funding from '../internal/Funding.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
 import {
   fundingParameters,
   guestParameters,
@@ -542,7 +543,7 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
   // `accessKey` decides both the type and the runtime value of the authorization.
   const read = () =>
     resolved
-      ? Api.authorization<chainId>(
+      ? ApiAccount.authorization<chainId>(
           {
             account: body.account,
             ...(body.challenge_signature

@@ -11,6 +11,7 @@
 import type { Config } from '../Accounts.js'
 import * as InstanceChain from './InstanceChain.js'
 import type * as Pending from './Pending.js'
+import * as Request from './Request.js'
 
 /** The part of a redirect's state that redeems its code. */
 export type Ticket = {
@@ -31,6 +32,8 @@ export type Ticket = {
   issuer?: string | undefined
   /** Where Tempo ID redirects back to. The code exchange repeats it. */
   redirectUri: string
+  /** The normalized configured resources of the instance that started the redirect, if any. */
+  resources?: readonly string[] | undefined
   /** The value that the callback must echo. */
   state: string
   /** The PKCE verifier that redeems the code. */
@@ -47,6 +50,7 @@ export function save(
 ) {
   const storage = tab()
   if (!storage) return
+  const resources = resourcesOf(auth)
   try {
     if (auth.store)
       storage.setItem(
@@ -57,6 +61,7 @@ export function save(
           configured: configuredOf(auth),
           issuer: pending.issuer,
           redirectUri: pending.redirectUri,
+          ...(resources.length > 0 ? { resources } : {}),
           state: pending.state,
         } satisfies Mark),
       )
@@ -116,7 +121,7 @@ export function take(auth: Config): Ticket | undefined {
 
 /**
  * Returns whether the redirect of `pending` belongs to the instance of `auth`: its app, its chain,
- * and its Tempo ID deployment. A redirect that names the configured chain of the instance that
+ * its Tempo ID deployment, and its configured resources. A redirect that names the configured chain of the instance that
  * started it compares that chain, since `switchChain`, also in another tab, changes the selected
  * chain before the return. A redirect of an earlier version names no Tempo ID deployment, and
  * belongs to no instance, since instances of one app and chain on two deployments that share a
@@ -129,16 +134,23 @@ export function owns(
     clientId?: string | undefined
     configured?: number | undefined
     issuer?: string | undefined
+    resources?: readonly string[] | undefined
   },
 ): boolean {
   const chain =
     pending.configured === undefined
       ? (pending.chainId ?? auth.chainId) === auth.chainId
       : pending.configured === configuredOf(auth)
+  const pendingResources = pending.resources ?? []
+  const ownResources = resourcesOf(auth)
+  const sameResources =
+    pendingResources.length === ownResources.length &&
+    pendingResources.every((entry, index) => entry === ownResources[index])
   return (
     (pending.clientId ?? auth.clientId) === auth.clientId &&
     chain &&
-    pending.issuer === issuerOf(auth)
+    pending.issuer === issuerOf(auth) &&
+    sameResources
   )
 }
 
@@ -147,11 +159,21 @@ export function issuerOf(auth: Config): string {
   return new URL(auth.url).origin
 }
 
+/**
+ * Returns the normalized configured resources of `auth`, sorted and deduplicated, or empty when
+ * none are configured.
+ */
+export function resourcesOf(auth: Config): readonly string[] {
+  const entries = Request.resources(auth)
+  return entries.length > 0 ? [...new Set(entries)].sort() : []
+}
+
 /** Returns the ticket of `pending`, without the material of its access key. */
 function ticket(
   auth: Config,
   pending: Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey,
 ): Ticket {
+  const resources = resourcesOf(auth)
   return {
     accessKey: pending.accessKey !== false,
     chainId: pending.chainId,
@@ -159,6 +181,7 @@ function ticket(
     configured: configuredOf(auth),
     issuer: pending.issuer,
     redirectUri: pending.redirectUri,
+    ...(resources.length > 0 ? { resources } : {}),
     state: pending.state,
     verifier: pending.verifier,
   }
@@ -200,6 +223,8 @@ export type Mark = {
    * Absent in a mark that an earlier version saved.
    */
   redirectUri?: string | undefined
+  /** The normalized configured resources of the instance that started the redirect, if any. */
+  resources?: readonly string[] | undefined
   /** The value that the callback must echo. */
   state: string
 }

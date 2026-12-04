@@ -21,13 +21,11 @@ import {
 import { waitForTransactionReceipt } from 'viem/actions'
 import { Abis, Actions as ViemActions } from 'viem/tempo'
 import { tokens } from 'viem/tokens'
-import * as AccountActions from '../../actions/account.js'
 import { type Config, SignedOutError } from '../../Accounts.js'
 import * as Permissions from '../../Permissions.js'
 import type * as Plugin from '../../Plugin.js'
 import type * as Session from '../../Session.js'
 import * as AccessKey from '../AccessKey.js'
-import * as Core from '../Core.js'
 import type { Payment } from '../Payment.js'
 import * as Retry from './Retry.js'
 
@@ -228,7 +226,9 @@ export async function payer(
   const held =
     accessKeyOn(session, { chainId })?.account ??
     (chainId === context.chain.get() ? session.account?.address : undefined)
-  return held ?? (await Core.getAccount(context, { chainId }))?.address
+  if (held) return held
+  const Core = await import('../Core.js')
+  return (await Core.getAccount(context, { chainId }))?.address
 }
 
 export declare namespace payer {
@@ -382,6 +382,7 @@ async function transfer_remote(
   if (!account) throw new SignedOutError()
 
   const sent = memo({ memo: parameters.memo, padded })
+  const AccountActions = await import('../../actions/account.js')
   const { transaction } = await AccountActions.pay(config, {
     account,
     amount: formatUnits(amount, decimals),
