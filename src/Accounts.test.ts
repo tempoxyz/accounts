@@ -4898,20 +4898,11 @@ describe('session.get', () => {
     const becameEligible = Accounts.create({
       chain: 42431,
       clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
-      fetch: (input) => {
-        becameEligibleRequests.push(String(input))
-        return Promise.resolve(
-          new Response(
-            JSON.stringify({
-              error: 'interaction_required',
-              reason: 'webauthn_required',
-            }),
-            {
-              headers: { 'content-type': 'application/json' },
-              status: 400,
-            },
-          ),
+      fetch: (input, init) => {
+        becameEligibleRequests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
         )
+        return globalThis.fetch(input, init)
       },
       plugins: [
         Plugin.from({
@@ -4929,26 +4920,38 @@ describe('session.get', () => {
       store: Store.memory(),
       url: 'http://127.0.0.1:9',
     })
-    const eligibleSession = await becameEligible.session.get({
-      reauthorize: true,
-    })
+    // Nothing answers at the URL, so the real authorization attempt rejects with status 0.
+    const eligibleError = await becameEligible.session
+      .get({ reauthorize: true })
+      .then(
+        () => undefined,
+        (error: Accounts.RequestError) => error,
+      )
 
     expect({
-      becameEligibleRequests: becameEligibleRequests.length,
+      becameEligibleRequests,
       becameIneligibleRequests,
       becameIneligibleSignedOutReads: becameIneligibleReads.filter((key) =>
         key.includes(':signed-out:'),
       ),
+      eligibleError: {
+        code: eligibleError?.code,
+        status: eligibleError?.status,
+      },
       eligibleRestores,
-      eligibleSession,
       ineligibleSession,
     }).toMatchInlineSnapshot(`
       {
-        "becameEligibleRequests": 1,
+        "becameEligibleRequests": [
+          "GET /v1/auth/session",
+        ],
         "becameIneligibleRequests": [],
         "becameIneligibleSignedOutReads": [],
+        "eligibleError": {
+          "code": "server_error",
+          "status": 0,
+        },
         "eligibleRestores": 1,
-        "eligibleSession": undefined,
         "ineligibleSession": undefined,
       }
     `)
