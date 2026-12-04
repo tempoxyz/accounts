@@ -4,13 +4,15 @@
  */
 /* istanbul ignore file -- Each action needs a browser window, for the dialog or the popup. */
 import * as Accounts from '../Accounts.js'
-import type * as AccountActions from '../actions/account.js'
+import * as AccountActions from '../actions/account.js'
+import * as DialogActions from '../actions/dialog.js'
 import * as Api from '../internal/Api.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Handler from '../internal/Handler.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Popup from '../internal/Popup.js'
+import { pushes } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -303,7 +305,6 @@ export function dialog<const options extends dialog.Options = {}>(
           const coordinator = backendOf(context, { backend })
           coordinator.send({ type: 'signIn.start' })
           try {
-            const DialogActions = await import('../actions/dialog.js')
             return await DialogActions.signIn(config, {
               backend,
               crossOriginOpenerPolicy,
@@ -354,7 +355,6 @@ export function dialog<const options extends dialog.Options = {}>(
             challenge: page.challenge !== undefined || source !== undefined,
           })
           let message: string | undefined
-          const DialogActions = await import('../actions/dialog.js')
           const result = await DialogActions.signIn(config, {
             accessKey,
             challenge: source
@@ -475,8 +475,7 @@ export function dialog<const options extends dialog.Options = {}>(
          * if (await accounts.dialog.callback()) return
          * ```
          */
-        callback: async (): Promise<boolean> =>
-          (await import('../actions/dialog.js')).callback(config),
+        callback: (): Promise<boolean> => DialogActions.callback(config),
         /**
          * Revokes the app's own access key on Tempo ID's approval page, in the dialog or, with
          * `mode: 'popup'`, in a popup window. The account's owner signs on the page, a passkey
@@ -534,7 +533,6 @@ export function dialog<const options extends dialog.Options = {}>(
             parameters,
           )
 
-          const AccountActions = await import('../actions/account.js')
           const result = await AccountActions.revokeAccessKey(config, {
             ...revoked,
             mode: modeOf(parameters.mode),
@@ -747,10 +745,10 @@ export function dialog<const options extends dialog.Options = {}>(
          * }
          * ```
          */
-        signMessage: async (
+        signMessage: (
           parameters: dialog.signMessage.Parameters,
         ): Promise<dialog.signMessage.ReturnType> =>
-          (await import('../actions/dialog.js')).signMessage(config, {
+          DialogActions.signMessage(config, {
             crossOriginOpenerPolicy,
             message: parameters.message,
             mode: parameters.mode ?? (popup ? 'popup' : 'iframe'),
@@ -785,7 +783,7 @@ export function dialog<const options extends dialog.Options = {}>(
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
         ): Promise<dialog.updateAccessKey.ReturnType> =>
-          (await import('../actions/account.js')).updateAccessKey(config, {
+          AccountActions.updateAccessKey(config, {
             ...target(
               context.session.get() ?? (await sessionOf(parameters)),
               parameters,
@@ -806,11 +804,7 @@ export function dialog<const options extends dialog.Options = {}>(
       const load = () => {
         const config = configOf(context)
         const redirectUri = backendRedirectUri(config)
-        void import('../actions/dialog.js').then(
-          (DialogActions) =>
-            DialogActions.preload(config, redirectUri ? { redirectUri } : {}),
-          () => undefined,
-        )
+        DialogActions.preload(config, redirectUri ? { redirectUri } : {})
       }
       // Each end of the session shows a sign-in: a sign-out here or in another tab, a refused
       // token, an expired access key that no authorization renews, or an end during an
@@ -1345,7 +1339,7 @@ function framed(config: Plugin.Context['config']) {
     new URL(redirectUri, window.location.origin).origin ===
       window.location.origin &&
     !Popup.http({ page: window.location.href, url: config.url }) &&
-    !(config.par ?? Boolean(config.clientSecret || config.clientAssertion))
+    !pushes(config)
   )
 }
 
