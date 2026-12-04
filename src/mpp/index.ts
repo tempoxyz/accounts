@@ -830,7 +830,11 @@ export function mpp(options: mpp.Options = {}) {
           // first. One refresh separates that case from a Tempo ID session that ended elsewhere, as
           // `session.fetch` does. mppx resends an unpaid request once, and never a paid one.
           async retry(response, { request }) {
-            if (!(await Api.refusesToken(response))) return undefined
+            // An abort during the read of the response rejects at once, before any refresh starts.
+            const refused = await Retry.abortable(Api.refusesToken(response), {
+              signal: request.signal,
+            })
+            if (!refused) return undefined
             const sent = request.headers.get('Authorization')?.split(' ')[1]
             const started = context.session.get()
             if (!sent || !started?.refreshToken || ended()) return undefined
