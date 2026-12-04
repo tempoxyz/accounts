@@ -2561,15 +2561,18 @@ export function create<
     const { refusedToken, requestedAt } = options
     if (refusedToken !== undefined && requestedAt !== undefined) {
       const pending = recovering.get(refusedToken)
-      if (pending) {
-        if (requestedAt <= pending.requestedAt) return pending.promise
-        // The pending refresh can adopt tokens that another context received before this request
-        // read its access token. After it, this refresh checks them against its own read time, and
-        // sends no request for tokens that the pending refresh received. A failure is shared.
-        return pending.promise.then(() => Core.refresh(context, options))
-      }
-      const promise = Core.refresh(context, options).finally(() => {
-        recovering.delete(refusedToken)
+      if (pending && requestedAt <= pending.requestedAt) return pending.promise
+      // The pending refresh can adopt tokens that another context received before this request
+      // read its access token. After it, this refresh checks them against its own read time, and
+      // sends no request for tokens that the pending refresh received. A failure is shared. Later
+      // refusals that read the access token no later than this request join this refresh.
+      const promise: Promise<Session.Any | undefined> = (
+        pending
+          ? pending.promise.then(() => Core.refresh(context, options))
+          : Core.refresh(context, options)
+      ).finally(() => {
+        if (recovering.get(refusedToken)?.promise === promise)
+          recovering.delete(refusedToken)
       })
       recovering.set(refusedToken, { promise, requestedAt })
       return promise
