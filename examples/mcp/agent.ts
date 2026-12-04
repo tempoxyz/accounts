@@ -56,7 +56,8 @@ async function discover() {
 
 /**
  * The instance, on Tempo testnet. Each sign-in requests an access key that spends up to 1 OUSD for
- * a day. The instance names no resource, so `logout` needs no answer from the server.
+ * a day. `resource` scopes the stored session to this server's URL, so sessions for other MCP
+ * servers stay apart in the shared store and `logout` needs no answer from the server.
  */
 const accounts = Accounts.create({
   accessKey: () => ({
@@ -74,6 +75,7 @@ const accounts = Accounts.create({
     }),
     mpp(),
   ],
+  resource: url.href,
   url: tempoId,
 })
 
@@ -84,8 +86,8 @@ const accounts = Accounts.create({
 async function connect() {
   // The agent sends the access token only to a server that still names Tempo ID and its own URL.
   const resource = await discover()
-  // The store keeps one session for every server, so the agent sends the access token only to the
-  // server whose resource it names. The token is the session's own, so its claims need no proof.
+  // Verify that the session's access token names this server before connecting. The token is the
+  // session's own, so its claims need no proof.
   const { accessToken } = (await accounts.session.get())!
   const { aud } = JSON.parse(
     Buffer.from(accessToken.split('.')[1]!, 'base64url').toString(),

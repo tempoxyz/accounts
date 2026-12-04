@@ -1,15 +1,27 @@
 /**
  * The cookies of the `backend` and `siwe` plugins' routes, and the session ID of the `siwe` plugin's
  * token mode in the `Authorization` header: the session ID, the session ID of a
- * sign-in in progress, the path to return to after it, and the mark of a sign-in in the dialog. Each is `HttpOnly`, `Secure`, and `SameSite=Lax`,
+ * sign-in in progress, the path to return to after it, the mark of a sign-in in the dialog, and the
+ * marks of a sign-out, of a refused sign-in, and of a silent check, and the presence mark that the
+ * app last saw. It also reads the hint cookies of Tempo ID. Each is `HttpOnly`, `Secure`, and `SameSite=Lax`,
  * with the `__Host-` prefix, so a sibling host cannot set one.
  * @module
  */
 
 /** The name of each cookie. The `__Host-` prefix needs `Secure`, `Path=/`, and no `Domain`. */
 export const names = {
+  /**
+   * Present after a refused silent sign-in, so `handler.authenticate` checks the browser again only
+   * after it: for an hour if no Tempo ID session showed, and for a minute after any other refusal.
+   */
+  checked: '__Host-tempo-id.checked',
   /** Present while a sign-in that the dialog started is in progress, for 10 minutes. */
   dialog: '__Host-tempo-id.dialog',
+  /**
+   * Present for 5 minutes after Tempo ID refused a redirect sign-in, so `handler.authenticate` renders
+   * the page with `error` instead of a new redirect.
+   */
+  failed: '__Host-tempo-id.failed',
   /** The session ID of the newest sign-in in progress, for 10 minutes. */
   pending: '__Host-tempo-id.pending',
   /**
@@ -18,13 +30,37 @@ export const names = {
    * the sign-ins' cookies.
    */
   pendings: '__Host-tempo-id.pendings',
+  /**
+   * The value of Tempo ID's presence mark (`tempo-id-signed-in`) at the app's last check of the
+   * session. If the presence mark differs, the browser switched to another Tempo ID session,
+   * so `handler.authenticate` checks the app's session silently. It lasts as long as a session cookie.
+   */
+  presence: '__Host-tempo-id.presence',
   /** The app's path to return to after the newest sign-in in progress, for 10 minutes. */
   return: '__Host-tempo-id.return',
   /** The session ID. */
   session: '__Host-tempo-id.sid',
+  /**
+   * Present after a sign-out from the app, until the next sign-in. The browser keeps its Tempo ID
+   * session, so `handler.authenticate` redirects with `prompt=login`, and runs no silent sign-in.
+   */
+  signedOut: '__Host-tempo-id.signed-out',
   /** The session ID of a SIWE sign-in in progress, for 10 minutes. */
   siwe: '__Host-tempo-id.siwe',
+  /**
+   * The session ID of the newest check after a switch of Tempo ID session, then `!` if its page
+   * requires an access key, for 10 minutes. Only the callback of that check replaces a session.
+   */
+  switch: '__Host-tempo-id.switch',
 } as const
+
+/**
+ * The cookies that Tempo ID sets on its account hint domain, such as `tempo.xyz`, while the browser
+ * holds a Tempo ID session: the presence mark first, then the account hint. They authorize nothing.
+ * `handler.authenticate` reads them to decide whether a silent sign-in can succeed. The presence
+ * mark holds a digest of the Tempo ID session, so a change of it shows a switch of session.
+ */
+export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
 
 /**
  * The prefix of each cookie of one sign-in in progress, which the session ID of the sign-in follows.
@@ -36,6 +72,7 @@ export const pendingPrefix = '__Host-tempo-id.pending.'
 
 /** A cookie's name. */
 export type Name =
+  | (typeof hints)[number]
   | (typeof names)[keyof typeof names]
   | `${typeof pendingPrefix}${string}`
 

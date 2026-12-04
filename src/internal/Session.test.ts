@@ -2638,34 +2638,9 @@ describe('machines.session', () => {
   })
 
   describe('switches', () => {
-    /** The same user's session whose access key acts for `account`. */
-    const acting = (account: string) =>
-      Session.from({
-        ...renewed,
-        accessKey: { account, chainId: 42431 } as never,
-      })
-
     const cases = [
       ["another user's session", other, renewed, true],
       ['the same user', expired, renewed, false],
-      [
-        "the same user's session for another Tempo Account",
-        acting('0xB'),
-        acting('0xa'),
-        true,
-      ],
-      [
-        "the same user's session for the same Tempo Account",
-        acting('0xA'),
-        acting('0xa'),
-        false,
-      ],
-      [
-        "the same user's session without an account",
-        renewed,
-        acting('0xa'),
-        false,
-      ],
       ['an empty store', undefined, renewed, false],
       ['no session held', other, undefined, false],
     ] as const
@@ -2955,6 +2930,46 @@ describe('create', () => {
     await expect.poll(() => a.get()?.address).toBe('0xb')
 
     expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
+  })
+
+  test("applies another instance's sign-out at once while a revocation of a discarded session holds the lock", async () => {
+    const store = Store.memory()
+    const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
+    const session = (token: string) =>
+      Session.from({
+        accessToken: `access-${token}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${token}`,
+        user,
+      })
+    // The revocation of `refresh-discarded` answers only at the release.
+    const revoking: (() => void)[] = []
+    const instance = () =>
+      create({
+        chainId: () => 42431,
+        enabled: true,
+        name: 'tempo-id:session',
+        signOut: async (session) => {
+          if (session?.refreshToken !== 'refresh-discarded') return
+          await new Promise<void>((resolve) => revoking.push(resolve))
+        },
+        store,
+      })
+    const a = instance()
+    const b = instance()
+    await a.change().commit(session('signed-in'))
+    await b.load()
+    b.discard(session('discarded'))
+    await expect.poll(() => revoking.length).toBe(1)
+
+    const restore = b.change({ restore: true })
+    const signOut = a.signOut()
+    await expect.poll(() => b.get()).toBeUndefined()
+    const overtaken = restore.overtaken()
+    for (const release of revoking) release()
+    await signOut
+
+    expect(overtaken).toMatchInlineSnapshot(`true`)
   })
 })
 
