@@ -860,9 +860,11 @@ describe('viem', () => {
       url: 'http://127.0.0.1:9',
     })
     await accounts.session.get()
+    // If the clock passes the access key's expiry first, the status shows `signedIn` until its own
+    // timer runs. The test waits for the status.
     await expect
-      .poll(() => AccessKey.expired(accessKey), { timeout: 5_000 })
-      .toBe(true)
+      .poll(() => accounts.session.status.get().status, { timeout: 5_000 })
+      .toBe('signedOut')
 
     // The status shows the sign-out once the access key expired, so a change of an access key reads
     // the client's account as signed out, and sends no request.

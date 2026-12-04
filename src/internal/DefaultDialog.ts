@@ -3,10 +3,10 @@
  * chunk, so an app that names its sign-in plugins bundles none of the dialog's code.
  * @module
  */
-import { RequestError } from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import type { dialog } from '../plugins/dialog.js'
 import * as Session from '../Session.js'
+import * as Api from './Api.js'
 
 /** The IDs of the plugins that sign the user in. An instance with none receives {@link plugin}. */
 export const signInIds = new Set([
@@ -79,7 +79,7 @@ export function plugin(): Dialog {
         ) =>
           (
             await get().catch((error: unknown) =>
-              unloaded(error, { noun: 'revocation' }),
+              Api.unloaded(error, { noun: 'revocation' }),
             )
           ).revokeAccessKey(parameters),
         // Without `backend`, the session is the stored one, so the read loads no dialog code. The
@@ -90,15 +90,19 @@ export function plugin(): Dialog {
           return stored && Session.tempoId(stored) ? stored : null
         },
         signIn: (async (parameters?: dialog.signIn.Parameters) =>
-          (await get().catch(unloaded)).signIn(parameters)) as dialog.signIn.Fn,
+          (await get().catch((error: unknown) => Api.unloaded(error))).signIn(
+            parameters,
+          )) as dialog.signIn.Fn,
         signMessage: async (parameters: dialog.signMessage.Parameters) =>
-          (await get().catch(unloaded)).signMessage(parameters),
+          (
+            await get().catch((error: unknown) => Api.unloaded(error))
+          ).signMessage(parameters),
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
         ) =>
           (
             await get().catch((error: unknown) =>
-              unloaded(error, { noun: 'change' }),
+              Api.unloaded(error, { noun: 'change' }),
             )
           ).updateAccessKey(parameters),
       } satisfies Actions
@@ -194,32 +198,6 @@ export function plugin(): Dialog {
 
 /** The actions of the dialog plugin. */
 type Actions = ReturnType<NonNullable<Dialog['actions']>>
-
-/**
- * Throws `Accounts.RequestError` with `server_error` and status 0 for a load of the dialog's module
- * that fails in a browser without a connection, as the loaded action throws offline, with the
- * failure as its `cause`. Rethrows any other failure.
- */
-function unloaded(error: unknown, options: unloaded.Options = {}): never {
-  const { noun } = options
-  if (globalThis.navigator?.onLine !== false) throw error
-  throw new RequestError({
-    cause: error,
-    code: 'server_error',
-    message:
-      noun === undefined
-        ? 'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.'
-        : `The browser is offline, so the ${noun} receives no response. Check the connection, then try again.`,
-    status: 0,
-  })
-}
-
-declare namespace unloaded {
-  type Options = {
-    /** The approval of an access key action, such as `revocation`. Absent for a sign-in. */
-    noun?: string | undefined
-  }
-}
 
 /**
  * Returns whether the browser reports whether anything covers an element, with IntersectionObserver

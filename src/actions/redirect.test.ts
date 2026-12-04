@@ -5,9 +5,11 @@
  * the index read of `start` after its pushed request. Also the result of a redirect for another
  * party's access key, without the access key at the callback, and the lifetime of the app's own
  * access key for a granted and a shortened expiry. Also the completion of `complete` for each configured
- * chain in one store.
+ * chain in one store. Also the code exchange's refused client authentication, from a local server.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Address, Base64, Secp256k1 } from 'ox'
 import { AccountConfig, KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
@@ -288,6 +290,98 @@ describe('handleCallback', () => {
         "signedIn": true,
         "status": 0,
       }
+    `)
+  })
+
+  test('names the fix of a refused client authentication, and keeps the description of a refusal with a reason', async () => {
+    const secret = 'client-secret'
+    const refusals = [
+      {
+        error: 'invalid_client',
+        error_description: 'invalid client_secret',
+        error_uri: 'https://id.example.com/errors/invalid_client',
+      },
+      {
+        error: 'invalid_client',
+        error_description: 'The app is not registered.',
+        reason: 'invalid_client',
+      },
+    ]
+    const requests: string[] = []
+    // Tempo ID refuses the app's client authentication at the code exchange, with each refusal in
+    // turn.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(401, { 'content-type': 'application/json' })
+      response.end(JSON.stringify(refusals[requests.length - 1]))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({
+      clientId: 'https://app.example.com',
+      clientSecret: secret,
+      url: `http://127.0.0.1:${port}`,
+    })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const errors: unknown[] = []
+    try {
+      for (const _ of refusals) {
+        const error = await handleCallback(auth, { pending, url }).catch(
+          (error: unknown) => error,
+        )
+        errors.push(
+          error instanceof RequestError
+            ? {
+                cause: error.cause instanceof RequestError,
+                code: error.code,
+                message: error.message,
+                quoted: String(error).includes(secret),
+                reason: error.reason,
+                signedIn: error.signedIn,
+                status: error.status,
+                uri: error.uri,
+              }
+            : String(error),
+        )
+      }
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token",
+        "POST /oauth2/token",
+      ]
+    `)
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        {
+          "cause": true,
+          "code": "invalid_client",
+          "message": "Refused client authentication: the issuer does not accept the app's \`clientSecret\` or \`clientAssertion\` for its \`clientId\`. Check them, then sign in again.",
+          "quoted": false,
+          "reason": undefined,
+          "signedIn": true,
+          "status": 401,
+          "uri": "https://id.example.com/errors/invalid_client",
+        },
+        {
+          "cause": false,
+          "code": "invalid_client",
+          "message": "The app is not registered.",
+          "quoted": false,
+          "reason": "invalid_client",
+          "signedIn": true,
+          "status": 401,
+          "uri": undefined,
+        },
+      ]
     `)
   })
 })
@@ -1033,5 +1127,52 @@ describe('start', () => {
       'tempo-id:redirects',
     )) as readonly unknown[]
     expect(index.length).toMatchInlineSnapshot(`2`)
+  })
+})
+
+describe('silent refusal marking', () => {
+  const auth = from({
+    clientId: 'https://app.example.com',
+    redirectUri: 'https://app.example.com/',
+    url: 'https://id.example.com',
+  })
+
+  test('marks login_required as a silent refusal only for a prompt=none redirect', async () => {
+    const interactive = await createUrl(auth)
+    const interactiveError = await handleCallback(auth, {
+      pending: interactive.pending,
+      url: `https://app.example.com/?error=login_required&state=${interactive.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    const silent = await createUrl(auth, { prompt: 'none' })
+    const silentError = await handleCallback(auth, {
+      pending: silent.pending,
+      url: `https://app.example.com/?error=login_required&state=${silent.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    const { silent: _, ...legacyPending } = interactive.pending
+    const legacyError = await handleCallback(auth, {
+      pending: legacyPending,
+      url: `https://app.example.com/?error=login_required&state=${legacyPending.state}`,
+    }).catch((error: unknown) => error)
+
+    const silentDenied = await handleCallback(auth, {
+      pending: silent.pending,
+      url: `https://app.example.com/?error=access_denied&state=${silent.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    expect({
+      interactive: SignIn.silentRefusal(interactiveError),
+      legacy: SignIn.silentRefusal(legacyError),
+      silent: SignIn.silentRefusal(silentError),
+      silentDenied: SignIn.silentRefusal(silentDenied),
+    }).toMatchInlineSnapshot(`
+      {
+        "interactive": false,
+        "legacy": true,
+        "silent": true,
+        "silentDenied": false,
+      }
+    `)
   })
 })

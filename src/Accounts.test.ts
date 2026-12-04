@@ -3288,9 +3288,65 @@ describe('session.fetch', () => {
 
     expect(errors.map(String)).toMatchInlineSnapshot(`
       [
-        "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
-        "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
+        "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
+        "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
       ]
+    `)
+  })
+
+  test('throws SignedOutError that names the expired access token, and keeps the session, for a session with an access key and no refresh token', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    // A sign-in without `offline_access`, as on `Store.memory`, holds no refresh token, and its
+    // access key outlives its access token.
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 42431,
+              keyAuthorization: KeyAuthorization.toRpc(
+                await owner.signKeyAuthorization(
+                  { address: accessKey.address, type: 'secp256k1' },
+                  { chainId: 42431n },
+                ),
+              ),
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .fetch({ url: 'http://127.0.0.1:9/me' })
+      .catch((error: unknown) => error)
+
+    expect({
+      error: String(error),
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
+        "status": "signedIn",
+      }
     `)
   })
 
@@ -3328,8 +3384,8 @@ describe('session.fetch', () => {
 
     expect(results.map(String)).toMatchInlineSnapshot(`
       [
-        "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
-        "Accounts.SignedOutError: The client's account is signed out. Sign in before sending.",
+        "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
+        "Accounts.SignedOutError: The session's access token expired, and the session holds no refresh token. Sign in again, or add \`offline_access\` to \`scope\` for a refresh token.",
       ]
     `)
   })
@@ -5011,6 +5067,77 @@ describe('session.status', () => {
         "signedOut > signedIn user@example.com",
         "signedIn > signedOut undefined",
       ]
+    `)
+  })
+
+  test('holds `pending` with no `signedOut` flash when `session.get` with `reauthorize` follows `status.subscribe` in the same turn', async () => {
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+    accounts.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+    const authorized = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const session = await accounts.session.get({
+      reauthorize: async () => {
+        await accounts.test.commit(authorized)
+        return authorized
+      },
+    })
+
+    expect({ email: session?.user.email, statuses }).toMatchInlineSnapshot(`
+      {
+        "email": "user@example.com",
+        "statuses": [
+          "pending > signedIn",
+        ],
+      }
+    `)
+  })
+
+  test('holds `pending` with no `signedOut` flash when `authorize` follows `status.subscribe` in the same turn', async () => {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-deploy',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+    accounts.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+
+    const error = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({ error, statuses }).toMatchInlineSnapshot(`
+      {
+        "error": "rejected",
+        "statuses": [
+          "pending > signedOut",
+        ],
+      }
     `)
   })
 })

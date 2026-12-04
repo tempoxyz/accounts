@@ -2291,7 +2291,6 @@ describe('tempoId', () => {
           "POST /oauth2/token",
           "GET /v1/account Bearer access-token-1",
           "GET /v1/account Bearer access-token-1",
-          "GET /v1/account Bearer access-token-1",
         ],
         "results": [
           "invalid_token",
@@ -2493,7 +2492,6 @@ describe('tempoId', () => {
           "POST /oauth2/token",
           "GET /v1/account Bearer access-token-1",
           "GET /v1/account Bearer access-token-9",
-          "GET /v1/account Bearer access-token-9",
         ],
         "results": [
           "invalid_token",
@@ -2622,7 +2620,6 @@ describe('tempoId', () => {
         },
         "read fails": {
           "requests": [
-            "GET /v1/account Bearer access-token-0",
             "GET /v1/account Bearer access-token-0",
           ],
           "result": "invalid_token",
@@ -2799,7 +2796,9 @@ describe('wagmi', () => {
       .sort()
 
     expect(actions).toMatchInlineSnapshot(`
-      []
+      [
+        "actions/funding.ts",
+      ]
     `)
   })
 

@@ -5,7 +5,9 @@
 /* istanbul ignore file -- Each action needs a browser window, for the dialog or the popup. */
 import * as Accounts from '../Accounts.js'
 import type * as AccountActions from '../actions/account.js'
+import * as DialogActions from '../actions/dialog.js'
 import * as Api from '../internal/Api.js'
+import * as PopupWindow from '../internal/PopupWindow.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Handler from '../internal/Handler.js'
@@ -303,7 +305,6 @@ export function dialog<const options extends dialog.Options = {}>(
           const coordinator = backendOf(context, { backend })
           coordinator.send({ type: 'signIn.start' })
           try {
-            const DialogActions = await import('../actions/dialog.js')
             return await DialogActions.signIn(config, {
               backend,
               crossOriginOpenerPolicy,
@@ -354,7 +355,6 @@ export function dialog<const options extends dialog.Options = {}>(
             challenge: page.challenge !== undefined || source !== undefined,
           })
           let message: string | undefined
-          const DialogActions = await import('../actions/dialog.js')
           const result = await DialogActions.signIn(config, {
             accessKey,
             challenge: source
@@ -475,8 +475,7 @@ export function dialog<const options extends dialog.Options = {}>(
          * if (await accounts.dialog.callback()) return
          * ```
          */
-        callback: async (): Promise<boolean> =>
-          (await import('../actions/dialog.js')).callback(config),
+        callback: async (): Promise<boolean> => DialogActions.callback(config),
         /**
          * Revokes the app's own access key on Tempo ID's approval page, in the dialog or, with
          * `mode: 'popup'`, in a popup window. The account's owner signs on the page, a passkey
@@ -533,16 +532,40 @@ export function dialog<const options extends dialog.Options = {}>(
             context.session.get() ?? (await sessionOf(parameters)),
             parameters,
           )
-
-          const AccountActions = await import('../actions/account.js')
-          const result = await AccountActions.revokeAccessKey(config, {
-            ...revoked,
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
+          const mode = modeOf(parameters.mode)
+          const redirectUri =
+            parameters.redirectUri ?? backendRedirectUri(config)
+          const reserved = PopupWindow.reserve(config, {
+            mode,
+            redirectUri,
             signal: parameters.signal,
           })
-          await drop(revoked)
-          return result
+          let handed = false
+          try {
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'revocation' }),
+              ),
+              parameters.signal,
+            )
+            handed = true
+            const result = await AccountActions.revokeAccessKey(
+              config,
+              PopupWindow.attach(
+                {
+                  ...revoked,
+                  mode,
+                  redirectUri,
+                  signal: parameters.signal,
+                },
+                reserved,
+              ),
+            )
+            await drop(revoked)
+            return result
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
         },
         /**
          * Returns the session that the page shows, for a page that restores a returning user's
@@ -750,7 +773,7 @@ export function dialog<const options extends dialog.Options = {}>(
         signMessage: async (
           parameters: dialog.signMessage.Parameters,
         ): Promise<dialog.signMessage.ReturnType> =>
-          (await import('../actions/dialog.js')).signMessage(config, {
+          DialogActions.signMessage(config, {
             crossOriginOpenerPolicy,
             message: parameters.message,
             mode: parameters.mode ?? (popup ? 'popup' : 'iframe'),
@@ -784,18 +807,60 @@ export function dialog<const options extends dialog.Options = {}>(
          */
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
-        ): Promise<dialog.updateAccessKey.ReturnType> =>
-          (await import('../actions/account.js')).updateAccessKey(config, {
-            ...target(
-              context.session.get() ?? (await sessionOf(parameters)),
-              parameters,
-            ),
-            limits: parameters.limits,
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
-            scopes: parameters.scopes,
-            signal: parameters.signal,
-          }),
+        ): Promise<dialog.updateAccessKey.ReturnType> => {
+          const updated = target(
+            context.session.get() ?? (await sessionOf(parameters)),
+            parameters,
+          )
+          const mode = modeOf(parameters.mode)
+          const redirectUri =
+            parameters.redirectUri ?? backendRedirectUri(config)
+          const limits = parameters.limits ?? []
+          const validLimits =
+            limits.every((entry) => entry.limit >= 0n) &&
+            limits.every(
+              (entry, index) =>
+                !limits
+                  .slice(0, index)
+                  .some(
+                    (earlier) =>
+                      earlier.token.toLowerCase() === entry.token.toLowerCase(),
+                  ),
+            )
+          const reserved = validLimits
+            ? PopupWindow.reserve(config, {
+                mode,
+                redirectUri,
+                signal: parameters.signal,
+              })
+            : undefined
+          let handed = false
+          try {
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'change' }),
+              ),
+              parameters.signal,
+            )
+            handed = true
+            return await AccountActions.updateAccessKey(
+              config,
+              PopupWindow.attach(
+                {
+                  ...updated,
+                  limits: parameters.limits,
+                  mode,
+                  redirectUri,
+                  scopes: parameters.scopes,
+                  signal: parameters.signal,
+                },
+                reserved,
+              ),
+            )
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
+        },
       }
     },
     // The plugin adds no member. It follows the status of the context's session, whose subscriptions
@@ -806,11 +871,7 @@ export function dialog<const options extends dialog.Options = {}>(
       const load = () => {
         const config = configOf(context)
         const redirectUri = backendRedirectUri(config)
-        void import('../actions/dialog.js').then(
-          (DialogActions) =>
-            DialogActions.preload(config, redirectUri ? { redirectUri } : {}),
-          () => undefined,
-        )
+        DialogActions.preload(config, redirectUri ? { redirectUri } : {})
       }
       // Each end of the session shows a sign-in: a sign-out here or in another tab, a refused
       // token, an expired access key that no authorization renews, or an end during an
