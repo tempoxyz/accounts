@@ -15,7 +15,7 @@ import {
 import { SupersededError } from '../Accounts.js'
 import type { Permissions } from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
-import type { dialog } from '../plugins/dialog.js'
+import type { dialog, Handoff } from '../plugins/dialog.js'
 import * as Session from '../Session.js'
 import * as Api from './Api.js'
 import type * as Funding from './Funding.js'
@@ -85,33 +85,35 @@ export function plugin(): Dialog {
   let loaded_validate:
     | typeof import('./DefaultDialogLoader.js').validateSignIn
     | undefined
-  // Pre-opened popup handed synchronously into the loaded dialog action without mutating or cloning
-  // the caller's parameters object.
-  let pendingReserved: PopupWindow.Reserved | undefined
+  // Pre-computed state handed synchronously into the loaded dialog action without mutating or
+  // cloning the caller's parameters object.
+  let pendingHandoff: Handoff | undefined
   // Monotonic counter of dialog authorizations (`signIn` and `signMessage`), so a later call
   // supersedes an earlier one even across the microtask gap after `chunk.loaded` enters `handed`.
+  let nextCall = 0
+  // Call ID of the latest committed authorization (deferred calls commit only after validation).
   let latest = 0
   // Pre-load `signIn` and `signMessage` actors awaiting the dialog chunk, so a later call replaces
   // them and a sign-out or another user's sign-in cancels session-scoped sign-ins.
   const waiting = new Set<Pending>()
 
-  /** Consumes the popup reserved for the synchronously-invoked loaded dialog action. */
-  const takeReserved = () => {
-    const value = pendingReserved
-    pendingReserved = undefined
+  /** Consumes the handoff prepared for the synchronously-invoked loaded dialog action. */
+  const takeHandoff = () => {
+    const value = pendingHandoff
+    pendingHandoff = undefined
     return value
   }
 
-  /** Passes `reserved` into `fn` across the synchronous start of an async dialog action. */
+  /** Passes `handoff` into `fn` across the synchronous start of an async dialog action. */
   const hand = <value>(
-    reserved: PopupWindow.Reserved | undefined,
+    handoff: Handoff | undefined,
     fn: () => value,
   ): value => {
-    pendingReserved = reserved
+    pendingHandoff = handoff
     try {
       return fn()
     } finally {
-      pendingReserved = undefined
+      pendingHandoff = undefined
     }
   }
 
@@ -126,7 +128,7 @@ export function plugin(): Dialog {
     loading ??= import('./DefaultDialogLoader.js')
       .then((module) => {
         loaded_validate = module.validateSignIn
-        return (loaded_plugin = module.create(takeReserved))
+        return (loaded_plugin = module.create(takeHandoff))
       })
       .catch((error: unknown) => {
         loading = undefined
@@ -145,7 +147,26 @@ export function plugin(): Dialog {
       /** Returns the actions of the loaded plugin, created once for this instance. */
       function get() {
         actions ??= load()
-          .then((loaded) => (loaded_actions = loaded.actions!(context)))
+          .then((loaded) => {
+            loaded_actions = loaded.actions!(context)
+            const entries = [...waiting]
+            for (const entry of entries) {
+              if (!entry.validate) continue
+              if (!entry.ready?.()) continue
+              try {
+                entry.validate()
+              } catch (error) {
+                entry.fail?.(error)
+                continue
+              }
+              latest = entry.call
+              for (const earlier of entries) {
+                if (earlier === entry) break
+                earlier.send({ type: 'replace' })
+              }
+            }
+            return loaded_actions
+          })
           .catch((error: unknown) => {
             actions = undefined
             throw error
@@ -160,14 +181,25 @@ export function plugin(): Dialog {
        * user's sign-in.
        */
       async function awaitChunk<value>(options: {
+        accessKey?: Handoff['accessKey'] | undefined
         call: number
         change?: ReturnType<typeof context.session.change> | undefined
         invoke: (loaded: Actions) => Promise<value>
         mode?: 'iframe' | 'popup' | undefined
         resource?: string | readonly string[] | undefined
         signal?: AbortSignal | undefined
+        validate?: (() => void) | undefined
       }): Promise<value> {
-        const { call, change, invoke, mode, resource, signal } = options
+        const {
+          accessKey,
+          call,
+          change,
+          invoke,
+          mode,
+          resource,
+          signal,
+          validate,
+        } = options
         const reserved = PopupWindow.reserve(context.config, {
           fallback: fallbackPopup(context.config, { resource }),
           mode,
@@ -205,7 +237,23 @@ export function plugin(): Dialog {
         const send = (event: machines.signIn.Event) => {
           if (actor.getSnapshot().status === 'active') actor.send(event)
         }
-        const entry: Pending = { overtaken: change?.overtaken, send }
+        let loaded: Actions | undefined
+        let loadError: unknown
+        const entry: Pending = {
+          call,
+          fail: (error) => {
+            loadError = error
+            send({ type: 'chunk.failed' })
+          },
+          overtaken: change?.overtaken,
+          ready: () =>
+            actor.getSnapshot().status === 'active' &&
+            !signal?.aborted &&
+            !reserved?.popup.closed &&
+            !(change?.overtaken() ?? false),
+          send,
+          validate,
+        }
         waiting.add(entry)
         let abortError: unknown
         const onAbort = () => {
@@ -230,8 +278,6 @@ export function plugin(): Dialog {
               type: 'restore.settled',
             })
           })()
-        let loaded: Actions | undefined
-        let loadError: unknown
         void get().then(
           (resolved) => {
             loaded = resolved
@@ -288,7 +334,7 @@ export function plugin(): Dialog {
           if (reserved?.popup.closed)
             throw new DOMException('The user closed the sign-in.', 'AbortError')
           handed = true
-          return await hand(reserved, () => invoke(loaded!))
+          return await hand({ accessKey, reserved }, () => invoke(loaded!))
         } finally {
           detach()
           if (!handed) reserved?.popup.close()
@@ -337,7 +383,7 @@ export function plugin(): Dialog {
                 'AbortError',
               )
             handed = true
-            return await hand(reserved, () =>
+            return await hand({ reserved }, () =>
               loaded.revokeAccessKey(parameters),
             )
           } finally {
@@ -371,28 +417,29 @@ export function plugin(): Dialog {
             challenge:
               parameters?.challenge !== undefined || source !== undefined,
           })
-          const handedParameters: dialog.signIn.Parameters | undefined =
-            parameters?.accessKey === undefined ||
-            typeof parameters.accessKey === 'function'
-              ? { ...parameters, accessKey: accessKey ?? false }
-              : parameters
+          const funding = parameters?.funding
+          const handoff: Handoff = { accessKey: { value: accessKey } }
           if (loaded_actions)
             if (!sameOrigin(context.config))
-              return await loaded_actions.signIn(handedParameters)
+              return await hand(handoff, () =>
+                loaded_actions!.signIn(parameters),
+              )
             else {
               loaded_validate?.(context.config, {
                 accessKey,
-                funding: parameters?.funding,
+                funding,
               })
               if (signal?.aborted)
                 return PopupWindow.until(Promise.resolve(), signal) as never
-              ++latest
+              latest = ++nextCall
               for (const earlier of waiting) earlier.send({ type: 'replace' })
-              return await loaded_actions.signIn(handedParameters)
+              return await hand(handoff, () =>
+                loaded_actions!.signIn(parameters),
+              )
             }
           if (
             !sameOrigin(context.config) ||
-            !validFunding(parameters?.funding) ||
+            !validFunding(funding) ||
             (accessKey !== undefined && !validPermissions(accessKey))
           ) {
             const loaded = await PopupWindow.until(
@@ -400,19 +447,30 @@ export function plugin(): Dialog {
               signal,
             )
             if (signal?.aborted) throw abortReason(signal)
-            return await loaded.signIn(handedParameters)
+            return await hand(handoff, () => loaded.signIn(parameters))
           }
           if (signal?.aborted)
             return PopupWindow.until(Promise.resolve(), signal) as never
-          const call = ++latest
-          for (const earlier of waiting) earlier.send({ type: 'replace' })
+          const call = ++nextCall
+          const defer =
+            waiting.size > 0 &&
+            accessKey !== undefined &&
+            needsFullValidation(accessKey)
+          if (!defer) {
+            latest = call
+            for (const earlier of waiting) earlier.send({ type: 'replace' })
+          }
           return await awaitChunk({
+            accessKey: handoff.accessKey,
             call,
             change: context.session.change(),
-            invoke: (loaded) => loaded.signIn(handedParameters),
+            invoke: (loaded) => loaded.signIn(parameters),
             mode: parameters?.mode,
             resource: parameters?.resource,
             signal,
+            validate: defer
+              ? () => loaded_validate?.(context.config, { accessKey, funding })
+              : undefined,
           })
         }) as dialog.signIn.Fn,
         signMessage: async (parameters: dialog.signMessage.Parameters) => {
@@ -435,7 +493,8 @@ export function plugin(): Dialog {
             if (signal?.aborted) throw abortReason(signal)
             return await loaded.signMessage(parameters)
           }
-          const call = ++latest
+          const call = ++nextCall
+          latest = call
           for (const earlier of waiting) earlier.send({ type: 'replace' })
           if (loaded_actions)
             return await loaded_actions.signMessage(parameters)
@@ -486,7 +545,7 @@ export function plugin(): Dialog {
                 'AbortError',
               )
             handed = true
-            return await hand(reserved, () =>
+            return await hand({ reserved }, () =>
               loaded.updateAccessKey(parameters),
             )
           } finally {
@@ -602,10 +661,18 @@ type Actions = ReturnType<NonNullable<Dialog['actions']>>
 
 /** A pre-load dialog authorization actor paired with its optional session change check. */
 type Pending = {
+  /** Monotonic call ID assigned when the authorization started. */
+  call: number
+  /** Fails the pre-load actor with `error` when deferred validation rejects after chunk load. */
+  fail?: ((error: unknown) => void) | undefined
   /** Returns whether a sign-out overtook this sign-in. Absent for `signMessage`. */
   overtaken?: (() => boolean) | undefined
+  /** Returns whether this deferred entry is still active and eligible to replace earlier calls. */
+  ready?: (() => boolean) | undefined
   /** Sends an event to the pre-load actor while it is still active. */
   send: (event: machines.signIn.Event) => void
+  /** Runs full post-load validation before a deferred sign-in replaces earlier calls. */
+  validate?: (() => void) | undefined
 }
 
 /** Returns `signal.reason`, or an `AbortError` when `reason` is absent. */
@@ -677,6 +744,30 @@ function hasTarget(
     (parameters.accessKey ?? entry?.keyAuthorization.keyId) &&
     (parameters.account ?? entry?.account),
   )
+}
+
+/**
+ * Returns whether `accessKey` needs the loaded chunk's token list or ABI selector lookup before a
+ * cold sign-in may replace an earlier in-flight call.
+ */
+function needsFullValidation(accessKey: Permissions) {
+  if (
+    accessKey.limits?.some(
+      (entry) =>
+        typeof entry.limit === 'string' ||
+        !Address.validate(entry.token, { strict: false }),
+    )
+  )
+    return true
+  if (
+    Array.isArray(accessKey.scopes) &&
+    accessKey.scopes.some(
+      (scope) =>
+        typeof scope.selector === 'string' && !scope.selector.startsWith('0x'),
+    )
+  )
+    return true
+  return false
 }
 
 /**
@@ -808,6 +899,7 @@ function validPermissions(accessKey: Permissions) {
         )
           return false
       }
+      if (typeof entry.token !== 'string') return false
       const token = entry.token.toLowerCase()
       if (seen.has(token)) return false
       seen.add(token)

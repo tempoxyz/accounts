@@ -702,6 +702,9 @@ test.describe('popup', () => {
           }),
         })
         await Playwright.start(page, { name: 'Sign in with an invalid expiry' })
+        await Playwright.start(page, {
+          name: 'Sign in with duplicate token alias limits',
+        })
         expect(signInWindow.isClosed()).toBe(false)
         release()
         expect(
@@ -713,6 +716,17 @@ test.describe('popup', () => {
           value: expect.objectContaining({
             name: 'Accounts.RequestError',
             reason: 'invalid_expiry',
+          }),
+        })
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in with duplicate token alias limits',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            name: 'Accounts.RequestError',
+            reason: 'duplicate_limit',
           }),
         })
         expect(signInWindow.isClosed()).toBe(false)
@@ -728,6 +742,33 @@ test.describe('popup', () => {
           value: { email },
         })
         await capture('newer sign-in completed after replacing signMessage')
+      })
+
+      await test.step('preserves inherited sign-in parameters across the loaded handoff', async () => {
+        const window = await Playwright.popup(page, {
+          open: () =>
+            Playwright.start(page, {
+              name: 'Sign in with inherited popup and signal',
+            }),
+        })
+        await window.waitForURL(`${TempoId.url}/**`)
+        await Promise.all([
+          window.waitForEvent('close'),
+          Playwright.abort(page),
+        ])
+
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in with inherited popup and signal',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            message: 'The page ended the sign-in.',
+            name: 'Error',
+          }),
+        })
+        await capture('inherited popup and signal honored')
       })
     } finally {
       release()

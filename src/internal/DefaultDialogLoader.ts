@@ -5,14 +5,13 @@
  */
 import type { Config } from '../Accounts.js'
 import type { Permissions } from '../Permissions.js'
-import { create as createDialog } from '../plugins/dialog.js'
+import { create as createDialog, type Handoff } from '../plugins/dialog.js'
 import type * as Funding from './Funding.js'
-import type * as PopupWindow from './PopupWindow.js'
 import * as Request from './Request.js'
 
 /** Creates the default `dialog` plugin instance. */
-export function create(takeReserved?: () => PopupWindow.Reserved | undefined) {
-  return createDialog({}, takeReserved)
+export function create(takeHandoff?: () => Handoff | undefined) {
+  return createDialog({}, takeHandoff)
 }
 
 /** Validates sign-in permissions and funding before replacing an in-flight call. */

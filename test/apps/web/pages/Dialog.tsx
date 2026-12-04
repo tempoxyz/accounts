@@ -130,6 +130,32 @@ export async function start() {
         App.describe(
           await accounts.dialog.signIn({ accessKey: { expiry: 1.5 } }),
         ),
+      'Sign in with duplicate token alias limits': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            accessKey: {
+              limits: [
+                { limit: '10', token: 'MACH' },
+                {
+                  limit: '10',
+                  token: '0x20c000000000000000000000f37de3740adec032',
+                },
+              ],
+            },
+          }),
+        ),
+      'Sign in with inherited popup and signal': async () => {
+        const signal = App.signal()
+        const parameters = Object.create({
+          get mode() {
+            return 'popup' as const
+          },
+          get signal() {
+            return signal
+          },
+        }) as Parameters<typeof accounts.dialog.signIn>[0]
+        return App.describe(await accounts.dialog.signIn(parameters))
+      },
       'Sign in without an access key': async () =>
         App.describe(await accounts.dialog.signIn({ accessKey: false })),
       'Update the access key to a limit of 50': () =>

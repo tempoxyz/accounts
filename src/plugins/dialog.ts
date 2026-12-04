@@ -83,12 +83,23 @@ export function dialog<const options extends dialog.Options = {}>(
 }
 
 /**
- * Creates the `dialog` plugin with an optional instance-private handoff for a popup reserved
- * before the lazy default-dialog chunk loaded.
+ * Pre-computed state handed synchronously from the lazy default-dialog wrapper into the loaded
+ * `dialog` plugin without mutating or cloning the caller's parameters object.
+ */
+export type Handoff = {
+  /** Pre-resolved access key for `signIn`, avoiding re-running an `accessKey` callback. */
+  accessKey?: { value: ReturnType<typeof SignIn.accessKey> } | undefined
+  /** Popup opened synchronously in the user gesture while the default dialog chunk loaded. */
+  reserved?: PopupWindow.Reserved | undefined
+}
+
+/**
+ * Creates the `dialog` plugin with an optional instance-private handoff from the lazy
+ * default-dialog wrapper.
  */
 export function create<const options extends dialog.Options = {}>(
   options: options = {} as options,
-  takeReserved?: () => PopupWindow.Reserved | undefined,
+  takeHandoff?: () => Handoff | undefined,
 ) {
   const { backend, crossOriginOpenerPolicy, par, preload = true } = options
   const popup = options.mode === 'popup'
@@ -307,7 +318,8 @@ export function create<const options extends dialog.Options = {}>(
       async function signIn(
         parameters: dialog.signIn.Parameters<options> = {},
       ): Promise<unknown> {
-        const reserved = takeReserved?.() ?? PopupWindow.read(parameters)
+        const handoff = takeHandoff?.()
+        const reserved = handoff?.reserved ?? PopupWindow.read(parameters)
         let handed = false
         if (backend !== undefined) {
           let coordinator: machines.backend.Actor | undefined
@@ -371,9 +383,11 @@ export function create<const options extends dialog.Options = {}>(
           // message arrives after the dialog or the popup opens.
           const source =
             page.challenge === undefined ? context.challenge() : undefined
-          const accessKey = SignIn.accessKey(context, page.accessKey, {
-            challenge: page.challenge !== undefined || source !== undefined,
-          })
+          const accessKey = handoff?.accessKey
+            ? handoff.accessKey.value
+            : SignIn.accessKey(context, page.accessKey, {
+                challenge: page.challenge !== undefined || source !== undefined,
+              })
           let message: string | undefined
           const next = PopupWindow.attach(
             {
@@ -559,7 +573,8 @@ export function create<const options extends dialog.Options = {}>(
         revokeAccessKey: async (
           parameters: dialog.revokeAccessKey.Parameters = {},
         ): Promise<dialog.revokeAccessKey.ReturnType> => {
-          const existing = takeReserved?.() ?? PopupWindow.read(parameters)
+          const existing =
+            takeHandoff?.()?.reserved ?? PopupWindow.read(parameters)
           let reserved = existing
           let handed = false
           try {
@@ -808,7 +823,8 @@ export function create<const options extends dialog.Options = {}>(
         signMessage: async (
           parameters: dialog.signMessage.Parameters,
         ): Promise<dialog.signMessage.ReturnType> => {
-          const reserved = takeReserved?.() ?? PopupWindow.read(parameters)
+          const reserved =
+            takeHandoff?.()?.reserved ?? PopupWindow.read(parameters)
           let handed = false
           try {
             const next = PopupWindow.attach(
@@ -855,7 +871,8 @@ export function create<const options extends dialog.Options = {}>(
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
         ): Promise<dialog.updateAccessKey.ReturnType> => {
-          const existing = takeReserved?.() ?? PopupWindow.read(parameters)
+          const existing =
+            takeHandoff?.()?.reserved ?? PopupWindow.read(parameters)
           let reserved = existing
           let handed = false
           try {
