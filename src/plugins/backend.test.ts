@@ -447,210 +447,22 @@ describe('backend', () => {
     },
   )
 
-  test('ends a session that another instance saves under the ID of an ended session with tokens of the same second, if a logout token closes the index before the end restores its entry', async () => {
-    const database = new PGlite()
-    await database.exec(
-      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
-    )
-    const base = Store.postgres({
-      query: (text, values) => database.query(text, [...values]),
-    })
-    const config = Accounts.from({ clientId: 'https://app.example.com' })
-    const other = BackendSessions.create(config, { store: base })
-    const third = BackendSessions.create(config, { store: base })
-    const part = (value: unknown) =>
-      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
-    const idToken = [
-      part({ alg: 'RS256' }),
-      part({ sid: 'sid_1' }),
-      'signature',
-    ].join('.')
-    // Both sessions hold tokens that Tempo ID issued in the same second.
-    const accessToken = [
-      part({ alg: 'RS256' }),
-      part({ iat: Math.floor(Date.now() / 1000) }),
-      'signature',
-    ].join('.')
-    const id = 'session_1'
-    const closes: (readonly BackendSessions.Entry[])[] = []
-    let replaced = false
-    // Another instance saves and links a session under the ID once the end deletes the ended one.
-    // A third instance closes the index at a logout token once the end drops the entry.
-    const store = Store.from({
-      ...base,
-      async removeItem(key) {
-        await base.removeItem(key)
-        if (key !== `tempo-id:session:${id}` || replaced) return
-        replaced = true
-        const replacement = {
-          ...session({ expiry: 60 }),
-          accessToken,
-          idToken,
-        }
-        await other.save({ id, session: replacement })
-        await other.link({
-          expiresAt: BackendSessions.expiresAt(replacement),
-          id,
-          issuedAt: BackendSessions.issuedAt(accessToken),
-          sid: 'sid_1',
-        })
-      },
-      async update(key, fn) {
-        const result = await base.update!(key, fn)
-        if (key === 'tempo-id:sid:sid_1' && replaced && closes.length === 0)
-          closes.push(await third.close({ sid: 'sid_1' }))
-        return result
-      },
-    })
-    const sessions = BackendSessions.create(config, { store })
-    await sessions.save({
-      id,
-      session: { ...session({ expiry: 60 }), accessToken, idToken },
-    })
-    await sessions.link({
-      id,
-      issuedAt: BackendSessions.issuedAt(accessToken),
-      sid: 'sid_1',
-    })
-
-    await sessions.end({ id, revoke: false })
-
-    expect({
-      ended: await sessions.get({ id }),
-      missed: !closes[0]?.some((entry) => entry.id === id),
-    }).toMatchInlineSnapshot(`
-      {
-        "ended": undefined,
-        "missed": true,
-      }
-    `)
-  })
-
-  test('keeps a session that another instance saves under the ID after the end reads the replacement that a logout token ends', async () => {
-    const database = new PGlite()
-    await database.exec(
-      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
-    )
-    const base = Store.postgres({
-      query: (text, values) => database.query(text, [...values]),
-    })
-    const config = Accounts.from({ clientId: 'https://app.example.com' })
-    const other = BackendSessions.create(config, { store: base })
-    const third = BackendSessions.create(config, { store: base })
-    const part = (value: unknown) =>
-      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
-    const idToken = [
-      part({ alg: 'RS256' }),
-      part({ sid: 'sid_1' }),
-      'signature',
-    ].join('.')
-    // Both sessions hold tokens that Tempo ID issued in the same second.
-    const accessToken = [
-      part({ alg: 'RS256' }),
-      part({ iat: Math.floor(Date.now() / 1000) }),
-      'signature',
-    ].join('.')
-    const id = 'session_1'
-    const closes: (readonly BackendSessions.Entry[])[] = []
-    let replaced = false
-    let later: string | undefined
-    // Another instance saves and links a session under the ID once the end deletes the ended one.
-    // A third instance closes the index at a logout token once the end drops the entry.
-    const store = Store.from({
-      ...base,
-      async removeItem(key) {
-        await base.removeItem(key)
-        if (key !== `tempo-id:session:${id}` || replaced) return
-        replaced = true
-        const replacement = {
-          ...session({ expiry: 60 }),
-          accessToken,
-          idToken,
-        }
-        await other.save({ id, session: replacement })
-        await other.link({
-          expiresAt: BackendSessions.expiresAt(replacement),
-          id,
-          issuedAt: BackendSessions.issuedAt(accessToken),
-          sid: 'sid_1',
-        })
-      },
-      // Once the end reads the replacement and restores its entry, a later sign-in saves a session of
-      // another `sid` under the ID.
-      async update(key, fn) {
-        const result = await base.update!(key, fn)
-        if (key !== 'tempo-id:sid:sid_1' || !replaced) return result
-        if (closes.length === 0)
-          closes.push(await third.close({ sid: 'sid_1' }))
-        else if (!later) {
-          later = [
-            part({ alg: 'RS256' }),
-            part({ iat: Math.floor(Date.now() / 1000) + 10 }),
-            'signature',
-          ].join('.')
-          await other.save({
-            id,
-            session: {
-              ...session({ expiry: 60 }),
-              accessToken: later,
-              idToken: [
-                part({ alg: 'RS256' }),
-                part({ sid: 'sid_2' }),
-                'signature',
-              ].join('.'),
-            },
-          })
-        }
-        return result
-      },
-    })
-    const sessions = BackendSessions.create(config, { store })
-    await sessions.save({
-      id,
-      session: { ...session({ expiry: 60 }), accessToken, idToken },
-    })
-    await sessions.link({
-      id,
-      issuedAt: BackendSessions.issuedAt(accessToken),
-      sid: 'sid_1',
-    })
-
-    await sessions.end({ id, revoke: false })
-    const kept = await sessions.get({ id })
-
-    expect({
-      kept: !!kept && 'accessToken' in kept && kept.accessToken === later,
-      saved: later !== undefined,
-    }).toMatchInlineSnapshot(`
-      {
-        "kept": true,
-        "saved": true,
-      }
-    `)
-  })
-
-  test.each([
-    {
-      name: 'an ended marker',
-      value: () => ({ expiresAt: 0 }),
-    },
-    {
-      name: 'a session that an earlier release stored with its access key as key',
-      value: (accessToken: string) => {
-        const { accessKey, ...rest } = session({ expiry: 60 })
-        return { ...rest, accessToken, key: accessKey, sid: 'sid_2' }
-      },
-    },
-  ])(
-    'keeps the expiry of $name that another instance writes under the ID after the end reads the replacement that a logout token ends',
-    async ({ value }) => {
-      const database = new PGlite()
-      await database.exec(
-        'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
-      )
-      const base = Store.postgres({
-        query: (text, values) => database.query(text, [...values]),
-      })
+  test.each(['lock', 'update'] as const)(
+    'keeps the replacement entry in the index without a gap, so a logout token right after the end still finds it, on a store with %s',
+    async (kind) => {
+      const base =
+        kind === 'lock'
+          ? Store.memory()
+          : await (async () => {
+              const database = new PGlite()
+              onTestFinished(() => database.close())
+              await database.exec(
+                'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
+              )
+              return Store.postgres({
+                query: (text, values) => database.query(text, [...values]),
+              })
+            })()
       const config = Accounts.from({ clientId: 'https://app.example.com' })
       const other = BackendSessions.create(config, { store: base })
       const third = BackendSessions.create(config, { store: base })
@@ -670,9 +482,8 @@ describe('backend', () => {
       const id = 'session_1'
       const closes: (readonly BackendSessions.Entry[])[] = []
       let replaced = false
-      let later: string | undefined
       // Another instance saves and links a session under the ID once the end deletes the ended one.
-      // A third instance closes the index at a logout token once the end drops the entry.
+      // A third instance closes the index at a logout token right after the end's index write.
       const store = Store.from({
         ...base,
         async removeItem(key) {
@@ -692,25 +503,31 @@ describe('backend', () => {
             sid: 'sid_1',
           })
         },
-        // Once the end reads the replacement and restores its entry, another instance writes the value
-        // under the ID.
-        async update(key, fn) {
-          const result = await base.update!(key, fn)
-          if (key !== 'tempo-id:sid:sid_1' || !replaced) return result
-          if (closes.length === 0)
-            closes.push(await third.close({ sid: 'sid_1' }))
-          else if (!later) {
-            later = [
-              part({ alg: 'RS256' }),
-              part({ iat: Math.floor(Date.now() / 1000) + 10 }),
-              'signature',
-            ].join('.')
-            await base.setItem(`tempo-id:session:${id}`, value(later), {
-              expiresAt: Date.now() + 60_000,
-            })
-          }
-          return result
-        },
+        ...(base.update
+          ? {
+              async update(key, fn) {
+                const result = await base.update!(key, fn)
+                if (
+                  key === 'tempo-id:sid:sid_1' &&
+                  replaced &&
+                  closes.length === 0
+                )
+                  closes.push(await third.close({ sid: 'sid_1' }))
+                return result
+              },
+            }
+          : {
+              async lock(key, fn) {
+                const result = await base.lock!(key, fn)
+                if (
+                  key === 'tempo-id:sid:sid_1' &&
+                  replaced &&
+                  closes.length === 0
+                )
+                  closes.push(await third.close({ sid: 'sid_1' }))
+                return result
+              },
+            }),
       })
       const sessions = BackendSessions.create(config, { store })
       await sessions.save({
@@ -724,34 +541,33 @@ describe('backend', () => {
       })
 
       await sessions.end({ id, revoke: false })
-      const { rows } = await database.query<{ expires_at: number | null }>(
-        'select expires_at from tempo_id_store where key = $1',
-        [`tempo-id:session:${id}`],
-      )
+      if (closes.length === 0) closes.push(await third.close({ sid: 'sid_1' }))
+      for (const entry of closes[0]!)
+        await third.end({ id: entry.id, revoke: false, sid: 'sid_1' })
 
       expect({
-        expires: typeof rows[0]?.expires_at,
-        written: later !== undefined,
+        ended: await sessions.get({ id }),
+        found: closes[0]?.some((entry) => entry.id === id),
       }).toMatchInlineSnapshot(`
-      {
-        "expires": "number",
-        "written": true,
-      }
-    `)
+        {
+          "ended": undefined,
+          "found": true,
+        }
+      `)
     },
   )
 
-  test('ends the replacement that a logout token ends, also after a refresh of another instance rotates its tokens past the read of the end', async () => {
+  test('keeps a same-ID replacement in the sid index when the end fails to write the index, so a later logout token still ends it', async () => {
     const database = new PGlite()
+    onTestFinished(() => database.close())
     await database.exec(
-      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
+      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) and (case when tg_op = 'DELETE' then old.key else new.key end) like 'tempo-id:sid:%' then raise exception 'refused'; end if; if tg_op = 'DELETE' then return old; end if; return new; end $$; create trigger refuse before insert or update or delete on tempo_id_store for each row execute function refuse();",
     )
     const base = Store.postgres({
       query: (text, values) => database.query(text, [...values]),
     })
     const config = Accounts.from({ clientId: 'https://app.example.com' })
     const other = BackendSessions.create(config, { store: base })
-    const third = BackendSessions.create(config, { store: base })
     const part = (value: unknown) =>
       Base64.fromString(JSON.stringify(value), { pad: false, url: true })
     const idToken = [
@@ -759,18 +575,15 @@ describe('backend', () => {
       part({ sid: 'sid_1' }),
       'signature',
     ].join('.')
-    // Both sessions hold tokens that Tempo ID issued in the same second.
     const accessToken = [
       part({ alg: 'RS256' }),
       part({ iat: Math.floor(Date.now() / 1000) }),
       'signature',
     ].join('.')
     const id = 'session_1'
-    const closes: (readonly BackendSessions.Entry[])[] = []
     let replaced = false
-    let later: string | undefined
-    // Another instance saves and links a session under the ID once the end deletes the ended one.
-    // A third instance closes the index at a logout token once the end drops the entry.
+    // Another instance saves and links a replacement once the end deletes the ended session, and
+    // the database then refuses the end's index write.
     const store = Store.from({
       ...base,
       async removeItem(key) {
@@ -789,34 +602,7 @@ describe('backend', () => {
           issuedAt: BackendSessions.issuedAt(accessToken),
           sid: 'sid_1',
         })
-      },
-      // Once the end reads the replacement and restores its entry, a refresh of another instance
-      // rotates its tokens in the same second.
-      async update(key, fn) {
-        const result = await base.update!(key, fn)
-        if (key !== 'tempo-id:sid:sid_1' || !replaced) return result
-        if (closes.length === 0)
-          closes.push(await third.close({ sid: 'sid_1' }))
-        else if (!later) {
-          later = [
-            part({ alg: 'RS256' }),
-            part({ iat: Math.floor(Date.now() / 1000) }),
-            'rotated',
-          ].join('.')
-          await other.save({
-            id,
-            session: {
-              ...session({ expiry: 60 }),
-              accessToken: later,
-              idToken: [
-                part({ alg: 'RS256' }),
-                part({ sid: 'sid_1' }),
-                'signature',
-              ].join('.'),
-            },
-          })
-        }
-        return result
+        await database.exec('update refusal set on_ = true')
       },
     })
     const sessions = BackendSessions.create(config, { store })
@@ -831,14 +617,180 @@ describe('backend', () => {
     })
 
     await sessions.end({ id, revoke: false })
+    await database.exec('update refusal set on_ = false')
+    const entries = await other.close({ sid: 'sid_1' })
+    for (const entry of entries)
+      await other.end({ id: entry.id, revoke: false, sid: 'sid_1' })
 
     expect({
       ended: await sessions.get({ id }),
-      rotated: later !== undefined,
+      found: entries.some((entry) => entry.id === id),
     }).toMatchInlineSnapshot(`
       {
         "ended": undefined,
-        "rotated": true,
+        "found": true,
+      }
+    `)
+  })
+
+  test('keeps a different-sid session written under the same ID on a lock-only store when logout closes the old sid during the end', async () => {
+    const base = Store.memory()
+    const config = Accounts.from({ clientId: 'https://app.example.com' })
+    const other = BackendSessions.create(config, { store: base })
+    const third = BackendSessions.create(config, { store: base })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken1 = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const idToken2 = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_2' }),
+      'signature',
+    ].join('.')
+    const accessToken = [
+      part({ alg: 'RS256' }),
+      part({ iat: Math.floor(Date.now() / 1000) }),
+      'signature',
+    ].join('.')
+    const otherAccessToken = [
+      part({ alg: 'RS256' }),
+      part({ iat: Math.floor(Date.now() / 1000) }),
+      'other',
+    ].join('.')
+    const id = 'session_1'
+    let interleaved = false
+    let sessionRemovals = 0
+    // After the end deletes the ended session, logout closes `sid_1`, a second instance saves a
+    // `sid_1` session, and a third instance overwrites the ID with a `sid_2` session before the
+    // end updates the index.
+    const store = Store.from({
+      ...base,
+      async removeItem(key) {
+        if (key === `tempo-id:session:${id}`) sessionRemovals += 1
+        await base.removeItem(key)
+        if (key !== `tempo-id:session:${id}` || interleaved) return
+        interleaved = true
+        await third.close({ sid: 'sid_1' })
+        await other.save({
+          id,
+          session: {
+            ...session({ expiry: 60 }),
+            accessToken,
+            idToken: idToken1,
+          },
+        })
+        await other.link({
+          id,
+          issuedAt: BackendSessions.issuedAt(accessToken),
+          sid: 'sid_1',
+        })
+        await other.save({
+          id,
+          session: {
+            ...session({ expiry: 60 }),
+            accessToken: otherAccessToken,
+            idToken: idToken2,
+          },
+        })
+      },
+    })
+    const sessions = BackendSessions.create(config, { store })
+    await sessions.save({
+      id,
+      session: { ...session({ expiry: 60 }), accessToken, idToken: idToken1 },
+    })
+    await sessions.link({
+      id,
+      issuedAt: BackendSessions.issuedAt(accessToken),
+      sid: 'sid_1',
+    })
+
+    await sessions.end({ id, revoke: false })
+    const kept = await sessions.get({ id })
+
+    expect({
+      interleaved,
+      kept:
+        !!kept &&
+        kept.method === 'tempo-id' &&
+        kept.sid === 'sid_2' &&
+        kept.accessToken === otherAccessToken,
+      sessionRemovals,
+    }).toMatchInlineSnapshot(`
+      {
+        "interleaved": true,
+        "kept": true,
+        "sessionRemovals": 1,
+      }
+    `)
+  })
+
+  test('keeps an untagged replacement entry that an earlier release writes under the ID after the end deletes the ended session', async () => {
+    const base = Store.memory()
+    const config = Accounts.from({ clientId: 'https://app.example.com' })
+    const other = BackendSessions.create(config, { store: base })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const accessToken = [
+      part({ alg: 'RS256' }),
+      part({ iat: Math.floor(Date.now() / 1000) }),
+      'signature',
+    ].join('.')
+    const id = 'session_1'
+    let replaced = false
+    const store = Store.from({
+      ...base,
+      async removeItem(key) {
+        await base.removeItem(key)
+        if (key !== `tempo-id:session:${id}` || replaced) return
+        replaced = true
+        const replacement = {
+          ...session({ expiry: 60 }),
+          accessToken,
+          idToken,
+        }
+        await other.save({ id, session: replacement })
+        // An earlier release writes no `tag` on its entry.
+        await base.setItem('tempo-id:sid:sid_1', {
+          entries: [
+            {
+              expiresAt: BackendSessions.expiresAt(replacement),
+              id,
+              issuedAt: BackendSessions.issuedAt(accessToken),
+            },
+          ],
+        })
+      },
+    })
+    const sessions = BackendSessions.create(config, { store })
+    await sessions.save({
+      id,
+      session: { ...session({ expiry: 60 }), accessToken, idToken },
+    })
+    await sessions.link({
+      id,
+      issuedAt: BackendSessions.issuedAt(accessToken),
+      sid: 'sid_1',
+    })
+
+    await sessions.end({ id, revoke: false })
+    const entries = await sessions.close({ sid: 'sid_1' })
+
+    expect({
+      found: entries.some((entry) => entry.id === id),
+      kept: (await sessions.get({ id }))?.id === id,
+    }).toMatchInlineSnapshot(`
+      {
+        "found": true,
+        "kept": true,
       }
     `)
   })
@@ -917,22 +869,14 @@ describe('backend', () => {
       () => new Promise<void>((resolve) => server.close(() => resolve())),
     )
     const { port } = server.address() as AddressInfo
-    const memory = Store.memory()
-    // The store refuses each write of an index that the set names.
-    const refused = new Set<string>()
-    const refuse = (key: string) => {
-      if (refused.has(key)) throw new Error('refused')
-    }
-    const store = Store.from({
-      ...memory,
-      async removeItem(key) {
-        refuse(key)
-        return memory.removeItem(key)
-      },
-      async setItem(key, value, options) {
-        refuse(key)
-        return memory.setItem(key, value, options)
-      },
+    // The database refuses each write of the index of a `sid` while the refusal is on.
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) and (case when tg_op = 'DELETE' then old.key else new.key end) like 'tempo-id:sid:%' then raise exception 'refused'; end if; if tg_op = 'DELETE' then return old; end if; return new; end $$; create trigger refuse before insert or update or delete on tempo_id_store for each row execute function refuse();",
+    )
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
     })
     const accounts = Accounts.create({
       clientId: 'https://app.example.com',
@@ -949,10 +893,10 @@ describe('backend', () => {
     const { id } = await accounts.backend.save({
       session: { ...session({ expiry: 60 }), idToken },
     })
-    refused.add('tempo-id:sid:sid_1')
+    await database.exec('update refusal set on_ = true')
 
     const report = await accounts.backend.disconnect({ id })
-    const index = (await memory.getItem('tempo-id:sid:sid_1')) as {
+    const index = (await store.getItem('tempo-id:sid:sid_1')) as {
       entries: { id: string }[]
     }
 
@@ -1222,7 +1166,9 @@ describe('backend', () => {
       entries: { expiresAt?: number; id: string }[]
     }
 
-    expect(index.entries).toEqual([
+    expect(
+      index.entries.map(({ expiresAt, id }) => ({ expiresAt, id })),
+    ).toEqual([
       { expiresAt: later, id: 'first' },
       { expiresAt: undefined, id: 'lasting' },
     ])

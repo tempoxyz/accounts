@@ -196,105 +196,23 @@ export function create(
 
   /**
    * Drops the ended session `id` from the index of `sid`, so the index holds only live sessions,
-   * also of a session without an expiry. An entry whose issue follows `issuedAt`, the ended
-   * session's, belongs to a later session and stays. The session is gone, so a failure resolves too:
-   * the entry stays until a logout token of the `sid` finds no session under it and drops it.
+   * also of a session without an expiry, while the entry still holds `tag`, the tag of the `link`
+   * that `end` read before the deletion. A session that another instance saved and linked under
+   * the ID after the deletion wrote another tag, or none on an earlier release, so its entry stays.
+   * The session is gone, so a failure resolves too: the entry stays until a logout token of the
+   * `sid` finds no session under it and drops it.
    */
-  async function unindex(options: {
-    id: string
-    issuedAt: number | undefined
-    sid: string
-  }) {
-    const { id, sid } = options
-    // Without `lock` or `update`, the write lands over the index that it read, which drops a
-    // `link` of another process in between. Workers KV also refuses a second write of a key within
-    // a second, such as the `link` of the next sign-in of the `sid`. So the entry stays.
-    if (!store.lock && !store.update) return
-
-    await queue(sid, async () => {
-      await rewriteIndex(sid, (index) => ({
-        index: {
-          ...index,
-          entries: index.entries.filter(
-            (entry) =>
-              entry.id !== id || issuedAfter(entry.issuedAt, options.issuedAt),
-          ),
-        },
-        result: undefined,
-      }))
-      // Another process can save a session of the `sid` under the ID, and link it, in the same
-      // second as the ended session's tokens, before the removal, which then dropped its entry. The
-      // read follows the removal, so it finds each such session, whose entry comes back. A session
-      // that another process saves after the read links after the removal.
-      const current = await read(id)
-      if (!current || !('sid' in current) || current.sid !== sid) return
-      const restored = issuedAt(current.accessToken)
-      // A logout token of the `sid` can close the index between the removal and this write, and
-      // miss the session. As in `link`, a closed index or a logout key then ends the session.
-      const linked = await rewriteIndex(sid, (index) => ({
-        index: withEntry(index, {
-          expiresAt: expiresAt(current),
-          id,
-          issuedAt: restored,
-        }),
-        result: {
-          closed: !!index.closed && !issuedAfter(restored, index.closedAt),
-          closedAt: index.closedAt,
-        },
-      }))
-      const [logout, closedAt] = linked.closed
-        ? [true, linked.closedAt]
-        : await Promise.all([
-            store.getItem(logoutKey(sid)),
-            store.getItem(logoutIssuedAtKey(sid)),
-          ])
-      const cutoff = typeof closedAt === 'number' ? closedAt : undefined
-      if (logout !== true || issuedAfter(restored, cutoff)) return
-      // Tempo ID revoked the session's refresh token at the logout, and reads a second revocation
-      // as reuse. So the session goes without a revocation, and the closed index keeps its ID.
-      // Another process can write the ID after the read: a refresh of the session's tokens ends
-      // too, and a session of another `sid` or with tokens after the logout token stays.
-      const ends = (value: unknown) =>
-        !!value &&
-        typeof value === 'object' &&
-        'sid' in value &&
-        value.sid === sid &&
-        'accessToken' in value &&
-        typeof value.accessToken === 'string' &&
-        !issuedAfter(issuedAt(value.accessToken), cutoff)
-      // The update writes a value that stays again, so it sets the value's own expiry: a session's,
-      // also of one that an earlier release stored with `key`, or an ended marker's.
-      const kept = (value: unknown) => {
-        if (holdsSession(value)) {
-          const legacy = value as Stored & { key?: StoredTempoId['accessKey'] }
-          return lifetime(
-            legacy.method === 'siwe' || legacy.accessKey || !legacy.key
-              ? legacy
-              : { ...legacy, accessKey: legacy.key },
-          )
-        }
-        if (
-          value &&
-          typeof value === 'object' &&
-          'expiresAt' in value &&
-          value.expiresAt === 0
-        )
-          return { expiresAt: Date.now() + pendingLifetime }
-        return {}
-      }
-      if (store.update)
-        await store.update(sessionKey(id), (value) =>
-          ends(value)
-            ? { result: undefined, value: undefined }
-            : {
-                ...kept(value),
-                result: undefined,
-                value,
-              },
-        )
-      else if (ends(await store.getItem(sessionKey(id))))
-        await store.removeItem(sessionKey(id))
-    }).catch(() => undefined)
+  async function unindex(options: { id: string; sid: string; tag: string }) {
+    const { id, sid, tag } = options
+    await updateIndex(sid, (index) => ({
+      index: {
+        ...index,
+        entries: index.entries.filter(
+          (entry) => entry.id !== id || entry.tag !== tag,
+        ),
+      },
+      result: undefined,
+    })).catch(() => undefined)
   }
 
   /** Runs `write` on the index of `sid`, and returns its result. The caller holds the queue of `sid`. */
@@ -592,7 +510,11 @@ export function create(
             // Every entry returns, also one issued after the token, since saves of one ID can store
             // an earlier session than the entry's latest issue. `end` reads the stored session's own
             // issue, and keeps one that Tempo ID issued after the token.
-            result: index.entries,
+            result: index.entries.map(({ expiresAt, id, issuedAt }) => ({
+              ...(expiresAt === undefined ? {} : { expiresAt }),
+              id,
+              ...(issuedAt === undefined ? {} : { issuedAt }),
+            })),
           }
         })
       })
@@ -793,13 +715,43 @@ export function create(
                   entry.sid === stored.sid &&
                   !issuedAfter(storedIssuedAt, entry.issuedAt),
               )
-          if (
+          // Without `lock` or `update`, an index write lands over the index that it read, which drops
+          // a `link` of another process in between. Workers KV also refuses a second write of a key
+          // within a second, such as the `link` of the next sign-in of the `sid`. So the entry stays.
+          const sid =
+            indexes &&
+            (store.lock || store.update) &&
+            stored &&
+            'sid' in stored &&
+            stored.sid &&
+            options.sid === undefined
+              ? stored.sid
+              : undefined
+          // Read the entry's tag before the deletion, so a session that another instance saves and
+          // links under the ID after the deletion writes another tag, and `unindex` keeps it.
+          const readTag = () =>
+            sid
+              ? Promise.resolve()
+                  .then(() => store.getItem(indexKey(sid)))
+                  .then((value) => {
+                    const index = value as Index | null | undefined
+                    return Array.isArray(index?.entries)
+                      ? index.entries.find((entry) => entry.id === id)?.tag
+                      : undefined
+                  })
+                  .catch(() => undefined)
+              : Promise.resolve(undefined)
+          const token =
             refreshToken &&
             !unrevoked.has(id) &&
             !loggedOut &&
             !revoked.has(refreshToken)
-          )
-            await Api.revoke(auth, { refreshToken })
+              ? refreshToken
+              : undefined
+          const [, tag] = await Promise.all([
+            token ? Api.revoke(auth, { refreshToken: token }) : undefined,
+            readTag(),
+          ])
           // A second revocation of the token counts as a reuse. A failed deletion therefore writes an
           // ended marker in place of the session: no tokens, no access key, already expired, and dropped by
           // the store within `pendingLifetime`. A read or a retry finds nothing to send. Only when the
@@ -827,14 +779,7 @@ export function create(
           // Once the session is gone, the index of its `sid` drops its ID. An end of a logout token
           // names `sid`, and `logout` drops its IDs itself. A failed deletion keeps the entry, so a
           // logout token still finds the session.
-          if (
-            indexes &&
-            stored &&
-            'sid' in stored &&
-            stored.sid &&
-            options.sid === undefined
-          )
-            await unindex({ id, issuedAt: storedIssuedAt, sid: stored.sid })
+          if (sid && tag !== undefined) await unindex({ id, sid, tag })
         })().finally(() => {
           ending.delete(id)
           endingIssuedAt.delete(id)
@@ -881,6 +826,9 @@ export function create(
     },
     async link(options) {
       const { id, sid } = options
+      // Each `link` writes a tag of its own, so an `end` removes only the entry that it read before
+      // the deletion, and never drops a same-ID replacement's entry.
+      const tag = crypto.randomUUID()
       // A closed index keeps the ID too, so a retry of the logout token finds it until its end
       // succeeds and `unlink` removes it.
       const linked = await updateIndex<link.ReturnType>(sid, (index) => ({
@@ -888,6 +836,7 @@ export function create(
           expiresAt: options.expiresAt,
           id,
           issuedAt: options.issuedAt,
+          tag,
         }),
         result: {
           closed:
@@ -1699,6 +1648,12 @@ function logoutIssuedAtKey(sid: string) {
   return `tempo-id:logout-issued-at:${sid}`
 }
 
+/** An {@link Entry} as the index holds it, with a tag that each `link` replaces. */
+type StoredEntry = Entry & {
+  /** Identifies the `link` that wrote the entry, so an `end` removes only the entry it read. */
+  tag?: string | undefined
+}
+
 /**
  * The index of a Tempo ID session: each session ID that it signed in, with its expiry, and whether
  * a logout token closed it, as an earlier release stored it.
@@ -1715,7 +1670,7 @@ type Index = {
    * `link` finds the index open. Absent, as an earlier release stored it, the close ends with the index.
    */
   closedUntil?: number | undefined
-  entries: readonly Entry[]
+  entries: readonly StoredEntry[]
 }
 
 /**
@@ -1735,7 +1690,7 @@ function issuedAfter(
  * so the entry keeps the later expiry, and none beside a session without one, and the later issue.
  * An entry without an issue drops it, so any logout token of the `sid` ends the session.
  */
-function withEntry(index: Index, entry: Entry): Index {
+function withEntry(index: Index, entry: StoredEntry): Index {
   const previous = index.entries.find((value) => value.id === entry.id)
   const expiresAt =
     entry.expiresAt === undefined ||
@@ -1754,6 +1709,7 @@ function withEntry(index: Index, entry: Entry): Index {
         expiresAt,
         id: entry.id,
         ...(issued === undefined ? {} : { issuedAt: issued }),
+        ...(entry.tag === undefined ? {} : { tag: entry.tag }),
       },
     ],
   }
