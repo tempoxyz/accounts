@@ -153,6 +153,106 @@ test.describe('redirect', () => {
     })
   })
 
+  test('rolls back the silent sign-in throttle when the start refuses a store in memory before leaving the page', async ({
+    capture,
+    page,
+  }) => {
+    const navigations: string[] = []
+    page.on('request', (request) => {
+      if (
+        request.isNavigationRequest() &&
+        request.url().startsWith(TempoId.url)
+      )
+        navigations.push(new URL(request.url()).pathname)
+    })
+    await page.goto(url)
+    await page.evaluate(() =>
+      sessionStorage.setItem('tempo-id-test:store', 'memory'),
+    )
+    await page.reload()
+
+    await test.step('refuses the silent sign-in before leaving the page', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Sign in silently' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: {
+          code: 'invalid_request',
+          name: 'Accounts.RequestError',
+          status: 0,
+        },
+      })
+      expect(page.url()).toBe(url)
+      expect(navigations).toEqual([])
+      await capture('refused')
+    })
+
+    await test.step('tries silently once the tab switches back to the default store', async () => {
+      await page.evaluate(() =>
+        sessionStorage.removeItem('tempo-id-test:store'),
+      )
+      await page.reload()
+      await Playwright.start(page, { name: 'Sign in silently' })
+
+      await page.waitForURL(`${url}?*`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(page.locator('#failure')).toHaveCount(0)
+      expect(page.url()).toBe(url)
+      expect(navigations).toEqual(['/oauth2/authorize'])
+      await capture('signed out')
+    })
+  })
+
+  test('throttles a silent sign-in after a failed pushed authorization request', async ({
+    capture,
+    page,
+  }) => {
+    let parRequests = 0
+    await page.goto(url)
+    await page.evaluate(() => sessionStorage.setItem('tempo-id-test:par', '1'))
+    await page.reload()
+    await page.route(`${TempoId.url}/oauth2/par`, (route) => {
+      if (route.request().method() !== 'POST') return route.continue()
+      parRequests += 1
+      return route.fulfill({
+        headers: {
+          'access-control-allow-credentials': 'true',
+          'access-control-allow-origin': new URL(url).origin,
+        },
+        json: {
+          error: 'server_error',
+          error_description: 'temporarily unavailable',
+        },
+        status: 503,
+      })
+    })
+
+    await test.step('rejects when the pushed authorization request fails', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Sign in silently' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: {
+          code: 'server_error',
+          name: 'Accounts.RequestError',
+          status: 503,
+        },
+      })
+      expect(parRequests).toBe(1)
+      expect(page.url()).toBe(url)
+      await capture('par failed')
+    })
+
+    await test.step('sends no second pushed request from the same tab within the retry window', async () => {
+      const outcome = await Playwright.run(page, { name: 'Sign in silently' })
+
+      expect(outcome).toEqual({ state: 'fulfilled', value: null })
+      expect(parRequests).toBe(1)
+      expect(page.url()).toBe(url)
+      await capture('throttled')
+    })
+  })
+
   test('signs in silently with the Tempo ID session of an earlier sign-in, and shows no page', async ({
     browser,
     capture,

@@ -11,7 +11,8 @@
  * With `lossy` under `tempo-id-test:second`, a second instance of the app on that chain completes
  * each page load first. With `redis`, the instance keeps its state in `Store.redis`, whose client
  * runs each command in the origin's `localStorage` under one lock of all its tabs, so a `GETDEL` of
- * one tab is atomic.
+ * one tab is atomic. With `1` under `tempo-id-test:par` in the tab's `sessionStorage`, the
+ * redirect plugin pushes each authorization request through `/oauth2/par`.
  * @module
  */
 import { Accounts, Store } from 'accounts'
@@ -28,7 +29,14 @@ export async function start() {
     ...options,
     // An app can name the access key only in its sign-in, so a renewal derives it from the session.
     ...(App.query.get('signInKey') === '1' ? {} : { accessKey }),
-    plugins: [redirect(), ...App.plugins()],
+    plugins: [
+      redirect(
+        sessionStorage.getItem('tempo-id-test:par') === '1'
+          ? { par: true }
+          : {},
+      ),
+      ...App.plugins(),
+    ],
     redirectUri: `${window.location.origin}/redirect/${sessionStorage.getItem('tempo-id-test:redirect-query') ?? ''}`,
     ...store(sessionStorage.getItem('tempo-id-test:store')),
   })

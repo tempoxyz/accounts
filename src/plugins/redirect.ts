@@ -5,11 +5,16 @@
  */
 import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
-import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
+import {
+  RedirectUriRequiredError,
+  RequestError,
+  SupersededError,
+} from '../Accounts.js'
 import * as RedirectActions from '../actions/redirect.js'
 import * as Callback from '../internal/Callback.js'
-import type * as Funding from '../internal/Funding.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
+import type * as Funding from '../internal/Funding.js'
+import * as Request from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
@@ -331,9 +336,10 @@ export function redirect(options: redirect.Options = {}) {
             // sign-in after it would sign the user straight back in.
             if (silent && (await context.session.signedOut())) return undefined
             // A refused silent sign-in returns to the page, which would start another one, so a tab
-            // tries once an hour. If no redirect leaves, the mark rolls back.
-            const rollback = silent ? markSilent(context.config) : undefined
-            if (silent && !rollback) return undefined
+            // tries once an hour. A start that sends no request rolls the mark back, and a failed
+            // pushed request waits a minute.
+            const silentMark = silent ? markSilent(context.config) : undefined
+            if (silent && !silentMark) return undefined
             try {
               // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
               // that runs, such as at a switch of account, revokes its refresh token first. The
@@ -348,13 +354,23 @@ export function redirect(options: redirect.Options = {}) {
               await context.session.ended()
               // A sign-out that started during the reads keeps the Tempo ID session too.
               if (silent && (await context.session.signedOut())) {
-                rollback?.()
+                silentMark?.rollback()
                 return undefined
               }
               await RedirectActions.start(config, { ...request(), loginHint })
               return undefined
             } catch (error) {
-              rollback?.()
+              if (
+                Request.pushes(config) &&
+                !(error instanceof RedirectUriRequiredError) &&
+                !(
+                  error instanceof RequestError &&
+                  error.status === 0 &&
+                  error.field !== undefined
+                )
+              )
+                silentMark?.retry()
+              else silentMark?.rollback()
               throw error
             }
           }
@@ -610,29 +626,50 @@ export function redirect(options: redirect.Options = {}) {
 const silentInterval = 60 * 60 * 1000
 
 /**
- * Marks the start of a silent sign-in of the app of `config` in `sessionStorage`, and returns a
- * function that restores the previous value if no redirect leaves the page. Returns `undefined`
- * when the tab tried within {@link silentInterval}, or cannot read or write `sessionStorage`.
+ * How long a tab waits before retrying a silent sign-in whose pushed request failed, in
+ * milliseconds: a minute.
  */
-function markSilent(
-  config: Plugin.Context['config'],
-): (() => void) | undefined {
+const silentRetryInterval = 60 * 1000
+
+/**
+ * Marks the start of a silent sign-in of the app of `config` in `sessionStorage`, and returns
+ * handles to roll back the mark when no request left, or shorten it to {@link silentRetryInterval}
+ * when a pushed request failed. Returns `undefined` while the tab's mark has not expired, or when
+ * the tab cannot read or write `sessionStorage`.
+ */
+function markSilent(config: Plugin.Context['config']):
+  | {
+      retry: () => void
+      rollback: () => void
+    }
+  | undefined {
   const key = `tempo-id:silent:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
   try {
     const previous = sessionStorage.getItem(key)
-    const last = Number(previous)
-    if (last && Date.now() - last < silentInterval) return undefined
-    const now = String(Date.now())
-    sessionStorage.setItem(key, now)
-    if (sessionStorage.getItem(key) !== now) return undefined
-    return () => {
-      try {
-        if (sessionStorage.getItem(key) !== now) return
-        if (previous === null) sessionStorage.removeItem(key)
-        else sessionStorage.setItem(key, previous)
-      } catch {
-        // Storage became unavailable before the rollback.
-      }
+    const now = Date.now()
+    const until = Number(previous)
+    if (until > now) return undefined
+    const value = String(now + silentInterval)
+    sessionStorage.setItem(key, value)
+    if (sessionStorage.getItem(key) !== value) return undefined
+    return {
+      retry() {
+        try {
+          if (sessionStorage.getItem(key) !== value) return
+          sessionStorage.setItem(key, String(Date.now() + silentRetryInterval))
+        } catch {
+          // Storage became unavailable before the retry mark.
+        }
+      },
+      rollback() {
+        try {
+          if (sessionStorage.getItem(key) !== value) return
+          if (previous === null) sessionStorage.removeItem(key)
+          else sessionStorage.setItem(key, previous)
+        } catch {
+          // Storage became unavailable before the rollback.
+        }
+      },
     }
   } catch {
     return undefined
@@ -706,7 +743,8 @@ export declare namespace redirect {
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
        * and no error. It requests no access key, and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
-       * loops. With `open`, a sign-out before it returns `undefined` without a request.
+       * loops. After a failed pushed request, it waits a minute. With `open`, a sign-out before it
+       * returns `undefined` without a request.
        */
       prompt?: 'none' | undefined
       /**
