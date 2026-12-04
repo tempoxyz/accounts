@@ -1,0 +1,358 @@
+/**
+ * Session token refresh with cross-context locking and rotation recovery.
+ * @module
+ */
+import { Bytes, Hash } from 'ox'
+import { RequestError, SupersededError } from '../Accounts.js'
+import type * as Plugin from '../Plugin.js'
+import type * as Session from '../Session.js'
+import * as Api from './Api.js'
+import * as InternalSession from './Session.js'
+/**
+ * Refreshes the session's tokens with its refresh token, saves them, and returns the session.
+ * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
+ * session without a request if its access token expires later than `margin` from now. Without
+ * `margin`, returns the stored session without a request when another refresh or a sign-in replaced
+ * the refresh token while the call waited for the lock, and its access token holds. If a sign-out
+ * in this instance empties the session while the call reads the store, the call sends no request
+ * and returns the instance's session.
+ */
+export function refresh(
+  context: Plugin.Context,
+  options: refresh.Options = {},
+): Promise<Session.Any | undefined> {
+  const { margin } = options
+  // The instance's session, and the time, when the call starts, before it waits for the lock.
+  const started = context.session.get()
+  const startedAt = Date.now()
+
+  // One refresh runs at a time, also across a browser's tabs, and each reads the stored session
+  // first, so it never sends a refresh token that another tab rotated.
+  return context.session.exclusive(async (hold) => {
+    // A change that is no update yields only to a sign-out that empties this instance's session at
+    // once, as its own does. Another tab's sign-out waits for the lock that the refresh holds, so
+    // only the refresh's read of the store sets it, which the refresh's own change yields to.
+    // This change commits nothing.
+    const signedOut = context.session.change().overtaken
+    await context.session.load({ locked: true })
+    const loaded = context.session.get()
+    // The rotations read beside the session, so the refresh waits for one round trip of the store
+    // before its record of the pending rotation. A refresh that sends no request ignores them. The
+    // reload reads them too, so an adoption of another context's refresh takes no lock again.
+    const read = context.session.rotations()
+    const [current, rotations] = await Promise.all([
+      context.session.reload({ rotations: read }),
+      read,
+    ])
+    // A sign-out in this instance can empty the session after the read returned it. The refresh
+    // then sends no request, since each change below starts after that sign-out, and its commit
+    // would set the session again. No step from here to the start of a change waits.
+    if (signedOut()) return context.session.get()
+    const refreshToken = current?.refreshToken
+    if (!current || !refreshToken) return undefined
+    // The reads end together, so a change in this instance, such as a sign-in, can commit after the
+    // read of the session. The refresh then returns its session, and sends no request.
+    if (context.session.get()?.refreshToken !== refreshToken)
+      return context.session.get()
+    // Tokens that another DPoP key binds, such as a key that a page created at an earlier load,
+    // never refresh with this instance, so the refresh sends no request. The session stays, since
+    // another context on the same store, such as another tab, can hold the key that binds it.
+    Api.checkBound(context.config, { accessToken: current.accessToken })
+    // A refresh that held the lock first, in this context or another tab, saved tokens that hold.
+    // The commit saves them under the lock, so a sign-out that waits for the lock reads the saved
+    // copy. It runs the plugins' `afterSignIn` hooks, as a refresh's commit does.
+    // A session that the reload read from the store, in place of the loaded one, is saved already,
+    // so its commit writes nothing.
+    const adopted = current !== loaded
+    if (margin !== undefined && current.expiresAt - margin > Date.now()) {
+      await context.session
+        .change({ stored: adopted, update: true })
+        .commit(current)
+      return context.session.get()
+    }
+    // A refresh or a sign-in that held the lock while this call waited saved tokens newer than the
+    // call, so overlapping calls rotate the refresh token once, and each returns the same tokens.
+    // Tokens that another context saved before the call refresh, also where this instance has not
+    // read them yet, such as another process on the same store. A call with `margin` returns only
+    // tokens that hold past it, so it refreshes here.
+    if (
+      margin === undefined &&
+      InternalSession.machines.rotated({
+        current,
+        lifetime: Api.lifetime(current.accessToken),
+        now: Date.now(),
+        started,
+        startedAt,
+      })
+    ) {
+      await context.session
+        .change({ stored: adopted, update: true })
+        .commit(current)
+      return context.session.get()
+    }
+    // Another context saved other tokens during the reads, so its rotation can have completed
+    // after the read of the rotations. The change then reads them again, after the session, so the
+    // record of the pending rotation never drops that rotation.
+    const change = context.session.change({
+      rotations:
+        refreshToken === loaded?.refreshToken
+          ? Promise.resolve(rotations)
+          : undefined,
+      sent: refreshToken,
+      update: true,
+    })
+    // The store records the pending rotation before Tempo ID can rotate the token, so no context
+    // revokes a rotated token as a reuse. A refresh whose record fails sends no request.
+    await change.prepare().catch(change.fail)
+    const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
+      ?.locks
+    // Only a browser's Web Locks span every context on the store: its pages and workers, which
+    // also hold IndexedDB. Node's span the threads of one process only.
+    const spansContexts = typeof indexedDB !== 'undefined' && locks
+    // A local store, such as `Store.memory`, has no context outside the process, so a lock there
+    // serializes every refresh of its token, and a refusal is final too. Without Web Locks, such as
+    // in React Native, the store's own lock serializes them. A store that outlives the process, such
+    // as `Store.durableObject`, can hold the pending rotation of a run that a restart ended while
+    // Tempo ID still rotates its token. A refusal of that token, or after a failed read of the
+    // rotations, is then not final. The store's own lock, such as the lock file of `Store.file`,
+    // serializes the refreshes of every process on a shared store. A refusal under it is final only
+    // while its check shows that no other process took it over or ran without it, since such a
+    // process can rotate the token at once. A lock without a check, such as the lease of
+    // `Store.redis`, keeps the retry.
+    const sentDigest = Hash.sha256(Bytes.fromString(refreshToken), {
+      as: 'Hex',
+    })
+    const pending =
+      !rotations ||
+      rotations.some((entry) => entry.from === sentDigest && !entry.to)
+    const final =
+      spansContexts ||
+      (context.config.store?.local === true &&
+        !pending &&
+        (locks || !!context.config.store.lock))
+    /** Returns whether a refusal is final, after the check of the store's lock passes. */
+    const finalRefusal = async () => {
+      if (final) return true
+      if (pending || !hold.store || !hold.check) return false
+      return await hold.check().then(
+        () => true,
+        () => false,
+      )
+    }
+    // Where the lock spans every context, it serializes the refreshes of this store, so a refusal
+    // is final. Elsewhere, such as a shared store whose own lock rejected, another process can
+    // rotate the same token at once, and Tempo ID refuses it until that rotation returns. After the first
+    // refusal, the refresh sends the same token again once, unless the store holds other tokens
+    // already. An attempt after an unanswered one also retries a refusal.
+    // When the first attempt's fetch started, after its client assertion and DPoP proof. Absent, no
+    // attempt reached the network, so no rotation can have started.
+    let firstSentAt: number | undefined
+    // The refusal of a resend whose fetch would start past the replay window, which sends nothing.
+    // The client assertion and the DPoP proof of a resend can take long, so the check runs at the
+    // fetch.
+    const late = new Error('The replay window of the refresh passed.')
+    // The attempts share a deadline, since the loop resends an unanswered one within the replay window.
+    const send = () =>
+      Api.refresh(context.config, {
+        refreshToken,
+        sent() {
+          if (
+            firstSentAt !== undefined &&
+            Date.now() - firstSentAt > replayWindow
+          )
+            throw late
+          firstSentAt ??= Date.now()
+          // Every attempt waits until one deadline after the first, so a slow answer still arrives,
+          // and an attempt that the deadline aborts leaves no time for a resend.
+          return firstSentAt + Api.refreshTimeout - Date.now()
+        },
+      })
+    // The error of the last attempt that reached the network, which a late resend ends with.
+    let lastError: unknown
+    // The error of the last attempt without an answer. The replay window guards only a rotation that
+    // such an attempt may have started, so a resend that the window blocks ends with it, and the
+    // session stays, also after a refusal.
+    let lastUnanswered: unknown
+
+    // Without Tempo ID's answer, it may have rotated the token. For 30 seconds after a rotation,
+    // the rotated token returns the same tokens, so retries within that time recover them. After
+    // an unanswered attempt, Tempo ID can still be rotating the token, and refuses it until the
+    // rotation returns, so that refusal is retried too.
+    let rotating = false
+    // Whether a refusal of the sent token was sent again already. Another process can rotate the
+    // token then, so its rotation stays unknown, as after an unanswered attempt.
+    let refused = false
+    // The session that another context saved over the sent token, which a refusal of it keeps.
+    let replaced: Session.Any | undefined
+    // The stored session that the loop read after a refusal, which the refusal's handling reuses.
+    let stored: Session.Any | undefined
+    // When Tempo ID first refused the sent token, which bounds every later send of it.
+    let refusedAt: number | undefined
+    // Tempo ID's first refusal of the sent token.
+    let refusalError: unknown
+    const tokens = await (async () => {
+      for (const delay of retryDelays) {
+        const result = await send().then(
+          (tokens) => ({ tokens }),
+          (error: unknown) => ({ error }),
+        )
+        if ('tokens' in result) return result.tokens
+        if (result.error === late)
+          throw lastUnanswered ?? refusalError ?? lastError
+        lastError = result.error
+        if (unanswered(result.error)) lastUnanswered = result.error
+        // A server error carries no answer, also with `invalid_grant`, so it never counts as a refusal.
+        const refusal =
+          !unanswered(result.error) &&
+          result.error instanceof RequestError &&
+          result.error.code === 'invalid_grant'
+        const retry =
+          unanswered(result.error) ||
+          (refusal && (rotating || (!refused && !(await finalRefusal()))))
+        // After Tempo ID refused the token, the refresh ends with that refusal, whatever answered
+        // the attempts after it, so the session never keeps the token.
+        if (!retry || delay === undefined) throw refusalError ?? result.error
+        if (!refusal) rotating = true
+        // A retry of a refusal after an unanswered attempt keeps the refusal, also on a local store.
+        if (refusal && !spansContexts && refusedAt === undefined) {
+          refusedAt = Date.now()
+          refusalError = result.error
+        }
+        const end = () => refusalError ?? result.error
+        // A send that waited for its deadline can pass the window, so a later send could read as a
+        // reuse of a token that the first attempt rotated. The window guards only that unconfirmed
+        // rotation, so the refresh ends with the unanswered error, as a late resend does.
+        if (
+          !refusal &&
+          firstSentAt !== undefined &&
+          Date.now() + delay - firstSentAt > replayWindow
+        )
+          throw result.error
+        // A wait that ends past the resend window ends the refresh now, with no send after it.
+        if (
+          refusedAt !== undefined &&
+          Date.now() + delay - refusedAt > resendWindow
+        )
+          throw end()
+        await new Promise((resolve) => setTimeout(resolve, delay))
+        // Outside a browser, once Tempo ID refused the token, every later send of it checks the
+        // store first, whatever answered the attempts between.
+        if (refusedAt !== undefined) {
+          // A sign-out that overtook the refresh ends the session, so the token is never sent again.
+          if (change.overtaken()) throw end()
+          stored = await context.session.reload().catch(() => undefined)
+          // Only a store that still holds the sent token receives it again. Other tokens come from
+          // another process's saved rotation, and an empty store or a failed read can be a sign-out.
+          if (stored?.refreshToken !== refreshToken || change.overtaken())
+            throw end()
+          stored = undefined
+          // A process that paused, or a send that hung, can pass the 30 seconds in which a rotated
+          // token returns the same tokens. A later send reads as a reuse, which revokes every token.
+          if (Date.now() - refusedAt > resendWindow) throw end()
+        }
+        // A process that paused during the wait can pass the replay window too.
+        if (
+          !refusal &&
+          firstSentAt !== undefined &&
+          Date.now() - firstSentAt > replayWindow
+        )
+          throw result.error
+        if (refusal) refused = true
+      }
+      throw new Error('Unreachable.')
+    })().catch(async (error: unknown) => {
+      // A refused refresh token never refreshes again, so the session ends. A device that stays
+      // offline keeps its token, so it signs in again only when Tempo ID refuses the token.
+      const refusal =
+        error instanceof RequestError && error.code === 'invalid_grant'
+      // Another tab's sign-in or refresh can have saved other tokens since this one was sent. After
+      // a resend, another process can also have saved its rotation, whatever the resend's error.
+      // The failure then ends nothing, and the refresh returns the stored session.
+      if (refusal || refused) {
+        const latest =
+          stored ?? (await context.session.reload().catch(() => undefined))
+        if (latest && latest.refreshToken !== refreshToken) {
+          // The change still completes, so a sign-out that overtook it skips the sent token, which
+          // an unanswered attempt may have rotated. The newer session moved the version, so the
+          // commit leaves it.
+          await change
+            .commit(undefined, { error, unanswered: rotating || refused })
+            .catch(() => undefined)
+          replaced = latest
+          return undefined
+        }
+      }
+      if (refusal) {
+        await change.commit(undefined, {
+          error,
+          unanswered: rotating || refused,
+        })
+        throw error
+      }
+      return change.fail(error, { unanswered: rotating || refused })
+    })
+    if (!tokens) return replaced
+    // A sign-in in another tab takes no lock, so the refresh reads the store again. A newer session
+    // there overtakes the refresh, and its commit changes nothing.
+    //
+    // After a sign-out, here or in another tab, the commit revokes the new tokens. It records the
+    // sent token as rotated, so a sign-out that waits for the lock revokes neither. The session
+    // stays empty, and the refresh returns no session. A failed read still commits the new tokens,
+    // since Tempo ID rotated the sent token already.
+    await context.session.reload().catch(() => undefined)
+    // A refresh may omit the ID token, which still names the same user, so the session keeps it.
+    const session = {
+      ...current,
+      ...tokens,
+      idToken: tokens.idToken ?? current.idToken,
+    }
+    return change.commit(session).then(
+      () => session,
+      (error: unknown) => {
+        if (error instanceof SupersededError) return context.session.get()
+        throw error
+      },
+    )
+  })
+}
+
+export declare namespace refresh {
+  type Options = {
+    /**
+     * In milliseconds. If the access token expires later than `margin` from now, the refresh sends
+     * no request and returns the session. Without it, the refresh always sends a request.
+     */
+    margin?: number | undefined
+  }
+}
+
+/**
+ * The waits before each retry of an unanswered refresh, in milliseconds, all within the 30 seconds
+ * in which a rotated token returns the same tokens. `undefined` ends the retries.
+ */
+const retryDelays = [1_000, 3_000, 6_000, undefined] as const
+
+/**
+ * The most milliseconds after a refusal in which a refresh sends the refused token again, well
+ * within the 30 seconds in which a rotated token returns the same tokens.
+ */
+const resendWindow = 10_000
+
+/**
+ * The most milliseconds after the first attempt's fetch in which a refresh sends the token again
+ * after an attempt without a response, so the retries stay within the 30 seconds in which a rotated
+ * token returns the same tokens.
+ */
+const replayWindow = 20_000
+
+/**
+ * Returns whether a request failed without Tempo ID's answer: a network error, or a server error. A
+ * refused redirect is final, since a retry meets the same redirect.
+ */
+function unanswered(error: unknown) {
+  if (error instanceof RequestError)
+    return (
+      !Api.redirectRefused(error) && (error.status === 0 || error.status >= 500)
+    )
+  return error instanceof TypeError
+}

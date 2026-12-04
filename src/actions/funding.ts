@@ -266,7 +266,7 @@ export async function open(
   // and iPadOS open, so a dialog offers it, and the user's click on Continue opens it.
   if (mode === 'popup' && options.mode !== 'popup' && !Popup.activated()) {
     const address = await abortable(read(), { signal })
-    const Sheet = await import('../internal/Sheet.js')
+    const Sheet = await import('../internal/SheetLoader.js')
     return await new Promise((resolve, reject) => {
       const abort = () => {
         close()
@@ -372,7 +372,9 @@ export async function preload(
   preloads.set(auth, entry)
   entry.ready = (async () => {
     // A chunk that fails to load leaves no frame, and `open` loads its own.
-    const Sheet = await import('../internal/Sheet.js').catch(() => undefined)
+    const Sheet = await import('../internal/SheetLoader.js').catch(
+      () => undefined,
+    )
     // A script that runs before the body parses, such as one in the head, loads once it parses.
     if (!document.body)
       await new Promise((resolve) =>
@@ -426,7 +428,7 @@ async function watch(
         // not bundle it, and the dialog shows once the chunk loads unless the call settled before. A
         // chunk that fails to load leaves the page without the dialog, and the popup still settles
         // the call, so the import's own rejection handler makes it safe to leave unawaited.
-        void import('../internal/Sheet.js').then(
+        void import('../internal/SheetLoader.js').then(
           (Sheet) => {
             if (settled) return
             unblock = Sheet.waiting({
@@ -694,7 +696,7 @@ async function frame(
 ): Promise<NonNullable<open.ReturnType>> {
   const { redirectUri, signal, toUrl } = options
   const address = await abortable(options.address, { signal })
-  const Sheet = await import('../internal/Sheet.js')
+  const Sheet = await import('../internal/SheetLoader.js')
   // An abort while the dialog's module loads fired before the listener below, so it rejects here.
   signal?.throwIfAborted()
 

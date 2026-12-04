@@ -727,7 +727,7 @@ export function mpp(options: mpp.Options = {}) {
         // The dialog loads from a chunk of its own, so a backend's bundle holds it only if it pays a
         // subscription, which only a page does. The balance read runs beside the load.
         const [Dialog, missing] = await Promise.all([
-          import('../actions/dialog.js'),
+          import('../internal/DialogActionsLoader.js'),
           options.balance ? lacking(parameters) : undefined,
         ])
         if (missing) throw new BalanceError(missing)

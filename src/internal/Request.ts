@@ -3,6 +3,7 @@
  * @module
  */
 import { AbiFunction, Address, Base64, Bytes, Hash, Hex } from 'ox'
+import { zeroAddress } from 'viem'
 import type { Account } from 'viem/tempo'
 import {
   type Config,
@@ -11,14 +12,11 @@ import {
 } from '../Accounts.js'
 import type * as Funding from './Funding.js'
 import * as Pending from './Pending.js'
-import * as Permissions from '../Permissions.js'
+import * as Permissions from './Permissions.js'
 import * as Api from './Api.js'
 
 /** Unpadded URL-safe Base64, as PKCE and `key_authorization` use. */
 const base64url = { pad: false, url: true } as const
-
-/** The zero address. */
-const zeroAddress = '0x0000000000000000000000000000000000000000'
 
 /**
  * The amount of a funding hint: a decimal string of up to 18 digits and 18 decimals, as Tempo ID
