@@ -6,7 +6,7 @@
  * @module
  */
 import { Address, Base64, Bytes, Hex } from 'ox'
-import { Authentication, type Types } from 'ox/webauthn'
+import type { Authentication, Types } from 'ox/webauthn'
 import {
   formatTransactionReceipt,
   type RpcTransactionReceipt,
@@ -31,6 +31,7 @@ import {
   SupersededError,
 } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Callback from '../internal/Callback.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
@@ -427,7 +428,7 @@ export async function get(
   })()
   const [account] = tempo
   if (!account) return undefined
-  return Api.tempoAccount(account, { getFn: options.getFn })
+  return ApiAccount.tempoAccount(account, { getFn: options.getFn })
 }
 
 export declare namespace get {
@@ -453,7 +454,7 @@ export declare namespace get {
      * Runs the ceremony of a passkey owner when the account signs, in place of
      * `navigator.credentials.get`.
      */
-    getFn?: Api.tempoAccount.Options['getFn']
+    getFn?: ApiAccount.tempoAccount.Options['getFn']
   }
 
   /** The account, or `undefined` when the user has none in the app's realms. */
@@ -1355,6 +1356,7 @@ export async function revokeAccessKeys(
   >(await Api.post(auth, path, { json }))
   const body = await (async () => {
     if (!('next' in first)) return first
+    const { Authentication } = await import('../internal/WebAuthn.js')
     const deserialized = Authentication.deserializeOptions(first.next.options)
     const assertion = Authentication.serializeResponse(
       await Authentication.sign(
@@ -2470,9 +2472,11 @@ export async function upgrade(
   >(await Api.post(auth, '/v1/account/upgrade', { json }))
   // An upgrade that the chain holds already, or that Tempo ID signs, returns the account without a
   // step.
-  if ('account' in first) return Api.tempoAccount(first.account, { getFn })
+  if ('account' in first)
+    return ApiAccount.tempoAccount(first.account, { getFn })
 
   const { next } = first
+  const { Authentication } = await import('../internal/WebAuthn.js')
   const deserialized = Authentication.deserializeOptions(next.options)
   const assertion = Authentication.serializeResponse(
     await Authentication.sign(
@@ -2494,7 +2498,7 @@ export async function upgrade(
       },
     }),
   )
-  return Api.tempoAccount(upgraded.account, { getFn })
+  return ApiAccount.tempoAccount(upgraded.account, { getFn })
 }
 
 export declare namespace upgrade {
