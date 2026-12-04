@@ -227,7 +227,8 @@ export function create(options: create.Options): create.ReturnType {
     void (async () => {
       // An adoption sends no request, and the message came from a context that the Web Lock spans,
       // so it waits for no lock of other processes, such as the lock of `Store.postgres`.
-      const hooks = await (options.signOut && exclusives === 0
+      const hooks = await (options.signOut &&
+      (actor?.getSnapshot().context.exclusives ?? 0) === 0
         ? adopt(options)
         : exclusive(() => adopt(options), { local: true }))
       await hooks?.()
@@ -427,8 +428,6 @@ export function create(options: create.Options): create.ReturnType {
   // The failed read of a `preload` that no `hydrate` took, such as after a restore hook threw. The
   // next `preload` reads again in its place.
   let unclaimed: Promise<Session.Any | undefined> | undefined
-  // The number of runs of `exclusive` in this instance that hold the lock or wait for it.
-  let exclusives = 0
   // The run of the latest sign-out, which a call that joins it returns, and the next one follows.
   // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise.
   let latest: Promise<void> | undefined
@@ -557,11 +556,11 @@ export function create(options: create.Options): create.ReturnType {
     /** Returns the run of `fn` that holds `hold`. */
     const counted = (hold: Hold) => async () => {
       if (!counts) return await fn(hold)
-      exclusives += 1
+      actor?.send({ type: 'exclusive.start' })
       try {
         return await fn(hold)
       } finally {
-        exclusives -= 1
+        actor?.send({ type: 'exclusive.end' })
       }
     }
     const unheld = counted({ store: false })
@@ -2092,15 +2091,6 @@ export function create(options: create.Options): create.ReturnType {
         actor.send({ type: 'read.end' })
       }
     },
-    async refresh(fn) {
-      if (!actor) return await fn()
-      actor.send({ type: 'refresh.start' })
-      try {
-        return await fn()
-      } finally {
-        actor.send({ type: 'refresh.end' })
-      }
-    },
     refreshBlocked: () =>
       actor ? machines.refreshBlocked(actor.getSnapshot()) : false,
     reload,
@@ -2658,12 +2648,7 @@ export declare namespace create {
      */
     read: <value>(fn: () => Promise<value>) => Promise<value>
     /**
-     * Runs `fn`, a token refresh, while tracking it in the session machine so a nested call from
-     * `onSignIn` hooks does not deadlock on the refresh in progress.
-     */
-    refresh: <value>(fn: () => Promise<value>) => Promise<value>
-    /**
-     * Returns whether a nested refresh would deadlock with a refresh in progress whose commit is
+     * Returns whether a nested refresh would deadlock with an exclusive lock run whose commit is
      * awaiting `onSignIn` hooks.
      */
     refreshBlocked: () => boolean
@@ -3223,6 +3208,14 @@ export namespace machines {
         signedOut: args.context.version + 1,
         version: args.context.version + 1,
       })),
+      /** Counts an exclusive lock run that settled. */
+      exclusiveEnd: assign((args) => ({
+        exclusives: Math.max(0, args.context.exclusives - 1),
+      })),
+      /** Counts an exclusive lock run that acquired the lock. */
+      exclusiveStart: assign((args) => ({
+        exclusives: args.context.exclusives + 1,
+      })),
       /**
        * Marks the session whose access keys expired while the instance held it. The instance keeps
        * it, so a read empties it and a transaction's retry renews it, as before its expiry.
@@ -3320,14 +3313,6 @@ export namespace machines {
       /** Counts a `session.get` or `authorize` call that started. */
       readStart: assign((args) => ({
         reads: args.context.reads + 1,
-      })),
-      /** Counts a token refresh that settled. */
-      refreshEnd: assign((args) => ({
-        refreshes: Math.max(0, args.context.refreshes - 1),
-      })),
-      /** Counts a token refresh that started. */
-      refreshStart: assign((args) => ({
-        refreshes: args.context.refreshes + 1,
       })),
       /**
        * Empties the session at a refusal marked `signedIn`, and counts the refusal and the change.
@@ -3491,13 +3476,13 @@ export namespace machines {
       checked: undefined,
       deferred: false,
       delegations: 0,
+      exclusives: 0,
       expired: undefined,
       loaded: false,
       logouts: { remote: 0, running: 0, started: 0, succeeded: 0, unknown: 0 },
       marked: false,
       moved: undefined,
       reads: 0,
-      refreshes: 0,
       refusals: 0,
       refusing: [],
       renewing: undefined,
@@ -3528,6 +3513,8 @@ export namespace machines {
       'change.refuse': { actions: 'refuse', target: '.settling' },
       'delegate.end': { actions: 'delegated' },
       'delegate.start': { actions: 'delegate' },
+      'exclusive.end': { actions: 'exclusiveEnd' },
+      'exclusive.start': { actions: 'exclusiveStart' },
       hydrate: { actions: 'hydrate', target: '.settling' },
       'hydrate.defer': { actions: 'defer', guard: 'deferring' },
       'lapsed.checked': { actions: 'check' },
@@ -3540,8 +3527,6 @@ export namespace machines {
         { actions: 'readEnd' },
       ],
       'read.start': { actions: 'readStart' },
-      'refresh.end': { actions: 'refreshEnd' },
-      'refresh.start': { actions: 'refreshStart' },
       // The end of a refusal changes no value of `select`.
       'refusal.end': { actions: 'refused' },
       'refusal.start': { actions: 'refusing' },
@@ -3621,6 +3606,8 @@ export namespace machines {
        * no more, since the authorization waits for the callback.
        */
       delegations: number
+      /** The number of counted `exclusive` runs holding the lock on this instance. */
+      exclusives: number
       /**
        * The session whose access keys expired while the instance held it, which the status shows as
        * signed out. A load empties it. Another session in `session` leaves it stale.
@@ -3667,8 +3654,6 @@ export namespace machines {
        * subscription's initial load until they settle.
        */
       reads: number
-      /** The number of token refreshes in progress on this instance. */
-      refreshes: number
       /**
        * The number of refusals marked `signedIn` that emptied the session. Each one overtakes an
        * update that started before it, as a sign-out does.
@@ -3759,6 +3744,14 @@ export namespace machines {
           type: 'change.refuse'
         }
       | {
+          /** A counted `exclusive` run released the lock. */
+          type: 'exclusive.end'
+        }
+      | {
+          /** A counted `exclusive` run acquired the lock. */
+          type: 'exclusive.start'
+        }
+      | {
           /**
            * Whether the session's access key expired, which the running module reads from the clock.
            * A read after `load` sets no expired session.
@@ -3784,14 +3777,6 @@ export namespace machines {
       | {
           /** A `session.get` or `authorize` call started, before `loadCore` resolves. */
           type: 'read.start'
-        }
-      | {
-          /** A token refresh settled. */
-          type: 'refresh.end'
-        }
-      | {
-          /** A token refresh started. */
-          type: 'refresh.start'
         }
       | {
           /** The end of a refusal emptied the store, or failed. */
@@ -4901,11 +4886,11 @@ export namespace machines {
   }
 
   /**
-   * Returns whether a nested refresh would deadlock with a refresh in progress whose commit is
+   * Returns whether a nested refresh would deadlock with an exclusive lock run whose commit is
    * awaiting `onSignIn` hooks.
    */
   export function refreshBlocked(snapshot: machines.session.Snapshot): boolean {
-    return snapshot.context.refreshes > 0 && snapshot.context.signInHooks > 0
+    return snapshot.context.exclusives > 0 && snapshot.context.signInHooks > 0
   }
 
   /**

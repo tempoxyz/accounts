@@ -30,6 +30,7 @@ import { KeyAuthorization } from 'ox/tempo'
 import * as Accounts from './Accounts.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
 import * as Dpop from './internal/Dpop.js'
+import * as Refresh from './internal/Refresh.js'
 import * as StoreValue from './internal/StoreValue.js'
 import * as Plugin from './Plugin.js'
 import * as Session from './Session.js'
@@ -855,6 +856,112 @@ describe('connection.get', () => {
       await accounts.session.get()
 
       await accounts.session.refresh()
+
+      expect({
+        reason:
+          hookError instanceof Accounts.RequestError
+            ? hookError.reason
+            : undefined,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "reason": "invalid_token",
+          "requests": [
+            "POST /oauth2/token",
+            "GET /v1/connection",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('does not deadlock when an afterSignIn hook calls connection.get during a direct Refresh.refresh', async () => {
+    const memory = Store.memory()
+    const requests: string[] = []
+    let origin = ''
+    let second = ''
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url!, origin)
+      requests.push(`${request.method} ${url.pathname}`)
+      response.setHeader('content-type', 'application/json')
+      if (url.pathname === '/oauth2/token') {
+        response.writeHead(200)
+        return response.end(
+          JSON.stringify({
+            access_token: second,
+            expires_in: 300,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      response.writeHead(401)
+      response.end(
+        JSON.stringify({
+          error: 'invalid_token',
+          error_description: 'Invalid access token',
+          reason: 'invalid_token',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud: [origin], iss: origin, sub: 'user_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const first = jwt(1)
+    second = jwt(2)
+    let hookError: unknown
+    let pluginContext: Plugin.Context | undefined
+    let accounts!: ReturnType<typeof Accounts.create>
+    try {
+      accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          Plugin.from({
+            hooks: {
+              afterSignIn: async () => {
+                hookError = await accounts.connection
+                  .get()
+                  .catch((error: unknown) => error)
+              },
+            },
+            id: 'probe',
+            setup(context) {
+              pluginContext = context
+            },
+          }),
+        ],
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: first,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      await Refresh.refresh(pluginContext!)
 
       expect({
         reason:

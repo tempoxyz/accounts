@@ -127,14 +127,14 @@ describe('machines.session', () => {
       const inconsistent = snapshots.filter((snapshot) => {
         const {
           deferred,
+          exclusives,
           loaded,
           logouts,
           reads,
-          refreshes,
           signInHooks,
           signingOut,
         } = snapshot.context
-        if (reads < 0 || refreshes < 0 || signInHooks < 0) return true
+        if (reads < 0 || exclusives < 0 || signInHooks < 0) return true
         if (deferred && (loaded || reads === 0)) return true
         if (logouts.running < 0) return true
         if (logouts.running > logouts.started) return true
@@ -184,33 +184,33 @@ describe('machines.session', () => {
       expect(machines.hydrates(actor.getSnapshot())).toBe(false)
     })
 
-    test('blocks a nested refresh only while both a refresh and sign-in hooks run', () => {
+    test('blocks a nested refresh only while both an exclusive lock run and sign-in hooks run', () => {
       const actor = createActor(machines.session).start()
       const blocked = () => machines.refreshBlocked(actor.getSnapshot())
 
       expect(blocked()).toBe(false)
 
-      // A refresh without sign-in hooks does not block.
-      actor.send({ type: 'refresh.start' })
+      // An exclusive run without sign-in hooks does not block.
+      actor.send({ type: 'exclusive.start' })
       expect(blocked()).toBe(false)
 
-      // Overlapping sign-in hooks during a refresh block a nested refresh.
+      // Overlapping sign-in hooks during an exclusive run block a nested refresh.
       actor.send({ type: 'signInHooks.start' })
       expect(blocked()).toBe(true)
 
-      // A second overlapping refresh keeps the block until every refresh settles.
-      actor.send({ type: 'refresh.start' })
-      actor.send({ type: 'refresh.end' })
+      // A second overlapping exclusive run keeps the block until every run settles.
+      actor.send({ type: 'exclusive.start' })
+      actor.send({ type: 'exclusive.end' })
       expect(blocked()).toBe(true)
-      actor.send({ type: 'refresh.end' })
+      actor.send({ type: 'exclusive.end' })
       expect(blocked()).toBe(false)
 
       // Sign-in hooks alone do not block.
-      actor.send({ type: 'refresh.start' })
+      actor.send({ type: 'exclusive.start' })
       expect(blocked()).toBe(true)
       actor.send({ type: 'signInHooks.end' })
       expect(blocked()).toBe(false)
-      actor.send({ type: 'refresh.end' })
+      actor.send({ type: 'exclusive.end' })
       expect(blocked()).toBe(false)
     })
 
@@ -2770,6 +2770,17 @@ describe('machines.session', () => {
       snapshot.context.delegations < snapshot.context.authorizations
         ? [{ type: 'delegate.start' }]
         : [],
+    // An exclusive lock run ends only after it starts.
+    'exclusive.end': (snapshot) =>
+      snapshot.context.exclusives > 0 ? [{ type: 'exclusive.end' }] : [],
+    // Exclusive runs overlap sign-in hooks while signed in without authorizations or sign-outs.
+    'exclusive.start': (snapshot) =>
+      !snapshot.matches('signedIn') ||
+      snapshot.context.authorizations > 0 ||
+      snapshot.context.exclusives > 0 ||
+      snapshot.context.signingOut
+        ? []
+        : [{ type: 'exclusive.start' }],
     hydrate: () => [
       { expired: true, session: expired, type: 'hydrate' },
       { expired: false, session: renewed, type: 'hydrate' },
@@ -2799,17 +2810,6 @@ describe('machines.session', () => {
       !snapshot.context.loaded && snapshot.context.reads < 1
         ? [{ type: 'read.start' }]
         : [],
-    // A refresh ends only after it starts.
-    'refresh.end': (snapshot) =>
-      snapshot.context.refreshes > 0 ? [{ type: 'refresh.end' }] : [],
-    // Refreshes run while signed in without authorizations or sign-outs, one at a time in the graph.
-    'refresh.start': (snapshot) =>
-      !snapshot.matches('signedIn') ||
-      snapshot.context.authorizations > 0 ||
-      snapshot.context.refreshes > 0 ||
-      snapshot.context.signingOut
-        ? []
-        : [{ type: 'refresh.start' }],
     // A refusal's end follows only its refusal.
     'refusal.end': (snapshot) =>
       snapshot.context.refusing.map((userId) => ({
@@ -2906,6 +2906,8 @@ describe('machines.session', () => {
       ...events['change.refuse'](snapshot),
       ...events['delegate.end'](snapshot),
       ...events['delegate.start'](snapshot),
+      ...events['exclusive.end'](snapshot),
+      ...events['exclusive.start'](snapshot),
       ...events.hydrate(snapshot),
       ...events['hydrate.defer'](snapshot),
       ...events['lapsed.checked'](snapshot),
@@ -2915,8 +2917,6 @@ describe('machines.session', () => {
       ...events['logout.unknown'](snapshot),
       ...events['read.end'](snapshot),
       ...events['read.start'](snapshot),
-      ...events['refresh.end'](snapshot),
-      ...events['refresh.start'](snapshot),
       ...events['refusal.end'](snapshot),
       ...events['refusal.start'](snapshot),
       ...events['renewing.move'](snapshot),
@@ -2939,12 +2939,12 @@ describe('machines.session', () => {
         checked,
         deferred,
         delegations,
+        exclusives,
         expired,
         loaded,
         logouts,
         marked,
         reads,
-        refreshes,
         refusing,
         renewing,
         session,
@@ -2959,14 +2959,14 @@ describe('machines.session', () => {
         checked === version,
         deferred,
         delegations,
+        snapshot.matches('signedIn') && authorizations === 0 && !signingOut
+          ? exclusives > 0
+          : false,
         session !== undefined && session === expired,
         loaded,
         logouts.running,
         marked,
         !loaded ? reads : 0,
-        snapshot.matches('signedIn') && authorizations === 0 && !signingOut
-          ? refreshes > 0
-          : false,
         refusing.length > 0,
         renewing?.refreshToken,
         session?.refreshToken,

@@ -2512,11 +2512,11 @@ export function create<
     const resolved = await (async () => {
       if (current.expiresAt - 30_000 > Date.now())
         return { session: current, token: current.accessToken }
-      refreshing ??= session
-        .refresh(() => Refresh.refresh(context, { margin: 30_000 }))
-        .finally(() => {
+      refreshing ??= Refresh.refresh(context, { margin: 30_000 }).finally(
+        () => {
           refreshing = undefined
-        })
+        },
+      )
       // A token that stays valid for the request serves it while the refresh runs beside it, so no
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
@@ -2605,11 +2605,9 @@ export function create<
 
   /** Refreshes the session's tokens. Overlapping calls share one request. */
   const refresh = () =>
-    (rotating ??= session
-      .refresh(() => Refresh.refresh(context))
-      .finally(() => {
-        rotating = undefined
-      }))
+    (rotating ??= Refresh.refresh(context).finally(() => {
+      rotating = undefined
+    }))
 
   /**
    * Runs `fn` with `initial`'s live access token. If Tempo ID refuses a Tempo ID-audience access
