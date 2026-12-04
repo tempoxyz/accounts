@@ -1037,6 +1037,71 @@ describe('backend', () => {
     `)
   })
 
+  test('returns the refusal, and does not resend, when backend.fetch sees another resource audience on retry', async () => {
+    const jwt = (aud: readonly string[], jti: string) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud, jti, sub: 'user_1' },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const tokenA = jwt(['https://mcp-a.example/mcp'], 'a-1')
+    const tokenB = jwt(['https://mcp-b.example/mcp'], 'b-1')
+    const store = Store.memory()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        sent.push(request.headers.get('authorization') ?? '')
+        // Overwrite the session ID with a token for another resource while the first request runs.
+        await accounts.backend.save({
+          id,
+          session: {
+            ...session({ expiry: 3600, refreshToken: 'refresh-b' }),
+            accessToken: tokenB,
+          },
+        })
+        return Response.json(
+          { error: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        )
+      }) as typeof globalThis.fetch,
+      plugins: [backend({ store })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: {
+        ...session({ expiry: 3600, refreshToken: 'refresh-a' }),
+        accessToken: tokenA,
+      },
+    })
+
+    const response = await accounts.backend.fetch({
+      id,
+      init: { body: '{}', method: 'POST' },
+      url: 'https://mcp-a.example/mcp',
+    })
+
+    expect({
+      requests: sent.length,
+      sentTokenB: sent.some((line) => line.includes(tokenB)),
+      status: response?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": 1,
+        "sentTokenB": false,
+        "status": 401,
+      }
+    `)
+  })
+
   test('rejects fetch at the abort while it reads the JSON body of a 401 without a challenge', async () => {
     const requests: string[] = []
     const controller = new AbortController()

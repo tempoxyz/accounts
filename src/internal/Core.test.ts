@@ -248,7 +248,7 @@ describe('getSession', () => {
       url: 'https://id.invalid',
     })
     await memory.setItem(
-      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431,["https://api.example/mcp"]]',
       {
         state: {
           session: await expired({
@@ -496,7 +496,7 @@ describe('getSession', () => {
         url: 'https://id.invalid',
       })
       await memory.setItem(
-        'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+        'tempo-id:session:["https://id.invalid","tempo-example-web",42431,["https://api.example/mcp"]]',
         {
           state: {
             session: {
@@ -547,7 +547,7 @@ describe('getSession', () => {
       url: 'https://id.invalid',
     })
     await memory.setItem(
-      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]',
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431,["https://api.example/mcp"]]',
       {
         state: {
           session: await expired({
