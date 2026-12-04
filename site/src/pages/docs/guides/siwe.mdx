@@ -476,7 +476,7 @@ With <SourceLink name="Config.guest" path="src/Accounts.ts">`guest: true`</Sourc
 
 A sign-in with an access key needs one passkey prompt too. The account signs the key authorization, whose witness is the message's EIP-191 hash.
 
-The verify route then receives `{ address, id, keyAuthorization, message }`, with the sign-in's access token in its `Authorization` header, and <SourceLink name="handler" path="src/Accounts.ts">`accounts.handler`</SourceLink> checks that the token names the access key for the app. Any app may set a witness, so the token binds the proof to this app. With the client IDs of several apps, <SourceLink name="accessTokens" path="src/plugins/siwe.ts">`accessTokens`</SourceLink> accepts the tokens of each.
+The verify route then receives `{ address, id, keyAuthorization, message }`, with the sign-in's access token in its `Authorization` header, and <SourceLink name="handler" path="src/Accounts.ts">`accounts.handler`</SourceLink> checks that the token names the access key for the app. Any app may set a witness, so the token binds the proof to this app. With the client IDs of several apps, among them the app's own, <SourceLink name="accessTokens" path="src/plugins/siwe.ts">`accessTokens`</SourceLink> accepts the tokens of each.
 
 ### Serve an API on another origin
 

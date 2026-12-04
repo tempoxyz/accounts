@@ -4,15 +4,15 @@
  */
 /* istanbul ignore file -- Each action needs a browser window, for the dialog or the popup. */
 import * as Accounts from '../Accounts.js'
-import * as AccountActions from '../actions/account.js'
+import type * as AccountActions from '../actions/account.js'
 import * as DialogActions from '../actions/dialog.js'
 import * as Api from '../internal/Api.js'
+import * as PopupWindow from '../internal/PopupWindow.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Handler from '../internal/Handler.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Popup from '../internal/Popup.js'
-import { pushes } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -225,6 +225,53 @@ export function dialog<const options extends dialog.Options = {}>(
         throw new Accounts.SignedOutError()
       }
       /**
+       * Drops the private key of the session's access key that an approval revoked, and keeps the
+       * access key as data, as `accessKey.revoke` of the `viem` plugin does. So the next transaction
+       * sends the node nothing that it refuses, and the store keeps no private key that signs
+       * nothing. The access key keeps its `lifetime`, so no renewal requests a longer one. After its
+       * expiry, the renewal refuses it with `missing_key`, since the session keeps no signer of it.
+       * The access key of another account or chain, such as one that the app's server holds, changes
+       * no session.
+       */
+      const drop = async (revoked: {
+        accessKey: string
+        account: string
+        chainId: number
+      }) => {
+        // A call that names its access key in full reads no session before the revocation, so the
+        // stored session can still be loading.
+        const session = context.session.get() ?? (await context.session.load())
+        // A guest session holds no access key.
+        if (!session || Session.guest(session)) return
+        const strip = <entry extends Session.Any['accessKey']>(
+          entry: entry,
+        ) => {
+          if (
+            !entry ||
+            Number(entry.chainId) !== revoked.chainId ||
+            entry.account.toLowerCase() !== revoked.account.toLowerCase() ||
+            entry.keyAuthorization.keyId.toLowerCase() !==
+              revoked.accessKey.toLowerCase()
+          )
+            return entry
+          const { keyPair: _keyPair, privateKey: _privateKey, ...data } = entry
+          return data as entry
+        }
+        const accessKeys = session.accessKeys?.map(strip)
+        const next = {
+          ...session,
+          accessKey: strip(session.accessKey),
+          ...(accessKeys ? { accessKeys } : {}),
+        }
+        if (
+          next.accessKey === session.accessKey &&
+          accessKeys?.every((entry, i) => entry === session.accessKeys![i]) !==
+            false
+        )
+          return
+        await context.session.change({ update: true }).commit(next)
+      }
+      /**
        * Returns the stored session, which no call has read yet, for an approval that does not name its
        * access key, account, and chain. A call with a loaded session never awaits it, so it opens its popup
        * within the click.
@@ -277,7 +324,26 @@ export function dialog<const options extends dialog.Options = {}>(
         // its dialog once that sign-out completes, before the user approves a sign-in that the commit
         // would discard.
         const controller = new AbortController()
-        const entry = { controller, overtaken: change.overtaken }
+        const entry: Entry = {
+          controller,
+          held: { status: 'restoring' },
+          overtaken: change.overtaken,
+        }
+        // An authorization of the instance that runs as the sign-in starts, such as a restore at a
+        // page load, can set a session. That session closes no dialog that the user opened during
+        // it, and a later refresh of it closes none either. The first read of the store is no
+        // authorization, so the entry reads the session through `load`, which waits for that read.
+        // An expired session that the next authorization renews holds the same user.
+        void (async () => {
+          await context.session.settled()
+          const session = await context.session
+            .load()
+            .catch(() => context.session.get())
+          entry.held = {
+            session: session ?? context.session.renewing(),
+            status: 'settled',
+          }
+        })()
         const entries = pending.get(context.config) ?? new Set()
         pending.set(context.config, entries.add(entry))
         try {
@@ -409,7 +475,7 @@ export function dialog<const options extends dialog.Options = {}>(
          * if (await accounts.dialog.callback()) return
          * ```
          */
-        callback: (): Promise<boolean> => DialogActions.callback(config),
+        callback: async (): Promise<boolean> => DialogActions.callback(config),
         /**
          * Revokes the app's own access key on Tempo ID's approval page, in the dialog or, with
          * `mode: 'popup'`, in a popup window. The account's owner signs on the page, a passkey
@@ -417,7 +483,9 @@ export function dialog<const options extends dialog.Options = {}>(
          * the chain held revoked already. Defaults to the session's access key, and takes
          * `accessKey`, `account`, and `chainId` for another of the app's access keys, such as one
          * that the app's server holds. Call it in a click handler, since a popup opens only within
-         * the gesture. The instance's session stays as it is.
+         * the gesture. If the session holds the revoked access key, the call drops its private key
+         * and keeps it as data, as `accessKey.revoke` of the `viem` plugin does. On a page, a later
+         * transfer then opens Tempo ID's payment page, and sends the node no transaction first.
          *
          * It runs `Actions.account.revokeAccessKey` with `mode: 'iframe'` or `mode: 'popup'`. A
          * frame without a Tempo ID session, or one that the app's page covers, offers a popup,
@@ -442,6 +510,9 @@ export function dialog<const options extends dialog.Options = {}>(
          *   page.
          * @throws {DOMException} With the name `AbortError`, when the user closes the dialog or the
          *   popup.
+         * @throws {Error} The store's error, when the save of the session fails after the
+         *   revocation. The chain holds the access key revoked, so a second call returns `null`,
+         *   and drops the private key.
          *
          * @example
          * ```ts
@@ -456,16 +527,46 @@ export function dialog<const options extends dialog.Options = {}>(
         // runs at once up to its first `await`.
         revokeAccessKey: async (
           parameters: dialog.revokeAccessKey.Parameters = {},
-        ): Promise<dialog.revokeAccessKey.ReturnType> =>
-          AccountActions.revokeAccessKey(config, {
-            ...target(
-              context.session.get() ?? (await sessionOf(parameters)),
-              parameters,
-            ),
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
+        ): Promise<dialog.revokeAccessKey.ReturnType> => {
+          const revoked = target(
+            context.session.get() ?? (await sessionOf(parameters)),
+            parameters,
+          )
+          const mode = modeOf(parameters.mode)
+          const redirectUri =
+            parameters.redirectUri ?? backendRedirectUri(config)
+          const reserved = PopupWindow.reserve(config, {
+            mode,
+            redirectUri,
             signal: parameters.signal,
-          }),
+          })
+          let handed = false
+          try {
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'revocation' }),
+              ),
+              parameters.signal,
+            )
+            handed = true
+            const result = await AccountActions.revokeAccessKey(
+              config,
+              PopupWindow.attach(
+                {
+                  ...revoked,
+                  mode,
+                  redirectUri,
+                  signal: parameters.signal,
+                },
+                reserved,
+              ),
+            )
+            await drop(revoked)
+            return result
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
+        },
         /**
          * Returns the session that the page shows, for a page that restores a returning user's
          * session on load. With `backend`, it is the session that the backend's
@@ -619,8 +720,10 @@ export function dialog<const options extends dialog.Options = {}>(
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending. A sign-out here or in another tab rejects the sign-in once
          *   the sign-out completes, after its revocation and logout requests, and closes its dialog
-         *   or its popup. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot close
-         *   the popup, but the instance redeems no approval from it.
+         *   or its popup. A sign-in in another tab, or another sign-in of the instance, that sets a
+         *   session while the dialog waits for the user closes the dialog too, and the instance
+         *   keeps that session. A page that sends `Cross-Origin-Opener-Policy: same-origin` cannot
+         *   close the popup, but the instance redeems no approval from it.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -667,7 +770,7 @@ export function dialog<const options extends dialog.Options = {}>(
          * }
          * ```
          */
-        signMessage: (
+        signMessage: async (
           parameters: dialog.signMessage.Parameters,
         ): Promise<dialog.signMessage.ReturnType> =>
           DialogActions.signMessage(config, {
@@ -704,18 +807,60 @@ export function dialog<const options extends dialog.Options = {}>(
          */
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
-        ): Promise<dialog.updateAccessKey.ReturnType> =>
-          AccountActions.updateAccessKey(config, {
-            ...target(
-              context.session.get() ?? (await sessionOf(parameters)),
-              parameters,
-            ),
-            limits: parameters.limits,
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
-            scopes: parameters.scopes,
-            signal: parameters.signal,
-          }),
+        ): Promise<dialog.updateAccessKey.ReturnType> => {
+          const updated = target(
+            context.session.get() ?? (await sessionOf(parameters)),
+            parameters,
+          )
+          const mode = modeOf(parameters.mode)
+          const redirectUri =
+            parameters.redirectUri ?? backendRedirectUri(config)
+          const limits = parameters.limits ?? []
+          const validLimits =
+            limits.every((entry) => entry.limit >= 0n) &&
+            limits.every(
+              (entry, index) =>
+                !limits
+                  .slice(0, index)
+                  .some(
+                    (earlier) =>
+                      earlier.token.toLowerCase() === entry.token.toLowerCase(),
+                  ),
+            )
+          const reserved = validLimits
+            ? PopupWindow.reserve(config, {
+                mode,
+                redirectUri,
+                signal: parameters.signal,
+              })
+            : undefined
+          let handed = false
+          try {
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'change' }),
+              ),
+              parameters.signal,
+            )
+            handed = true
+            return await AccountActions.updateAccessKey(
+              config,
+              PopupWindow.attach(
+                {
+                  ...updated,
+                  limits: parameters.limits,
+                  mode,
+                  redirectUri,
+                  scopes: parameters.scopes,
+                  signal: parameters.signal,
+                },
+                reserved,
+              ),
+            )
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
+        },
       }
     },
     // The plugin adds no member. It follows the status of the context's session, whose subscriptions
@@ -799,6 +944,20 @@ export function dialog<const options extends dialog.Options = {}>(
       return {}
     },
     hooks: {
+      // A sign-in in another tab sets the session that a pending sign-in would replace, so it closes
+      // that sign-in's dialog, as a sign-out does. Only a session of another user than the one that
+      // the instance held once the sign-in's start settled closes it. A refresh, a `switchChain`
+      // update, or an account switch that started once `session` was set keeps the user, so the
+      // dialog stays. The instance's own sign-in runs this hook after its approval arrived, when the
+      // abort ends nothing.
+      afterSignIn(context, session) {
+        for (const entry of pending.get(context.config) ?? [])
+          if (
+            entry.held.status === 'settled' &&
+            !Session.same(entry.held.session, session)
+          )
+            entry.controller.abort(new Accounts.SupersededError())
+      },
       // Another tab's sign-out runs only this hook.
       afterSignOut(context) {
         abort(context)
@@ -822,6 +981,14 @@ export function dialog<const options extends dialog.Options = {}>(
 type Entry = {
   /** Aborts the sign-in, and closes its dialog or its popup. */
   controller: AbortController
+  /**
+   * The session that the instance held once the authorizations that ran as the sign-in started
+   * settled and the store loaded, with `undefined` for none. `restoring` until then, when no
+   * sign-in closes the dialog.
+   */
+  held:
+    | { status: 'restoring' }
+    | { session: Session.Any | undefined; status: 'settled' }
   /** Returns whether a change that overtakes the sign-in completed. */
   overtaken: () => boolean
 }
@@ -1239,7 +1406,7 @@ function framed(config: Plugin.Context['config']) {
     new URL(redirectUri, window.location.origin).origin ===
       window.location.origin &&
     !Popup.http({ page: window.location.href, url: config.url }) &&
-    !pushes(config)
+    !(config.par ?? Boolean(config.clientSecret || config.clientAssertion))
   )
 }
 

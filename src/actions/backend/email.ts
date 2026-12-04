@@ -10,6 +10,7 @@ import { type Config, RequestError } from '../../Accounts.js'
 import type { Authorization } from '../../internal/Authorization.js'
 import * as AccessKey from '../../internal/AccessKey.js'
 import * as Api from '../../internal/Api.js'
+import * as ApiAccount from '../../internal/ApiAccount.js'
 import * as Code from '../../internal/Code.js'
 import { keyAuthorization } from '../../internal/Request.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../../Permissions.js'
@@ -132,7 +133,7 @@ export async function signIn<
       ...Api.challengeSignature(body, { challenged: challenge !== undefined }),
       user: Api.user(tokens),
     } as signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
-  return Api.authorization<ChainId<accessKey>>(
+  return ApiAccount.authorization<ChainId<accessKey>>(
     {
       account: body.account,
       ...(body.challenge_signature

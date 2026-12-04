@@ -43,7 +43,7 @@ import * as Popup from '../internal/Popup.js'
 import * as Sheet from '../internal/Sheet.js'
 import type { Store } from '../Store.js'
 import * as Funding from './funding.js'
-import * as redirect from './redirect.js'
+import type * as redirect from './redirect.js'
 
 /**
  * The browser blocked the popup, since `signIn` ran outside a user gesture such as a click.
@@ -691,6 +691,15 @@ async function authorize<
           challenge(ending.signal))(rest.challenge)
       : undefined
   message?.catch(() => {})
+  // Preload the callback handler while the user signs in, so handling the posted authorization
+  // adds no round trip.
+  const redirectModule = backend ? undefined : import('./redirect.js')
+  redirectModule?.catch(() => {})
+  // Retry with a fresh dynamic import if the preload rejected while offline.
+  const loadRedirect = () =>
+    (redirectModule ?? import('./redirect.js')).catch(
+      () => import('./redirect.js'),
+    )
   try {
     // Tempo ID's pages in a popup window show their compact screens, as OpenID Connect's
     // `display=popup` asks. Better Auth signs it into the query of each page, and a pushed request
@@ -855,8 +864,14 @@ async function authorize<
     }
     // Tempo ID redeemed the code of a request in the web message mode, and posted its authorization.
     if ('authorization' in callback) {
-      const authorization = (() => {
+      const authorization = await (async () => {
         try {
+          const redirect = await Promise.race([
+            aborted,
+            closed,
+            replaced,
+            loadRedirect(),
+          ])
           return redirect.handleResult({
             accessKey: rest.accessKey,
             authorization: callback.authorization,
@@ -865,9 +880,9 @@ async function authorize<
             state: callback.state,
           }) as result
         } catch (error) {
-          // No session holds the refresh token of a refused response, so it is revoked, as a refused
-          // redemption's is. The call rejects at once, and the revocation runs beside it, so a slow
-          // or failing revocation holds back no refusal.
+          // No session holds the refresh token of a refused, closed, or replaced response, so it is
+          // revoked, as a refused redemption's is. The call rejects at once, and the revocation
+          // runs beside it, so a slow or failing revocation holds back no refusal.
           const refreshToken = callback.authorization.refresh_token
           if (typeof refreshToken === 'string')
             void Api.revoke(auth, { refreshToken }).catch(() => undefined)
@@ -893,11 +908,13 @@ async function authorize<
     // nothing. No caller then holds the tokens that the redemption returns, so they are revoked.
     const redemption = backend
       ? undefined
-      : redirect.handleCallback(auth, {
-          accessKey: rest.accessKey,
-          pending: pending!,
-          url: callbackUrl,
-        })
+      : loadRedirect().then((redirect) =>
+          redirect.handleCallback(auth, {
+            accessKey: rest.accessKey,
+            pending: pending!,
+            url: callbackUrl,
+          }),
+        )
     const authorization = (await Promise.race([
       redemption ?? complete(auth, { ...backend!, url: callbackUrl }),
       aborted,

@@ -9,6 +9,7 @@ import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
 import * as Headless from './Headless.js'
 import { permissions, request } from './Request.js'
@@ -103,17 +104,21 @@ export async function authorize<
   if (!session.user) return undefined
   if (generated && 'error' in generated) throw generated.error
   const resolved = generated?.value
+  const json = request(auth, {
+    accessKey: resolved &&
+      accessKey && { ...accessKey, account: resolved.signer },
+    account: options.account,
+    challenge: options.challenge,
+  })
+  // The access key's lifetime counts from the request, so a renewal after a slow response requests
+  // the same lifetime again.
+  const lifetime = Headless.lifetime(json)
   // With `passkey`, a passkey that owns the account signs the access key on the page. Tempo ID
   // issues the tokens during the request that returns them, so their lifetime counts from its start.
   const { response, sentAt } = await Headless.post(answered, {
     getFn: options.getFn,
     json: {
-      ...request(auth, {
-        accessKey: resolved &&
-          accessKey && { ...accessKey, account: resolved.signer },
-        account: options.account,
-        challenge: options.challenge,
-      }),
+      ...json,
       // Without an access key, the chain names where the response lists the user's accounts. An
       // instance with `account: false` reads none, so the request asks for none.
       ...(resolved || auth.account === false ? {} : { chain_id: auth.chainId }),
@@ -136,7 +141,7 @@ export async function authorize<
     body,
     fn: () =>
       resolved
-        ? Api.authorization(body, {
+        ? ApiAccount.authorization(body, {
             ...resolved,
             challenged: options.challenge !== undefined,
             sentAt,
@@ -149,7 +154,7 @@ export async function authorize<
   const result: Headless.Result & {
     account?: TempoAccount.TempoAccount | undefined
   } = {
-    ...authorization,
+    ...Headless.withLifetime(authorization, { lifetime }),
     // The response lists the authorization's account first, so the app reads no
     // `GET /v1/account`. An account that the client cannot rebuild stays absent, so the session
     // holds the access key alone. Without an access key, a listed response with no account names
@@ -161,8 +166,8 @@ export async function authorize<
       if (!first) return resolved || !body.tempo ? {} : { account: undefined }
       try {
         return {
-          account: Api.tempoAccount(first, {
-            getFn: options.getFn as Api.tempoAccount.Options['getFn'],
+          account: ApiAccount.tempoAccount(first, {
+            getFn: options.getFn as ApiAccount.tempoAccount.Options['getFn'],
           }),
         }
       } catch {

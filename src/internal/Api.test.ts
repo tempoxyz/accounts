@@ -9,9 +9,11 @@
 import { decodeJwt } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
+import * as Polyfill from 'whatwg-fetch'
 import * as Accounts from '../Accounts.js'
 import type { RequestError } from '../Accounts.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
 import * as Dpop from './Dpop.js'
 
 const base64url = { pad: false, url: true } as const
@@ -76,11 +78,11 @@ describe('authorization', () => {
         expires_in: 3600,
         refresh_token: 'refresh-token',
       },
-    } as unknown as Parameters<typeof Api.authorization>[0]
+    } as unknown as Parameters<typeof ApiAccount.authorization>[0]
 
     const error = (() => {
       try {
-        return Api.authorization(body, { material: {} })
+        return ApiAccount.authorization(body, { material: {} })
       } catch (error) {
         return error
       }
@@ -120,11 +122,11 @@ describe('authorization', () => {
         expires_in: 3600,
         refresh_token: 'refresh-token',
       },
-    } as unknown as Parameters<typeof Api.authorization>[0]
+    } as unknown as Parameters<typeof ApiAccount.authorization>[0]
 
     const error = (() => {
       try {
-        return Api.authorization(body, { material: { privateKey } })
+        return ApiAccount.authorization(body, { material: { privateKey } })
       } catch (error) {
         return error
       }
@@ -414,6 +416,94 @@ describe('grant', () => {
   })
 })
 
+describe('audience', () => {
+  const token = (claims: unknown) =>
+    [
+      'header',
+      Base64.fromString(JSON.stringify(claims), { pad: false, url: true }),
+      'signature',
+    ].join('.')
+
+  test('returns sorted unique string aud entries, or undefined without them', () => {
+    expect([
+      Api.audience(token({ aud: 'https://mcp-a.example/mcp' })),
+      Api.audience(
+        token({
+          aud: [
+            'https://id.tempo.xyz/oauth2/userinfo',
+            'https://mcp-a.example/mcp',
+            'https://mcp-a.example/mcp',
+          ],
+        }),
+      ),
+      Api.audience(token({ sub: 'user_1' })),
+      Api.audience('not-a-token'),
+    ]).toMatchInlineSnapshot(`
+      [
+        [
+          "https://mcp-a.example/mcp",
+        ],
+        [
+          "https://id.tempo.xyz/oauth2/userinfo",
+          "https://mcp-a.example/mcp",
+        ],
+        undefined,
+        undefined,
+      ]
+    `)
+  })
+
+  test('compares two tokens by their normalized aud claim', () => {
+    const a1 = token({
+      aud: [
+        'https://mcp-a.example/mcp',
+        'https://id.tempo.xyz/oauth2/userinfo',
+      ],
+    })
+    const a2 = token({
+      aud: [
+        'https://id.tempo.xyz/oauth2/userinfo',
+        'https://mcp-a.example/mcp',
+      ],
+    })
+    const b = token({
+      aud: [
+        'https://mcp-b.example/mcp',
+        'https://id.tempo.xyz/oauth2/userinfo',
+      ],
+    })
+    const broadened = token({
+      aud: [
+        'https://mcp-a.example/mcp',
+        'https://mcp-b.example/mcp',
+        'https://id.tempo.xyz/oauth2/userinfo',
+      ],
+    })
+    const single = token({ aud: 'https://mcp-a.example/mcp' })
+    const array = token({ aud: ['https://mcp-a.example/mcp'] })
+
+    expect({
+      broadened: Api.sameAudience(a1, { other: broadened }),
+      different: Api.sameAudience(a1, { other: b }),
+      opaqueAndJwt: Api.sameAudience('access-token', { other: a1 }),
+      opaqueBoth: Api.sameAudience('access-token', {
+        other: 'access-token-new',
+      }),
+      reordered: Api.sameAudience(a1, { other: a2 }),
+      singleAndArray: Api.sameAudience(single, { other: array }),
+    }).toMatchInlineSnapshot(`
+      {
+        "broadened": false,
+        "different": false,
+        "opaqueAndJwt": false,
+        "opaqueBoth": true,
+        "reordered": true,
+        "singleAndArray": true,
+      }
+    `)
+  })
+})
+
 describe('refusesToken', () => {
   test('refuses for a 401 whose challenge names invalid_token', async () => {
     const response = Response.json(
@@ -467,6 +557,67 @@ describe('refusesToken', () => {
     )
 
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('refuses for a 401 whose JSON body names invalid_token, without a body stream', async () => {
+    // React Native's fetch gives the `Response` of whatwg-fetch, which has no body stream.
+    const response = new Polyfill.Response(
+      JSON.stringify({ error: 'invalid_token' }),
+      {
+        headers: { 'content-type': 'application/json' },
+        status: 401,
+      },
+    )
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
+  test('does not refuse for a 401 whose JSON body exceeds 64 KiB, without a body stream', async () => {
+    const response = new Polyfill.Response(
+      JSON.stringify({
+        error: 'invalid_token',
+        padding: 'x'.repeat(64 * 1_024),
+      }),
+      {
+        headers: { 'content-type': 'application/json' },
+        status: 401,
+      },
+    )
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('does not refuse for a 401 whose JSON body exceeds 64 KiB', async () => {
+    const response = Response.json(
+      { error: 'invalid_token', padding: 'x'.repeat(64 * 1_024) },
+      { status: 401 },
+    )
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('does not refuse for a 401 whose JSON body does not end', async () => {
+    const encoder = new TextEncoder()
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":"invalid_token"'))
+      },
+    })
+    const response = new Response(body, {
+      headers: { 'content-type': 'application/json' },
+      status: 401,
+    })
+
+    const started = Date.now()
+    const refused = await Api.refusesToken(response)
+
+    expect({ bounded: Date.now() - started < 5_000, refused })
+      .toMatchInlineSnapshot(`
+        {
+          "bounded": true,
+          "refused": false,
+        }
+      `)
   })
 
   test('does not refuse for a 401 without JSON, or another status with the body', async () => {

@@ -5,7 +5,9 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
 import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Address, Base64, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -821,6 +823,198 @@ describe('backend', () => {
     `)
   })
 
+  test.for(['a store', 'an adapter'] as const)(
+    'sends the request again once with a proof of the nonce, and the next request with it at once, when the API requires a DPoP nonce, with the sessions of %s',
+    async (kind) => {
+      const dpop = await Dpop.create()
+      const accessToken = boundToken(dpop)
+      const jkt = Dpop.thumbprint(dpop)
+      const requests: string[] = []
+      // The API verifies each proof: its signature, the key that the token binds, its method, and its
+      // URL. It accepts only a proof with its current nonce (RFC 9449 §9).
+      const server = Http.createServer((request, response) => {
+        const url = `http://${request.headers.host}${request.url}`
+        jwtVerify(String(request.headers.dpop ?? ''), EmbeddedJWK, {
+          typ: 'dpop+jwt',
+        })
+          .then(async ({ payload, protectedHeader }) => {
+            const bound =
+              request.headers.authorization === `DPoP ${accessToken}` &&
+              (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+              payload.htm === request.method &&
+              payload.htu === url
+            const { nonce } = payload as { nonce?: string | undefined }
+            requests.push(
+              `${request.method} ${request.url} bound=${bound} nonce=${nonce}`,
+            )
+            if (bound && nonce === 'nonce-1') {
+              response.writeHead(200, { 'content-type': 'application/json' })
+              return response.end('{"ok":true}')
+            }
+            response.writeHead(401, {
+              'content-type': 'application/json',
+              'dpop-nonce': 'nonce-1',
+              'www-authenticate': 'DPoP error="use_dpop_nonce"',
+            })
+            response.end('{"error":"use_dpop_nonce"}')
+          })
+          .catch(() => {
+            requests.push(`${request.method} ${request.url} invalid proof`)
+            response.writeHead(401).end()
+          })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      onTestFinished(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+      )
+      const { port } = server.address() as AddressInfo
+      const store = Store.memory()
+      // An adapter can name its headers in any case, such as `DPoP` and `Authorization`.
+      const adapter = () => {
+        const sessions = BackendSessions.create(
+          Accounts.from({ clientId: 'https://app.example.com', dpop }),
+          { store },
+        )
+        return {
+          ...sessions,
+          async headers(options: Parameters<typeof sessions.headers>[0]) {
+            const headers = await sessions.headers(options)
+            if (!headers) return headers
+            const { authorization, dpop: proof, ...rest } = headers
+            return {
+              ...rest,
+              ...(authorization ? { Authorization: authorization } : {}),
+              ...(proof ? { DPoP: proof } : {}),
+            }
+          },
+        }
+      }
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        dpop,
+        plugins: [
+          backend(kind === 'a store' ? { store } : { sessions: adapter }),
+        ],
+        url: 'http://127.0.0.1:9',
+      })
+      const { id } = await accounts.backend.save({
+        session: { ...session({ expiry: 3600 }), accessToken },
+      })
+
+      const first = await accounts.backend.fetch({
+        id,
+        url: `http://127.0.0.1:${port}/me`,
+      })
+      const second = await accounts.backend.fetch({
+        id,
+        url: `http://127.0.0.1:${port}/me`,
+      })
+
+      expect({
+        requests,
+        statuses: [first?.status, second?.status],
+      }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me bound=true nonce=undefined",
+          "GET /me bound=true nonce=nonce-1",
+          "GET /me bound=true nonce=nonce-1",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+    },
+  )
+
+  test('sends each concurrent request again with a proof of the nonce of its own refusal', async () => {
+    const dpop = await Dpop.create()
+    const accessToken = boundToken(dpop)
+    const requests: string[] = []
+    // The API scopes a nonce to each path.
+    const server = Http.createServer((request, response) => {
+      const expected = `nonce${request.url?.replace('/', '-')}`
+      jwtVerify(String(request.headers.dpop ?? ''), EmbeddedJWK, {
+        typ: 'dpop+jwt',
+      })
+        .then(({ payload }) => {
+          const { nonce } = payload as { nonce?: string | undefined }
+          requests.push(`${request.method} ${request.url} nonce=${nonce}`)
+          if (nonce === expected) {
+            response.writeHead(200, { 'content-type': 'application/json' })
+            return response.end('{"ok":true}')
+          }
+          response.writeHead(401, {
+            'content-type': 'application/json',
+            'dpop-nonce': expected,
+            'www-authenticate': 'DPoP error="use_dpop_nonce"',
+          })
+          response.end('{"error":"use_dpop_nonce"}')
+        })
+        .catch(() => {
+          requests.push(`${request.method} ${request.url} invalid proof`)
+          response.writeHead(401).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    // The fetch holds both first refusals and returns them together, so the instance records both
+    // nonces before either request signs its retry.
+    const held: (() => void)[] = []
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      dpop,
+      async fetch(input, init) {
+        const response = await globalThis.fetch(input, init)
+        if (response.status !== 401) return response
+        await new Promise<void>((resolve) => {
+          held.push(resolve)
+          if (held.length === 2) for (const release of held) release()
+        })
+        return response
+      },
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 3600 }), accessToken },
+    })
+
+    const responses = await Promise.all(
+      ['a', 'b'].map((path) =>
+        accounts.backend.fetch({
+          id,
+          url: `http://127.0.0.1:${port}/${path}`,
+        }),
+      ),
+    )
+
+    expect({
+      requests: requests.toSorted(),
+      statuses: responses.map((response) => response?.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /a nonce=nonce-a",
+          "GET /a nonce=undefined",
+          "GET /b nonce=nonce-b",
+          "GET /b nonce=undefined",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('rejects a malformed URL in fetch with a TypeError that quotes none of the URL, and sends no request', async () => {
     const accounts = instance({ store: Store.memory() })
     const { id } = await accounts.backend.save({
@@ -841,6 +1035,83 @@ describe('backend', () => {
         "message": "Invalid URL: the URL is malformed. Pass a valid absolute URL.",
       }
     `)
+  })
+
+  test('returns the refusal, and does not resend, when backend.fetch sees another resource audience on retry', async () => {
+    const jwt = (aud: readonly string[], jti: string) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud, jti, sub: 'user_1' },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const tokenA = jwt(['https://mcp-a.example/mcp'], 'a-1')
+    const tokenB = jwt(['https://mcp-b.example/mcp'], 'b-1')
+    const store = Store.memory()
+    const sent: string[] = []
+    let id = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sent.push(String(request.headers.authorization ?? ''))
+      // Overwrite the session ID with a token for another resource while the first request runs.
+      accounts.backend
+        .save({
+          id,
+          session: {
+            ...session({ expiry: 3600, refreshToken: 'refresh-b' }),
+            accessToken: tokenB,
+          },
+        })
+        .then(() => {
+          response.writeHead(401, {
+            'content-type': 'application/json',
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end('{"error":"invalid_token"}')
+        })
+        .catch(() => {
+          response.writeHead(500).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store })],
+      url: origin,
+    })
+    ;({ id } = await accounts.backend.save({
+      session: {
+        ...session({ expiry: 3600, refreshToken: 'refresh-a' }),
+        accessToken: tokenA,
+      },
+    }))
+
+    try {
+      const response = await accounts.backend.fetch({
+        id,
+        init: { body: '{}', method: 'POST' },
+        url: `${origin}/mcp`,
+      })
+
+      expect({
+        requests: sent.length,
+        sentTokenB: sent.some((line) => line.includes(tokenB)),
+        status: response?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": 1,
+          "sentTokenB": false,
+          "status": 401,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 
   test('rejects fetch at the abort while it reads the JSON body of a 401 without a challenge', async () => {
@@ -1193,6 +1464,94 @@ describe('backend', () => {
     expect(new URL(url).searchParams.get('guest')).toMatchInlineSnapshot(`null`)
   })
 
+  test('complete redeems the callback of a sealed start through `sealed` once, also on another instance of the store, with no pending entry', async () => {
+    const store = Store.memory()
+    // Two instances share the store, as replicas or a restarted object do.
+    const [first, second] = [0, 1].map(() =>
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ secret: 'a-secret-of-at-least-32-characters!', store }),
+        ],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id, sealed, url } = await first!.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    // The browser sends the callback twice, such as at a reload, with the same cookie.
+    const errors = []
+    for (const accounts of [first!, second!])
+      errors.push(
+        await accounts.backend
+          .complete({
+            id,
+            sealed,
+            url: `https://app.example.com/callback?code=1&state=${state}`,
+          })
+          .then(
+            () => undefined,
+            (error: Accounts.RequestError) => [error.name, error.code],
+          ),
+      )
+
+    expect({
+      errors,
+      stored: await store.getItem(`tempo-id:pending:${id}`),
+    }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          [
+            "Accounts.RequestError",
+            "server_error",
+          ],
+          [
+            "Accounts.PendingNotFoundError",
+            undefined,
+          ],
+        ],
+        "stored": undefined,
+      }
+    `)
+  })
+
+  test('complete redeems no sealed start of another app with the same secret, and sends no request', async () => {
+    const secret = 'a-secret-of-at-least-32-characters!'
+    const [first, second] = [
+      'https://a.example.com',
+      'https://b.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ secret, store: Store.memory() })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id, sealed, url } = await first!.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://a.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    const error = await second!.backend
+      .complete({
+        id,
+        sealed,
+        url: `https://a.example.com/callback?code=1&state=${state}`,
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.PendingNotFoundError"`)
+  })
+
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -1445,6 +1804,48 @@ describe('backend', () => {
     expect(search.get('prompt')).toMatchInlineSnapshot(`"login"`)
   })
 
+  test('requests no default access key with prompt=none, and rejects an explicit one before it stores a pending sign-in', async () => {
+    const store = Store.memory()
+    const accounts = instance({ store })
+
+    const { url } = await accounts.backend.start({
+      par: false,
+      prompt: 'none',
+      redirectUri,
+    })
+    const error = await accounts.backend
+      .start({
+        accessKey: { expiry: 3600 },
+        id: 'session_1',
+        par: false,
+        prompt: 'none',
+        redirectUri,
+      })
+      .then(
+        (started) => started.url,
+        (error: unknown) => error,
+      )
+
+    expect([...new URL(url).searchParams.keys()]).toMatchInlineSnapshot(`
+      [
+        "client_id",
+        "code_challenge",
+        "code_challenge_method",
+        "prompt",
+        "redirect_uri",
+        "response_type",
+        "scope",
+        "state",
+      ]
+    `)
+    expect(error).toMatchInlineSnapshot(
+      `[Error: Invalid \`accessKey\`: \`prompt: "none"\` shows no approval page, so it requests no access key. Remove \`accessKey\`, or remove \`prompt\`.]`,
+    )
+    expect(
+      await store.getItem('tempo-id:pending:session_1'),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('throws RedirectUriRequiredError from start without a redirect URI outside a page, and stores no pending sign-in', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -1517,6 +1918,74 @@ describe('session.get', () => {
           0,
         ],
       ]
+    `)
+  })
+
+  test('consumes a matching sealed refusal so a resubmitted seal with a code sends no token request', async () => {
+    let fetches = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      clientSecret: 'secret',
+      fetch(...args) {
+        fetches += 1
+        return globalThis.fetch(...args)
+      },
+      plugins: [
+        backend({
+          secret: 'a-secret-of-at-least-32-characters!',
+          store: Store.memory(),
+        }),
+      ],
+      redirectUri: 'https://app.example.com/callback',
+      url: 'http://127.0.0.1:9',
+    })
+
+    const started = await accounts.backend.start({
+      accessKey: false,
+      par: false,
+      prompt: 'none',
+    })
+    const state = new URL(started.url).searchParams.get('state')!
+
+    const mismatched = await accounts.backend
+      .complete({
+        id: started.id,
+        sealed: started.sealed,
+        url: 'https://app.example.com/callback?code=1&state=wrong',
+      })
+      .catch((error: unknown) => error)
+    const refused = await accounts.backend
+      .complete({
+        id: started.id,
+        sealed: started.sealed,
+        url: `https://app.example.com/callback?error=login_required&state=${state}`,
+      })
+      .catch((error: unknown) => error)
+    const replayed = await accounts.backend
+      .complete({
+        id: started.id,
+        sealed: started.sealed,
+        url: `https://app.example.com/callback?code=1&state=${state}`,
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      fetches,
+      mismatched:
+        mismatched instanceof Accounts.RequestError
+          ? `${mismatched.code} ${mismatched.field}`
+          : mismatched,
+      refused:
+        refused instanceof Accounts.RequestError ? refused.code : refused,
+      replayed: replayed instanceof Accounts.PendingNotFoundError,
+    }).toMatchInlineSnapshot(`
+      {
+        "fetches": 0,
+        "mismatched": "invalid_request state",
+        "refused": "login_required",
+        "replayed": true,
+      }
     `)
   })
 })

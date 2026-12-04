@@ -46,7 +46,7 @@ import { settings, viem } from './viem.js'
  * `viem` plugin, without the `viem` plugin's `relay` route. One instance thus serves the route and
  * sends its own transactions through it, and the route never sends a request to itself. Without a
  * `viem` plugin in `plugins`, it adds the Viem client itself, as `viem()` does, so the instance
- * holds `accounts.viem` too. Viem's fill names no chain, so the route relays `chainId`, or the
+ * holds `accounts.viem` too, and `accounts.pay` sends with the session's access key. Viem's fill names no chain, so the route relays `chainId`, or the
  * instance's chain at each request, which follows `switchChain`. An app that relays several chains
  * serves an instance, and a route, for each.
  *
@@ -123,11 +123,16 @@ export function relay(options: relay.Options) {
       'Invalid options: `apiKey` and `plugins` are both set, and a route with `apiKey` runs no plugin. Remove `apiKey` for a route that runs `plugins`, or remove `plugins`.',
     )
 
+  // The `viem` plugin that the plugin adds to each instance without one. Its `pay` hook sends the
+  // instance's payments with the access key, as the hook of a `viem` plugin in `plugins` does.
+  const viems = new WeakMap<Plugin.Context, ReturnType<typeof viem>>()
+
   return Plugin.from({
     extend(instance: Accounts.Accounts, context: Plugin.Context) {
       // The instance's `viem` plugin, or one of the plugin's own, whose members the plugin adds.
       const held = (instance as unknown as { viem?: viem.Namespace }).viem
       const added = held ? undefined : viem()
+      if (added) viems.set(context, added)
       const client = held ?? (added!.actions!(context) as viem.Namespace)
       const { chain: chainOf, rpc } = client[
         settings as never
@@ -193,6 +198,10 @@ export function relay(options: relay.Options) {
           added.extend!({ viem: client } as never, context),
         ),
       )
+    },
+    hooks: {
+      pay: (context, payment) =>
+        viems.get(context)?.hooks?.pay?.(context, payment),
     },
     id: 'relay',
   })
