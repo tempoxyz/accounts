@@ -3379,7 +3379,7 @@ export function create<
             // authorization before it starts avoids flashing `reauthorizing` or `pending` and
             // avoids reading the signed-out mark from the store, while still serializing restore
             // hooks under the authorization lock and tracking them in `settled`.
-            const ineligible =
+            const ineligible = () =>
               reauthorize &&
               typeof reauthorize !== 'function' &&
               (ClientId.thirdParty(context.config.clientId) ||
@@ -3405,14 +3405,26 @@ export function create<
 
             // A session that an authorization in flight sets needs no second authorization.
             await context.session.settled()
-            if (ineligible)
-              return await session.authorize(
+            let restored = false
+            if (ineligible()) {
+              const loaded = await session.authorize(
                 async () => {
                   await restore(() => session.delegate(runRestore))
+                  restored = true
                   return await context.session.load()
                 },
                 { status: false },
               )
+              if (
+                loaded ||
+                ineligible() ||
+                (session.actor !== undefined &&
+                  InternalSession.machines.declined(
+                    session.actor.getSnapshot(),
+                  ))
+              )
+                return loaded
+            }
 
             const fn = (() => {
               if (typeof reauthorize === 'function')
@@ -3451,11 +3463,12 @@ export function create<
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
-              await restore(() => session.delegate(runRestore))
+              if (!restored) await restore(() => session.delegate(runRestore))
               const loaded = await context.session.load()
-              if (loaded) return loaded
+              if (loaded || ineligible()) return loaded
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
               if (await session.signedOut()) return undefined
+              if (ineligible()) return undefined
               return await fn()
             })
           })

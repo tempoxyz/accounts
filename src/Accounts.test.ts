@@ -4855,6 +4855,105 @@ describe('session.get', () => {
     `)
   })
 
+  test('rechecks redirect eligibility after restore when `config.redirectUri` changes across awaits', async () => {
+    const becameIneligibleRequests: string[] = []
+    const becameIneligibleReads: string[] = []
+    const becameIneligibleMemory = Store.memory()
+    const becameIneligibleStore: Store.Store = {
+      getItem(name) {
+        becameIneligibleReads.push(name)
+        return becameIneligibleMemory.getItem(name)
+      },
+      removeItem: (name) => becameIneligibleMemory.removeItem(name),
+      setItem: (name, value) => becameIneligibleMemory.setItem(name, value),
+    }
+    const becameIneligible = Accounts.create({
+      chain: 42431,
+      clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+      fetch: (input, init) => {
+        becameIneligibleRequests.push(String(input))
+        return globalThis.fetch(input, init)
+      },
+      plugins: [
+        Plugin.from({
+          hooks: {
+            async restore(context) {
+              await Promise.resolve()
+              context.config.redirectUri = 'myapp://callback'
+            },
+          },
+          id: 'mutate-ineligible',
+        }),
+      ],
+      redirectUri: 'https://app.example/callback',
+      store: becameIneligibleStore,
+      url: 'http://127.0.0.1:9',
+    })
+    const ineligibleSession = await becameIneligible.session.get({
+      reauthorize: true,
+    })
+
+    const becameEligibleRequests: string[] = []
+    let eligibleRestores = 0
+    const becameEligible = Accounts.create({
+      chain: 42431,
+      clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+      fetch: (input) => {
+        becameEligibleRequests.push(String(input))
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: 'interaction_required',
+              reason: 'webauthn_required',
+            }),
+            {
+              headers: { 'content-type': 'application/json' },
+              status: 400,
+            },
+          ),
+        )
+      },
+      plugins: [
+        Plugin.from({
+          hooks: {
+            async restore(context) {
+              await Promise.resolve()
+              eligibleRestores += 1
+              context.config.redirectUri = 'https://app.example/callback'
+            },
+          },
+          id: 'mutate-eligible',
+        }),
+      ],
+      redirectUri: 'myapp://callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const eligibleSession = await becameEligible.session.get({
+      reauthorize: true,
+    })
+
+    expect({
+      becameEligibleRequests: becameEligibleRequests.length,
+      becameIneligibleRequests,
+      becameIneligibleSignedOutReads: becameIneligibleReads.filter((key) =>
+        key.includes(':signed-out:'),
+      ),
+      eligibleRestores,
+      eligibleSession,
+      ineligibleSession,
+    }).toMatchInlineSnapshot(`
+      {
+        "becameEligibleRequests": 1,
+        "becameIneligibleRequests": [],
+        "becameIneligibleSignedOutReads": [],
+        "eligibleRestores": 1,
+        "eligibleSession": undefined,
+        "ineligibleSession": undefined,
+      }
+    `)
+  })
+
   test('returns a saved session that holds while another instance of the session authorizes', async () => {
     const create = (store: Store.Store) =>
       Accounts.create({
