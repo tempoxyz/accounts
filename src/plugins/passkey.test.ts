@@ -190,6 +190,55 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn rejects with the reason of a signal that aborts during the read of the chain while the sign-out mark read stays open', async () => {
+    const requests: string[] = []
+    const memory = Store.memory()
+    const controller = new AbortController()
+    const reason = new Error('The user left the sign-in form.')
+    let releaseMark: (() => void) | undefined
+    const readingMark = new Promise<void>((resolve) => {
+      releaseMark = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.from({
+        getItem: async (key) => {
+          if (key.endsWith(':signed-out')) await readingMark
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    // The call runs up to its read of the chain, so the abort follows the first check.
+    const pending = accounts.passkey
+      .signIn({ accessKey: { expiry: '1h' }, signal: controller.signal })
+      .catch((error: unknown) => error)
+    controller.abort(reason)
+    const error = await pending
+    releaseMark!()
+
+    expect({
+      aborted: error === reason,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": true,
+        "requests": [],
+      }
+    `)
+  })
+
   test('signIn rejects with a `null` reason of a signal that aborted, as the app gave it', async () => {
     const accounts = create()
     const controller = new AbortController()

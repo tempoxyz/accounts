@@ -636,15 +636,18 @@ export function passkey(options: passkey.Options = {}) {
           const selecting = select(parameters)
           // An abort before `PasskeyActions.signIn` leaves `selecting` unawaited, so swallow its rejection.
           void selecting.catch(() => undefined)
-          const [, PasskeyActions] = await Promise.all([
-            loading,
-            import('../actions/passkey.js'),
-          ]).catch((error: unknown) => {
-            if (signal?.aborted) return change.fail(reason())
-            throw error
+          const importing = import('../actions/passkey.js')
+          // An abort during the chain read leaves `importing` unawaited, so swallow its rejection.
+          void importing.catch(() => undefined)
+          await loading
+          // An abort during the chain read rejects once the read settles, before the module loads.
+          if (signal?.aborted) throw reason()
+          // A failed module load after an abort keeps the abort's reason.
+          const PasskeyActions = await importing.catch((error: unknown) => {
+            throw signal?.aborted ? reason() : error
           })
-          // An abort during the chain read or module load sends no options request.
-          if (signal?.aborted) return change.fail(reason())
+          // An abort during the module load sends no options request.
+          if (signal?.aborted) throw reason()
           const account = SignIn.withAccount(context, parameters)
           const requestConfig = signal
             ? {
