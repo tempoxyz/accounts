@@ -371,7 +371,7 @@ export function redirect(options: redirect.Options = {}) {
             // A refused silent sign-in returns to the page, which would start another one, so a tab
             // tries once an hour. A start that sends no request rolls the mark back, and a failed
             // pushed request waits a minute.
-            const silentMark = silent ? markSilent(context.config) : undefined
+            const silentMark = silent ? markSilent(config) : undefined
             if (silent && !silentMark) return undefined
             let pushed = false
             try {
