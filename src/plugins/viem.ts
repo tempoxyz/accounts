@@ -2576,13 +2576,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 transport: options.transport,
               })
             : Promise.resolve(0n)
+        // A failed balance read falls back to 0n only for a single call whose refusal names
+        // required, where required + allowed is the exact minimum balance. Earlier calls of a
+        // batch can spend the token first, so required alone can sit below the account's balance.
+        const batch =
+          typeof parameters === 'object' &&
+          parameters !== null &&
+          'calls' in parameters &&
+          Array.isArray(parameters.calls) &&
+          parameters.calls.length > 1
+        const fallback =
+          failure.kind === 'balance' && !batch && failure.required !== undefined
         const needs =
           failure.kind === 'balance' &&
           failure.amount !== undefined &&
           failure.token
             ? Promise.all([
-                read(failure.token).catch(() => 0n),
-                allowance.catch(() => 0n),
+                fallback
+                  ? read(failure.token).catch(() => 0n)
+                  : read(failure.token),
+                allowance,
               ]).then(([balance, allowed]) => {
                 const total = balance + parseUnits(failure.amount!, 6) + allowed
                 const required =
