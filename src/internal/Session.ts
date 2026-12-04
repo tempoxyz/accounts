@@ -98,8 +98,10 @@ export type Rotation = {
   /** The SHA-256 digest of the refresh token that the refresh sent. */
   from: string
   /**
-   * When the replay window of the sent token started, in milliseconds since the epoch: the first
-   * pending entry of the token within the window. Absent with `to`, and in entries of earlier versions.
+   * When the replay window of the sent token started, in milliseconds since the epoch on the clock
+   * of the context that recorded it: the record of the first fetch that sent the token, which a
+   * refresh that joins the window keeps. Absent with `to`, for a token that no refresh sent, after
+   * a refresh that Tempo ID refused with a client error, and in entries of earlier versions.
    */
   sentAt?: number | undefined
   /**
@@ -169,14 +171,21 @@ export type Change = {
    */
   refused: () => boolean
   /**
-   * Records the pending rotation of the refresh token that a change with `sent` sends, before its
-   * request. Rejects when the store cannot record it, so the change sends no request.
+   * Records the pending rotation of the refresh token that a change with `sent` sends, at its first
+   * fetch, after the client assertion and the DPoP proof, so the replay window starts at the send.
+   * Rejects when the store cannot record it, so the change sends no request.
    */
-  prepare: () => Promise<void>
+  prepare: (options?: {
+    /**
+     * The start of the replay window that another refresh's sends of the token opened, as the store
+     * holds it, which the record keeps. Absent, the record starts its own window now.
+     */
+    sentAt?: number | undefined
+  }) => Promise<void>
   /**
    * Removes the start of the replay window from the pending rotation that `prepare` recorded, after
-   * a refresh whose attempts rotated nothing, such as attempts that reached no network. A later
-   * refresh of the token then starts its own window. Rejects when the write fails.
+   * a refresh whose attempts rotated nothing, since Tempo ID refused each with a client error. A
+   * later refresh of the token then starts its own window. Rejects when the write fails.
    */
   unsent: () => Promise<void>
 }
@@ -957,40 +966,27 @@ export function create(options: create.Options): create.ReturnType {
     /**
      * Writes `entries` with the rotation of `from` to `to` at the end, in place of an earlier entry
      * of `from`, and returns them. Without `entries`, after a failed read, the rotation starts a list
-     * that marks earlier rotations as unknown. Without `to`, the rotation is pending or ended.
-     * Rejects when the write fails.
+     * that marks earlier rotations as unknown. Without `to`, the rotation is pending or ended, and
+     * holds `sentAt`, the start of its replay window, if any. Rejects when the write fails.
      */
     async write(
       entries: readonly Rotation[] | undefined,
       options: {
         expiresAt?: number | undefined
         from: string
+        sentAt?: number | undefined
         to?: string | undefined
-        unsent?: boolean | undefined
       },
     ): Promise<readonly Rotation[]> {
-      const { expiresAt, from, to, unsent } = options
+      const { expiresAt, from, sentAt, to } = options
       const key = digest(from)
-      const at = Date.now()
-      // A pending rotation that another refresh of the token recorded within the replay window keeps
-      // its start, so every later send of the token stays within that window.
-      const sentAt =
-        to || unsent
-          ? undefined
-          : (entries?.find(
-              (entry) =>
-                entry.from === key &&
-                !entry.to &&
-                entry.sentAt !== undefined &&
-                at - entry.sentAt <= replayWindow,
-            )?.sentAt ?? at)
       const [first, ...rest] = [
         ...(entries ?? []).filter((entry) => entry.from !== key),
         {
-          at,
+          at: Date.now(),
           ...(to && expiresAt ? { expiresAt } : {}),
           from: key,
-          ...(sentAt !== undefined ? { sentAt } : {}),
+          ...(!to && sentAt !== undefined ? { sentAt } : {}),
           ...(to ? { to } : {}),
         },
       ].slice(-rotationLimit)
@@ -1714,8 +1710,8 @@ export function create(options: create.Options): create.ReturnType {
         : undefined
       // A refresh whose record of the pending rotation fails sends no request, so it rotated nothing.
       let sending: 'possible' | 'refused' = 'possible'
-      // The start of the replay window that the record of the pending rotation holds, if any.
-      let opened: number | undefined
+      // The record of the pending rotation that opened its own replay window, if any.
+      let opened: Rotation | undefined
       /** Returns whether a change that overtakes this one completed since it started. */
       const overtaken = () =>
         machines.overtaken({
@@ -2036,7 +2032,7 @@ export function create(options: create.Options): create.ReturnType {
         },
         overtaken,
         refused: () => machines.refused({ current: context(), started }),
-        async prepare() {
+        async prepare({ sentAt } = {}) {
           if (!options.sent || !store || !history) return
           const sent = options.sent
           const known = await history
@@ -2044,22 +2040,25 @@ export function create(options: create.Options): create.ReturnType {
           // already. Its record of the successor stays, and the refresh writes none.
           if (known?.some((entry) => entry.from === digest(sent) && entry.to))
             return
+          // The fetch follows the record at once, so a window that the record opens starts at the send.
           const entries = await rotations
-            .write(known, { from: sent })
+            .write(known, { from: sent, sentAt: sentAt ?? Date.now() })
             .catch((error) => {
               sending = 'refused'
               throw error
             })
           history = Promise.resolve(entries)
-          // A window that another refresh opened keeps its start, which differs from the write time.
-          const entry = entries.find(
-            (entry) => entry.from === digest(sent) && !entry.to,
-          )
-          opened = entry?.sentAt === entry?.at ? entry?.sentAt : undefined
+          opened =
+            sentAt === undefined
+              ? entries.find(
+                  (entry) => entry.from === digest(sent) && !entry.to,
+                )
+              : undefined
         },
         async unsent() {
-          if (!options.sent || !store || opened === undefined) return
+          if (!options.sent || !store || !opened) return
           const sent = options.sent
+          const record = opened
           // Another process can have rotated the token since the record, so the write starts from
           // the store's current rotations, and only clears the window that this record opened.
           const current = await rotations.read()
@@ -2067,10 +2066,14 @@ export function create(options: create.Options): create.ReturnType {
             (entry) => entry.from === digest(sent) && !entry.to,
           )
           // Another refresh that joined the window rewrote the entry at a later time, and may have sent.
-          if (!current || entry?.sentAt !== opened || entry.at !== opened)
+          if (
+            !current ||
+            entry?.at !== record.at ||
+            entry.sentAt !== record.sentAt
+          )
             return
           history = Promise.resolve(
-            await rotations.write(current, { from: sent, unsent: true }),
+            await rotations.write(current, { from: sent }),
           )
         },
       }
@@ -2783,6 +2786,14 @@ const rotationLimit = 8
  * token returns the same tokens.
  */
 export const replayWindow = 20_000
+
+/**
+ * The most milliseconds by which the clock of another host on the store can run behind this one,
+ * which a start of the replay window that the host recorded covers. Of the 10 seconds between the
+ * replay window and the 30 seconds in which a rotated token returns the same tokens, it takes one,
+ * and leaves the rest for the last send to reach Tempo ID.
+ */
+const replaySkew = 1_000
 
 /**
  * The longest wait of an authorization for another instance's authorization of the same session, in
@@ -5067,6 +5078,38 @@ export namespace machines {
     }
 
     type ReturnType = boolean
+  }
+
+  /**
+   * Returns when the replay window of the pending rotation `entry` started, on this context's
+   * clock, or `undefined` for an entry without a start, or whose window passed at `now`. Another
+   * host on the store can run a clock behind this one, which ages the start that it recorded, so
+   * such a start counts up to `replaySkew` later. A clock that runs ahead never sets a start after
+   * `now`, since the record preceded the read.
+   */
+  export function replayStart(
+    options: machines.replayStart.Options,
+  ): machines.replayStart.ReturnType {
+    const { entry, now, shared } = options
+    if (!entry || entry.to || entry.sentAt === undefined) return undefined
+    const start = Math.min(entry.sentAt + (shared ? 0 : replaySkew), now)
+    return now - start <= replayWindow ? start : undefined
+  }
+
+  export declare namespace replayStart {
+    type Options = {
+      /** The rotation of the sent token that the store holds. Absent without one. */
+      entry: Rotation | undefined
+      /** A time after the read of `entry`, in milliseconds since the epoch. */
+      now: number
+      /**
+       * Whether every context on the store reads this context's clock, as on one device or in one
+       * process.
+       */
+      shared: boolean
+    }
+
+    type ReturnType = number | undefined
   }
 
   /**

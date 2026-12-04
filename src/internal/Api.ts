@@ -862,8 +862,8 @@ export async function refresh(
   // client assertion or the DPoP proof, keeps its own error.
   const config = {
     ...auth,
-    fetch: ((input, init) => {
-      const timeout = sent?.()
+    fetch: (async (input, init) => {
+      const timeout = await sent?.()
       if (timeout !== undefined)
         timer = setTimeout(() => controller.abort(), timeout)
       return (auth.fetch ?? globalThis.fetch)(input, {
@@ -897,12 +897,13 @@ export declare namespace refresh {
     /** The latest refresh token. */
     refreshToken: string
     /**
-     * Called when the fetch starts, after the client assertion and the DPoP proof. Returns the
-     * milliseconds that the attempt waits for its response, or `undefined` for no deadline. If it
-     * throws, the refresh sends no request, and rejects with its error. Only a caller that resends an
-     * unanswered attempt sets a deadline, such as a refresh of the instance's session.
+     * Called when the fetch starts, after the client assertion and the DPoP proof, which waits for it.
+     * Resolves with the milliseconds that the attempt waits for its response, or `undefined` for no
+     * deadline. If it rejects, the refresh sends no request, and rejects with its error. Only a
+     * caller that resends an unanswered attempt sets a deadline, such as a refresh of the instance's
+     * session.
      */
-    sent?: (() => number | undefined) | undefined
+    sent?: (() => Promise<number | undefined>) | undefined
   }
 }
 

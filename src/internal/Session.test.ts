@@ -2536,6 +2536,62 @@ describe('machines.session', () => {
     `)
   })
 
+  describe('replayStart', () => {
+    const from = '0xdigest'
+    const cases = [
+      ['no rotation', undefined, true, undefined],
+      [
+        'a rotation of an earlier version, without a start',
+        { at: 0, from },
+        true,
+        undefined,
+      ],
+      [
+        'a completed rotation',
+        { at: 0, from, to: 'refresh-token-1' },
+        true,
+        undefined,
+      ],
+      [
+        'a start within the window, on one clock',
+        { at: 0, from, sentAt: 10_000 },
+        true,
+        10_000,
+      ],
+      [
+        'a start past the window, on one clock',
+        { at: 0, from, sentAt: 9_000 },
+        true,
+        undefined,
+      ],
+      [
+        "a start that another host's clock, behind this one, ages past the window",
+        { at: 0, from, sentAt: 9_000 },
+        false,
+        10_000,
+      ],
+      [
+        "a start past the window by more than another host's clock can run behind",
+        { at: 0, from, sentAt: 8_000 },
+        false,
+        undefined,
+      ],
+      [
+        "a start that another host's clock, ahead of this one, sets after the read",
+        { at: 0, from, sentAt: 90_000 },
+        false,
+        30_000,
+      ],
+    ] as const
+
+    for (const [name, entry, shared, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.replayStart({ entry, now: 30_000, shared })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('endsOnReload', () => {
     const cases = [
       ["another context's sign-out", renewed, undefined, undefined, true],

@@ -101,9 +101,6 @@ export function refresh(
       sent: refreshToken,
       update: true,
     })
-    // The store records the pending rotation before Tempo ID can rotate the token, so no context
-    // revokes a rotated token as a reuse. A refresh whose record fails sends no request.
-    await change.prepare().catch(change.fail)
     const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
       ?.locks
     // Only a browser's Web Locks span every context on the store: its pages and workers, which
@@ -147,16 +144,19 @@ export function refresh(
     // When the first attempt's fetch started, after its client assertion and DPoP proof. Absent, no
     // attempt reached the network, so no rotation can have started.
     let firstSentAt: number | undefined
-    // The pending rotation of the sent token that another refresh recorded within the replay window,
-    // such as another tab's, whose attempts went unanswered while this one waited for the lock. Its
-    // sends started the window, so the retries here stay within it too.
-    const earlier = rotations?.find(
-      (entry) =>
-        entry.from === sentDigest &&
-        !entry.to &&
-        entry.sentAt !== undefined &&
-        Date.now() - entry.sentAt <= InternalSession.replayWindow,
-    )?.sentAt
+    // The pending rotation of the sent token that another refresh recorded, such as another tab's,
+    // whose attempts went unanswered while this one waited for the lock.
+    const joined = rotations?.find(
+      (entry) => entry.from === sentDigest && !entry.to,
+    )
+    // When the replay window of its sends started on this context's clock, while it runs. Its sends
+    // started the window, so the retries here stay within it too. A store that only this device or
+    // process holds reads one clock, and another host's clock can run behind this one.
+    const earlier = InternalSession.machines.replayStart({
+      entry: joined,
+      now: Date.now(),
+      shared: spansContexts || context.config.store?.local === true,
+    })
     /**
      * Returns when the replay window of the sent token started, or `undefined` before any send. The
      * window of another refresh's sends also bounds this refresh's first send, which resends the token.
@@ -173,7 +173,15 @@ export function refresh(
     const send = () =>
       Api.refresh(context.config, {
         refreshToken,
-        sent() {
+        async sent() {
+          // The store records the pending rotation before Tempo ID can rotate the token, so no
+          // context revokes a rotated token as a reuse. The record follows the client assertion and
+          // the DPoP proof, so its replay window starts at the send. A refresh whose record fails
+          // sends no request.
+          if (firstSentAt === undefined)
+            await change.prepare({
+              sentAt: earlier === undefined ? undefined : joined?.sentAt,
+            })
           const start = windowStart()
           if (
             start !== undefined &&
@@ -305,12 +313,10 @@ export function refresh(
       }
       throw new Error('Unreachable.')
     })().catch(async (error: unknown) => {
-      // A refresh whose attempts reached no network, or met only client errors, rotated nothing, so
-      // the window that its record opened guards no rotation, and a later refresh starts its own.
-      if (
-        (firstSentAt === undefined || rotatedNothing) &&
-        earlier === undefined
-      )
+      // A refresh whose attempts met only client errors rotated nothing, so the window that its
+      // record opened guards no rotation, and a later refresh starts its own. A refresh whose
+      // attempts reached no network recorded none.
+      if (rotatedNothing && earlier === undefined)
         await change.unsent().catch(() => undefined)
       // A refused refresh token never refreshes again, so the session ends. A device that stays
       // offline keeps its token, so it signs in again only when Tempo ID refuses the token.

@@ -5827,7 +5827,7 @@ describe('session.refresh', () => {
     await first.session.refresh().catch(() => undefined)
     const rotations = (await store.getItem(
       `tempo-id:session:["${url}","https://tabs.example.com",1337]:rotated`,
-    )) as readonly { sentAt?: number | undefined; to?: string | undefined }[]
+    )) as readonly unknown[] | undefined
     const error = await second.session
       .refresh()
       .catch((error: Accounts.RequestError) => error.code)
@@ -5835,20 +5835,12 @@ describe('session.refresh', () => {
 
     expect({
       error,
-      rotations: rotations.map((entry) => ({
-        sentAt: entry.sentAt !== undefined,
-        to: entry.to !== undefined,
-      })),
+      rotations,
       sends: sends.length,
     }).toMatchInlineSnapshot(`
       {
         "error": "temporarily_unavailable",
-        "rotations": [
-          {
-            "sentAt": false,
-            "to": false,
-          },
-        ],
+        "rotations": undefined,
         "sends": 4,
       }
     `)
@@ -5993,6 +5985,135 @@ describe('session.refresh', () => {
       {
         "error": "temporarily_unavailable",
         "sends": 0,
+        "status": "signedIn",
+      }
+    `)
+  })
+
+  test('starts the replay window that a refresh records at its first fetch, after a slow client assertion', async () => {
+    const store = Store.memory()
+    // When the client assertion ended, and the start of the replay window that the store holds at
+    // the first fetch. Tempo ID refuses the client.
+    let assertedAt: number | undefined
+    let sentAt: number | undefined
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      // The server answers after its read of the store, which the refresh's fetch waits for.
+      void store.getItem(`${name}:rotated`).then((rotations) => {
+        sentAt = (
+          rotations as readonly { sentAt?: number | undefined }[] | undefined
+        )?.[0]?.sentAt
+        response.writeHead(401, { 'content-type': 'application/json' })
+        response.end('{"error":"invalid_client"}')
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        const startedAt = Date.now()
+        await expect
+          .poll(() => Date.now() - startedAt, { interval: 50, timeout: 5_000 })
+          .toBeGreaterThan(500)
+        assertedAt = Date.now()
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      recordedAfterAssertion:
+        sentAt !== undefined &&
+        assertedAt !== undefined &&
+        sentAt >= assertedAt,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "invalid_client",
+        "recordedAfterAssertion": true,
+      }
+    `)
+  })
+
+  test("resends within the replay window that another host on a shared store recorded with a clock that runs behind this one's", async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    // Processes on several hosts share the store, such as a database.
+    const store = Store.from({ ...Store.memory(), local: false })
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Another host sent the refresh token 18.7 seconds ago, and has no answer yet. Its clock runs
+    // 800 milliseconds behind, so its record reads 19.5 seconds ago here.
+    const sentAt = Date.now() - 19_500
+    await store.setItem(`${name}:rotated`, [
+      {
+        at: sentAt,
+        from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+        sentAt,
+      },
+    ])
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      sends: sends.length,
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "sends": 2,
         "status": "signedIn",
       }
     `)
