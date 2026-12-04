@@ -2682,11 +2682,12 @@ export function create<
     // The pending refresh can adopt tokens that another context received before this request read
     // its access token. After it, this refresh keeps the tokens that Tempo ID issued after the
     // refusal, and checks others against its own read time, as the refresh under the lock does.
-    // A failure is shared.
-    const pending = entries.at(-1)
+    // A failure is shared. The exchange after a refusal of adopted tokens holds Tempo ID's newest
+    // tokens, so it comes first.
+    const pending = exchanging_last.get(refusedToken) ?? entries.at(-1)?.promise
     const promise: Promise<Recovery> = (
       pending
-        ? pending.promise.then((result) => {
+        ? pending.then((result) => {
             const { received, session } = result
             if (!session || received) return result
             const replaced =
