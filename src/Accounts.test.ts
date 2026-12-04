@@ -7494,6 +7494,166 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('sends one refresh request for a request whose access token a refresh adopted, when the API refuses it during the exchange of a last refusal that joined that refresh', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    const requests: string[] = []
+    const user = { email: 'user@example.com', id: 'user_1' }
+    let refusedB = false
+    let refusedA = false
+    let reading = false
+    let gate: Promise<void> | undefined
+    let held = false
+    let save: () => void = () => {}
+    const saved = new Promise<void>((resolve) => (save = resolve))
+    // The read of the refresh after the refusal of the second request waits until the API refused
+    // the resend of the first request. After the token response, the store holds each read, as a
+    // slow store does, so the instance holds the adopted access token after the response.
+    const store = Store.from({
+      async getItem(key) {
+        if (refusedB) {
+          reading = true
+          gate ??= (async () => {
+            await expect.poll(() => refusedA).toBe(true)
+            const refusedAt = Date.now()
+            await expect.poll(() => Date.now()).toBeGreaterThan(refusedAt + 20)
+          })()
+          await gate
+        }
+        if (requests.includes('POST /oauth2/token')) {
+          held = true
+          await saved
+        }
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const refused = () =>
+      Response.json(
+        { error: 'invalid_token' },
+        {
+          headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+          status: 401,
+        },
+      )
+    // Another context, such as another tab, refreshes and saves its tokens, in a later millisecond
+    // than the refused request read its token.
+    const other = async (token: string) => {
+      const sentAt = Date.now()
+      await expect.poll(() => Date.now()).toBeGreaterThan(sentAt)
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token-' + token,
+            expiresAt: Date.now() + 300_000,
+            receivedAt: Date.now(),
+            refreshToken: 'refresh-token-' + token,
+            user,
+          }),
+        },
+        version: 0,
+      })
+    }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        // A revocation of a replaced refresh token runs in the background, so the test ignores it.
+        if (pathname === '/oauth2/revoke') return new Response(null)
+        if (pathname === '/oauth2/token') {
+          // An exchange ends in a later millisecond than it starts, as over a network.
+          const sentAt = Date.now()
+          await expect.poll(() => Date.now()).toBeGreaterThan(sentAt)
+          requests.push(`${request.method} ${pathname}`)
+          return Response.json({
+            access_token: 'access-token-new',
+            expires_in: 300,
+            refresh_token: 'refresh-token-new',
+            token_type: 'Bearer',
+          })
+        }
+        const authorization = request.headers.get('authorization')
+        requests.push(`${request.method} ${pathname} ${authorization}`)
+        if (authorization === 'Bearer access-token-new')
+          return Response.json({ ok: true })
+        if (authorization === 'Bearer access-token') {
+          await other('b')
+          return refused()
+        }
+        if (authorization === 'Bearer access-token-b') {
+          if (pathname === '/b') {
+            await other('c')
+            refusedB = true
+            return refused()
+          }
+          // The API refuses the resend of the first request after the refresh of the second
+          // refusal started.
+          await expect.poll(() => reading).toBe(true)
+          refusedA = true
+          return refused()
+        }
+        return pathname === '/c' ? refused() : Response.json({ ok: true })
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 290_000,
+          receivedAt: Date.now() - 10_000,
+          refreshToken: 'refresh-token',
+          user,
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const first = accounts.session.fetch({ url: 'https://api.example.com/a' })
+    await expect
+      .poll(() => requests.includes('GET /a Bearer access-token-b'))
+      .toBe(true)
+    const second = accounts.session.fetch({ url: 'https://api.example.com/b' })
+    await expect.poll(() => held).toBe(true)
+    const receivedAt = Date.now()
+    await expect.poll(() => Date.now()).toBeGreaterThan(receivedAt)
+    const third = accounts.session.fetch({ url: 'https://api.example.com/c' })
+    await expect
+      .poll(() => requests.includes('GET /c Bearer access-token-c'))
+      .toBe(true)
+    save()
+    const responses = await Promise.all([first, second, third])
+
+    expect({
+      requests: requests.toSorted(),
+      statuses: responses.map((response) => response.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /a Bearer access-token",
+          "GET /a Bearer access-token-b",
+          "GET /a Bearer access-token-new",
+          "GET /b Bearer access-token-b",
+          "GET /b Bearer access-token-c",
+          "GET /c Bearer access-token-c",
+          "GET /c Bearer access-token-new",
+          "POST /oauth2/token",
+        ],
+        "statuses": [
+          200,
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.

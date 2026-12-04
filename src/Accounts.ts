@@ -2749,7 +2749,23 @@ export function create<
         const current = context.session.get()
         if (held && current && !sameSession(current, { other: held }))
           return { received: false, session: current }
-        return exchange()
+        const followed = exchange()
+        // The joined refresh can adopt other tokens. A refusal of those shares this exchange, so
+        // its tokens refresh once.
+        const accessToken = current?.accessToken
+        if (
+          accessToken === undefined ||
+          accessToken === refusedToken ||
+          exchanging_last.has(accessToken)
+        )
+          return followed
+        exchanging_last.set(accessToken, followed)
+        const remove = () => {
+          if (exchanging_last.get(accessToken) === followed)
+            exchanging_last.delete(accessToken)
+        }
+        followed.then(remove, remove)
+        return followed
       }
       const promise = (
         pending
