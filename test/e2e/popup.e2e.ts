@@ -263,6 +263,7 @@ test.describe('popup', () => {
         const window = await Playwright.popup(page, {
           open: () => Playwright.start(page, { name: 'Sign in with a signal' }),
         })
+        await expect(Playwright.form(window)).toBeVisible()
         await capture('popup', window)
         return window
       })
