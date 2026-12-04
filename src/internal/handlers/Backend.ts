@@ -322,14 +322,15 @@ export function create(options: create.Options): create.ReturnType {
       ],
     }))
       headers.append('set-cookie', cookie)
-    // The newest check names itself, so the callback of an earlier one replaces no session.
-    if (options.check)
+    // The newest `prompt=none` sign-in names itself, so the callback of an earlier one replaces no
+    // session after a check, and extends no mark that a later start saved.
+    if (options.silent)
       headers.append(
         'set-cookie',
         BackendCookie.serialize({
           maxAge: pendingMaxAge,
           name: BackendCookie.names.switch,
-          value: `${id}${options.check.keyed ? '!' : ''}`,
+          value: `${id}${options.check?.keyed ? '!' : ''}`,
         }),
       )
     return new Response(null, { headers, status: 302 })
@@ -668,6 +669,8 @@ export function create(options: create.Options): create.ReturnType {
     const saved = entry.silent
       ? BackendCookie.get(request, { name: BackendCookie.names.presence })
       : undefined
+    // Only the newest `prompt=none` sign-in observed the saved mark.
+    const newest = entry.silent && check.id === entry.id
     if (entry.silent && (previous || entry.check)) {
       const outcome = (() => {
         if (entry.check && check.id !== entry.id) return 'superseded'
@@ -688,10 +691,10 @@ export function create(options: create.Options): create.ReturnType {
         headers.set('location', path)
       }
       // The resolved sign-in keeps its mark for as long as a session cookie.
-      if (saved && outcome !== 'superseded' && outcome !== 'unknown')
+      if (saved && newest && outcome !== 'superseded' && outcome !== 'unknown')
         headers.append('set-cookie', presenceCookie({ value: saved }))
-      // The check that the switch cookie names ends here, so the cookie names no finished check.
-      if (entry.check && check.id === entry.id)
+      // The sign-in that the switch cookie names ends here, so the cookie names no finished one.
+      if (newest)
         headers.append(
           'set-cookie',
           BackendCookie.serialize({ name: BackendCookie.names.switch }),
@@ -722,8 +725,13 @@ export function create(options: create.Options): create.ReturnType {
     }
     headers.set('location', path)
     headers.append('set-cookie', sessionCookie(result.session))
-    if (saved && !(previous || entry.check))
-      headers.append('set-cookie', presenceCookie({ value: saved }))
+    if (newest && !(previous || entry.check)) {
+      if (saved) headers.append('set-cookie', presenceCookie({ value: saved }))
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.switch }),
+      )
+    }
     for (const cookie of signedInCookies(request, { silent: entry.silent }))
       headers.append('set-cookie', cookie)
     return new Response(null, { headers, status: 302 })
