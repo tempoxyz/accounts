@@ -316,7 +316,7 @@ describe('backend', () => {
     `)
   })
 
-  test('rejects an end whose write of the index fails after the session is gone, and a logout token still finds its entry', async () => {
+  test('resolves an end whose write of the index fails after the session is gone, and a logout token still finds its entry', async () => {
     // The database refuses every write of the index of a `sid` while the refusal is on.
     const database = new PGlite()
     await database.exec(
@@ -356,8 +356,238 @@ describe('backend', () => {
     }).toMatchInlineSnapshot(`
       {
         "ended": undefined,
-        "failed": true,
+        "failed": false,
         "found": true,
+      }
+    `)
+  })
+
+  test.each(['lock', 'update'] as const)(
+    'keeps the entry of a session that another instance saves and links under the ID of an ended session of its sid, with tokens of the same second, on a store with %s',
+    async (kind) => {
+      const base =
+        kind === 'lock'
+          ? Store.memory()
+          : await (async () => {
+              const database = new PGlite()
+              await database.exec(
+                'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
+              )
+              return Store.postgres({
+                query: (text, values) => database.query(text, [...values]),
+              })
+            })()
+      const config = Accounts.from({ clientId: 'https://app.example.com' })
+      const other = BackendSessions.create(config, { store: base })
+      const part = (value: unknown) =>
+        Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+      const idToken = [
+        part({ alg: 'RS256' }),
+        part({ sid: 'sid_1' }),
+        'signature',
+      ].join('.')
+      // Both sessions hold tokens that Tempo ID issued in the same second.
+      const accessToken = [
+        part({ alg: 'RS256' }),
+        part({ iat: Math.floor(Date.now() / 1000) }),
+        'signature',
+      ].join('.')
+      const id = 'session_1'
+      const replaced: Promise<unknown>[] = []
+      // Another instance on the store saves and links a session under the ID once the end deletes the
+      // ended one, before the end writes the index.
+      const store = Store.from({
+        ...base,
+        async removeItem(key) {
+          await base.removeItem(key)
+          if (key !== `tempo-id:session:${id}` || replaced.length > 0) return
+          const replacement = {
+            ...session({ expiry: 60 }),
+            accessToken,
+            idToken,
+          }
+          replaced.push(
+            other.save({ id, session: replacement }).then(() =>
+              other.link({
+                expiresAt: BackendSessions.expiresAt(replacement),
+                id,
+                issuedAt: BackendSessions.issuedAt(accessToken),
+                sid: 'sid_1',
+              }),
+            ),
+          )
+          await replaced[0]
+        },
+      })
+      const sessions = BackendSessions.create(config, { store })
+      await sessions.save({
+        id,
+        session: { ...session({ expiry: 60 }), accessToken, idToken },
+      })
+      await sessions.link({
+        id,
+        issuedAt: BackendSessions.issuedAt(accessToken),
+        sid: 'sid_1',
+      })
+
+      await sessions.end({ id, revoke: false })
+      const entries = await sessions.close({ sid: 'sid_1' })
+
+      expect({
+        found: entries.map((entry) => entry.id).includes(id),
+        kept: (await sessions.get({ id }))?.id === id,
+        replaced: replaced.length,
+      }).toMatchInlineSnapshot(`
+      {
+        "found": true,
+        "kept": true,
+        "replaced": 1,
+      }
+    `)
+    },
+  )
+
+  test('writes no index at an end on a store without lock or update, so a link of another instance at the same time stays, and the entry stays for a logout token', async () => {
+    const memory = Store.memory()
+    const writes: string[] = []
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => {
+        if (key.startsWith('tempo-id:sid:')) writes.push(`removeItem ${key}`)
+        return memory.removeItem(key)
+      },
+      setItem: (key, value, options) => {
+        if (key.startsWith('tempo-id:sid:')) writes.push(`setItem ${key}`)
+        return memory.setItem(key, value, options)
+      },
+    })
+    const accounts = instance({ store })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+    writes.length = 0
+
+    await accounts.backend.end({ id, revoke: false })
+    const index = (await memory.getItem('tempo-id:sid:sid_1')) as {
+      entries: { id: string }[]
+    }
+
+    expect({
+      ended: await accounts.backend.get({ id }),
+      entries: index.entries.map((entry) => entry.id === id),
+      writes,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": undefined,
+        "entries": [
+          true,
+        ],
+        "writes": [],
+      }
+    `)
+  })
+
+  test("returns the disconnection's revoked and remaining access keys when the write of the index fails after the session is gone", async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          remaining: [
+            {
+              address: '0x0000000000000000000000000000000000000002',
+              reason: 'webauthn_required',
+            },
+          ],
+          revoked: [
+            {
+              address: '0x0000000000000000000000000000000000000001',
+              transaction: null,
+            },
+          ],
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const memory = Store.memory()
+    // The store refuses each write of an index that the set names.
+    const refused = new Set<string>()
+    const refuse = (key: string) => {
+      if (refused.has(key)) throw new Error('refused')
+    }
+    const store = Store.from({
+      ...memory,
+      async removeItem(key) {
+        refuse(key)
+        return memory.removeItem(key)
+      },
+      async setItem(key, value, options) {
+        refuse(key)
+        return memory.setItem(key, value, options)
+      },
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store })],
+      url: `http://127.0.0.1:${port}`,
+    })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+    refused.add('tempo-id:sid:sid_1')
+
+    const report = await accounts.backend.disconnect({ id })
+    const index = (await memory.getItem('tempo-id:sid:sid_1')) as {
+      entries: { id: string }[]
+    }
+
+    expect({
+      ended: await accounts.backend.get({ id }),
+      entries: index.entries.map((entry) => entry.id === id),
+      report,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": undefined,
+        "entries": [
+          true,
+        ],
+        "report": {
+          "remaining": [
+            {
+              "address": "0x0000000000000000000000000000000000000002",
+              "reason": "webauthn_required",
+            },
+          ],
+          "revoked": [
+            {
+              "address": "0x0000000000000000000000000000000000000001",
+              "transaction": null,
+            },
+          ],
+        },
+        "requests": [
+          "POST /v1/connection/disconnect",
+        ],
       }
     `)
   })
