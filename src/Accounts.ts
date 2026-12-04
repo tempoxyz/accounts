@@ -731,9 +731,9 @@ export type Accounts<
        *   call sends no account read, since no session cookie reaches Tempo ID there, and waits for
        *   no authorization in progress, which can wait for the read. If the load finds an expired
        *   session, it revokes the session's refresh token in the background.
-       * @throws {SignedOutError} Outside a page, when Tempo ID refuses the access token and the
-       *   refresh token. `cause` holds the refresh's `RequestError`. On a page, the read sends the
-       *   session cookie instead.
+       * @throws {SignedOutError} Outside a page, when Tempo ID refuses an access token that targets
+       *   Tempo ID alone and its refresh token. `cause` holds the refresh's `RequestError`. On a
+       *   page, the read sends the session cookie instead.
        * @throws {SignedOutError} Outside a page, when the session ends during the refresh, such as
        *   at a sign-out in another context. `cause` holds the read's refusal.
        * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
@@ -752,7 +752,8 @@ export type Accounts<
        *     creation request.
        *   - `invalid_token`: The `accessToken` parameter is expired or revoked, its session ended,
        *     or it belongs to another app. Or Tempo ID refuses the session's access token, and the
-       *     session holds no refresh token, or the refreshed one. Sign in again.
+       *     session holds no refresh token, the token targets an external `resource` (which skips
+       *     refresh), or Tempo ID refuses the refreshed token too. Sign in again.
        *   - `invalid_dpop_proof`: `accessToken` is a DPoP token, and the instance holds no `dpop`
        *     key or another one than the one that bound it. The call sends no request.
        *   - `invalid_field`: The instance's `clientId` is not a valid client ID, `chain` names no
@@ -2627,20 +2628,21 @@ export function create<
     return await read(accessToken).catch(async (error: unknown) => {
       // Tempo ID refuses a live access token of the session when the user's Tempo ID session ended
       // elsewhere, such as at a logout in another app. One refresh tells that from a stale token:
-      // new tokens read again, and a refused refresh token ends the session. Tokens issued for an
-      // external resource are always refused on Tempo ID's own routes, and a refreshed token keeps
-      // the same audience, so skip refreshing them.
-      if (
-        !(error instanceof RequestError) ||
-        error.reason !== 'invalid_token' ||
-        Api.grant(config, accessToken).resource
-      )
+      // new tokens read again, and a refused refresh token ends the session.
+      if (!(error instanceof RequestError) || error.reason !== 'invalid_token')
         throw error
       const current = context.session.get()
       const ended = await (async () => {
         // An overlapping call's refused refresh can have ended the session already.
         if (!current) return { cause: error }
         if (Session.subject(current) !== subject) throw new SignedOutError()
+        // Tokens issued for an external resource are always refused on Tempo ID's own routes,
+        // and a refreshed token keeps the same audience, so skip refreshing them.
+        if (
+          current.accessToken &&
+          Api.grant(config, current.accessToken).resource
+        )
+          throw error
         // Another call can have replaced the refused token already, and then the read sends its token.
         if (current.accessToken !== accessToken) return undefined
         if (!current.refreshToken) throw error
