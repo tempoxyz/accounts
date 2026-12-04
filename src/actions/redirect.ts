@@ -390,6 +390,7 @@ export declare namespace createUrl {
  * response, such as offline, throws `server_error` with status 0 and `signedIn`. A fault before the
  * request, such as in the client assertion or the DPoP proof, throws `server_error` with status 0,
  * `signedIn`, and the fault as its `cause`. Its message names the client assertion and the DPoP key.
+ * A refused client authentication, such as for a rotated client secret, throws `invalid_client`.
  *
  * @example
  * ```ts
@@ -658,6 +659,24 @@ async function redeem(auth: Config, options: redeem.Options) {
           'Invalid code: the code is wrong, expired, or already redeemed. Start sign-in again.',
         signedIn: true,
         status: error.status,
+      })
+    // The issuer refuses the client authentication of a confidential app, such as a rotated secret,
+    // with `invalid_client` and a description that names no fix.
+    if (
+      error instanceof RequestError &&
+      error.code === 'invalid_client' &&
+      error.reason === undefined
+    )
+      throw new RequestError({
+        cause: error,
+        code: error.code,
+        field: error.field,
+        message:
+          "Refused client authentication: the issuer does not accept the app's `clientSecret` or `clientAssertion` for its `clientId`. Check them, then sign in again.",
+        meta: error.meta,
+        signedIn: true,
+        status: error.status,
+        uri: error.uri,
       })
     if (error instanceof RequestError) throw signedIn(error)
     // The user signed in on Tempo ID's pages, so the error is `signedIn` too, which ends the app's

@@ -43,7 +43,7 @@ import * as Popup from '../internal/Popup.js'
 import * as Sheet from '../internal/Sheet.js'
 import type { Store } from '../Store.js'
 import * as Funding from './funding.js'
-import * as redirect from './redirect.js'
+import type * as redirect from './redirect.js'
 
 /**
  * The browser blocked the popup, since `signIn` ran outside a user gesture such as a click.
@@ -855,9 +855,10 @@ async function authorize<
     }
     // Tempo ID redeemed the code of a request in the web message mode, and posted its authorization.
     if ('authorization' in callback) {
+      const { handleResult } = await import('./redirect.js')
       const authorization = (() => {
         try {
-          return redirect.handleResult({
+          return handleResult({
             accessKey: rest.accessKey,
             authorization: callback.authorization,
             // Only a request that the page builds asks for the web message mode, so `pending` is set.
@@ -893,11 +894,13 @@ async function authorize<
     // nothing. No caller then holds the tokens that the redemption returns, so they are revoked.
     const redemption = backend
       ? undefined
-      : redirect.handleCallback(auth, {
-          accessKey: rest.accessKey,
-          pending: pending!,
-          url: callbackUrl,
-        })
+      : import('./redirect.js').then((redirect) =>
+          redirect.handleCallback(auth, {
+            accessKey: rest.accessKey,
+            pending: pending!,
+            url: callbackUrl,
+          }),
+        )
     const authorization = (await Promise.race([
       redemption ?? complete(auth, { ...backend!, url: callbackUrl }),
       aborted,
