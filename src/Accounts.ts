@@ -2572,18 +2572,18 @@ export function create<
     options: Core.refresh.Options = {},
   ): Promise<Session.Any | undefined> => {
     const adopts = options.requestedAt !== undefined
-    // A refresh without a refusal asks for an exchange. It waits for a refresh that can skip one,
-    // and then sends its own.
-    if (rotating?.adopts && !adopts) {
-      const next = () => refresh(options)
-      return rotating.promise.then(next, next)
-    }
-    if (rotating) return rotating.promise
-    const promise = loadCore()
-      .then((Core) => Core.refresh(context, options))
-      .finally(() => {
-        if (rotating?.promise === promise) rotating = undefined
-      })
+    if (rotating && (adopts || !rotating.adopts)) return rotating.promise
+    // A refresh without a refusal asks for an exchange, which a refresh after a refusal can skip.
+    // Its own call starts now and waits for the lock, so it sends no request if the earlier refresh
+    // received new tokens, and it throws the earlier refresh's error, such as a refused refresh
+    // token.
+    const earlier = rotating?.promise
+    const own = loadCore().then((Core) => Core.refresh(context, options))
+    const promise = (
+      earlier ? Promise.all([earlier, own]).then(([, session]) => session) : own
+    ).finally(() => {
+      if (rotating?.promise === promise) rotating = undefined
+    })
     rotating = { adopts, promise }
     return promise
   }

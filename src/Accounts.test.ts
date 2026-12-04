@@ -3512,23 +3512,30 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('sends its own refresh at a session.refresh beside a refusal whose refresh adopts the tokens that another context received', async () => {
+  /**
+   * Calls session.refresh while the refresh after the API's refusal of session.fetch waits at its
+   * read of the stored session. With `other`, another context saved tokens during the request. With
+   * `refused`, Tempo ID refuses the refresh token.
+   */
+  async function refreshBesideRefusal(options: {
+    other: boolean
+    refused: boolean
+  }) {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
     const memory = Store.memory()
     const requests: string[] = []
     const user = { email: 'user@example.com', id: 'user_1' }
-    let refused = false
-    // The refresh after the refusal waits at its read of the stored session, until the test calls
-    // session.refresh.
+    let refusal = false
     let reading: () => void = () => {}
     const read = new Promise<void>((resolve) => (reading = resolve))
     let release: () => void = () => {}
     const released = new Promise<void>((resolve) => (release = resolve))
+    // A store of `Store.from` is not local, so the refresh sends a refused refresh token once more.
     const store = Store.from({
       async getItem(key) {
-        if (key === name && refused) {
-          refused = false
+        if (key === name && refusal) {
+          refusal = false
           reading()
           await released
         }
@@ -3543,8 +3550,15 @@ describe('session.fetch', () => {
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
+        // A revocation of a replaced refresh token runs in the background, so the tests ignore it.
+        if (pathname === '/oauth2/revoke') return new Response(null)
         if (pathname === '/oauth2/token') {
+          // An exchange ends in a later millisecond than it starts, as over a network.
+          const sentAt = Date.now()
+          await expect.poll(() => Date.now()).toBeGreaterThan(sentAt)
           requests.push(`${request.method} ${pathname}`)
+          if (options.refused)
+            return Response.json({ error: 'invalid_grant' }, { status: 400 })
           return Response.json({
             access_token: 'access-token-new',
             expires_in: 300,
@@ -3557,19 +3571,20 @@ describe('session.fetch', () => {
         if (authorization !== 'Bearer access-token')
           return Response.json({ ok: true })
         // Another context, such as another tab, refreshed during the request and saved its tokens.
-        await memory.setItem(name, {
-          state: {
-            session: Session.from({
-              accessToken: 'access-token-other',
-              expiresAt: Date.now() + 300_000,
-              receivedAt: Date.now(),
-              refreshToken: 'refresh-token-other',
-              user,
-            }),
-          },
-          version: 0,
-        })
-        refused = true
+        if (options.other)
+          await memory.setItem(name, {
+            state: {
+              session: Session.from({
+                accessToken: 'access-token-other',
+                expiresAt: Date.now() + 300_000,
+                receivedAt: Date.now(),
+                refreshToken: 'refresh-token-other',
+                user,
+              }),
+            },
+            version: 0,
+          })
+        refusal = true
         return Response.json(
           { error: 'invalid_token' },
           {
@@ -3600,27 +3615,60 @@ describe('session.fetch', () => {
       url: 'https://api.example.com/notes',
     })
     await read
-    const refreshed = accounts.session.refresh()
+    const refreshed = accounts.session.refresh().then(
+      (session) => session?.accessToken,
+      (error: Accounts.RequestError) => error.code,
+    )
     release()
-    const [response, session] = await Promise.all([pending, refreshed])
+    const [response, result] = await Promise.all([pending, refreshed])
 
-    // The other context records no rotation of `refresh-token`, so the instance revokes it at the
-    // adoption, as at another context's sign-in.
+    return { requests: requests.toSorted(), result, status: response.status }
+  }
 
-    expect({
-      accessToken: session?.accessToken,
-      requests: requests.toSorted(),
-      status: response.status,
-    }).toMatchInlineSnapshot(`
+  test('sends its own refresh at a session.refresh beside a refusal whose refresh adopts the tokens that another context received', async () => {
+    const result = await refreshBesideRefusal({ other: true, refused: false })
+
+    expect(result).toMatchInlineSnapshot(`
       {
-        "accessToken": "access-token-new",
         "requests": [
           "POST /notes Bearer access-token",
           "POST /notes Bearer access-token-other",
-          "POST /oauth2/revoke null",
           "POST /oauth2/token",
         ],
+        "result": "access-token-new",
         "status": 200,
+      }
+    `)
+  })
+
+  test('sends one refresh at a session.refresh beside a refusal whose refresh rotates the refresh token', async () => {
+    const result = await refreshBesideRefusal({ other: false, refused: false })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes Bearer access-token",
+          "POST /notes Bearer access-token-new",
+          "POST /oauth2/token",
+        ],
+        "result": "access-token-new",
+        "status": 200,
+      }
+    `)
+  })
+
+  test('throws the refusal of the refresh token at a session.refresh beside a refusal whose refresh Tempo ID refuses', async () => {
+    const result = await refreshBesideRefusal({ other: false, refused: true })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes Bearer access-token",
+          "POST /oauth2/token",
+          "POST /oauth2/token",
+        ],
+        "result": "invalid_grant",
+        "status": 401,
       }
     `)
   })
