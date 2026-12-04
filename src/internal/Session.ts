@@ -309,6 +309,17 @@ export function create(options: create.Options): create.ReturnType {
   /** Returns the machine's context. */
   const context = () => actor!.getSnapshot().context
 
+  /** Runs `onSignIn` hooks while tracking active runs in the session machine. */
+  async function runSignIn(session: Session.Any) {
+    if (!onSignIn) return
+    actor?.send({ type: 'signInHooks.start' })
+    try {
+      await onSignIn(session)
+    } finally {
+      actor?.send({ type: 'signInHooks.end' })
+    }
+  }
+
   // The read of `replaceLapsed` in progress, and the version it started at, which a load at the same
   // version shares.
   let lapsed: { run: Promise<void>; version: number } | undefined
@@ -365,7 +376,7 @@ export function create(options: create.Options): create.ReturnType {
         // The plugins' hooks run for a session that the instance adopts in place of none, as for
         // another tab's message. They run beside the load, since a caller of the load can hold the
         // lock that a hook takes.
-        void (async () => onSignIn?.(stored))().catch(() => undefined)
+        void runSignIn(stored).catch(() => undefined)
       }
       return
     }
@@ -699,7 +710,7 @@ export function create(options: create.Options): create.ReturnType {
     // the reload can hold the lock that a hook takes.
     const session = context().session
     if (options.hooks && machines.signsIn({ current, session }))
-      void (async () => onSignIn?.(session!))().catch(() => undefined)
+      void runSignIn(session!).catch(() => undefined)
     // Another context's sign-out emptied the session. Its message then finds no session here, so the
     // reload runs the sign-out hooks. An expired session that the reload keeps for its renewal is no
     // sign-out.
@@ -834,7 +845,7 @@ export function create(options: create.Options): create.ReturnType {
     // A session that the first read set came from the store too, so its drop revokes it as before.
     revokeDropped(current, { since })
     return machines.signsIn({ current: held, session })
-      ? async () => onSignIn?.(session!)
+      ? () => runSignIn(session!)
       : undefined
   }
 
@@ -1664,7 +1675,7 @@ export function create(options: create.Options): create.ReturnType {
             if (!session) return
             // A sign-in clears the signed-out mark, as `change.commit` clears the machine's.
             if (!options.update) markedLocal = false
-            await onSignIn?.(session)
+            await runSignIn(session)
           },
           fail: (error) => Promise.reject(error),
           overtaken: () => false,
@@ -1977,7 +1988,7 @@ export function create(options: create.Options): create.ReturnType {
                 await yieldTo(overwritten, { kept, replaced, since: readAt })
               else await revokeReplaced(overwritten, readAt)
             })
-          if (kept) await onSignIn?.(kept)
+          if (kept) await runSignIn(kept)
           if (kept && unread) onMoved?.(kept)
         },
         fail: async (error, failure = {}) => {
@@ -2081,6 +2092,17 @@ export function create(options: create.Options): create.ReturnType {
         actor.send({ type: 'read.end' })
       }
     },
+    async refresh(fn) {
+      if (!actor) return await fn()
+      actor.send({ type: 'refresh.start' })
+      try {
+        return await fn()
+      } finally {
+        actor.send({ type: 'refresh.end' })
+      }
+    },
+    refreshBlocked: () =>
+      actor ? machines.refreshBlocked(actor.getSnapshot()) : false,
     reload,
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: () => rotations.read(),
@@ -2635,6 +2657,16 @@ export declare namespace create {
      * any deferred subscription load runs then.
      */
     read: <value>(fn: () => Promise<value>) => Promise<value>
+    /**
+     * Runs `fn`, a token refresh, while tracking it in the session machine so a nested call from
+     * `onSignIn` hooks does not deadlock on the refresh in progress.
+     */
+    refresh: <value>(fn: () => Promise<value>) => Promise<value>
+    /**
+     * Returns whether a nested refresh would deadlock with a refresh in progress whose commit is
+     * awaiting `onSignIn` hooks.
+     */
+    refreshBlocked: () => boolean
     /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
@@ -3289,6 +3321,14 @@ export namespace machines {
       readStart: assign((args) => ({
         reads: args.context.reads + 1,
       })),
+      /** Counts a token refresh that settled. */
+      refreshEnd: assign((args) => ({
+        refreshes: Math.max(0, args.context.refreshes - 1),
+      })),
+      /** Counts a token refresh that started. */
+      refreshStart: assign((args) => ({
+        refreshes: args.context.refreshes + 1,
+      })),
       /**
        * Empties the session at a refusal marked `signedIn`, and counts the refusal and the change.
        * The refused sign-in can be another user's, so outside an authorization it ends the renewal.
@@ -3351,6 +3391,14 @@ export namespace machines {
           },
         }
       }),
+      /** Counts a run of `onSignIn` hooks that settled. */
+      signInHooksEnd: assign((args) => ({
+        signInHooks: Math.max(0, args.context.signInHooks - 1),
+      })),
+      /** Counts a run of `onSignIn` hooks that started. */
+      signInHooksStart: assign((args) => ({
+        signInHooks: args.context.signInHooks + 1,
+      })),
       /**
        * Empties the session at a sign-out, which overtakes every change that started before it. It
        * ends the expired session too, so no authorization shows it again.
@@ -3449,12 +3497,14 @@ export namespace machines {
       marked: false,
       moved: undefined,
       reads: 0,
+      refreshes: 0,
       refusals: 0,
       refusing: [],
       renewing: undefined,
       session: undefined,
       signedOut: undefined,
       signingOut: undefined,
+      signInHooks: 0,
       signIns: 0,
       signOuts: 0,
       version: 0,
@@ -3490,6 +3540,8 @@ export namespace machines {
         { actions: 'readEnd' },
       ],
       'read.start': { actions: 'readStart' },
+      'refresh.end': { actions: 'refreshEnd' },
+      'refresh.start': { actions: 'refreshStart' },
       // The end of a refusal changes no value of `select`.
       'refusal.end': { actions: 'refused' },
       'refusal.start': { actions: 'refusing' },
@@ -3500,6 +3552,8 @@ export namespace machines {
         { actions: 'set', guard: 'saved', target: '.settling' },
         { actions: ['set', 'save'], target: '.settling' },
       ],
+      'signInHooks.end': { actions: 'signInHooksEnd' },
+      'signInHooks.start': { actions: 'signInHooksStart' },
       signOut: { actions: ['signOut', 'advance', 'save'], target: '.settling' },
       'signOut.empty': { actions: ['empty', 'save'], target: '.settling' },
       'signOut.finish': { actions: 'finish' },
@@ -3613,6 +3667,8 @@ export namespace machines {
        * subscription's initial load until they settle.
        */
       reads: number
+      /** The number of token refreshes in progress on this instance. */
+      refreshes: number
       /**
        * The number of refusals marked `signedIn` that emptied the session. Each one overtakes an
        * update that started before it, as a sign-out does.
@@ -3647,6 +3703,8 @@ export namespace machines {
             runs: number
           }
         | undefined
+      /** The number of `onSignIn` hook runs in progress on this instance. */
+      signInHooks: number
       /** The number of sign-ins, which overtake a restore that started before them. */
       signIns: number
       /** The number of sign-outs, which overtake every change that started before them. */
@@ -3728,6 +3786,14 @@ export namespace machines {
           type: 'read.start'
         }
       | {
+          /** A token refresh settled. */
+          type: 'refresh.end'
+        }
+      | {
+          /** A token refresh started. */
+          type: 'refresh.start'
+        }
+      | {
           /** The end of a refusal emptied the store, or failed. */
           type: 'refusal.end'
           /** The user of the session that the refusal ended. */
@@ -3782,6 +3848,14 @@ export namespace machines {
           signIn?: boolean | undefined
           /** A change set the session. */
           type: 'set'
+        }
+      | {
+          /** A run of `onSignIn` hooks settled. */
+          type: 'signInHooks.end'
+        }
+      | {
+          /** A run of `onSignIn` hooks started. */
+          type: 'signInHooks.start'
         }
       | {
           /** A sign-out emptied the session, and overtakes every change that started before it. */
@@ -4824,6 +4898,14 @@ export namespace machines {
    */
   export function hydrates(snapshot: machines.session.Snapshot): boolean {
     return !snapshot.context.loaded && snapshot.context.reads === 0
+  }
+
+  /**
+   * Returns whether a nested refresh would deadlock with a refresh in progress whose commit is
+   * awaiting `onSignIn` hooks.
+   */
+  export function refreshBlocked(snapshot: machines.session.Snapshot): boolean {
+    return snapshot.context.refreshes > 0 && snapshot.context.signInHooks > 0
   }
 
   /**

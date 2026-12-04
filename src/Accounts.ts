@@ -2176,9 +2176,6 @@ export function create<
       () => undefined,
     )
   }
-  // Tracks active `afterSignIn` hooks so a refresh commit does not deadlock on a nested refresh.
-  let signingIn = 0
-
   const session = InternalSession.create({
     chainId: chain.get,
     enabled,
@@ -2188,13 +2185,8 @@ export function create<
     name,
     onMoved: readMoved,
     async onSignIn(session) {
-      signingIn += 1
-      try {
-        for (const plugin of plugins)
-          await plugin.hooks?.afterSignIn?.(context, session)
-      } finally {
-        signingIn -= 1
-      }
+      for (const plugin of plugins)
+        await plugin.hooks?.afterSignIn?.(context, session)
     },
     async onSignOut() {
       // The preloaded payment frame shows the payment of the session that loaded it.
@@ -2520,11 +2512,11 @@ export function create<
     const resolved = await (async () => {
       if (current.expiresAt - 30_000 > Date.now())
         return { session: current, token: current.accessToken }
-      refreshing ??= Refresh.refresh(context, { margin: 30_000 }).finally(
-        () => {
+      refreshing ??= session
+        .refresh(() => Refresh.refresh(context, { margin: 30_000 }))
+        .finally(() => {
           refreshing = undefined
-        },
-      )
+        })
       // A token that stays valid for the request serves it while the refresh runs beside it, so no
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
@@ -2613,9 +2605,11 @@ export function create<
 
   /** Refreshes the session's tokens. Overlapping calls share one request. */
   const refresh = () =>
-    (rotating ??= Refresh.refresh(context).finally(() => {
-      rotating = undefined
-    }))
+    (rotating ??= session
+      .refresh(() => Refresh.refresh(context))
+      .finally(() => {
+        rotating = undefined
+      }))
 
   /**
    * Runs `fn` with `initial`'s live access token. If Tempo ID refuses a Tempo ID-audience access
@@ -2650,7 +2644,7 @@ export function create<
       ) {
         if (!current.refreshToken)
           throw replaced ? new SignedOutError({ expired: true }) : error
-        if (signingIn > 0 && (rotating || refreshing)) throw error
+        if (session.refreshBlocked()) throw error
         const refusal = await refresh().then(
           () => undefined,
           (refusal: unknown) => refusal,

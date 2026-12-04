@@ -125,9 +125,16 @@ describe('machines.session', () => {
 
       // A logout in progress is a run of a sign-out in progress, and a run never ends below zero.
       const inconsistent = snapshots.filter((snapshot) => {
-        const { deferred, loaded, logouts, reads, signingOut } =
-          snapshot.context
-        if (reads < 0) return true
+        const {
+          deferred,
+          loaded,
+          logouts,
+          reads,
+          refreshes,
+          signInHooks,
+          signingOut,
+        } = snapshot.context
+        if (reads < 0 || refreshes < 0 || signInHooks < 0) return true
         if (deferred && (loaded || reads === 0)) return true
         if (logouts.running < 0) return true
         if (logouts.running > logouts.started) return true
@@ -175,6 +182,36 @@ describe('machines.session', () => {
       expect(resumed).toEqual([1])
       expect(actor.getSnapshot().context.deferred).toBe(false)
       expect(machines.hydrates(actor.getSnapshot())).toBe(false)
+    })
+
+    test('blocks a nested refresh only while both a refresh and sign-in hooks run', () => {
+      const actor = createActor(machines.session).start()
+      const blocked = () => machines.refreshBlocked(actor.getSnapshot())
+
+      expect(blocked()).toBe(false)
+
+      // A refresh without sign-in hooks does not block.
+      actor.send({ type: 'refresh.start' })
+      expect(blocked()).toBe(false)
+
+      // Overlapping sign-in hooks during a refresh block a nested refresh.
+      actor.send({ type: 'signInHooks.start' })
+      expect(blocked()).toBe(true)
+
+      // A second overlapping refresh keeps the block until every refresh settles.
+      actor.send({ type: 'refresh.start' })
+      actor.send({ type: 'refresh.end' })
+      expect(blocked()).toBe(true)
+      actor.send({ type: 'refresh.end' })
+      expect(blocked()).toBe(false)
+
+      // Sign-in hooks alone do not block.
+      actor.send({ type: 'refresh.start' })
+      expect(blocked()).toBe(true)
+      actor.send({ type: 'signInHooks.end' })
+      expect(blocked()).toBe(false)
+      actor.send({ type: 'refresh.end' })
+      expect(blocked()).toBe(false)
     })
 
     test('reads the store for the kept expired session once while authorizations run, until another one starts, a change, or the last one ends', () => {
@@ -2762,6 +2799,17 @@ describe('machines.session', () => {
       !snapshot.context.loaded && snapshot.context.reads < 1
         ? [{ type: 'read.start' }]
         : [],
+    // A refresh ends only after it starts.
+    'refresh.end': (snapshot) =>
+      snapshot.context.refreshes > 0 ? [{ type: 'refresh.end' }] : [],
+    // Refreshes run while signed in without authorizations or sign-outs, one at a time in the graph.
+    'refresh.start': (snapshot) =>
+      !snapshot.matches('signedIn') ||
+      snapshot.context.authorizations > 0 ||
+      snapshot.context.refreshes > 0 ||
+      snapshot.context.signingOut
+        ? []
+        : [{ type: 'refresh.start' }],
     // A refusal's end follows only its refusal.
     'refusal.end': (snapshot) =>
       snapshot.context.refusing.map((userId) => ({
@@ -2783,6 +2831,17 @@ describe('machines.session', () => {
       { session: undefined, type: 'set' },
       { renewing: expired, session: undefined, type: 'set' },
     ],
+    // A sign-in hook run ends only after it starts.
+    'signInHooks.end': (snapshot) =>
+      snapshot.context.signInHooks > 0 ? [{ type: 'signInHooks.end' }] : [],
+    // Sign-in hooks run while signed in without authorizations or sign-outs, one at a time in the graph.
+    'signInHooks.start': (snapshot) =>
+      !snapshot.matches('signedIn') ||
+      snapshot.context.authorizations > 0 ||
+      snapshot.context.signInHooks > 0 ||
+      snapshot.context.signingOut
+        ? []
+        : [{ type: 'signInHooks.start' }],
     // A run empties the session once, after it starts.
     signOut: (snapshot) =>
       (snapshot.context.signingOut?.pending ?? 0) > 0
@@ -2856,11 +2915,15 @@ describe('machines.session', () => {
       ...events['logout.unknown'](snapshot),
       ...events['read.end'](snapshot),
       ...events['read.start'](snapshot),
+      ...events['refresh.end'](snapshot),
+      ...events['refresh.start'](snapshot),
       ...events['refusal.end'](snapshot),
       ...events['refusal.start'](snapshot),
       ...events['renewing.move'](snapshot),
       ...events.save(snapshot),
       ...events.set(snapshot),
+      ...events['signInHooks.end'](snapshot),
+      ...events['signInHooks.start'](snapshot),
       ...events.signOut(snapshot),
       ...events['signOut.empty'](snapshot),
       ...events['signOut.finish'](snapshot),
@@ -2881,10 +2944,12 @@ describe('machines.session', () => {
         logouts,
         marked,
         reads,
+        refreshes,
         refusing,
         renewing,
         session,
         signedOut,
+        signInHooks,
         signingOut,
         version,
       } = snapshot.context
@@ -2899,10 +2964,16 @@ describe('machines.session', () => {
         logouts.running,
         marked,
         !loaded ? reads : 0,
+        snapshot.matches('signedIn') && authorizations === 0 && !signingOut
+          ? refreshes > 0
+          : false,
         refusing.length > 0,
         renewing?.refreshToken,
         session?.refreshToken,
         signedOut === version,
+        snapshot.matches('signedIn') && authorizations === 0 && !signingOut
+          ? signInHooks > 0
+          : false,
         signingOut,
       ])
     },
