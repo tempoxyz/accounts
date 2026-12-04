@@ -146,9 +146,9 @@ export class LimitError extends Error {
   /** The charge's amount, in the units of its token. */
   readonly amount: string
   /**
-   * The access key's limit of the token that is left, in its units. Absent for a token that the
-   * signed limits do not name, and of which the chain holds no limit left. The chain reads 0 both for
-   * such a token and for a limit that `updateLimit` raised and the access key spent.
+   * The access key's limit of the token that is left, in its units. Absent if the access key holds
+   * no limit of the token that a charge spends: the signed limits do not name the token, its signed
+   * limit pays only network fees, or `updateLimit` raised a limit that the access key spent.
    */
   readonly limit: string | undefined
   /** The charge's token. */
@@ -157,7 +157,7 @@ export class LimitError extends Error {
   constructor(options: LimitError.Options) {
     super(
       options.limit === undefined
-        ? `The charge is in token ${options.token}, which the access key's signed limits do not name, and the access key has no limit of the token left. Sign in with an access key whose limits name the token.`
+        ? `The charge is in token ${options.token}, of which the access key holds no limit that a charge spends. Sign in with an access key whose limits name the token.`
         : `The charge of ${options.amount} exceeds the access key's limit of ${options.limit} left for token ${options.token}. Sign in with an access key whose limit covers the charge.`,
       options.cause === undefined ? undefined : { cause: options.cause },
     )
@@ -174,9 +174,9 @@ export declare namespace LimitError {
     /** The chain's refusal of the charge. Absent for a charge that the payer refuses before it signs. */
     cause?: unknown
     /**
-     * The access key's limit of the token that is left, in its units. Absent for a token that the
-     * signed limits do not name, and of which the chain holds no limit left. The chain reads 0 both for
-     * such a token and for a limit that `updateLimit` raised and the access key spent.
+     * The access key's limit of the token that is left, in its units. Absent if the access key holds
+     * no limit of the token that a charge spends: the signed limits do not name the token, its signed
+     * limit pays only network fees, or `updateLimit` raised a limit that the access key spent.
      */
     limit?: string | undefined
     /** The charge's token. */
@@ -2190,7 +2190,8 @@ async function assertLimit(options: {
   if (held && (metadata.isRevoked || (sends && amount <= remaining))) return
   // The chain holds no limit of a token that the signed limits do not name, unless `updateLimit`
   // raised one. It reads 0 both for no limit and for a raised limit that is spent, so the error
-  // names no limit for either, and its message states only that no limit of the token is left.
+  // names no limit for either. Its message states only that no limit spends the token, which also
+  // holds for a limit that pays only fees.
   const named = limit !== undefined || remaining > 0n
   const left = held && sends && named ? remaining : limit
   throw new LimitError({
