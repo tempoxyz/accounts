@@ -2701,12 +2701,21 @@ export function create<
         (exchanging_recovery?.accessToken === refusedToken
           ? exchanging_recovery.promise
           : undefined) ?? recovering.get(refusedToken)?.at(-1)?.promise
+      // The instance holds the refused access token here. A sign-in of another user, or for another
+      // resource, during the joined refresh ends the call, so the exchange never rotates its grant.
+      const held = context.session.get()
+      const force = (): Promise<Recovery> | Recovery => {
+        const current = context.session.get()
+        if (held && current && !sameSession(current, { other: held }))
+          return { received: false, session: current }
+        return exchange()
+      }
       const promise = (
         pending
           ? pending.then(
               (result) =>
-                result.received && result.session ? result : exchange(),
-              () => exchange(),
+                result.received && result.session ? result : force(),
+              () => force(),
             )
           : exchange()
       ).finally(() => {
