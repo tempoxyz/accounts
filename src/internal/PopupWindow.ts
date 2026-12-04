@@ -7,8 +7,8 @@
 import type { Config } from '../Accounts.js'
 import * as FrameTrust from './FrameTrust.js'
 
-/** Reserved popups attached to action options without mutating or leaking keys onto them. */
-const reservations = new WeakMap<object, Reserved>()
+/** Non-enumerable symbol holding a reserved popup on internal action options. */
+const reservation = Symbol('accounts.popup')
 
 /** A popup window reserved synchronously within a user gesture. */
 export type Reserved = {
@@ -25,21 +25,19 @@ export function activated() {
 }
 
 /**
- * Attaches a reserved popup to a shallow copy of `options` that preserves its prototype and own
- * descriptors without mutating `options`, invoking getters, or letting an object spread forward
- * the reservation to a retry.
+ * Attaches a reserved popup to an internal action options object as a non-enumerable symbol
+ * property, so `Object.keys`, `JSON.stringify`, and object spreads do not forward it to retries.
  */
 export function attach<options extends object>(
   options: options,
   value: Reserved | undefined,
 ): options {
   if (value === undefined) return options
-  const copy = Object.create(
-    Object.getPrototypeOf(options),
-    Object.getOwnPropertyDescriptors(options),
-  ) as options
-  reservations.set(copy, value)
-  return copy
+  return Object.defineProperty(options, reservation, {
+    configurable: true,
+    enumerable: false,
+    value,
+  })
 }
 
 /**
@@ -62,7 +60,9 @@ export function openPopup(url: string) {
 
 /** Reads a reserved popup attached to `options`, if any. */
 export function read(options: object): Reserved | undefined {
-  return reservations.get(options)
+  return Object.prototype.hasOwnProperty.call(options, reservation)
+    ? (options as { [reservation]?: Reserved })[reservation]
+    : undefined
 }
 
 /**

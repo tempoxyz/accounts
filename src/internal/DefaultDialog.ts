@@ -49,19 +49,42 @@ export function plugin(): Dialog {
   let loading: Promise<Dialog> | undefined
   // The loaded plugin, whose hooks run without a wait. A sign-in registers only once it loads.
   let loaded_plugin: Dialog | undefined
+  // Pre-opened popup handed synchronously into the loaded dialog action without mutating or cloning
+  // the caller's parameters object.
+  let pendingReserved: PopupWindow.Reserved | undefined
   // Sign-in actors awaiting the dialog chunk, so a sign-out or another user's sign-in cancels them.
   const waiting = new Set<Pending>()
+
+  /** Consumes the popup reserved for the synchronously-invoked loaded dialog action. */
+  const takeReserved = () => {
+    const value = pendingReserved
+    pendingReserved = undefined
+    return value
+  }
+
+  /** Passes `reserved` into `fn` across the synchronous start of an async dialog action. */
+  const hand = <value>(
+    reserved: PopupWindow.Reserved | undefined,
+    fn: () => value,
+  ): value => {
+    pendingReserved = reserved
+    try {
+      return fn()
+    } finally {
+      pendingReserved = undefined
+    }
+  }
 
   /** Cancels each pre-load sign-in that a sign-out overtook. */
   const cancelOvertaken = () => {
     for (const entry of waiting)
-      if (entry.overtaken()) entry.actor.send({ type: 'session.signedOut' })
+      if (entry.overtaken()) entry.send({ type: 'session.signedOut' })
   }
 
   /** Loads the dialog plugin once. A failed load, such as offline, lets the next call try again. */
   function load() {
     loading ??= import('./DefaultDialogLoader.js')
-      .then((module) => (loaded_plugin = module.create()))
+      .then((module) => (loaded_plugin = module.create(takeReserved)))
       .catch((error: unknown) => {
         loading = undefined
         throw error
@@ -103,6 +126,10 @@ export function plugin(): Dialog {
                 signal,
               })
             : undefined
+          if (signal?.aborted) {
+            reserved?.popup?.close()
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          }
           let handed = false
           try {
             const loaded = await PopupWindow.until(
@@ -111,11 +138,10 @@ export function plugin(): Dialog {
               ),
               signal,
             )
-            const forwarded = reserved
-              ? PopupWindow.attach(parameters ?? {}, reserved)
-              : parameters
             handed = true
-            return await loaded.revokeAccessKey(forwarded)
+            return await hand(reserved, () =>
+              loaded.revokeAccessKey(parameters),
+            )
           } finally {
             if (!handed) reserved?.popup?.close()
           }
@@ -147,6 +173,10 @@ export function plugin(): Dialog {
                 signal,
               })
             : undefined
+          if (signal?.aborted) {
+            reserved?.popup?.close()
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          }
           const actor = createActor(
             machines.signIn.provide({
               actions: {
@@ -156,7 +186,10 @@ export function plugin(): Dialog {
               },
             }),
           ).start()
-          const entry: Pending = { actor, overtaken: change.overtaken }
+          const send = (event: machines.signIn.Event) => {
+            if (actor.getSnapshot().status === 'active') actor.send(event)
+          }
+          const entry: Pending = { overtaken: change.overtaken, send }
           waiting.add(entry)
           let abortError: unknown
           const onAbort = () => {
@@ -166,16 +199,22 @@ export function plugin(): Dialog {
               error.name = 'AbortError'
               abortError = error
             }
-            actor.send({ type: 'abort' })
+            send({ type: 'abort' })
           }
           signal?.addEventListener('abort', onAbort, { once: true })
+          const detach = () => {
+            waiting.delete(entry)
+            signal?.removeEventListener('abort', onAbort)
+            actor.stop()
+          }
           void (async () => {
             await context.session.settled()
             const session = await context.session
               .load()
               .catch(() => context.session.get())
-            actor.send({
-              session: session ?? context.session.renewing(),
+            const current = session ?? context.session.renewing()
+            send({
+              subject: current ? Session.subject(current) : undefined,
               type: 'restore.settled',
             })
           })()
@@ -184,7 +223,7 @@ export function plugin(): Dialog {
           void get().then(
             (resolved) => {
               loaded = resolved
-              actor.send({
+              send({
                 overtaken: change.overtaken(),
                 type: 'chunk.loaded',
               })
@@ -195,27 +234,23 @@ export function plugin(): Dialog {
               } catch (unloaded) {
                 loadError = unloaded
               }
-              actor.send({ type: 'chunk.failed' })
+              send({ type: 'chunk.failed' })
             },
           )
           let handed = false
           try {
             const final = await waitFor(actor, machines.done)
+            detach()
             if (!machines.handed(final)) {
               const reason = machines.failure(final)
               if (reason === 'aborted') throw abortError
               if (reason === 'failed') throw loadError
               throw new SupersededError()
             }
-            const forwarded = reserved
-              ? PopupWindow.attach(parameters ?? {}, reserved)
-              : parameters
             handed = true
-            return await loaded!.signIn(forwarded)
+            return await hand(reserved, () => loaded!.signIn(parameters))
           } finally {
-            waiting.delete(entry)
-            signal?.removeEventListener('abort', onAbort)
-            actor.stop()
+            detach()
             if (!handed) reserved?.popup?.close()
           }
         }) as dialog.signIn.Fn,
@@ -231,17 +266,18 @@ export function plugin(): Dialog {
                   signal,
                 })
               : undefined
+          if (signal?.aborted) {
+            reserved?.popup?.close()
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          }
           let handed = false
           try {
             const loaded = await PopupWindow.until(
               get().catch((error: unknown) => Api.unloaded(error)),
               signal,
             )
-            const forwarded = reserved
-              ? PopupWindow.attach(parameters, reserved)
-              : parameters
             handed = true
-            return await loaded.signMessage(forwarded)
+            return await hand(reserved, () => loaded.signMessage(parameters))
           } finally {
             if (!handed) reserved?.popup?.close()
           }
@@ -264,6 +300,10 @@ export function plugin(): Dialog {
                 signal,
               })
             : undefined
+          if (signal?.aborted) {
+            reserved?.popup?.close()
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          }
           let handed = false
           try {
             const loaded = await PopupWindow.until(
@@ -272,11 +312,10 @@ export function plugin(): Dialog {
               ),
               signal,
             )
-            const forwarded = reserved
-              ? PopupWindow.attach(parameters, reserved)
-              : parameters
             handed = true
-            return await loaded.updateAccessKey(forwarded)
+            return await hand(reserved, () =>
+              loaded.updateAccessKey(parameters),
+            )
           } finally {
             if (!handed) reserved?.popup?.close()
           }
@@ -355,8 +394,9 @@ export function plugin(): Dialog {
     // A sign-out or another user's sign-in cancels pre-load and loaded sign-ins in progress.
     hooks: {
       afterSignIn(context, session) {
+        const subject = Session.subject(session)
         for (const entry of waiting)
-          entry.actor.send({ session, type: 'session.signedIn' })
+          entry.send({ subject, type: 'session.signedIn' })
         return loaded_plugin?.hooks?.afterSignIn?.(context, session)
       },
       afterSignOut(context) {
@@ -389,10 +429,10 @@ type Actions = ReturnType<NonNullable<Dialog['actions']>>
 
 /** A pre-load sign-in actor paired with its session change check. */
 type Pending = {
-  /** The actor coordinating the pre-load sign-in lifecycle. */
-  actor: machines.signIn.Actor
   /** Returns whether a sign-out overtook this sign-in. */
   overtaken: () => boolean
+  /** Sends an event to the pre-load sign-in actor while it is still active. */
+  send: (event: machines.signIn.Event) => void
 }
 
 /**
@@ -504,7 +544,7 @@ export namespace machines {
       recordHeld: assign({
         held: (args) => {
           assertEvent(args.event, 'restore.settled')
-          return args.event.session
+          return args.event.subject
         },
       }),
       recordSuperseded: assign({ failure: () => 'superseded' as const }),
@@ -512,7 +552,7 @@ export namespace machines {
     guards: {
       differentUser: (args) => {
         assertEvent(args.event, 'session.signedIn')
-        return !Session.same(args.context.held, args.event.session)
+        return args.context.held !== args.event.subject
       },
       overtaken: (args) => {
         assertEvent(args.event, 'chunk.loaded')
@@ -601,8 +641,8 @@ export namespace machines {
     export type Context = {
       /** Why the pre-load sign-in cancelled, when in `cancelled`. */
       failure: Failure | undefined
-      /** The session held once startup restore settled, or `undefined` while restoring or signed out. */
-      held: Session.Any | undefined
+      /** The subject held once startup restore settled, or `undefined` while restoring or signed out. */
+      held: string | undefined
     }
 
     /** An event of {@link signIn}. */
@@ -622,14 +662,14 @@ export namespace machines {
           type: 'chunk.loaded'
         }
       | {
-          /** The session held after startup restore settled, or `undefined` when signed out. */
-          session: Session.Any | undefined
+          /** The subject held after startup restore settled, or `undefined` when signed out. */
+          subject: string | undefined
           /** Startup session restore settled. */
           type: 'restore.settled'
         }
       | {
-          /** The session that signed in while the chunk loaded. */
-          session: Session.Any
+          /** The subject that signed in while the chunk loaded. */
+          subject: string
           /** Another sign-in committed a session while the chunk loaded. */
           type: 'session.signedIn'
         }

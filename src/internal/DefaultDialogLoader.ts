@@ -3,9 +3,10 @@
  * `accounts/plugins` do not share a dynamic namespace object with `DefaultDialog`.
  * @module
  */
-import { dialog } from '../plugins/dialog.js'
+import { create as createDialog } from '../plugins/dialog.js'
+import type * as PopupWindow from './PopupWindow.js'
 
 /** Creates the default `dialog` plugin instance. */
-export function create() {
-  return dialog()
+export function create(takeReserved?: () => PopupWindow.Reserved | undefined) {
+  return createDialog({}, takeReserved)
 }

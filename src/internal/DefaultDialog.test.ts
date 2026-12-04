@@ -5,27 +5,11 @@
 import { describe, expect, test } from 'vite-plus/test'
 import { createActor } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
-import * as Session from '../Session.js'
 import { machines } from './DefaultDialog.js'
 
 describe('machines.signIn', () => {
-  const userA = Session.from({
-    accessToken: 'token-a',
-    expiresAt: 100,
-    refreshToken: 'refresh-a',
-    user: { email: 'tempo-id-test+a@example.org', id: 'user_a' },
-  })
-  const userAUpdated = Session.from({
-    ...userA,
-    accessToken: 'token-a-2',
-    expiresAt: 200,
-  })
-  const userB = Session.from({
-    accessToken: 'token-b',
-    expiresAt: 100,
-    refreshToken: 'refresh-b',
-    user: { email: 'tempo-id-test+b@example.org', id: 'user_b' },
-  })
+  const userA = 'user_a'
+  const userB = 'user_b'
 
   test('hands off when the chunk loads without being overtaken and does not close the popup', () => {
     const closed: string[] = []
@@ -35,8 +19,8 @@ describe('machines.signIn', () => {
       }),
     ).start()
 
-    actor.send({ session: userA, type: 'restore.settled' })
-    actor.send({ session: userAUpdated, type: 'session.signedIn' })
+    actor.send({ subject: userA, type: 'restore.settled' })
+    actor.send({ subject: userA, type: 'session.signedIn' })
     actor.send({ overtaken: false, type: 'chunk.loaded' })
 
     const snapshot = actor.getSnapshot()
@@ -65,12 +49,12 @@ describe('machines.signIn', () => {
       }),
     ).start()
 
-    actor.send({ session: userB, type: 'session.signedIn' })
+    actor.send({ subject: userB, type: 'session.signedIn' })
     expect(actor.getSnapshot().value).toBe('restoring')
     expect(closed).toEqual([])
 
-    actor.send({ session: userA, type: 'restore.settled' })
-    actor.send({ session: userB, type: 'session.signedIn' })
+    actor.send({ subject: userA, type: 'restore.settled' })
+    actor.send({ subject: userB, type: 'session.signedIn' })
 
     const snapshot = actor.getSnapshot()
     expect({
@@ -161,15 +145,15 @@ describe('machines.signIn', () => {
       'restore.settled': (state) =>
         state.matches('restoring')
           ? [
-              { session: undefined, type: 'restore.settled' },
-              { session: userA, type: 'restore.settled' },
+              { subject: undefined, type: 'restore.settled' },
+              { subject: userA, type: 'restore.settled' },
             ]
           : [],
       'session.signedIn': (state) =>
         state.matches('settled')
           ? [
-              { session: userAUpdated, type: 'session.signedIn' },
-              { session: userB, type: 'session.signedIn' },
+              { subject: userA, type: 'session.signedIn' },
+              { subject: userB, type: 'session.signedIn' },
             ]
           : [],
       'session.signedOut': (state) =>
@@ -181,7 +165,7 @@ describe('machines.signIn', () => {
       serializeState: (state) =>
         JSON.stringify({
           failure: state.context.failure,
-          held: state.context.held ? Session.subject(state.context.held) : null,
+          held: state.context.held ?? null,
           value: state.value,
         }),
     })

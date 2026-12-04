@@ -6,73 +6,31 @@ import { describe, expect, test } from 'vite-plus/test'
 import * as PopupWindow from './PopupWindow.js'
 
 describe('PopupWindow.attach', () => {
-  test('attaches without mutating the input and does not propagate across object spread', () => {
+  test('attaches non-enumerably and does not propagate across object spread or prototype inheritance', () => {
     const base = { mode: 'popup' as const }
     const reserved: PopupWindow.Reserved = { popup: null }
 
     const attached = PopupWindow.attach(base, reserved)
     const spread = { ...attached, retried: true }
+    const inherited = Object.create(attached) as typeof attached
 
-    expect(PopupWindow.read(base)).toBeUndefined()
+    expect(attached).toBe(base)
     expect(PopupWindow.read(attached)).toBe(reserved)
     expect(Object.keys(attached)).toMatchInlineSnapshot(`
       [
         "mode",
       ]
     `)
-    expect(Object.getOwnPropertySymbols(attached)).toEqual([])
+    expect(JSON.stringify(attached)).toBe('{"mode":"popup"}')
     expect(PopupWindow.read(spread)).toBeUndefined()
-  })
-
-  test('preserves inherited properties, non-enumerable properties, frozen inputs, own __proto__ keys, and lazy getters', () => {
-    const proto = {
-      mode: 'popup' as const,
-      signal: new AbortController().signal,
-    }
-    const input = Object.create(proto) as {
-      accessKey?: string
-      boom?: string
-      mode: 'popup'
-      signal: AbortSignal
-    }
-    let getterCalls = 0
-    Object.defineProperty(input, 'accessKey', {
-      enumerable: false,
-      value: '0xabc',
-    })
-    Object.defineProperty(input, 'boom', {
-      enumerable: true,
-      get() {
-        getterCalls += 1
-        throw new Error('getter should not run during attach')
-      },
-    })
-    Object.defineProperty(input, '__proto__', {
-      enumerable: true,
-      value: { polluted: true },
-    })
-    Object.freeze(input)
-    const reserved: PopupWindow.Reserved = { popup: null }
-
-    const attached = PopupWindow.attach(input, reserved)
-
-    expect(getterCalls).toBe(0)
-    expect(PopupWindow.read(attached)).toBe(reserved)
-    expect(attached.mode).toBe('popup')
-    expect(attached.signal).toBe(proto.signal)
-    expect(attached.accessKey).toBe('0xabc')
-    expect(Object.getPrototypeOf(attached)).toBe(proto)
-    expect(
-      Object.getOwnPropertyDescriptor(attached, '__proto__')?.value,
-    ).toEqual({
-      polluted: true,
-    })
+    expect(PopupWindow.read(inherited)).toBeUndefined()
   })
 
   test('returns the original object when no reservation is passed', () => {
     const base = { mode: 'popup' as const }
 
     expect(PopupWindow.attach(base, undefined)).toBe(base)
+    expect(PopupWindow.read(base)).toBeUndefined()
   })
 })
 
