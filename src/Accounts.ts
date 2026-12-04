@@ -2358,6 +2358,9 @@ export function create<
   // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let exchanging: Promise<Session.Any | undefined> | undefined
+  // The refresh in progress after a refusal, by the refused access token, which every later refusal
+  // of that access token awaits, so a refresh that fails is sent once, not once for each refusal.
+  const recovering = new Map<string, Promise<Session.Any | undefined>>()
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
@@ -2541,16 +2544,27 @@ export function create<
 
   /**
    * Refreshes the session's tokens. Overlapping calls without a refused access token share one
-   * request. With the refused access token, and when its request read it, the refresh sends no
-   * request if another refresh saved newer tokens since, such as one that started beside the
-   * refused request.
+   * request. Overlapping calls with one refused access token share one request too. With the
+   * refused access token, and when its request read it, the refresh sends no request if another
+   * refresh saved newer tokens since, such as one that started beside the refused request.
    */
   const refresh = (
     options: Core.refresh.Options = {},
   ): Promise<Session.Any | undefined> => {
     // A refresh after a refusal decides at the lock from its own refused access token, so it joins
-    // no other refresh: another refresh can return the very access token that it refused.
-    if (options.requestedAt !== undefined) return Core.refresh(context, options)
+    // no plain refresh: that refresh can return the very access token that it refused. It joins a
+    // refresh after a refusal of the same access token, whose tokens replace that access token.
+    const { refusedToken, requestedAt } = options
+    if (refusedToken !== undefined && requestedAt !== undefined) {
+      const pending = recovering.get(refusedToken)
+      if (pending) return pending
+      const promise = Core.refresh(context, options).finally(() => {
+        recovering.delete(refusedToken)
+      })
+      recovering.set(refusedToken, promise)
+      return promise
+    }
+    if (requestedAt !== undefined) return Core.refresh(context, options)
     return (exchanging ??= Core.refresh(context, options).finally(() => {
       exchanging = undefined
     }))
