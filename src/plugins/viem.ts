@@ -2404,18 +2404,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           named !== undefined && Retry.refused(error) === undefined
         // The amount that the new access key's limit of its token adds to the old limit.
         let raise: Retry.Spend | undefined
+        const feeToken = feeTokenOf(
+          chainId,
+          (parameters as { feeToken?: unknown } | undefined)?.feeToken ??
+            options.feeToken,
+        )
         // Whether `limits` hold a named spend within a fee allowance of its whole limit, which the
-        // fee takes. The limit of a token that pays the transaction's fee pays the fee too. The
-        // relay's fee payer pays each fee of a chain with a relay route. Only that band reads the
-        // token.
+        // fee takes. The limit of a token that pays the transaction's fee pays the fee too: the
+        // call's `feeToken` or the client's, else the token of the spend if it is a `USD`
+        // stablecoin. The relay's fee payer pays each fee of a chain with a relay route. Only that
+        // band reads the token.
         let paying = options.paying
         const band = async (limits: Parameters<typeof Retry.within>[0]) =>
           !!named &&
           !options.relayed &&
           !Retry.within(limits, { fees: Retry.fees, parameters: named }) &&
-          (await (paying ??= pays(named.token, { chainId, transport }).catch(
-            () => false,
-          )))
+          (feeToken
+            ? Address.isEqual(feeToken, named.token)
+            : await (paying ??= pays(named.token, { chainId, transport }).catch(
+                () => false,
+              )))
         // Returns the session, once it holds the user and account that failed. The retry sends only
         // from the account that failed, and the session can change to another user or account
         // during the read of `band`.
@@ -2546,11 +2554,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           !options.inclusive
             ? fee(failure.token, {
                 chainId,
-                feeToken: feeTokenOf(
-                  chainId,
-                  (parameters as { feeToken?: unknown } | undefined)
-                    ?.feeToken ?? options.feeToken,
-                ),
+                feeToken,
                 transport: options.transport,
               })
             : Promise.resolve(0n)

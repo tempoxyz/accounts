@@ -608,6 +608,95 @@ test.describe('access keys', () => {
       })
     })
 
+    test('requests a higher limit for a standalone transfer call of the whole limit, and keeps the limit when another token pays the fee', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const key = await Web.enter_dialog(page, {
+        accessKey: {
+          expiry: '1d',
+          limits: [
+            { limit: '5', token: 'ousd' },
+            { limit: '5', token: Chain.alphaUsd },
+          ],
+        },
+        capture,
+        code,
+        email,
+      })
+
+      await test.step('sends 1 OUSD within the limit of 5', async () => {
+        const transfer = await Playwright.send(page, {
+          amount: '1',
+          to: recipient,
+        })
+
+        expect(transfer.state).toBe('fulfilled')
+        await capture('sent within the limit')
+      })
+
+      const kept =
+        await test.step('keeps the limit of 5 for a standalone transfer of 5 OUSD whose fee alphaUSD pays', async () => {
+          await Playwright.submit_calls(page, {
+            calls: [
+              Actions.token.transfer.call({
+                amount: 5_000_000n,
+                to: recipient,
+                token: Chain.ousd,
+              }),
+            ],
+            feeToken: Chain.alphaUsd,
+          })
+          await Playwright.approve(await Playwright.dialog(page))
+
+          const transfer = await Playwright.outcome(page, {
+            name: 'Send calls',
+          })
+          expect(transfer.state).toBe('fulfilled')
+          const session = await Playwright.run(page, { name: 'Session' })
+          expect(session.value.key.id).not.toBe(key.id)
+          expect(
+            await Chain.balance({ address: recipient, token: Chain.ousd }),
+          ).toBe(6_000_000n)
+          expect(await remaining(session.value.key)).toBe(0n)
+          expect(
+            await remaining(session.value.key, { token: Chain.alphaUsd }),
+          ).toBeLessThan(5_000_000n)
+          await capture('sent with another fee token')
+          return session.value.key as Web.Key
+        })
+
+      // Without another fee token, OUSD pays the fee too, so a standalone transfer of the whole
+      // limit of 5 needs a limit of 5.1.
+      await test.step('raises the limit to 5.1 for a standalone transfer of 5 OUSD whose fee OUSD pays', async () => {
+        await Playwright.submit_calls(page, {
+          calls: [
+            Actions.token.transfer.call({
+              amount: 5_000_000n,
+              to: recipient,
+              token: Chain.ousd,
+            }),
+          ],
+        })
+        await Playwright.approve(await Playwright.dialog(page))
+
+        const transfer = await Playwright.outcome(page, { name: 'Send calls' })
+        expect(transfer.state).toBe('fulfilled')
+        const session = await Playwright.run(page, { name: 'Session' })
+        expect(session.value.key.id).not.toBe(kept.id)
+        expect(
+          await Chain.balance({ address: recipient, token: Chain.ousd }),
+        ).toBe(11_000_000n)
+        const left = await remaining(session.value.key)
+        expect(left).toBeLessThan(100_000n)
+        expect(left).toBeGreaterThan(100_000n - fee)
+        await capture('sent standalone transfer of the whole limit')
+      })
+    })
+
     test('opens the deposit page for a transfer above the balance, and sends it again', async ({
       capture,
       code,

@@ -258,16 +258,8 @@ export declare namespace call {
  * threw. A call that reverts rejects the whole transaction.
  */
 export async function calls(page: Page, options: calls.Options) {
-  await uncovered(page)
-  // A call of a `viem/tempo` action also holds its ABI and its arguments, which the form does not
-  // take.
-  const calls = options.calls.map((call) => ({ data: call.data, to: call.to }))
-  await page.getByLabel('Calls').fill(JSON.stringify(calls))
-  await page.getByLabel('Fee token').fill(options.feeToken ?? '')
-  await page
-    .getByLabel('Fields')
-    .fill(options.fields ? Json.stringify(options.fields) : '')
-  return run(page, { name: 'Send calls' })
+  await submit_calls(page, options)
+  return outcome(page, { name: 'Send calls' })
 }
 
 export declare namespace calls {
@@ -743,6 +735,24 @@ export async function submit(page: Page, options: send.Options) {
   await page.getByLabel('Recipient').fill(options.to)
   await page.getByLabel('Amount').fill(options.amount)
   await start(page, { name: 'Send OUSD' })
+}
+
+/**
+ * Starts a transaction of `options.calls` from the session of the test app on `page`, with the
+ * "Send calls" form of the page, and waits for no outcome, such as before a screen that the
+ * transaction opens. `outcome` of `Send calls` then returns what the transaction returned or threw.
+ */
+export async function submit_calls(page: Page, options: calls.Options) {
+  await uncovered(page)
+  // A call of a `viem/tempo` action also holds its ABI and its arguments, which the form does not
+  // take.
+  const calls = options.calls.map((call) => ({ data: call.data, to: call.to }))
+  await page.getByLabel('Calls').fill(JSON.stringify(calls))
+  await page.getByLabel('Fee token').fill(options.feeToken ?? '')
+  await page
+    .getByLabel('Fields')
+    .fill(options.fields ? Json.stringify(options.fields) : '')
+  await start(page, { name: 'Send calls' })
 }
 
 /**
