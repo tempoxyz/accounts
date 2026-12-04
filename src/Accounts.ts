@@ -2411,6 +2411,9 @@ export function create<
   >()
   // The exchange after a refusal of adopted tokens in progress, by the refused access token.
   const exchanging_last = new Map<string, Promise<Recovery>>()
+  // The access token that the latest refresh after a refusal adopted. A later refusal of the
+  // replaced access token reads it, so a refusal of the adopted tokens refreshes once more there too.
+  let adoption: string | undefined
   // The refresh of the `session.refresh` call in progress, with the access token that the instance
   // held when it started, so a refusal of that access token shares the tokens that it received.
   let exchanging_recovery:
@@ -2777,13 +2780,19 @@ export function create<
             return replaced ? result : exchange()
           })
         : exchange()
-    ).finally(() => {
-      const rest = (recovering.get(refusedToken) ?? []).filter(
-        (entry) => entry.promise !== promise,
-      )
-      if (rest.length > 0) recovering.set(refusedToken, rest)
-      else recovering.delete(refusedToken)
-    })
+    )
+      .then((result) => {
+        if (!result.received && result.session)
+          adoption = result.session.accessToken
+        return result
+      })
+      .finally(() => {
+        const rest = (recovering.get(refusedToken) ?? []).filter(
+          (entry) => entry.promise !== promise,
+        )
+        if (rest.length > 0) recovering.set(refusedToken, rest)
+        else recovering.delete(refusedToken)
+      })
     recovering.set(refusedToken, [...entries, { promise, requestedAt }])
     return promise
   }
@@ -2841,7 +2850,11 @@ export function create<
         if (!current) return { cause: error }
         if (Session.subject(current) !== subject) throw new SignedOutError()
         // Another call can have replaced the refused token already, and then the read sends its token.
-        if (current.accessToken !== options.accessToken) return undefined
+        // Tokens that its refresh adopted refresh once more at a refusal, as after this call's own.
+        if (current.accessToken !== options.accessToken) {
+          adopted = current.accessToken === adoption
+          return undefined
+        }
         if (!current.refreshToken) throw error
         const result = await recover({
           last: options.last,
@@ -3549,6 +3562,9 @@ export function create<
             if (!recovery) return response
             adopted = !recovery.received
           }
+          // Another call replaced the refused token already. Tokens that its refresh adopted refresh
+          // once more at a refusal, as after this call's own.
+          else adopted = current.accessToken === adoption
           // A stream body reads once, so the call returns the response. The refresh still ran, so
           // the next call sends the new token, and a refused refresh token ends the session.
           if (!Api.resendable(parameters.init?.body)) return response
