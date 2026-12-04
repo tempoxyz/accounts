@@ -2382,16 +2382,6 @@ export function create<
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
-  // Counts `session.get` and `authorize` calls in flight, so a subscription's microtask does not
-  // read the store while `loadCore` resolves and flash `signedOut` before an authorization starts.
-  let reads = 0
-  /** Tracks a read or authorization of the session from its synchronous entry until it settles. */
-  const tracking = <value>(fn: () => Promise<value>) => {
-    reads += 1
-    return fn().finally(() => {
-      reads -= 1
-    })
-  }
   /**
    * Returns the access token that authenticates a read of the user's own data, such as
    * `account.get`, in place of the session cookie. Tempo ID's own pages send its session cookie, with
@@ -2641,7 +2631,7 @@ export function create<
         (await loadCore()).upgradeAccount(context, parameters),
     },
     authorize: (parameters?: Core.authorize.Parameters) =>
-      tracking(async () =>
+      session.read(async () =>
         (await loadCore()).authorize(context, {
           ...parameters,
           renew: accessKey_option === undefined && merged.account !== false,
@@ -3113,7 +3103,7 @@ export function create<
               )?.token === true,
           })
         const read = (reauthorize: Core.getSession.Parameters['reauthorize']) =>
-          tracking(async () =>
+          session.read(async () =>
             (await loadCore()).getSession(context, {
               ...parameters,
               declined: () =>
@@ -3174,12 +3164,7 @@ export function create<
           // The page's `session.get` then renews it inside an authorization, with no `signedOut`.
           if (!restores)
             queueMicrotask(() => {
-              if (
-                reads === 0 &&
-                session.actor &&
-                !InternalSession.machines.loaded(session.actor.getSnapshot())
-              )
-                void session.load({ expired: 'keep' }).catch(() => undefined)
+              session.hydrate()
             })
           return unsubscribe
         },

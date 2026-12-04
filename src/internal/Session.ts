@@ -247,6 +247,11 @@ export function create(options: create.Options): create.ReturnType {
     ? createActor(
         machines.session.provide({
           actions: {
+            // Runs after the last tracked read settles without loading the session, so a
+            // subscription that deferred its initial load never stays on `pending`.
+            resume: () => {
+              void load({ expired: 'keep' }).catch(() => undefined)
+            },
             // The write enqueues during the event, so a `flush` right after it awaits the write.
             // The message names a sign-out, which other tabs count as one. Another empty write,
             // such as a renewal of an expired session, empties their session as `set` does.
@@ -1585,6 +1590,48 @@ export function create(options: create.Options): create.ReturnType {
     })
   }
 
+  async function load(options: Parameters<create.ReturnType['load']>[0] = {}) {
+    if (!actor) return undefined
+    // A failed read rejects, so the status stays `pending`. A device's secure store fails while
+    // the device is locked, and a returning user never shows as signed out.
+    await hydrate()
+    const session = context().session
+    // Another context can save the user's newer session after `load` emptied an expired one here,
+    // and that session can expire too. It then replaces the session that the next authorization renews.
+    if (!session && context().renewing) {
+      await replaceLapsed()
+      actor.send({ type: 'load' })
+      return context().session
+    }
+    if (!session || !Session.expired(session)) {
+      actor.send({ type: 'load' })
+      return session
+    }
+    if (options.expired === 'keep') return undefined
+    // The read and the empty write run under the lock, so a refresh in another tab never saves a
+    // successor between them, which the write would erase.
+    const empty = async () => {
+      // Another tab can hold a newer session than this instance's expired copy, which stays.
+      const latest = await reload()
+      if (!latest || !Session.expired(latest)) {
+        actor.send({ type: 'load' })
+        return { latest }
+      }
+      // The next authorization renews the expired session, and the status shows it while one runs.
+      set(undefined, { renewing: latest })
+      // The read covers the authorizations in progress, so their later loads read the store no more.
+      actor.send({ type: 'lapsed.checked' })
+      await writes?.flush()
+      return { expired: latest }
+    }
+    const result = await (options.locked ? empty() : exclusive(empty))
+    if (!result.expired) return result.latest
+    // The store no longer holds the refresh token, so no sign-out revokes it. The revocation runs
+    // beside a renewal, so the renewal waits for no round trip, and it rejects nothing.
+    void revokeExpired(result.expired)
+    return undefined
+  }
+
   return {
     actor,
     async authorize(fn, options = {}) {
@@ -1997,52 +2044,18 @@ export function create(options: create.Options): create.ReturnType {
     },
     exclusive,
     get: () => actor?.getSnapshot().context.session,
+    hydrate() {
+      if (!actor) return
+      if (machines.hydrates(actor.getSnapshot()))
+        void load({ expired: 'keep' }).catch(() => undefined)
+      else actor.send({ type: 'hydrate.defer' })
+    },
     async idle() {
       if (!actor || machines.idle(actor.getSnapshot())) return false
       await waitFor(actor, machines.idle)
       return true
     },
-    async load(options = {}) {
-      if (!actor) return undefined
-      // A failed read rejects, so the status stays `pending`. A device's secure store fails while
-      // the device is locked, and a returning user never shows as signed out.
-      await hydrate()
-      const session = context().session
-      // Another context can save the user's newer session after `load` emptied an expired one here,
-      // and that session can expire too. It then replaces the session that the next authorization renews.
-      if (!session && context().renewing) {
-        await replaceLapsed()
-        actor.send({ type: 'load' })
-        return context().session
-      }
-      if (!session || !Session.expired(session)) {
-        actor.send({ type: 'load' })
-        return session
-      }
-      if (options.expired === 'keep') return undefined
-      // The read and the empty write run under the lock, so a refresh in another tab never saves a
-      // successor between them, which the write would erase.
-      const empty = async () => {
-        // Another tab can hold a newer session than this instance's expired copy, which stays.
-        const latest = await reload()
-        if (!latest || !Session.expired(latest)) {
-          actor.send({ type: 'load' })
-          return { latest }
-        }
-        // The next authorization renews the expired session, and the status shows it while one runs.
-        set(undefined, { renewing: latest })
-        // The read covers the authorizations in progress, so their later loads read the store no more.
-        actor.send({ type: 'lapsed.checked' })
-        await writes?.flush()
-        return { expired: latest }
-      }
-      const result = await (options.locked ? empty() : exclusive(empty))
-      if (!result.expired) return result.latest
-      // The store no longer holds the refresh token, so no sign-out revokes it. The revocation runs
-      // beside a renewal, so the renewal waits for no round trip, and it rejects nothing.
-      void revokeExpired(result.expired)
-      return undefined
-    },
+    load,
     move(chainId) {
       actor?.send({ chainId, type: 'renewing.move' })
     },
@@ -2058,6 +2071,15 @@ export function create(options: create.Options): create.ReturnType {
         }
         if (hydrating === attempt) hydrating = undefined
       })
+    },
+    async read(fn) {
+      if (!actor) return await fn()
+      actor.send({ type: 'read.start' })
+      try {
+        return await fn()
+      } finally {
+        actor.send({ type: 'read.end' })
+      }
     },
     reload,
     renewing: () => actor?.getSnapshot().context.renewing,
@@ -2570,6 +2592,11 @@ export declare namespace create {
     /** Returns the session, without reading the store. */
     get: () => Session.Any | undefined
     /**
+     * Loads the saved session with `expired: 'keep'` for a status subscription when no read is in
+     * progress, or defers the load until the in-flight reads settle without loading the session.
+     */
+    hydrate: () => void
+    /**
      * Resolves once every authorization that runs now settles, except one per callback that
      * `delegate` runs, with whether it waited. Never rejects.
      */
@@ -2602,6 +2629,12 @@ export declare namespace create {
       /** Whether a failed read answers no `load`, so the next `load` reads again. Defaults to `false`. */
       retry?: boolean | undefined
     }) => Promise<void>
+    /**
+     * Runs `fn`, a `session.get` or `authorize` call, holding off a status subscription's initial
+     * load from synchronous entry until `fn` settles. If `fn` settles without loading the session,
+     * any deferred subscription load runs then.
+     */
+    read: <value>(fn: () => Promise<value>) => Promise<value>
     /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
@@ -3071,6 +3104,7 @@ export namespace machines {
         const { context, event } = args
         return {
           adopted: true,
+          deferred: false,
           loaded: true,
           // The next authorization renews the expired session that another tab emptied, or keeps
           // renewing this instance's own, as `set` does.
@@ -3092,6 +3126,8 @@ export namespace machines {
       })),
       /** Clears the signed-out mark after a change committed a session that is no update. */
       commit: assign({ marked: false }),
+      /** Records that a subscription deferred its initial load while a read was in progress. */
+      defer: assign({ deferred: true }),
       /** Counts a callback that started inside an authorization. */
       delegate: assign((args) => ({
         delegations: args.context.delegations + 1,
@@ -3211,7 +3247,7 @@ export namespace machines {
         }
       }),
       /** Records that `load` checked the stored session. */
-      load: assign({ loaded: true }),
+      load: assign({ deferred: false, loaded: true }),
       /**
        * Sets the signed-out mark after a sign-out with `everywhere` that rejected, since the browser's
        * Tempo ID session can outlive it.
@@ -3244,11 +3280,21 @@ export namespace machines {
           started: args.context.logouts.started + 1,
         },
       })),
+      /** Counts a `session.get` or `authorize` call that settled, clearing any deferred load at the last one. */
+      readEnd: assign((args) => ({
+        deferred: args.context.reads <= 1 ? false : args.context.deferred,
+        reads: Math.max(0, args.context.reads - 1),
+      })),
+      /** Counts a `session.get` or `authorize` call that started. */
+      readStart: assign((args) => ({
+        reads: args.context.reads + 1,
+      })),
       /**
        * Empties the session at a refusal marked `signedIn`, and counts the refusal and the change.
        * The refused sign-in can be another user's, so outside an authorization it ends the renewal.
        */
       refuse: assign((args) => ({
+        deferred: false,
         loaded: true,
         refusals: args.context.refusals + 1,
         renewing:
@@ -3256,6 +3302,11 @@ export namespace machines {
         session: undefined,
         version: args.context.version + 1,
       })),
+      /**
+       * Loads the saved session after the last read that deferred a subscription's load settled
+       * without loading it. `Session.ts` provides it.
+       */
+      resume: () => {},
       /** Saves `context.session` to the store. `Session.ts` provides it. */
       save: () => {},
       /** Sets the session, and counts the change, and the sign-in when it is one. */
@@ -3266,6 +3317,7 @@ export namespace machines {
           // A change of the adopted session, such as its refresh or its account read, keeps the mark.
           // A sign-in or a sign-out of the instance itself clears it.
           adopted: !!event.session && !event.signIn && context.adopted,
+          deferred: false,
           loaded: true,
           // A new session replaces the expired one that an authorization renews. Without one, the
           // next authorization renews it, also after `load` emptied it outside an authorization.
@@ -3304,6 +3356,7 @@ export namespace machines {
        * ends the expired session too, so no authorization shows it again.
        */
       signOut: assign((args) => ({
+        deferred: false,
         loaded: true,
         renewing: undefined,
         session: undefined,
@@ -3338,6 +3391,8 @@ export namespace machines {
       expiry: () => 2 ** 31 - 1,
     },
     guards: {
+      /** Whether a subscription's initial load defers to a read in progress before `load`. */
+      deferring: (args) => !args.context.loaded && args.context.reads > 0,
       /** Whether a callback inside an authorization runs. */
       delegating: (args) => args.context.delegations > 0,
       /**
@@ -3359,6 +3414,11 @@ export namespace machines {
        */
       nested: (args) =>
         args.context.delegations > 0 && args.context.authorizations === 1,
+      /** Whether the last read settled without loading the session after a subscription deferred its load. */
+      resuming: (args) =>
+        !args.context.loaded &&
+        args.context.deferred &&
+        args.context.reads === 1,
       /** Whether the store holds the session that a `set` sets, so no write follows. */
       saved: (args) => {
         assertEvent(args.event, 'set')
@@ -3381,12 +3441,14 @@ export namespace machines {
       adopted: false,
       authorizations: 0,
       checked: undefined,
+      deferred: false,
       delegations: 0,
       expired: undefined,
       loaded: false,
       logouts: { remote: 0, running: 0, started: 0, succeeded: 0, unknown: 0 },
       marked: false,
       moved: undefined,
+      reads: 0,
       refusals: 0,
       refusing: [],
       renewing: undefined,
@@ -3417,11 +3479,17 @@ export namespace machines {
       'delegate.end': { actions: 'delegated' },
       'delegate.start': { actions: 'delegate' },
       hydrate: { actions: 'hydrate', target: '.settling' },
+      'hydrate.defer': { actions: 'defer', guard: 'deferring' },
       'lapsed.checked': { actions: 'check' },
       load: { actions: 'load', target: '.settling' },
       'logout.remote': { actions: 'logout' },
       'logout.succeed': { actions: 'succeed' },
       'logout.unknown': { actions: 'doubt' },
+      'read.end': [
+        { actions: ['readEnd', 'resume'], guard: 'resuming' },
+        { actions: 'readEnd' },
+      ],
+      'read.start': { actions: 'readStart' },
       // The end of a refusal changes no value of `select`.
       'refusal.end': { actions: 'refused' },
       'refusal.start': { actions: 'refusing' },
@@ -3483,6 +3551,11 @@ export namespace machines {
        */
       checked: number | undefined
       /**
+       * Whether a subscription deferred its initial load while a read was in progress before
+       * `load`. Cleared once the session loads or the last read settles.
+       */
+      deferred: boolean
+      /**
        * The chain that the last switch selected since a change set a session. A kept expired session
        * that the instance adopts later, such as from a read that started before the switch, moves to
        * it too.
@@ -3535,6 +3608,11 @@ export namespace machines {
        * tab's save, never clears it.
        */
       marked: boolean
+      /**
+       * The number of `session.get` and `authorize` calls in progress, which hold off a
+       * subscription's initial load until they settle.
+       */
+      reads: number
       /**
        * The number of refusals marked `signedIn` that emptied the session. Each one overtakes an
        * update that started before it, as a sign-out does.
@@ -3634,8 +3712,20 @@ export namespace machines {
           type: 'hydrate'
         }
       | {
+          /** A subscription's microtask ran while a read was in progress before `load`, deferring its load. */
+          type: 'hydrate.defer'
+        }
+      | {
           /** The authorizations in progress read the store for the kept expired session. */
           type: 'lapsed.checked'
+        }
+      | {
+          /** A `session.get` or `authorize` call settled. */
+          type: 'read.end'
+        }
+      | {
+          /** A `session.get` or `authorize` call started, before `loadCore` resolves. */
+          type: 'read.start'
         }
       | {
           /** The end of a refusal emptied the store, or failed. */
@@ -4726,6 +4816,14 @@ export namespace machines {
    */
   export function loaded(snapshot: machines.session.Snapshot): boolean {
     return snapshot.context.loaded
+  }
+
+  /**
+   * Returns whether a subscription's microtask loads the saved session: the session has not loaded
+   * yet, and no `session.get` or `authorize` call is in progress.
+   */
+  export function hydrates(snapshot: machines.session.Snapshot): boolean {
+    return !snapshot.context.loaded && snapshot.context.reads === 0
   }
 
   /**

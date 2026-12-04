@@ -5057,6 +5057,33 @@ describe('session.status', () => {
       }
     `)
   })
+
+  test('holds `pending` with no `signedOut` flash when `authorize` follows `status.subscribe` in the same turn', async () => {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-deploy',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+    accounts.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+
+    const error = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({ error, statuses }).toMatchInlineSnapshot(`
+      {
+        "error": "rejected",
+        "statuses": [
+          "pending > signedOut",
+        ],
+      }
+    `)
+  })
 })
 
 describe('session.refresh', () => {
