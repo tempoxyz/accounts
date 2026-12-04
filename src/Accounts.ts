@@ -1752,7 +1752,10 @@ export type Accounts<
      * on the selected chain reads its account there before the selection, with the session's access
      * token, since an account's owners, and its address, can differ by chain. A third-party client ID,
      * such as an origin, sends no read, since Tempo ID returns the account only to a first-party app. A failed read rejects
-     * with its error, and selects nothing. A sign-in that a switch overtook keeps its access key in
+     * with its error, and selects nothing. If Tempo ID refuses the session's live access token with
+     * `invalid_token`, and the token targets Tempo ID alone, the call refreshes the tokens once and
+     * reads again. If Tempo ID refuses the refresh token too, the session ends, and the status is
+     * `signedOut`. A sign-in that a switch overtook keeps its access key in
      * `accessKeys`, and drops an account without one. A sign-in whose `accessKey` names another
      * chain on purpose keeps that access key as `accessKey`. If a stored selection no longer
      * restores, such as after `chains` narrows, the restored session uses its access key on the
@@ -1782,6 +1785,10 @@ export type Accounts<
      *
      * @throws {ChainInvalidError} For a chain ID outside the instance's `chains`. The call selects
      *   nothing.
+     * @throws {SignedOutError} When Tempo ID refuses the session's access token and its refresh
+     *   token (with the refresh's `RequestError` as `cause`), when the session ends during the
+     *   refresh (with the read's refusal as `cause`), or when another user signs in during the
+     *   refresh.
      *
      * @example
      * ```ts
@@ -3627,13 +3634,66 @@ export function create<
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
             ? await (async () => {
-                const token = await accessToken()
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'account read' }),
                 )
-                return await Core.getAccount(context, {
-                  accessToken: token,
-                  chainId,
+                const token = await accessToken()
+                const started = context.session.get()
+                const subject = started && Session.subject(started)
+                const read = (accessToken: string) =>
+                  Core.getAccount(context, {
+                    accessToken,
+                    chainId,
+                  })
+                return await read(token).catch(async (error: unknown) => {
+                  // Tempo ID refuses a live access token when the device clock lags or the user's
+                  // Tempo ID session ended elsewhere. One refresh separates the two cases, as
+                  // `account.get` does. Tokens issued for an external resource are always refused
+                  // on Tempo ID's own routes, so skip refreshing them.
+                  if (
+                    !(error instanceof RequestError) ||
+                    error.reason !== 'invalid_token' ||
+                    Api.grant(config, token).resource
+                  )
+                    throw error
+                  const current = context.session.get()
+                  if (!current) throw new SignedOutError({ cause: error })
+                  if (Session.subject(current) !== subject)
+                    throw new SignedOutError()
+                  const replaced = current.accessToken !== token
+                  if (
+                    !replaced ||
+                    (current.expiresAt !== undefined &&
+                      current.expiresAt - 5_000 <= Date.now())
+                  ) {
+                    if (!current.refreshToken)
+                      throw replaced
+                        ? new SignedOutError({ expired: true })
+                        : error
+                    const refusal = await refresh().then(
+                      () => undefined,
+                      (refusal: unknown) => refusal,
+                    )
+                    if (refusal === undefined) {
+                      if (!context.session.get())
+                        throw new SignedOutError({ cause: error })
+                    } else if (endedBy(refusal)) {
+                      throw new SignedOutError({ cause: refusal })
+                    } else {
+                      throw refusal
+                    }
+                  }
+                  const latest = context.session.get()
+                  if (!latest || Session.subject(latest) !== subject)
+                    throw new SignedOutError()
+                  const renewed = latest.accessToken
+                  if (
+                    !renewed ||
+                    renewed === token ||
+                    !Api.sameAudience(token, { other: renewed })
+                  )
+                    throw error
+                  return await read(renewed)
                 })
               })()
             : undefined
