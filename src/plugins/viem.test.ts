@@ -5,6 +5,7 @@
  * passkey owner of a coordinated transaction, the machine of a retry's screen, and the machine of the hold of a registration.
  * @module
  */
+import * as Http from 'node:http'
 import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -19,7 +20,7 @@ import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions, Addresses } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
 import * as Tokens from 'viem/tokens'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import {
   createActor,
   fromPromise,
@@ -331,6 +332,122 @@ describe('viem', () => {
       {
         "codes": [],
         "error": [Plugins.viem.RetryAccountError: The sign-in for a new access key returned another account. The transaction did not send. Sign in with the same account, then send it again.],
+      }
+    `)
+  })
+
+  test('starts the device funding retry with the reverted required balance when the RPC balance read fails', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const deviceRequests: Record<string, string>[] = []
+    const tempoId = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        if (request.url === '/device/code') {
+          const params = new URLSearchParams(
+            Buffer.concat(chunks).toString('utf8'),
+          )
+          deviceRequests.push(Object.fromEntries(params.entries()))
+          response.writeHead(400, { 'Content-Type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              error: 'invalid_request',
+              error_description: 'This client cannot request funding.',
+              reason: 'funding_not_allowed',
+            }),
+          )
+          return
+        }
+        response.writeHead(404)
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [{ limit: 10_000_000n, token }],
+              owner,
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom({
+            request(args: { method: string }) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0xa5bf')
+              if (args.method === 'eth_fillTransaction')
+                return Promise.reject(
+                  Object.assign(new Error('execution reverted'), {
+                    code: 3,
+                    data: encodeErrorResult({
+                      abi: Abis.tip20,
+                      args: [0n, 1_000_000n, token],
+                      errorName: 'InsufficientBalance',
+                    }),
+                  }),
+                )
+              if (args.method === 'eth_call')
+                return Promise.reject(new Error('rpc unavailable'))
+              return Promise.reject(
+                new Error(`Unexpected request: ${args.method}`),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.viem.token
+      .transferSync({
+        amount: 1_000_000n,
+        feeToken: token,
+        to: '0x00000000000000000000000000000000000000b0',
+        token,
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      code: error instanceof Accounts.RequestError ? error.code : undefined,
+      fundingHint: deviceRequests[0]?.funding_hint,
+      fundingToken: deviceRequests[0]?.funding_token,
+      name: error instanceof Error ? error.name : undefined,
+      reason: error instanceof Accounts.RequestError ? error.reason : undefined,
+      requests: deviceRequests.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_request",
+        "fundingHint": "1.1",
+        "fundingToken": "0x20C0000000000000000000000000000000000001",
+        "name": "Accounts.RequestError",
+        "reason": "funding_not_allowed",
+        "requests": 1,
       }
     `)
   })

@@ -2580,17 +2580,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           failure.kind === 'balance' &&
           failure.amount !== undefined &&
           failure.token
-            ? Promise.all([read(failure.token), allowance]).then(
-                ([balance, allowed]) => {
-                  const total =
-                    balance + parseUnits(failure.amount!, 6) + allowed
-                  const required =
-                    failure.required === undefined
-                      ? 0n
-                      : parseUnits(failure.required, 6) + allowed
-                  return total > required ? total : required
-                },
-              )
+            ? Promise.all([
+                read(failure.token).catch(() => 0n),
+                allowance.catch(() => 0n),
+              ]).then(([balance, allowed]) => {
+                const total = balance + parseUnits(failure.amount!, 6) + allowed
+                const required =
+                  failure.required === undefined
+                    ? 0n
+                    : parseUnits(failure.required, 6) + allowed
+                return total > required ? total : required
+              })
             : undefined
         needs?.catch(() => undefined)
         // A new access key resolves a spent limit and a missing access key at once, and a second
