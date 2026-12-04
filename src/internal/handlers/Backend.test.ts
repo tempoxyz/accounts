@@ -2947,7 +2947,7 @@ describe('authenticate', () => {
     const { id } = await accounts.backend.save({ session: session() })
     const sid = `__Host-tempo-id.sid=${id}`
 
-    const [changed, saved, unmarked, fetched] = await Promise.all(
+    const [changed, saved, unmarked, fetched, oversized] = await Promise.all(
       [
         { cookie: `${sid}; tempo-id-signed-in=b`, headers: navigate },
         {
@@ -2958,6 +2958,11 @@ describe('authenticate', () => {
         {
           cookie: `${sid}; tempo-id-signed-in=b`,
           headers: { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors' },
+        },
+        // No Tempo ID writes a mark this long, and its copy would not fit a cookie.
+        {
+          cookie: `${sid}; tempo-id-signed-in=${'a'.repeat(4073)}`,
+          headers: navigate,
         },
       ].map((entry) =>
         accounts.handler.authenticate(
@@ -2984,12 +2989,13 @@ describe('authenticate', () => {
         "__Host-tempo-id.return=%2Fnotes%3Ftab%3D1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
         "__Host-tempo-id.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "__Host-tempo-id.switch=<id>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
-        "__Host-tempo-id.presence=b; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+        "__Host-tempo-id.presence=b; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
       ]
     `)
-    expect([saved, unmarked, fetched].map((result) => result?.type))
+    expect([saved, unmarked, fetched, oversized].map((result) => result?.type))
       .toMatchInlineSnapshot(`
         [
+          "session",
           "session",
           "session",
           "session",
