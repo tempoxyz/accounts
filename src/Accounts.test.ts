@@ -4401,6 +4401,11 @@ describe('session.get', () => {
   test('serializes a second independent ineligible restore on the same instance under the authorization lock, so a peer instance waits for its commit', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const lockName = `${name}:authorize`
+    const pendingLocks = async () =>
+      (await navigator.locks.query()).pending?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
     const store = Store.memory()
     const owner = Accounts.create({
       chain: 4217,
@@ -4413,8 +4418,10 @@ describe('session.get', () => {
     await store.removeItem(name)
 
     let call = 0
-    let secondCall: ReturnType<typeof first.session.get> | undefined
-    let peerCall: ReturnType<typeof peer.session.get> | undefined
+    const firstEntered = Promise.withResolvers<void>()
+    const releaseFirst = Promise.withResolvers<void>()
+    const secondEntered = Promise.withResolvers<void>()
+    const releaseSecond = Promise.withResolvers<void>()
     const first = Accounts.create({
       chain: 4217,
       clientId: 'https://app.example',
@@ -4424,15 +4431,14 @@ describe('session.get', () => {
             restore: async (context) => {
               call += 1
               if (call === 1) {
-                secondCall = first.session.get({ reauthorize: {} })
-                await new Promise((resolve) => setTimeout(resolve, 15))
-                peerCall = peer.session.get({ reauthorize: true })
-                await new Promise((resolve) => setTimeout(resolve, 15))
+                firstEntered.resolve()
+                await releaseFirst.promise
                 return
               }
               if (call === 2) {
                 const change = context.session.change({ restore: true })
-                await new Promise((resolve) => setTimeout(resolve, 50))
+                secondEntered.resolve()
+                await releaseSecond.promise
                 await change.commit(saved)
               }
             },
@@ -4450,11 +4456,19 @@ describe('session.get', () => {
       url: 'http://127.0.0.1:9',
     })
 
-    await first.session.get({ reauthorize: {} })
-    const [secondResult, peerResult] = await Promise.all([
-      secondCall!,
-      peerCall!,
-    ])
+    const firstCall = first.session.get({ reauthorize: {} })
+    await firstEntered.promise
+    const secondCall = first.session.get({ reauthorize: {} })
+    await expect.poll(pendingLocks).toBe(1)
+    const peerCall = peer.session.get({ reauthorize: true })
+    await expect.poll(pendingLocks).toBe(2)
+
+    releaseFirst.resolve()
+    await firstCall
+    await secondEntered.promise
+    releaseSecond.resolve()
+
+    const [secondResult, peerResult] = await Promise.all([secondCall, peerCall])
 
     expect(secondResult?.accessKey?.keyAuthorization).toEqual(
       saved.accessKey?.keyAuthorization,
@@ -4468,6 +4482,11 @@ describe('session.get', () => {
   test('releases the authorization lock before waiting for a queued authorization when an ineligible restore loads no session', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const lockName = `${name}:authorize`
+    const pendingLocks = async () =>
+      (await navigator.locks.query()).pending?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
     const store = Store.memory()
     const create = () =>
       Accounts.create({
@@ -4494,11 +4513,11 @@ describe('session.get', () => {
     await holding.promise
 
     const ineligibleRead = first.session.get({ reauthorize: true })
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await expect.poll(pendingLocks).toBe(1)
     const delegatedRead = first.session.get({
       reauthorize: async () => await first.local.signIn(),
     })
-    await new Promise((resolve) => setTimeout(resolve, 25))
+    await expect.poll(pendingLocks).toBe(2)
 
     const started = Date.now()
     release.resolve()
@@ -4517,6 +4536,11 @@ describe('session.get', () => {
   test('serializes concurrent restores on one store when `reauthorize` is ineligible, so the later instance returns the earlier one’s session', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const lockName = `${name}:authorize`
+    const pendingLocks = async () =>
+      (await navigator.locks.query()).pending?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
     const store = Store.memory()
     const owner = Accounts.create({
       chain: 4217,
@@ -4529,6 +4553,8 @@ describe('session.get', () => {
     await store.removeItem(name)
 
     let claimed = false
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
     const restores: string[] = []
     const signIns: string[] = []
     const create = (label: string) =>
@@ -4544,7 +4570,8 @@ describe('session.get', () => {
                 claimed = true
                 restores.push(label)
                 const change = context.session.change({ restore: true })
-                await new Promise((resolve) => setTimeout(resolve, 20))
+                entered.resolve()
+                await release.promise
                 await change.commit(saved)
               },
             },
@@ -4557,10 +4584,13 @@ describe('session.get', () => {
     const first = create('first')
     const second = create('second')
 
-    const [a, b] = await Promise.all([
-      first.session.get({ reauthorize: true }),
-      second.session.get({ reauthorize: true }),
-    ])
+    const firstRead = first.session.get({ reauthorize: true })
+    await entered.promise
+    const secondRead = second.session.get({ reauthorize: true })
+    await expect.poll(pendingLocks).toBe(1)
+    release.resolve()
+
+    const [a, b] = await Promise.all([firstRead, secondRead])
 
     expect(restores).toMatchInlineSnapshot(`
       [
