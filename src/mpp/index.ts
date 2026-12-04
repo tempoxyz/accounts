@@ -1280,7 +1280,7 @@ export function mpp(options: mpp.Options = {}) {
               await context.session.load()
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
-              return payer(overrides, { resend: resendable(input, init) })
+              return payer(overrides, { resend: copyable(input, init) })
                 .fetch(input, init)
                 .catch((error: unknown) => {
                   throw revoked(error)
@@ -1305,7 +1305,7 @@ export function mpp(options: mpp.Options = {}) {
                 return await payer(overrides, {
                   balance,
                   page: true,
-                  resend: resendable(input, init),
+                  resend: copyable(input, init),
                   signal: signalOf(input, init),
                 }).fetch(input, tracked)
               } catch (error) {
@@ -3200,7 +3200,7 @@ function streaming() {
       ],
       fn: () => Promise<value>,
     ) {
-      if (resendable(...args)) return fn()
+      if (copyable(...args)) return fn()
       count += 1
       try {
         return await fn()
@@ -3209,6 +3209,21 @@ function streaming() {
       }
     },
   }
+}
+
+/**
+ * Returns whether mppx can copy a request for the identity's resend without a copy of a stream. The
+ * body of a `Request` is a stream that a copy holds in memory, so only a body of `init` copies.
+ */
+function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
+  return (
+    resendable(input, init) &&
+    !(
+      input instanceof Request &&
+      init?.body === undefined &&
+      input.body instanceof ReadableStream
+    )
+  )
 }
 
 /**
