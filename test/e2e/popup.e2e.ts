@@ -715,6 +715,20 @@ test.describe('popup', () => {
         await Playwright.start(page, {
           name: 'Sign in with duplicate token alias limits',
         })
+        await Playwright.start(page, {
+          name: 'Sign in aborting during funding read',
+        })
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in aborting during funding read',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            message: 'Aborted during funding read.',
+            name: 'Error',
+          }),
+        })
         expect(signInWindow.isClosed()).toBe(false)
         release()
         expect(

@@ -459,7 +459,6 @@ export function plugin(): Dialog {
           }
           if (signal?.aborted)
             return PopupWindow.until(Promise.resolve(), signal) as never
-          const call = ++nextCall
           const invalid =
             !validFunding(funding) ||
             (accessKey !== undefined && !validPermissions(accessKey))
@@ -468,6 +467,11 @@ export function plugin(): Dialog {
             (waiting.size > 0 &&
               accessKey !== undefined &&
               needsFullValidation(accessKey))
+          const mode = parameters?.mode
+          const resource = parameters?.resource
+          if (signal?.aborted)
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          const call = ++nextCall
           if (!defer) {
             latest = call
             for (const earlier of waiting) earlier.send({ type: 'replace' })
@@ -477,9 +481,9 @@ export function plugin(): Dialog {
             call,
             change: context.session.change(),
             invoke: (resolved) => resolved.signIn(parameters),
-            mode: parameters?.mode,
+            mode,
             reserve: !invalid,
-            resource: parameters?.resource,
+            resource,
             signal,
             validate: defer
               ? () => loaded_validate?.(context.config, { accessKey, funding })
@@ -506,6 +510,9 @@ export function plugin(): Dialog {
             if (signal?.aborted) throw abortReason(signal)
             return await resolved.signMessage(parameters)
           }
+          const mode = loaded ? undefined : parameters.mode
+          if (signal?.aborted)
+            return PopupWindow.until(Promise.resolve(), signal) as never
           const call = ++nextCall
           latest = call
           for (const earlier of waiting) earlier.send({ type: 'replace' })
@@ -513,7 +520,7 @@ export function plugin(): Dialog {
           return await awaitChunk({
             call,
             invoke: (resolved) => resolved.signMessage(parameters),
-            mode: parameters.mode,
+            mode,
             resource: [],
             signal,
           })

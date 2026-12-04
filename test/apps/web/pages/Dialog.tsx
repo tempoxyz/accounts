@@ -114,6 +114,22 @@ export async function start() {
             ...App.loginHint(),
           }),
         ),
+      'Sign in aborting during funding read': async () => {
+        const controller = new AbortController()
+        return App.describe(
+          await accounts.dialog.signIn({
+            accessKey: false,
+            funding: {
+              get amount() {
+                controller.abort(new Error('Aborted during funding read.'))
+                return '1'
+              },
+              token: 'MACH',
+            },
+            signal: controller.signal,
+          }),
+        )
+      },
       'Sign in in a popup': async () =>
         App.describe(
           await accounts.dialog.signIn({ ...App.loginHint(), mode: 'popup' }),
