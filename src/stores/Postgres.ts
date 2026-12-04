@@ -211,17 +211,22 @@ export function create(
         // hold, since a renewal extends only a live lease and a new hold writes its own token. So a
         // check that passes shows that no other replica held the lock since the hold started, and a
         // refresh that Tempo ID refuses under it sends no retry.
+        // Only the error of this hold's check runs `fn` again. A nested hold's check, such as that of
+        // an outer lock, rejects the hold with its error, so no hold repeats `fn` without end.
+        let lost: LockLostError | undefined
         const check = async () => {
           const { rows } = await query(
             `select 1 from ${table} where key = $1 and value::json->>'token' = $2 and (value::json->>'until')::bigint > ${now}`,
             [name, token],
           )
-          if (rows.length === 0) throw new LockLostError()
+          if (rows.length > 0) return
+          lost = new LockLostError()
+          throw lost
         }
         try {
           return await fn(check)
         } catch (error) {
-          if (error instanceof LockLostError) continue
+          if (lost !== undefined && error === lost) continue
           throw error
         } finally {
           renewal.send({ type: 'hold.end' })

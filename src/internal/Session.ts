@@ -172,9 +172,11 @@ export type Change = {
   refused: () => boolean
   /**
    * Records the pending rotation of the refresh token that a change with `sent` sends, before its
-   * request. Rejects when the store cannot record it, so the change sends no request.
+   * request. Resolves the rotations that it wrote, or `undefined` when it wrote none, such as
+   * without a store or after another context rotated the token. Rejects when the store cannot
+   * record it, so the change sends no request.
    */
-  prepare: () => Promise<void>
+  prepare: () => Promise<readonly Rotation[] | undefined>
 }
 
 /**
@@ -1649,7 +1651,7 @@ export function create(options: create.Options): create.ReturnType {
           fail: (error) => Promise.reject(error),
           overtaken: () => false,
           refused: () => false,
-          async prepare() {},
+          prepare: () => Promise.resolve(undefined),
         }
 
       // The context when the change starts, such as whether a sign-out runs, which a restore reads.
@@ -1988,13 +1990,13 @@ export function create(options: create.Options): create.ReturnType {
         overtaken,
         refused: () => machines.refused({ current: context(), started }),
         async prepare() {
-          if (!options.sent || !store || !history) return
+          if (!options.sent || !store || !history) return undefined
           const sent = options.sent
           const known = await history
           // A context without a shared lock, such as another process, can have rotated the token
           // already. Its record of the successor stays, and the refresh writes none.
           if (known?.some((entry) => entry.from === digest(sent) && entry.to))
-            return
+            return undefined
           const entries = await rotations
             .write(known, { from: sent })
             .catch((error) => {
@@ -2002,6 +2004,7 @@ export function create(options: create.Options): create.ReturnType {
               throw error
             })
           history = Promise.resolve(entries)
+          return entries
         },
       }
     },

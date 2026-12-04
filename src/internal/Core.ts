@@ -390,7 +390,7 @@ export function refresh(
     })
     // The store records the pending rotation before Tempo ID can rotate the token, so no context
     // revokes a rotated token as a reuse. A refresh whose record fails sends no request.
-    await change.prepare().catch(change.fail)
+    const recorded = await change.prepare().catch(change.fail)
     const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
       ?.locks
     // Only a browser's Web Locks span every context on the store: its pages and workers, which
@@ -417,13 +417,30 @@ export function refresh(
       (context.config.store?.local === true &&
         !pending &&
         (locks || !!context.config.store.lock))
-    /** Returns whether a refusal is final, after the check of the store's lock passes. */
+    /**
+     * Returns whether a refusal is final, after the check of the store's lock passes, and while the
+     * store holds the record of the pending rotation that this refresh wrote.
+     */
     const finalRefusal = async () => {
       if (final) return true
       if (pending || !hold.store || !hold.check) return false
-      return await hold.check().then(
-        () => true,
-        () => false,
+      // A process whose hold ended, such as after its lease expired, can record the same token and
+      // send it after the check passes. Its record replaces the one of this refresh, so the refusal
+      // is then not final. The read runs beside the check, so it adds no round trip.
+      const [checked, latest] = await Promise.all([
+        hold.check().then(
+          () => true,
+          () => false,
+        ),
+        context.session.rotations(),
+      ])
+      const own = recorded?.find((entry) => entry.from === sentDigest)
+      const entry = latest?.find((entry) => entry.from === sentDigest)
+      return (
+        checked &&
+        own !== undefined &&
+        entry?.at === own.at &&
+        entry.to === undefined
       )
     }
     // Where the lock spans every context, it serializes the refreshes of this store, so a refusal

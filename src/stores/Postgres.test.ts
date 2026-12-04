@@ -1147,6 +1147,35 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: an inner hold rejects with the check of an outer hold, which runs its callback again under a new hold', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    let runs = 0
+
+    // On the first run, another replica takes the lease of the outer hold for 200 milliseconds.
+    const result = await store.lock!('outer', (outer) =>
+      store.lock!('inner', async () => {
+        runs += 1
+        if (runs === 1)
+          await database.query(
+            `update tempo_id_store set value = json_build_object('token', 'other', 'until', (extract(epoch from clock_timestamp()) * 1000)::bigint + 200)::text where key = 'outer:lock'`,
+          )
+        await outer!()
+        return 'done'
+      }),
+    )
+
+    expect({ result, runs }).toMatchInlineSnapshot(`
+      {
+        "result": "done",
+        "runs": 2,
+      }
+    `)
+  })
+
   test('behavior: sends no refresh token when the database refuses the lock, and the mark of the run outside it', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())
