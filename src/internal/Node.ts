@@ -98,7 +98,9 @@ export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const process = Reflect.get(globalThis, 'process') as Process | undefined
   // The native `realpath` of the OS follows a symlink before a `..`, which Node's own folds first.
   const realpath = process?.getBuiltinModule?.('node:fs')?.realpathSync.native
-  if (!realpath) return Path.resolve(full)
+  // `Buffer` loads like the other modules, since a runtime may keep the global from this module.
+  const Buffer = process?.getBuiltinModule?.('node:buffer')?.Buffer
+  if (!realpath || !Buffer) return Path.resolve(full)
   // Each byte as one character, since a UTF-8 decode of a name that is not UTF-8 names another
   // folder. `realpath` reads the bytes back.
   const bytes = (text: string) => Buffer.from(text).toString('latin1')
