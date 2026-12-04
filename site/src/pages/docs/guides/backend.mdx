@@ -451,6 +451,38 @@ export const accounts = Accounts.create({
 
 A sign-in with an access key keeps its state in the store, since it holds the access key's private key. A new secret ends the sign-ins in progress.
 
+An app that completes the sign-in in its own callback seals its state with <SourceLink name="seal" path="src/internal/Seal.ts">`Seal`</SourceLink> of `accounts/internal`, as the plugin does. `Seal.open` returns `undefined` for a value that another secret or context sealed.
+
+```ts [server.ts]
+import { Seal } from 'accounts/internal'
+
+const secret = process.env.AUTH_SECRET! // openssl rand -base64 32
+const state = crypto.randomUUID()
+
+const sealed = await Seal.seal({ returnTo: '/notes', state }, { context: state, secret })
+const opened = await Seal.open(sealed, { context: state, secret })
+```
+
+### Share an origin with other apps
+
+The cookies start with `__Host-tempo-id.` at the path `/` by default. An app under a path of an origin that other apps share, such as `https://tempo.com/console`, sets <SourceLink name="backend" path="src/plugins/backend.ts">`cookie`</SourceLink>. The routes then read and write only its own cookies, and keep the cookies of the other apps.
+
+```ts [tempo.config.ts]
+export const accounts = Accounts.create({
+  clientId: 'https://tempo.com',
+  handler: { basePath: '/console/api' },
+  plugins: [
+    backend({
+      // [!code hl]
+      cookie: { path: '/console', prefix: 'tempo-console' },
+      sessions: Sessions.durableObject(env.SESSIONS),
+    }),
+  ],
+})
+```
+
+The routes and the app's pages lie under `path`. At a path other than `/`, each cookie starts with `__Secure-` in place of `__Host-`, which needs the path `/`. A sibling host can set a `__Secure-` cookie, so prefer an origin of the app's own where the app can have one.
+
 ### Write sign-in routes
 
 An app with its own paths or cookie names calls the plugin's actions in place of <SourceLink name="handler" path="src/Accounts.ts">`accounts.handler`</SourceLink>, and sets the cookie itself.

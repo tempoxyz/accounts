@@ -113,6 +113,18 @@ export function backend(options: backend.Options) {
     throw new TypeError(
       `Invalid \`secret\`: it holds ${secret.length} characters, below ${Seal.minLength}. Use at least ${Seal.minLength} random characters, such as from \`openssl rand -base64 32\`.`,
     )
+  const cookie = {
+    path: options.cookie?.path ?? BackendCookie.defaultScope.path,
+    prefix: options.cookie?.prefix ?? BackendCookie.defaultScope.prefix,
+  }
+  if (!/^[\w-]+$/.test(cookie.prefix))
+    throw new TypeError(
+      `Invalid \`cookie.prefix\`: "${cookie.prefix}" holds a character other than letters, digits, \`-\`, and \`_\`. Use a name such as \`tempo-console\`.`,
+    )
+  if (!/^\/[^\s;,]*$/.test(cookie.path))
+    throw new TypeError(
+      `Invalid \`cookie.path\`: "${cookie.path}" does not start with \`/\`, or holds a space, \`;\`, or \`,\`. Use a path such as \`/console\`.`,
+    )
   return Plugin.from({
     actions: (context) => {
       const { config } = context
@@ -730,13 +742,17 @@ export function backend(options: backend.Options) {
 
       /** Returns the session ID that the request's session cookie names. */
       function idOf(request: Request) {
-        return BackendCookie.get(request, { name: BackendCookie.names.session })
+        return BackendCookie.get(request, {
+          name: BackendCookie.names.session,
+          scope: cookie,
+        })
       }
 
       // The operations stay off the namespace's enumerable members, so the instance's type omits them.
       Object.defineProperty(namespace, BackendOperations.key, {
         value: {
           complete: redeem,
+          cookie,
           async fetch(request, options) {
             const id = idOf(request)
             if (!id) return undefined
@@ -828,6 +844,8 @@ export declare namespace backend {
         replace?: (() => Promise<void>) | undefined
       },
     ) => Promise<Session.TempoId>
+    /** The prefix and path of the cookies of the routes and of `session.get(request)`. */
+    cookie: BackendCookie.Scope
     /**
      * Sends a request with the access token of the session that the request's
      * `__Host-tempo-id.sid` cookie names, as `fetch` does. Returns `undefined` without the cookie's
@@ -937,6 +955,26 @@ export declare namespace backend {
            */
           url?: string | ((request: Request) => string) | undefined
         })
+      | undefined
+    /**
+     * The prefix and path of the cookies of the routes and of `session.get(request)`, for an app
+     * that shares its origin with other apps, such as `{ path: '/console', prefix: 'tempo-console' }`
+     * at `https://tempo.com/console`. The routes' `basePath` and the app's pages lie under `path`.
+     * Each name starts with `__Host-` and `prefix` at the path `/`, else with `__Secure-` and
+     * `prefix`. A `__Secure-` cookie does not stop a sibling host from setting one, which a
+     * `__Host-` cookie does. A change ends the sessions and sign-ins in progress of the old
+     * cookies. Defaults to `{ path: '/', prefix: 'tempo-id' }`.
+     */
+    cookie?:
+      | {
+          /** The path of the cookies, such as `/console`. Defaults to `/`. */
+          path?: string | undefined
+          /**
+           * The name of the cookies after `__Host-` or `__Secure-`, of letters, digits, `-`, and
+           * `_`. Defaults to `tempo-id`.
+           */
+          prefix?: string | undefined
+        }
       | undefined
     /**
      * The options of the verifier of `logout`, as `LogoutToken.create` takes them, such as

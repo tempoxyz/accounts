@@ -2,7 +2,8 @@
  * Seals a JSON value under a secret, as the `backend` plugin seals a redirect sign-in in progress into
  * its pending cookie. AES-256-GCM encrypts the value under a key that HKDF-SHA-256 derives from the
  * secret, and binds it to a context, such as the sign-in's session ID, so a sealed value opens only
- * under the context that sealed it.
+ * under the context that sealed it. `accounts/internal` exports it, so an app that completes the
+ * sign-in in its own callback seals its state the same way.
  * @module
  */
 import { Base64 } from 'ox'
@@ -19,6 +20,13 @@ export const minLength = 32
 /**
  * Returns `data` sealed under `secret` and bound to `context`, as URL-safe Base64 of a random
  * initialization vector and the ciphertext.
+ *
+ * @example
+ * ```ts
+ * import { Seal } from 'accounts/internal'
+ *
+ * const sealed = await Seal.seal({ state }, { context: state, secret })
+ * ```
  */
 export async function seal(data: unknown, options: seal.Options) {
   const iv = crypto.getRandomValues(new Uint8Array(ivLength))
@@ -47,6 +55,13 @@ export declare namespace seal {
 /**
  * Returns the value that `sealed` holds, or `undefined` for a value that another secret or context
  * sealed, or that is malformed or changed.
+ *
+ * @example
+ * ```ts
+ * import { Seal } from 'accounts/internal'
+ *
+ * const opened = await Seal.open(sealed, { context: state, secret })
+ * ```
  */
 export async function open(
   sealed: string,
