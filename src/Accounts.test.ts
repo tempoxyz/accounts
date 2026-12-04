@@ -5069,6 +5069,77 @@ describe('session.status', () => {
       ]
     `)
   })
+
+  test('holds `pending` with no `signedOut` flash when `session.get` with `reauthorize` follows `status.subscribe` in the same turn', async () => {
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+    accounts.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+    const authorized = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const session = await accounts.session.get({
+      reauthorize: async () => {
+        await accounts.test.commit(authorized)
+        return authorized
+      },
+    })
+
+    expect({ email: session?.user.email, statuses }).toMatchInlineSnapshot(`
+      {
+        "email": "user@example.com",
+        "statuses": [
+          "pending > signedIn",
+        ],
+      }
+    `)
+  })
+
+  test('holds `pending` with no `signedOut` flash when `authorize` follows `status.subscribe` in the same turn', async () => {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-deploy',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const statuses: string[] = []
+    accounts.session.status.subscribe((status, previous) =>
+      statuses.push(`${previous.status} > ${status.status}`),
+    )
+
+    const error = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({ error, statuses }).toMatchInlineSnapshot(`
+      {
+        "error": "rejected",
+        "statuses": [
+          "pending > signedOut",
+        ],
+      }
+    `)
+  })
 })
 
 describe('session.refresh', () => {

@@ -7,8 +7,9 @@
 import type { Authentication } from 'ox/webauthn'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
+import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
-import type * as ApiAccount from './ApiAccount.js'
+import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
 import * as Headless from './Headless.js'
 import { permissions, request } from './Request.js'
@@ -58,10 +59,9 @@ export async function authorize<
   // An access key that Tempo ID would refuse throws before the session check, so a visitor without
   // a session receives the refusal too, and no request goes out. Only the generation of a new access
   // key waits for the check.
-  const AccessKey = accessKey ? await import('./AccessKey.js') : undefined
   if (accessKey) {
     permissions(auth, { accessKey })
-    AccessKey!.own(accessKey)
+    AccessKey.own(accessKey)
   }
   // A request without a response, such as offline, throws `server_error` with status 0, so the
   // app tells it from a refusal and retries.
@@ -93,7 +93,7 @@ export async function authorize<
       }
     })(),
     accessKey
-      ? AccessKey!.resolve(accessKey).then(
+      ? AccessKey.resolve(accessKey).then(
           (value) => ({ value }),
           (error: unknown) => ({ error }),
         )
@@ -136,14 +136,12 @@ export async function authorize<
   }
   const body = await Api.json<Api.Headless>(response)
   const [first] = body.tempo ?? []
-  const ApiAccount =
-    resolved || first ? await import('./ApiAccount.js') : undefined
   // A refused response's refresh token is revoked, since no session holds it.
   const authorization = await Headless.revoking(auth, {
     body,
     fn: () =>
       resolved
-        ? ApiAccount!.authorization(body, {
+        ? ApiAccount.authorization(body, {
             ...resolved,
             challenged: options.challenge !== undefined,
             sentAt,
@@ -168,7 +166,7 @@ export async function authorize<
       if (!first) return resolved || !body.tempo ? {} : { account: undefined }
       try {
         return {
-          account: ApiAccount!.tempoAccount(first, {
+          account: ApiAccount.tempoAccount(first, {
             getFn: options.getFn as ApiAccount.tempoAccount.Options['getFn'],
           }),
         }

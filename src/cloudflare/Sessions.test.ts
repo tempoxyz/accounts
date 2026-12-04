@@ -69,7 +69,9 @@ async function run(
   return (await response.json()) as unknown
 }
 
-describe('Sessions.durableObject', () => {
+// Each test bundles a Worker and starts workerd for it, several at once, which outlasts the default
+// timeout on a loaded machine.
+describe('Sessions.durableObject', { timeout: 30_000 }, () => {
   test('behavior: redeems the callback of a sealed start in the object, which holds no stored sign-in', async () => {
     const result = await run([
       'const sealing = Accounts.create({',

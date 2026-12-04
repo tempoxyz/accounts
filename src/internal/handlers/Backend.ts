@@ -209,6 +209,7 @@ const relayScript = `(() => {
 export function create(options: create.Options): create.ReturnType {
   const { backend, siwe } = options
   const operations = backend[BackendOperations.key]
+  const scope = operations.cookie
   const base = (options.basePath ?? '').replace(/\/+$/, '')
   const settings = (siwe as Record<symbol, unknown> | undefined)?.[
     BackendOperations.siwe
@@ -318,8 +319,9 @@ export function create(options: create.Options): create.ReturnType {
           ...(options.silent ? { silent: true } : {}),
           startedAt: now(),
         },
-        ...pendings(request),
+        ...pendings(request, { scope }),
       ],
+      scope,
     }))
       headers.append('set-cookie', cookie)
     // The newest `prompt=none` sign-in names itself, so the callback of an earlier one replaces no
@@ -330,6 +332,7 @@ export function create(options: create.Options): create.ReturnType {
         BackendCookie.serialize({
           maxAge: pendingMaxAge,
           name: BackendCookie.names.switch,
+          scope,
           value: `${id}${options.check?.keyed ? '!' : ''}`,
         }),
       )
@@ -358,6 +361,7 @@ export function create(options: create.Options): create.ReturnType {
 
     const id = BackendCookie.get(request, {
       name: BackendCookie.names.session,
+      scope,
     })
     const read = id
       ? await backend.get({ id }).catch((error: unknown) => {
@@ -377,7 +381,10 @@ export function create(options: create.Options): create.ReturnType {
         !navigation(request) ||
         presence === undefined ||
         presence ===
-          BackendCookie.get(request, { name: BackendCookie.names.presence })
+          BackendCookie.get(request, {
+            name: BackendCookie.names.presence,
+            scope,
+          })
       )
         return { session: read, type: 'session' }
       const response = await redirect(request, {
@@ -392,7 +399,7 @@ export function create(options: create.Options): create.ReturnType {
       if (response?.status === 302) {
         response.headers.append(
           'set-cookie',
-          presenceCookie({ maxAge: pendingMaxAge, value: presence }),
+          presenceCookie({ maxAge: pendingMaxAge, scope, value: presence }),
         )
         return { response, type: 'response' }
       }
@@ -405,13 +412,15 @@ export function create(options: create.Options): create.ReturnType {
       })
       answer.headers.append(
         'set-cookie',
-        presenceCookie({ maxAge: retryMaxAge, value: presence }),
+        presenceCookie({ maxAge: retryMaxAge, scope, value: presence }),
       )
       // An earlier check observed another mark, so its callback must not extend this one.
-      if (BackendCookie.get(request, { name: BackendCookie.names.switch }))
+      if (
+        BackendCookie.get(request, { name: BackendCookie.names.switch, scope })
+      )
         answer.headers.append(
           'set-cookie',
-          BackendCookie.serialize({ name: BackendCookie.names.switch }),
+          BackendCookie.serialize({ name: BackendCookie.names.switch, scope }),
         )
       return { response: answer, type: 'response' }
     }
@@ -442,17 +451,22 @@ export function create(options: create.Options): create.ReturnType {
     const failed =
       url.searchParams.has('error') &&
       (!request.headers.has('cookie') ||
-        BackendCookie.get(request, { name: BackendCookie.names.failed }) !==
-          undefined)
+        BackendCookie.get(request, {
+          name: BackendCookie.names.failed,
+          scope,
+        }) !== undefined)
     if (mode === 'silent') {
       if (
         !navigation(request) ||
         failed ||
-        signedOut(request) ||
-        BackendCookie.get(request, { name: BackendCookie.names.checked }) ||
+        signedOut(request, { scope }) ||
+        BackendCookie.get(request, {
+          name: BackendCookie.names.checked,
+          scope,
+        }) ||
         (hint &&
           !BackendCookie.hints.some((name) =>
-            BackendCookie.get(request, { name }),
+            BackendCookie.get(request, { name, scope }),
           ))
       )
         return { type: 'signedOut' }
@@ -472,7 +486,7 @@ export function create(options: create.Options): create.ReturnType {
       if (presence)
         response.headers.append(
           'set-cookie',
-          presenceCookie({ maxAge: pendingMaxAge, value: presence }),
+          presenceCookie({ maxAge: pendingMaxAge, scope, value: presence }),
         )
       return { response, type: 'response' }
     }
@@ -500,7 +514,7 @@ export function create(options: create.Options): create.ReturnType {
       response: await redirect(request, {
         accessKey,
         par,
-        prompt: signedOut(request) ? 'login' : undefined,
+        prompt: signedOut(request, { scope }) ? 'login' : undefined,
         returnTo: returnPath,
       }),
       type: 'response',
@@ -527,8 +541,9 @@ export function create(options: create.Options): create.ReturnType {
     for (const cookie of pendingCookies(request, {
       entries: [
         { dialog: true, id, ...(sealed ? { sealed } : {}), startedAt: now() },
-        ...pendings(request),
+        ...pendings(request, { scope }),
       ],
+      scope,
     }))
       headers.append('set-cookie', cookie)
     return Response.json({ url }, { headers })
@@ -549,15 +564,16 @@ export function create(options: create.Options): create.ReturnType {
    * pending sign-ins stay.
    */
   async function callback(request: Request) {
-    const entries = pendings(request)
+    const entries = pendings(request, { scope })
     const redirects = entries.filter((entry) => !entry.dialog)
-    if (redirects.length === 0) return relay()
+    if (redirects.length === 0) return relay({ scope })
 
     // A silent sign-in over a session compares the two users, so the read runs beside the redemption.
     // A read that fails and keeps the session, such as a rate-limited refresh, is `unknown`, which
     // never counts as another user. A refusal that ends the session counts as no session.
     const previous = BackendCookie.get(request, {
       name: BackendCookie.names.session,
+      scope,
     })
     const [held, { match, stale }] = await Promise.all([
       previous && redirects.some((entry) => entry.silent)
@@ -576,6 +592,7 @@ export function create(options: create.Options): create.ReturnType {
     const check = (() => {
       const value = BackendCookie.get(request, {
         name: BackendCookie.names.switch,
+        scope,
       })
       if (value === undefined) return { id: undefined, keyed: false }
       return { id: value.replace(/!$/, ''), keyed: value.endsWith('!') }
@@ -584,11 +601,12 @@ export function create(options: create.Options): create.ReturnType {
     // message's in the dialog's popup. The check runs before the pending sign-in is spent. The
     // sign-ins that the store no longer holds leave the cookie, so they keep no slot from a live one.
     if (!match) {
-      const response = relay()
+      const response = relay({ scope })
       if (stale.length > 0)
         for (const cookie of cleared(request, {
           ended: stale,
           entries,
+          scope,
         }).getSetCookie())
           response.headers.append('set-cookie', cookie)
       return response
@@ -597,7 +615,11 @@ export function create(options: create.Options): create.ReturnType {
     const { entry, result } = match
     const url = new URL(request.url)
     const path = returnTo(entry.returnTo, { origin: url.origin })
-    const headers = cleared(request, { ended: [entry.id, ...stale], entries })
+    const headers = cleared(request, {
+      ended: [entry.id, ...stale],
+      entries,
+      scope,
+    })
     // A refused silent sign-in returns to its page signed out, with no `error`, and checks the
     // browser, so the page never loops. An answer that a silent sign-in cannot pass, such as
     // `login_required`, checks it for an hour. A fault, such as a failed token exchange, for a minute.
@@ -615,6 +637,7 @@ export function create(options: create.Options): create.ReturnType {
       // own mark. The browser stays unchecked, so a silent sign-in after the session ends still runs.
       const saved = BackendCookie.get(request, {
         name: BackendCookie.names.presence,
+        scope,
       })
       if (!entry.check)
         headers.append(
@@ -622,15 +645,19 @@ export function create(options: create.Options): create.ReturnType {
           BackendCookie.serialize({
             maxAge,
             name: BackendCookie.names.checked,
+            scope,
             value: '1',
           }),
         )
       else if (check.id === entry.id && saved)
-        headers.append('set-cookie', presenceCookie({ maxAge, value: saved }))
+        headers.append(
+          'set-cookie',
+          presenceCookie({ maxAge, scope, value: saved }),
+        )
       return new Response(null, { headers, status: 302 })
     }
     // A sign-out after the silent start wins, so the redeemed session ends, and the marks stay.
-    if (entry.silent && 'session' in result && signedOut(request)) {
+    if (entry.silent && 'session' in result && signedOut(request, { scope })) {
       await backend.end({ id: result.id }).catch(() => undefined)
       headers.set(
         'location',
@@ -654,6 +681,7 @@ export function create(options: create.Options): create.ReturnType {
         BackendCookie.serialize({
           maxAge: failedMaxAge,
           name: BackendCookie.names.failed,
+          scope,
           value: '1',
         }),
       )
@@ -667,7 +695,10 @@ export function create(options: create.Options): create.ReturnType {
     // session replaces the app's, unless the page requires an access key. Then both end, and the
     // next sign-in requests the access key.
     const saved = entry.silent
-      ? BackendCookie.get(request, { name: BackendCookie.names.presence })
+      ? BackendCookie.get(request, {
+          name: BackendCookie.names.presence,
+          scope,
+        })
       : undefined
     // Only the newest `prompt=none` sign-in observed the saved mark.
     const newest = entry.silent && check.id === entry.id
@@ -695,12 +726,12 @@ export function create(options: create.Options): create.ReturnType {
       }
       // The resolved sign-in keeps its mark for as long as a session cookie.
       if (saved && newest && outcome !== 'superseded' && outcome !== 'unknown')
-        headers.append('set-cookie', presenceCookie({ value: saved }))
+        headers.append('set-cookie', presenceCookie({ scope, value: saved }))
       // The sign-in that the switch cookie names ends here, so the cookie names no finished one.
       if (newest)
         headers.append(
           'set-cookie',
-          BackendCookie.serialize({ name: BackendCookie.names.switch }),
+          BackendCookie.serialize({ name: BackendCookie.names.switch, scope }),
         )
       if (outcome === 'superseded' || outcome === 'ended')
         return new Response(null, { headers, status: 302 })
@@ -708,12 +739,15 @@ export function create(options: create.Options): create.ReturnType {
         if (saved)
           headers.append(
             'set-cookie',
-            presenceCookie({ maxAge: retryMaxAge, value: saved }),
+            presenceCookie({ maxAge: retryMaxAge, scope, value: saved }),
           )
         return new Response(null, { headers, status: 302 })
       }
       if (outcome === 'same') {
-        for (const cookie of signedInCookies(request, { silent: entry.silent }))
+        for (const cookie of signedInCookies(request, {
+          scope,
+          silent: entry.silent,
+        }))
           headers.append('set-cookie', cookie)
         return new Response(null, { headers, status: 302 })
       }
@@ -721,27 +755,31 @@ export function create(options: create.Options): create.ReturnType {
       if (outcome === 'keyed') {
         headers.append(
           'set-cookie',
-          BackendCookie.serialize({ name: BackendCookie.names.session }),
+          BackendCookie.serialize({ name: BackendCookie.names.session, scope }),
         )
         return new Response(null, { headers, status: 302 })
       }
     }
     headers.set('location', path)
-    headers.append('set-cookie', sessionCookie(result.session))
+    headers.append('set-cookie', sessionCookie(result.session, { scope }))
     if (newest && !(previous || entry.check)) {
-      if (saved) headers.append('set-cookie', presenceCookie({ value: saved }))
+      if (saved)
+        headers.append('set-cookie', presenceCookie({ scope, value: saved }))
       headers.append(
         'set-cookie',
-        BackendCookie.serialize({ name: BackendCookie.names.switch }),
+        BackendCookie.serialize({ name: BackendCookie.names.switch, scope }),
       )
     }
     // A later start saved the mark of another Tempo ID session, so the next page checks this one.
     if (entry.silent && !newest && saved)
       headers.append(
         'set-cookie',
-        BackendCookie.serialize({ name: BackendCookie.names.presence }),
+        BackendCookie.serialize({ name: BackendCookie.names.presence, scope }),
       )
-    for (const cookie of signedInCookies(request, { silent: entry.silent }))
+    for (const cookie of signedInCookies(request, {
+      scope,
+      silent: entry.silent,
+    }))
       headers.append('set-cookie', cookie)
     return new Response(null, { headers, status: 302 })
   }
@@ -775,7 +813,7 @@ export function create(options: create.Options): create.ReturnType {
         { status: 400 },
       )
 
-    const entries = pendings(request)
+    const entries = pendings(request, { scope })
     const dialogs = entries.filter((entry) => entry.dialog !== false)
     const {
       match,
@@ -791,15 +829,20 @@ export function create(options: create.Options): create.ReturnType {
         headers: cleared(request, {
           ended: dialogs.map((entry) => entry.id),
           entries,
+          scope,
         }),
       })
 
     const { entry, result } = match
-    const headers = cleared(request, { ended: [entry.id, ...stale], entries })
+    const headers = cleared(request, {
+      ended: [entry.id, ...stale],
+      entries,
+      scope,
+    })
     if ('refusal' in result) return refused(result.refusal, { headers })
 
-    headers.append('set-cookie', sessionCookie(result.session))
-    for (const cookie of signedInCookies(request))
+    headers.append('set-cookie', sessionCookie(result.session, { scope }))
+    for (const cookie of signedInCookies(request, { scope }))
       headers.append('set-cookie', cookie)
     return Response.json({ session: pageSession(result.session) }, { headers })
   }
@@ -908,6 +951,7 @@ export function create(options: create.Options): create.ReturnType {
   async function replace(request: Request, options: { id: string }) {
     const previous = BackendCookie.get(request, {
       name: BackendCookie.names.session,
+      scope,
     })
     if (previous && previous !== options.id)
       await backend
@@ -995,6 +1039,7 @@ export function create(options: create.Options): create.ReturnType {
       BackendCookie.serialize({
         maxAge: pendingMaxAge,
         name: BackendCookie.names.siwe,
+        scope,
         value: id,
       }),
     )
@@ -1067,11 +1112,11 @@ export function create(options: create.Options): create.ReturnType {
     if (!token)
       headers.set(
         'set-cookie',
-        BackendCookie.serialize({ name: BackendCookie.names.siwe }),
+        BackendCookie.serialize({ name: BackendCookie.names.siwe, scope }),
       )
     const id = token
       ? (body?.id as string)
-      : BackendCookie.get(request, { name: BackendCookie.names.siwe })
+      : BackendCookie.get(request, { name: BackendCookie.names.siwe, scope })
     const session = await (async () => {
       if (!id) return undefined
       try {
@@ -1101,8 +1146,8 @@ export function create(options: create.Options): create.ReturnType {
         { headers },
       )
     await replace(request, { id: session.id })
-    headers.append('set-cookie', sessionCookie(session))
-    for (const cookie of signedInCookies(request))
+    headers.append('set-cookie', sessionCookie(session, { scope }))
+    for (const cookie of signedInCookies(request, { scope }))
       headers.append('set-cookie', cookie)
     return Response.json({ session: pageSession(session) }, { headers })
   }
@@ -1123,17 +1168,23 @@ export function create(options: create.Options): create.ReturnType {
     if (refusal) return refusal
 
     const id =
-      BackendCookie.get(request, { name: BackendCookie.names.session }) ?? held
+      BackendCookie.get(request, {
+        name: BackendCookie.names.session,
+        scope,
+      }) ?? held
     const headers = new Headers({
       'set-cookie': BackendCookie.serialize({
         name: BackendCookie.names.session,
+        scope,
       }),
     })
     // The next sign-in saves the presence mark of its own Tempo ID session.
-    if (BackendCookie.get(request, { name: BackendCookie.names.presence }))
+    if (
+      BackendCookie.get(request, { name: BackendCookie.names.presence, scope })
+    )
       headers.append(
         'set-cookie',
-        BackendCookie.serialize({ name: BackendCookie.names.presence }),
+        BackendCookie.serialize({ name: BackendCookie.names.presence, scope }),
       )
     // The browser keeps its Tempo ID session, so the next sign-in of this browser asks for a new
     // one, and no silent sign-in signs the user in again. A page of the token mode holds no cookie.
@@ -1143,6 +1194,7 @@ export function create(options: create.Options): create.ReturnType {
         BackendCookie.serialize({
           maxAge: sessionMaxAge,
           name: BackendCookie.names.signedOut,
+          scope,
           value: '1',
         }),
       )
@@ -1225,6 +1277,7 @@ export function create(options: create.Options): create.ReturnType {
   async function session(request: Request) {
     const cookie = BackendCookie.get(request, {
       name: BackendCookie.names.session,
+      scope,
     })
     const held = cookie ? undefined : bearer(request)
     const id = cookie ?? held
@@ -1256,7 +1309,7 @@ export function create(options: create.Options): create.ReturnType {
     if (cookie && (!current || current instanceof RequestError))
       headers.set(
         'set-cookie',
-        BackendCookie.serialize({ name: BackendCookie.names.session }),
+        BackendCookie.serialize({ name: BackendCookie.names.session, scope }),
       )
     return Response.json(
       {
@@ -1479,10 +1532,10 @@ export declare namespace create {
  * `entries`, which other tabs started, keep their cookies.
  */
 function cleared(request: Request, options: cleared.Options) {
-  const { ended, entries } = options
+  const { ended, entries, scope } = options
   const headers = new Headers({ 'cache-control': 'no-store' })
   const rest = entries.filter((entry) => !ended.includes(entry.id))
-  for (const cookie of pendingCookies(request, { entries: rest }))
+  for (const cookie of pendingCookies(request, { entries: rest, scope }))
     headers.append('set-cookie', cookie)
   return headers
 }
@@ -1493,6 +1546,8 @@ declare namespace cleared {
     ended: readonly string[]
     /** The sign-ins in progress that the request's cookies hold. */
     entries: readonly Pending[]
+    /** The scope of the app's cookies. */
+    scope: BackendCookie.Scope
   }
 }
 
@@ -1503,9 +1558,14 @@ declare namespace cleared {
  * with its path in the return cookie and its flow in the dialog cookie, as that release writes
  * them.
  */
-function pendings(request: Request): readonly Pending[] {
+function pendings(
+  request: Request,
+  options: { scope: BackendCookie.Scope },
+): readonly Pending[] {
+  const { scope } = options
   const own = BackendCookie.list(request, {
     prefix: BackendCookie.pendingPrefix,
+    scope,
   })
     .flatMap(([name, value]) =>
       entry({ id: name.slice(BackendCookie.pendingPrefix.length), value }),
@@ -1514,14 +1574,19 @@ function pendings(request: Request): readonly Pending[] {
     // the newest first among sign-ins that started in the same second.
     .reverse()
   const listed = parse(
-    BackendCookie.get(request, { name: BackendCookie.names.pendings }),
+    BackendCookie.get(request, { name: BackendCookie.names.pendings, scope }),
   )
-  const id = BackendCookie.get(request, { name: BackendCookie.names.pending })
+  const id = BackendCookie.get(request, {
+    name: BackendCookie.names.pending,
+    scope,
+  })
   const legacy = ((): Pending[] => {
     if (!id || !sessionId.test(id)) return []
     if (
-      BackendCookie.get(request, { name: BackendCookie.names.dialog }) !==
-      undefined
+      BackendCookie.get(request, {
+        name: BackendCookie.names.dialog,
+        scope,
+      }) !== undefined
     )
       return [{ dialog: true, id }]
     return [
@@ -1529,7 +1594,10 @@ function pendings(request: Request): readonly Pending[] {
         dialog: false,
         id,
         returnTo: decode(
-          BackendCookie.get(request, { name: BackendCookie.names.return }),
+          BackendCookie.get(request, {
+            name: BackendCookie.names.return,
+            scope,
+          }),
         ),
       },
     ]
@@ -1611,7 +1679,11 @@ function now() {
  * session, so a browser that restarts still names it. A session that the store keeps without an
  * expiry keeps its cookie for {@link sessionMaxAge}.
  */
-function sessionCookie(session: backend.Session.Cookie) {
+function sessionCookie(
+  session: backend.Session.Cookie,
+  options: { scope: BackendCookie.Scope },
+) {
+  const { scope } = options
   const expiresAt = BackendSessions.expiresAt(session)
   return BackendCookie.serialize({
     maxAge:
@@ -1619,6 +1691,7 @@ function sessionCookie(session: backend.Session.Cookie) {
         ? sessionMaxAge
         : Math.max(Math.ceil((expiresAt - Date.now()) / 1000), 0),
     name: BackendCookie.names.session,
+    scope,
     value: session.id,
   })
 }
@@ -1643,8 +1716,9 @@ const sessionId = /^[\w-]{1,128}$/
  */
 function pendingCookies(
   request: Request,
-  options: { entries: readonly Pending[] },
+  options: { entries: readonly Pending[]; scope: BackendCookie.Scope },
 ) {
+  const { scope } = options
   const kept = options.entries.slice(0, pendingLimit).map((entry) => ({
     ...entry,
     // A sign-in of the earliest release holds no start, so it starts again here.
@@ -1702,6 +1776,7 @@ function pendingCookies(
 
   const present = BackendCookie.list(request, {
     prefix: BackendCookie.pendingPrefix,
+    scope,
   }).map(([item]) => item)
   const own = [
     ...live.flatMap((entry, index) =>
@@ -1711,17 +1786,25 @@ function pendingCookies(
             BackendCookie.serialize({
               maxAge: maxAge(entry),
               name: name(entry),
+              scope,
               value: values[index]!,
             }),
           ],
     ),
     ...present
       .filter((item) => !live.some((entry) => name(entry) === item))
-      .map((item) => BackendCookie.serialize({ name: item })),
-    ...(BackendCookie.get(request, { name: BackendCookie.names.pendings }) ===
-    undefined
+      .map((item) => BackendCookie.serialize({ name: item, scope })),
+    ...(BackendCookie.get(request, {
+      name: BackendCookie.names.pendings,
+      scope,
+    }) === undefined
       ? []
-      : [BackendCookie.serialize({ name: BackendCookie.names.pendings })]),
+      : [
+          BackendCookie.serialize({
+            name: BackendCookie.names.pendings,
+            scope,
+          }),
+        ]),
   ]
 
   const newest = live[0]
@@ -1732,20 +1815,22 @@ function pendingCookies(
         BackendCookie.names.dialog,
         BackendCookie.names.pending,
         BackendCookie.names.return,
-      ].map((item) => BackendCookie.serialize({ name: item })),
+      ].map((item) => BackendCookie.serialize({ name: item, scope })),
     ]
   return [
     ...own,
     BackendCookie.serialize({
       maxAge: maxAge(newest),
       name: BackendCookie.names.pending,
+      scope,
       value: newest.id,
     }),
     newest.dialog
-      ? BackendCookie.serialize({ name: BackendCookie.names.return })
+      ? BackendCookie.serialize({ name: BackendCookie.names.return, scope })
       : BackendCookie.serialize({
           maxAge: maxAge(newest),
           name: BackendCookie.names.return,
+          scope,
           value: path(newest),
         }),
     // The earliest release takes the newest sign-in for the dialog's while this cookie is present.
@@ -1753,9 +1838,10 @@ function pendingCookies(
       ? BackendCookie.serialize({
           maxAge: maxAge(newest),
           name: BackendCookie.names.dialog,
+          scope,
           value: '1',
         })
-      : BackendCookie.serialize({ name: BackendCookie.names.dialog }),
+      : BackendCookie.serialize({ name: BackendCookie.names.dialog, scope }),
   ]
 }
 
@@ -1890,7 +1976,8 @@ function retry(url: URL) {
  * Returns the page that posts a popup's callback to the dialog's page. The callback URL holds the
  * code, so the page sends no referrer, and its policy runs only its own script.
  */
-function relay() {
+function relay(options: { scope: BackendCookie.Scope }) {
+  const { scope } = options
   const nonce = crypto.randomUUID()
   return new Response(
     `<!doctype html><meta charset="utf-8"><title>Sign-in</title><p>Return to the app’s window to continue.</p><script nonce="${nonce}">${relayScript}</script>`,
@@ -1904,6 +1991,7 @@ function relay() {
         'set-cookie': BackendCookie.serialize({
           maxAge: failedMaxAge,
           name: BackendCookie.names.failed,
+          scope,
           value: '1',
         }),
       },
@@ -2003,11 +2091,14 @@ function navigation(request: Request) {
  */
 function presenceCookie(options: {
   maxAge?: number | undefined
+  scope: BackendCookie.Scope
   value: string
 }) {
+  const { scope } = options
   return BackendCookie.serialize({
     maxAge: options.maxAge ?? sessionMaxAge,
     name: BackendCookie.names.presence,
+    scope,
     value: options.value,
   })
 }
@@ -2043,29 +2134,38 @@ const presenceValue = /^[\w-]{1,64}$/
  */
 function signedInCookies(
   request: Request,
-  options: { silent?: boolean | undefined } = {},
+  options: { scope: BackendCookie.Scope; silent?: boolean | undefined },
 ) {
+  const { scope } = options
   return [
     BackendCookie.names.checked,
     BackendCookie.names.failed,
     BackendCookie.names.signedOut,
     ...(options.silent ? [] : [BackendCookie.names.presence]),
   ]
-    .filter((name) => BackendCookie.get(request, { name }) !== undefined)
-    .map((name) => BackendCookie.serialize({ name }))
+    .filter((name) => BackendCookie.get(request, { name, scope }) !== undefined)
+    .map((name) => BackendCookie.serialize({ name, scope }))
     .concat(
       // A check can start after the request left, so an interactive sign-in deletes its cookie anyway.
       options.silent
         ? []
-        : [BackendCookie.serialize({ name: BackendCookie.names.switch })],
+        : [
+            BackendCookie.serialize({
+              name: BackendCookie.names.switch,
+              scope,
+            }),
+          ],
     )
 }
 
 /** Returns whether the browser signed out of the app since its last sign-in. */
-function signedOut(request: Request) {
+function signedOut(request: Request, options: { scope: BackendCookie.Scope }) {
+  const { scope } = options
   return (
-    BackendCookie.get(request, { name: BackendCookie.names.signedOut }) !==
-    undefined
+    BackendCookie.get(request, {
+      name: BackendCookie.names.signedOut,
+      scope,
+    }) !== undefined
   )
 }
 

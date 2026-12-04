@@ -14,6 +14,7 @@ import {
 } from 'xstate'
 import * as Callback from './Callback.js'
 import * as Chains from './Chains.js'
+export { activated, openPopup } from './PopupWindow.js'
 
 /**
  * Milliseconds that a closed popup has to deliver a callback that its page posted as it closed,
@@ -30,24 +31,6 @@ const closeInterval = 100
  * tens of milliseconds.
  */
 const settle = 500
-
-/**
- * Opens `url` in a popup centered on the window, or returns `null` when the browser blocks it. Each
- * of Tempo ID's pages in the popup then fits the window's height to its content.
- */
-export function openPopup(url: string) {
-  // The content column of Tempo ID's pages, 384 pixels, and 24 pixels of padding at each side.
-  const width = 432
-  // About the height of the sign-in, the first page, so its fit moves the window little.
-  const height = 420
-  const left = window.screenX + (window.outerWidth - width) / 2
-  const top = window.screenY + (window.outerHeight - height) / 2
-  return window.open(
-    url,
-    '_blank',
-    `popup,width=${width},height=${height},left=${left},top=${top}`,
-  )
-}
 
 /**
  * Takes the callback that Tempo ID's page in `popup` posts in place of the redirect URI's page, and
@@ -162,14 +145,6 @@ export declare namespace coinflow {
     /** The hint's token, by symbol. Absent, the page lists every method. */
     token?: string | undefined
   }
-}
-
-/**
- * Returns whether the page holds a user gesture, within which a popup blocker accepts `window.open`.
- * A browser without `navigator.userActivation` counts as holding one, so its call opens the popup.
- */
-export function activated() {
-  return navigator.userActivation?.isActive ?? true
 }
 
 /**
