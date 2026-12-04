@@ -2710,9 +2710,9 @@ export declare namespace create {
         onLogoutUnknown?: (() => void) | undefined
         /**
          * Whether the revocation of the sign-out's own token outlives a page's unload. Defaults to
-         * `true`. A token that the store keeps for a resend sets `false`, since the unload skips the
-         * store's update after the answer, and a second revocation counts as a reuse. Pending
-         * revocations never outlive it.
+         * `false`. Only a token that no store keeps, nor sends again, sets `true`, since the unload
+         * skips the store's update after the answer, and a second revocation counts as a reuse.
+         * Pending revocations never outlive it.
          */
         keepalive?: boolean | undefined
         /** Runs once Tempo ID answers the revocation, so other contexts send it no more. */

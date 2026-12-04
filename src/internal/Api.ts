@@ -282,15 +282,16 @@ export const sessionTimeout = 10_000
  * Revokes a refresh token at `/oauth2/revoke` (RFC 7009), with the app's client authentication. A
  * revocation without a response, such as offline, throws `Accounts.RequestError` with status 0. One
  * still without a response after {@link revokeTimeout} resolves, since it can have reached Tempo ID.
- * On a page, the request outlives the page's unload, unless `keepalive` is `false`.
+ * On a page, the request outlives the page's unload when `keepalive` is `true`.
  */
 export async function revoke(
   auth: Accounts.Config,
   options: {
     /**
-     * Whether the request outlives the page's unload. Defaults to `true`. A token that a store keeps
-     * for a later resend sets `false`, since the unload skips the store's update after the answer,
-     * and a second revocation counts as a reuse.
+     * Whether the request outlives the page's unload. Defaults to `false`. Only a token that no
+     * store keeps, nor sends again, sets `true`, since the unload skips the store's update after the
+     * answer, and a second revocation counts as a reuse. The page's keepalive quota, which other
+     * uploads can fill, can reject such a request before it is sent.
      */
     keepalive?: boolean | undefined
     refreshToken: string
@@ -324,7 +325,7 @@ export async function revoke(
     // A page that unloads, such as at a redirect sign-in after the sign-out, cancels its other
     // requests. The browser still sends this one, so Tempo ID revokes the refresh token that the
     // store no longer holds.
-    const keepalive = options.keepalive !== false && !!page()
+    const keepalive = options.keepalive === true && !!page()
     // The page's keepalive quota, which other uploads can fill, can reject the request before it is
     // sent. It is never sent again here, since a rejection can also follow a revocation that reached
     // Tempo ID, so it counts as one without an answer, which a later sign-out sends again.

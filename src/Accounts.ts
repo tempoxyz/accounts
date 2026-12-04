@@ -2238,7 +2238,7 @@ export function create<
           return revoke(
             ended.refreshToken,
             onRevoked,
-            options.keepalive !== false,
+            options.keepalive === true,
           )
         })(),
         ...pending.map(async (entry) => {
