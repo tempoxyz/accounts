@@ -2358,9 +2358,13 @@ export function create<
   // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let exchanging: Promise<Session.Any | undefined> | undefined
-  // The refresh in progress after a refusal, by the refused access token, which every later refusal
-  // of that access token awaits, so a refresh that fails is sent once, not once for each refusal.
-  const recovering = new Map<string, Promise<Session.Any | undefined>>()
+  // The refresh in progress after a refusal, by the refused access token, with when its request
+  // read that access token. Every later refusal of that access token awaits it, so a refresh that
+  // fails is sent once, not once for each refusal.
+  const recovering = new Map<
+    string,
+    { promise: Promise<Session.Any | undefined>; requestedAt: number }
+  >()
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
@@ -2544,7 +2548,7 @@ export function create<
 
   /**
    * Refreshes the session's tokens. Overlapping calls without a refused access token share one
-   * request. Overlapping calls with one refused access token share one request too. With the
+   * request. Overlapping calls with one refused access token share one failure too. With the
    * refused access token, and when its request read it, the refresh sends no request if another
    * refresh saved newer tokens since, such as one that started beside the refused request.
    */
@@ -2557,11 +2561,17 @@ export function create<
     const { refusedToken, requestedAt } = options
     if (refusedToken !== undefined && requestedAt !== undefined) {
       const pending = recovering.get(refusedToken)
-      if (pending) return pending
+      if (pending) {
+        if (requestedAt <= pending.requestedAt) return pending.promise
+        // The pending refresh can adopt tokens that another context received before this request
+        // read its access token. After it, this refresh checks them against its own read time, and
+        // sends no request for tokens that the pending refresh received. A failure is shared.
+        return pending.promise.then(() => Core.refresh(context, options))
+      }
       const promise = Core.refresh(context, options).finally(() => {
         recovering.delete(refusedToken)
       })
-      recovering.set(refusedToken, promise)
+      recovering.set(refusedToken, { promise, requestedAt })
       return promise
     }
     if (requestedAt !== undefined) return Core.refresh(context, options)
