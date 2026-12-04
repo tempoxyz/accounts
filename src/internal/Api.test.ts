@@ -469,6 +469,14 @@ describe('refusesToken', () => {
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
   })
 
+  test('refuses for a 401 whose JSON body names invalid_token, without a body stream', async () => {
+    const response = Response.json({ error: 'invalid_token' }, { status: 401 })
+    // The polyfill of React Native gives a response without a body stream.
+    Object.defineProperty(response, 'body', { value: null })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
   test('does not refuse for a 401 whose JSON body exceeds 64 KiB', async () => {
     const response = Response.json(
       { error: 'invalid_token', padding: 'x'.repeat(64 * 1_024) },

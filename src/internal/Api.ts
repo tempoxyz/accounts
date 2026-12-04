@@ -657,7 +657,7 @@ export async function refusesToken(response: Response) {
     return /\berror="?invalid_token"?/i.test(challenge)
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
-  const body = await readBody(response.clone())
+  const body = await readBody(response)
   return (
     typeof body === 'object' &&
     body !== null &&
@@ -666,12 +666,21 @@ export async function refusesToken(response: Response) {
 }
 
 /**
- * Reads the JSON body of `response`, up to `refusalBodyLimit` bytes and for `refusalBodyTimeout`
+ * Reads the JSON body of a clone of `response`, up to `refusalBodyLimit` bytes and for `refusalBodyTimeout`
  * milliseconds. Returns `undefined` for a body that is larger, slower, or not JSON. The cancel of
  * the reader is not awaited, since the cancel of a clone settles only with its other branch.
  */
 async function readBody(response: Response): Promise<unknown> {
-  const reader = response.body?.getReader()
+  // A fetch without streams, such as the polyfill of React Native, holds the whole body already.
+  if (!response.body)
+    return response
+      .clone()
+      .text()
+      .then((text) => JSON.parse(text) as unknown)
+      .catch(() => undefined)
+
+  // Reading a clone pulls the shared source, so the caller still reads the body.
+  const reader = response.clone().body?.getReader()
   if (!reader) return undefined
 
   let cut = false
