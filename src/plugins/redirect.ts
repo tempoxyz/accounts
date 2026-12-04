@@ -373,40 +373,12 @@ export function redirect(options: redirect.Options = {}) {
             // tries once an hour. A start that sends no request rolls the mark back, and a failed
             // pushed request waits a minute.
             let pushed = false
-            const baseFetch = config.fetch
-            const startConfig = silent
-              ? (Object.defineProperties(
-                  {},
-                  {
-                    ...Object.getOwnPropertyDescriptors(config),
-                    clientId: {
-                      configurable: true,
-                      enumerable: true,
-                      value: config.clientId,
-                      writable: true,
-                    },
-                    fetch: {
-                      configurable: true,
-                      enumerable: true,
-                      value: ((...args: Parameters<typeof fetch>) => {
-                        const response = (baseFetch ?? globalThis.fetch)(
-                          ...args,
-                        )
-                        pushed = true
-                        return response
-                      }) as typeof fetch,
-                      writable: true,
-                    },
-                    url: {
-                      configurable: true,
-                      enumerable: true,
-                      value: config.url,
-                      writable: true,
-                    },
-                  },
-                ) as typeof config)
-              : config
-            const silentMark = silent ? markSilent(startConfig) : undefined
+            const silentTarget = silent
+              ? { clientId: config.clientId, url: config.url }
+              : undefined
+            const silentMark = silentTarget
+              ? markSilent(silentTarget)
+              : undefined
             if (silent && !silentMark) return undefined
             try {
               // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
@@ -426,6 +398,38 @@ export function redirect(options: redirect.Options = {}) {
                 return undefined
               }
               const RedirectActions = await import('../actions/redirect.js')
+              const startConfig = silentTarget
+                ? (Object.defineProperties(
+                    Object.create(Object.getPrototypeOf(config)),
+                    {
+                      ...Object.getOwnPropertyDescriptors(config),
+                      clientId: {
+                        configurable: true,
+                        enumerable: true,
+                        value: silentTarget.clientId,
+                        writable: true,
+                      },
+                      fetch: {
+                        configurable: true,
+                        enumerable: true,
+                        value: ((...args: Parameters<typeof fetch>) => {
+                          const response = (config.fetch ?? globalThis.fetch)(
+                            ...args,
+                          )
+                          pushed = true
+                          return response
+                        }) as typeof fetch,
+                        writable: true,
+                      },
+                      url: {
+                        configurable: true,
+                        enumerable: true,
+                        value: silentTarget.url,
+                        writable: true,
+                      },
+                    },
+                  ) as typeof config)
+                : config
               await RedirectActions.start(startConfig, {
                 ...request(),
                 loginHint,
@@ -714,7 +718,9 @@ const silentRetryInterval = 60 * 1000
  * when a pushed request failed. Returns `undefined` while the tab's mark has not expired, or when
  * the tab cannot read or write `sessionStorage`.
  */
-function markSilent(config: Plugin.Context['config']):
+function markSilent(
+  config: Pick<Plugin.Context['config'], 'clientId' | 'url'>,
+):
   | {
       retry: () => void
       rollback: () => void
