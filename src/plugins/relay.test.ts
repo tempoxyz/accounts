@@ -13,9 +13,9 @@ import { Account, Relay } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as AccessToken from '../AccessToken.js'
 import * as Accounts from '../Accounts.js'
+import * as Dpop from '../internal/Dpop.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
-import * as Dpop from '../internal/Dpop.js'
 import { device } from './device.js'
 import { relay } from './relay.js'
 import { viem } from './viem.js'
@@ -166,22 +166,15 @@ describe('relay', () => {
         version: 0,
       },
     )
-    const requested: string[] = []
     const accounts = Accounts.create({
       chain: 4217,
       clientId: 'cli:acme-example',
-      fetch: ((input: string | URL | Request) => {
-        const target = input instanceof Request ? input.url : String(input)
-        requested.push(new URL(target).pathname)
-        return Promise.resolve(
-          Response.json({ error: 'temporarily_unavailable' }, { status: 503 }),
-        )
-      }) as typeof globalThis.fetch,
       plugins: [
         device({ onCode: () => {} }),
         relay({ apiKey: 'test', verify: false }),
       ],
       store,
+      // No Tempo ID listens at the URL, so the code request of the retry's device grant fails.
       url: 'http://127.0.0.1:9',
     })
     await accounts.session.get()
@@ -210,17 +203,9 @@ describe('relay', () => {
       })
       .catch((caught: unknown) => caught)
 
-    expect({
-      isRequestError: error instanceof Accounts.RequestError,
-      requested,
-    }).toMatchInlineSnapshot(`
-      {
-        "isRequestError": true,
-        "requested": [
-          "/device/code",
-        ],
-      }
-    `)
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
+    )
   })
 })
 

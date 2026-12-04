@@ -1913,6 +1913,67 @@ describe('wagmi', () => {
     `)
   })
 
+  test('passes the instance through when extending the default viem plugin, so a spending-limit retry reaches the device plugin', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const token = '0x20c0000000000000000000000000000000000000' as const
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 4217,
+              owner,
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} }), wagmi()],
+      store,
+      // No Tempo ID listens at the URL, so the code request of the retry's device grant fails.
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const client = accounts.viem({
+      // The node refuses each transaction for the access key's spent limit.
+      transport: custom({
+        request(args) {
+          if (args.method === 'eth_chainId') return Promise.resolve('0x1079')
+          return Promise.reject(
+            Object.assign(
+              new Error(
+                'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+              ),
+              { code: 3, data: '0x8a9e71ea' },
+            ),
+          )
+        },
+      }),
+    })
+
+    const error = await client.token
+      .transferSync({
+        amount: 1n,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token,
+      })
+      .catch((caught: unknown) => caught)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
+    )
+  })
+
   test('keeps the actions of guest sessions out of the initial load of an app that builds its wagmi config from the instance', async () => {
     const source = (path: string) =>
       JSON.stringify(Path.join(import.meta.dirname, '..', path))
