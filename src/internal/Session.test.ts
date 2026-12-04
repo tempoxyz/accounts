@@ -3481,8 +3481,16 @@ describe('create', () => {
     const markSentPending = new Promise<void>((resolve) => {
       markSentStarted = resolve
     })
+    let signOutReadDone: (() => void) | undefined
+    const signOutRead = new Promise<void>((resolve) => {
+      signOutReadDone = resolve
+    })
     const store: Store.Store = {
-      getItem: (key) => memory.getItem(key),
+      async getItem(key) {
+        const value = await memory.getItem(key)
+        if (gated && key === 'tempo-id:session') signOutReadDone?.()
+        return value
+      },
       removeItem: (key) => memory.removeItem(key),
       async setItem(key, value) {
         if (!gated && key === 'tempo-id:session:revoked') {
@@ -3557,6 +3565,8 @@ describe('create', () => {
     await markSentPending
     // The empty session write has finished while predecessor bookkeeping is still pending.
     const signingOut = instance.signOut()
+    await signOutRead
+    await Promise.resolve()
     releaseRevokedWrite?.()
     await signingOut
 
@@ -3566,6 +3576,128 @@ describe('create', () => {
       ]
     `)
     await committing
+  })
+
+  test('ordinary signOut rejects when an expired update successor revocation fails and retries it on the next signOut', async () => {
+    const memory = Store.memory()
+    let gated = false
+    let releaseRevokedWrite: (() => void) | undefined
+    let markSentStarted: (() => void) | undefined
+    const markSentPending = new Promise<void>((resolve) => {
+      markSentStarted = resolve
+    })
+    let signOutReadDone: (() => void) | undefined
+    const signOutRead = new Promise<void>((resolve) => {
+      signOutReadDone = resolve
+    })
+    const store: Store.Store = {
+      async getItem(key) {
+        const value = await memory.getItem(key)
+        if (gated && key === 'tempo-id:session') signOutReadDone?.()
+        return value
+      },
+      removeItem: (key) => memory.removeItem(key),
+      async setItem(key, value) {
+        if (!gated && key === 'tempo-id:session:revoked') {
+          gated = true
+          markSentStarted?.()
+          await new Promise<void>((resolve) => {
+            releaseRevokedWrite = resolve
+          })
+        }
+        await memory.setItem(key, value)
+      },
+    }
+    let attempts = 0
+    const revoked: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const expiry = Math.floor(Date.now() / 1_000) + 1
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const accessKey = {
+      account: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: owner }),
+      ),
+      chainId: 1337,
+      keyAuthorization: KeyAuthorization.toRpc(
+        KeyAuthorization.from(authorization, { signature }),
+      ),
+      privateKey: accessKeyPrivateKey,
+    } as const
+    const initial = Session.from({
+      accessKey,
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: async (session, options) => {
+        if (session?.refreshToken) {
+          attempts += 1
+          if (attempts === 1) throw new Error('network down')
+          revoked.push(session.refreshToken)
+          await options?.onRevoked?.()
+        }
+        for (const entry of options?.pending ?? []) {
+          attempts += 1
+          if (attempts === 1) {
+            entry.onUnanswered?.(new Error('network down'))
+            continue
+          }
+          revoked.push(entry.refreshToken)
+          await entry.onRevoked()
+        }
+      },
+      store,
+    })
+    await instance.change().commit(initial)
+
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    const committing = instance.exclusive(() =>
+      update.commit({
+        ...initial,
+        accessToken: 'access-2',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-2',
+      }),
+    )
+    await markSentPending
+    const signingOut = instance.signOut()
+    await signOutRead
+    await Promise.resolve()
+    releaseRevokedWrite?.()
+
+    await expect(signingOut).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: network down]`,
+    )
+    expect(revoked).toMatchInlineSnapshot(`[]`)
+    await committing
+
+    await instance.signOut()
+
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-2",
+      ]
+    `)
   })
 })
 

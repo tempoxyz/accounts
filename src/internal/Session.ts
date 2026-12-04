@@ -1489,7 +1489,7 @@ export function create(options: create.Options): create.ReturnType {
     session: Session.Any,
     started: machines.session.Context,
     options: { rotated: boolean; since: number },
-  ) {
+  ): Promise<{ error: unknown } | undefined> {
     const { refreshToken } = session
     if (!actor || !refreshToken) return
     while (true) {
@@ -1502,24 +1502,27 @@ export function create(options: create.Options): create.ReturnType {
           machines.restored({ current: snapshot.context, started }) !==
           undefined,
       )
-      const settled = await exclusive(
+      const result = await exclusive(
         async () => {
           const current = context()
           const restored = machines.restored({ current, started })
           // A sign-out with `everywhere` that started since waits for the lock, so the revocation
           // frees it, and waits for that logout's outcome.
-          if (restored === undefined) return false
+          if (restored === undefined)
+            return { failed: undefined, settled: false }
           // A logout ended the Tempo ID session that issued the token, and a second revocation of
           // the token counts as a reuse.
-          if (restored) return true
+          if (restored) return { failed: undefined, settled: true }
           const [stored, digests, entries] = await Promise.all([
             read(),
             revoked.read(),
             rotations.read(),
           ])
-          if (revoked.has(digests, session)) return true
+          if (revoked.has(digests, session))
+            return { failed: undefined, settled: true }
           if (options.rotated) {
-            if (stored?.refreshToken === refreshToken) return true
+            if (stored?.refreshToken === refreshToken)
+              return { failed: undefined, settled: true }
             const spansContexts =
               typeof indexedDB !== 'undefined' &&
               !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
@@ -1534,31 +1537,36 @@ export function create(options: create.Options): create.ReturnType {
                 spansContexts,
               })
             )
-              return true
+              return { failed: undefined, settled: true }
           } else {
-            if (rotated.has(refreshToken)) return true
+            if (rotated.has(refreshToken))
+              return { failed: undefined, settled: true }
             if (stored?.refreshToken && stored.refreshToken !== refreshToken)
-              return true
+              return { failed: undefined, settled: true }
             if (
               !entries ||
               machines.lacks({ entries, since: options.since }) ||
               entries.some((entry) => entry.from === digest(refreshToken))
             )
-              return true
+              return { failed: undefined, settled: true }
           }
           // No store holds the token, so a revocation without an answer keeps it for the next
           // sign-out.
-          await signOut(session, {
+          const failed = await signOut(session, {
             logout: false,
             onRevoked: () => revoked.write(digests, [refreshToken]),
-          }).catch(() =>
-            retain(refreshToken, { logouts: current.logouts.remote }),
+          }).then(
+            () => undefined,
+            async (error: unknown) => {
+              await retain(refreshToken, { logouts: current.logouts.remote })
+              return { error }
+            },
           )
-          return true
+          return { failed, settled: true }
         },
         { counted: false },
-      ).catch(() => true)
-      if (settled) return
+      ).catch((error: unknown) => ({ failed: { error }, settled: true }))
+      if (result.settled) return result.failed
     }
   }
 
@@ -1738,7 +1746,7 @@ export function create(options: create.Options): create.ReturnType {
   const authorizations = new Set<Promise<void>>()
   // The revocations of expired updates that run beside their commits, which an ordinary sign-out
   // awaits before resolving so no successor stays live after sign-out completes.
-  const expiredRevocations = new Set<Promise<void>>()
+  const expiredRevocations = new Set<Promise<{ error: unknown } | undefined>>()
 
   /**
    * Runs `fn`, an authorization, while no authorization of another instance on the store runs, such
@@ -2106,9 +2114,11 @@ export function create(options: create.Options): create.ReturnType {
           // the session for renewal, marks the rotated token ended so a waiting sign-out skips it,
           // and revokes the unused refresh token.
           if (options.update && kept && Session.expired(kept)) {
-            let finishRevoke: (() => void) | undefined
+            let finishRevoke:
+              | ((result: { error: unknown } | undefined) => void)
+              | undefined
             const revoking = kept.refreshToken
-              ? new Promise<void>((resolve) => {
+              ? new Promise<{ error: unknown } | undefined>((resolve) => {
                   finishRevoke = resolve
                 })
               : undefined
@@ -2151,10 +2161,16 @@ export function create(options: create.Options): create.ReturnType {
               void revokeExpiredUpdate(kept, started, {
                 rotated: !!sent,
                 since,
-              }).finally(() => {
-                expiredRevocations.delete(revoking)
-                finishRevoke?.()
-              })
+              }).then(
+                (failed) => {
+                  expiredRevocations.delete(revoking)
+                  finishRevoke?.(failed)
+                },
+                (error: unknown) => {
+                  expiredRevocations.delete(revoking)
+                  finishRevoke?.({ error })
+                },
+              )
             if (saved) throw saved.error
             return
           }
@@ -2792,22 +2808,27 @@ export function create(options: create.Options): create.ReturnType {
     // unless an `everywhere` logout starts meanwhile (which waits for this sign-out first).
     if (!options.everywhere && expiredRevocations.size > 0) {
       const pending = [...expiredRevocations]
-      await new Promise<void>((resolve) => {
+      const results = await new Promise<
+        readonly ({ error: unknown } | undefined)[]
+      >((resolve) => {
         if (actor && actor.getSnapshot().context.logouts.running > 0) {
-          resolve()
+          resolve([])
           return
         }
         const subscription = actor?.subscribe((snapshot) => {
           if (snapshot.context.logouts.running > 0) {
             subscription?.unsubscribe()
-            resolve()
+            resolve([])
           }
         })
-        void Promise.all(pending).finally(() => {
+        // Entries resolve to `{ error } | undefined` and never reject.
+        void Promise.all(pending).then((settled) => {
           subscription?.unsubscribe()
-          resolve()
+          resolve(settled)
         })
       })
+      const failed = results.find((result) => result !== undefined)
+      if (failed) throw failed.error
     }
   }
 }
