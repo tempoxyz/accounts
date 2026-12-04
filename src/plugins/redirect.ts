@@ -168,7 +168,10 @@ export function redirect(options: redirect.Options = {}) {
 
           const read: Promise<readonly string[]> =
             import('../actions/redirect.js')
-              .then((RedirectActions) => RedirectActions.prefetch(config))
+              // The read uses the `url` of its cache entry, also if `url` changes before it settles.
+              .then((RedirectActions) =>
+                RedirectActions.prefetch({ ...config, url }),
+              )
               .then(
                 (urls) => {
                   if (urls.length === 0) drop(config, read)
