@@ -544,6 +544,96 @@ describe('viem', () => {
     `)
   })
 
+  test('skips the device funding retry for an arbitrary contract call when the RPC balance read fails', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    let deviceRequests = 0
+    const tempoId = Http.createServer((request, response) => {
+      if (request.url === '/device/code') deviceRequests++
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    await store.setItem(
+      'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [{ limit: 10_000_000n, token }],
+              owner,
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom({
+            request(args: { method: string }) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0xa5bf')
+              if (args.method === 'eth_fillTransaction')
+                return Promise.reject(
+                  Object.assign(new Error('execution reverted'), {
+                    code: 3,
+                    data: encodeErrorResult({
+                      abi: Abis.tip20,
+                      args: [1_000_000n, 3_000_000n, token],
+                      errorName: 'InsufficientBalance',
+                    }),
+                  }),
+                )
+              if (args.method === 'eth_call')
+                return Promise.reject(new Error('rpc unavailable'))
+              return Promise.reject(
+                new Error('Unexpected request: ' + args.method),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.viem
+      .sendTransactionSync({
+        data: '0x12345678',
+        feeToken: token,
+        to: '0x00000000000000000000000000000000000000b0',
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      name: error instanceof Error ? error.name : undefined,
+      requests: deviceRequests,
+    }).toMatchInlineSnapshot(`
+      {
+        "name": "ContractFunctionExecutionError",
+        "requests": 0,
+      }
+    `)
+  })
+
   test('pay rejects with the RequestError of the device grant that its retry of a spent limit starts outside a page', async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()

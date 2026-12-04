@@ -2576,17 +2576,51 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 transport: options.transport,
               })
             : Promise.resolve(0n)
-        // A failed balance read falls back to 0n only for a single call whose refusal names
-        // required, where required + allowed is the exact minimum balance. Earlier calls of a
-        // batch can spend the token first, so required alone can sit below the account's balance.
-        const batch =
-          typeof parameters === 'object' &&
-          parameters !== null &&
-          'calls' in parameters &&
-          Array.isArray(parameters.calls) &&
-          parameters.calls.length > 1
-        const fallback =
-          failure.kind === 'balance' && !batch && failure.required !== undefined
+        // A failed balance read falls back to 0n only for a single direct TIP-20 transfer or MPP
+        // payment whose refusal names required, where required + allowed is the exact minimum
+        // balance. Batches and arbitrary contract calls can spend the token before reverting, so
+        // required alone can sit below the account's balance.
+        const fallback = (() => {
+          if (
+            failure.kind !== 'balance' ||
+            !failure.token ||
+            failure.required === undefined
+          )
+            return false
+          if (parameters === undefined) return true
+          const needed = parseUnits(failure.required, 6)
+          if (
+            named &&
+            Address.isEqual(named.token, failure.token) &&
+            named.amount === needed
+          )
+            return true
+          if (typeof parameters !== 'object' || parameters === null)
+            return false
+          const call = parameters as {
+            address?: unknown
+            amount?: unknown
+            calls?: unknown
+            data?: unknown
+            from?: unknown
+            functionName?: unknown
+            to?: unknown
+            token?: unknown
+          }
+          return (
+            call.address === undefined &&
+            call.calls === undefined &&
+            call.data === undefined &&
+            call.from === undefined &&
+            call.functionName === undefined &&
+            typeof call.amount === 'bigint' &&
+            call.amount === needed &&
+            typeof call.to === 'string' &&
+            typeof call.token === 'string' &&
+            Address.validate(call.token, { strict: false }) &&
+            Address.isEqual(call.token, failure.token)
+          )
+        })()
         const needs =
           failure.kind === 'balance' &&
           failure.amount !== undefined &&
