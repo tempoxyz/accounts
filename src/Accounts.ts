@@ -3405,26 +3405,6 @@ export function create<
 
             // A session that an authorization in flight sets needs no second authorization.
             await context.session.settled()
-            let restored = false
-            if (ineligible()) {
-              const loaded = await session.authorize(
-                async () => {
-                  await restore(() => session.delegate(runRestore))
-                  restored = true
-                  return await context.session.load()
-                },
-                { status: false },
-              )
-              if (
-                loaded ||
-                ineligible() ||
-                (session.actor !== undefined &&
-                  InternalSession.machines.declined(
-                    session.actor.getSnapshot(),
-                  ))
-              )
-                return loaded
-            }
 
             const fn = (() => {
               if (typeof reauthorize === 'function')
@@ -3460,16 +3440,37 @@ export function create<
                 return next
               }
             })()
-            // One authorization spans the restore, so the status shows no sign-out between the two.
-            // The callbacks run inside the authorization, so a session read in them waits for none.
-            return await context.session.authorize(async () => {
-              if (!restored) await restore(() => session.delegate(runRestore))
+            const authorizeAfterRestore = async () => {
               const loaded = await context.session.load()
               if (loaded || ineligible()) return loaded
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
               if (await session.signedOut()) return undefined
               if (ineligible()) return undefined
               return await fn()
+            }
+            if (ineligible())
+              return await session.authorize(
+                async () => {
+                  await restore(() => session.delegate(runRestore))
+                  if (
+                    ineligible() ||
+                    (session.actor !== undefined &&
+                      InternalSession.machines.declined(
+                        session.actor.getSnapshot(),
+                      ))
+                  )
+                    return await context.session.load()
+                  // Keep the outer lock across the eligibility upgrade and enter the statusful
+                  // scope before `load`, so an empty store publishes no `signedOut` first.
+                  return await context.session.authorize(authorizeAfterRestore)
+                },
+                { status: false },
+              )
+            // One authorization spans the restore, so the status shows no sign-out between the two.
+            // The callbacks run inside the authorization, so a session read in them waits for none.
+            return await context.session.authorize(async () => {
+              await restore(() => session.delegate(runRestore))
+              return await authorizeAfterRestore()
             })
           })
         // Only calls with `reauthorize: true` share, since another call's own parameters or

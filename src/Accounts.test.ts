@@ -4894,6 +4894,8 @@ describe('session.get', () => {
     })
 
     const becameEligibleRequests: string[] = []
+    const becameEligibleStatuses: string[] = []
+    let becameEligibleStatusesAtFetch: string[] = []
     let eligibleRestores = 0
     const becameEligible = Accounts.create({
       chain: 42431,
@@ -4902,6 +4904,7 @@ describe('session.get', () => {
         becameEligibleRequests.push(
           `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
         )
+        becameEligibleStatusesAtFetch = [...becameEligibleStatuses]
         return globalThis.fetch(input, init)
       },
       plugins: [
@@ -4920,6 +4923,9 @@ describe('session.get', () => {
       store: Store.memory(),
       url: 'http://127.0.0.1:9',
     })
+    becameEligible.session.status.subscribe((status, previous) =>
+      becameEligibleStatuses.push(`${previous.status} > ${status.status}`),
+    )
     // Nothing answers at the URL, so the real authorization attempt rejects with status 0.
     const eligibleError = await becameEligible.session
       .get({ reauthorize: true })
@@ -4930,6 +4936,8 @@ describe('session.get', () => {
 
     expect({
       becameEligibleRequests,
+      becameEligibleStatuses,
+      becameEligibleStatusesAtFetch,
       becameIneligibleRequests,
       becameIneligibleSignedOutReads: becameIneligibleReads.filter((key) =>
         key.includes(':signed-out:'),
@@ -4945,6 +4953,10 @@ describe('session.get', () => {
         "becameEligibleRequests": [
           "GET /v1/auth/session",
         ],
+        "becameEligibleStatuses": [
+          "pending > signedOut",
+        ],
+        "becameEligibleStatusesAtFetch": [],
         "becameIneligibleRequests": [],
         "becameIneligibleSignedOutReads": [],
         "eligibleError": {
