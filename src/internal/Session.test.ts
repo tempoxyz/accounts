@@ -1334,6 +1334,26 @@ describe('machines.session', () => {
         'revoke',
       ],
       [
+        'when queued in deferred, no longer held, and the unanswered entry is unreadable',
+        { queued: 'deferred', retained: false, unanswered: undefined },
+        'keep',
+      ],
+      [
+        'when queued in deferred, no longer held, and absent from the unanswered entry',
+        { queued: 'deferred', retained: false, unanswered: [] },
+        'drop',
+      ],
+      [
+        'when queued in deferred, no longer held, and moved into the unanswered entry',
+        { queued: 'deferred', retained: false, unanswered: ['received'] },
+        'revoke',
+      ],
+      [
+        'when queued in deferred and still held',
+        { queued: 'deferred', retained: true, unanswered: [] },
+        'revoke',
+      ],
+      [
         'for a rotated update when the store holds the token',
         { stored: 'received' },
         'drop',
@@ -4009,6 +4029,185 @@ describe('create', () => {
         "revoked": [
           "refresh-2",
         ],
+      }
+    `)
+  })
+
+  test('retains a deferred expired-update successor across rotation read failures until a later sign-out can verify and revoke it', async () => {
+    const backing = Store.memory()
+    let failRotations = true
+    const store = Store.from({
+      async getItem(name) {
+        if (failRotations && name === 'tempo-id:session:rotated')
+          throw new Error('rotations unavailable')
+        return backing.getItem(name)
+      },
+      removeItem: (name) => backing.removeItem(name),
+      setItem: (name, value) => backing.setItem(name, value),
+    })
+    const revoked: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry: Math.floor(Date.now() / 1_000) + 1,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const initial = Session.from({
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, { signature }),
+        ),
+        privateKey: accessKeyPrivateKey,
+      },
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      async signOut(session, options) {
+        if (session?.refreshToken) {
+          revoked.push(session.refreshToken)
+          await options?.onRevoked?.()
+        }
+        for (const entry of options?.pending ?? []) {
+          revoked.push(entry.refreshToken)
+          await entry.onRevoked()
+        }
+      },
+      store,
+    })
+    await instance.change().commit(initial)
+
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    await update.commit({
+      ...initial,
+      accessToken: 'access-2',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-2',
+    })
+    // Wait for the background expired-update check to finish while rotations are still unreadable.
+    await instance.exclusive(() => Promise.resolve())
+    const beforeRecovery = [...revoked]
+
+    failRotations = false
+    await instance.signOut()
+    const remaining = await backing.getItem('tempo-id:session:unanswered')
+
+    expect({ beforeRecovery, remaining, revoked }).toMatchInlineSnapshot(`
+      {
+        "beforeRecovery": [],
+        "remaining": undefined,
+        "revoked": [
+          "refresh-2",
+        ],
+      }
+    `)
+  })
+
+  test('drops a deferred expired-update successor on later sign-out when rotations show it was shared', async () => {
+    const backing = Store.memory()
+    let failRotations = true
+    const store = Store.from({
+      async getItem(name) {
+        if (failRotations && name === 'tempo-id:session:rotated')
+          throw new Error('rotations unavailable')
+        return backing.getItem(name)
+      },
+      removeItem: (name) => backing.removeItem(name),
+      setItem: (name, value) => backing.setItem(name, value),
+    })
+    const revoked: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry: Math.floor(Date.now() / 1_000) + 1,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const initial = Session.from({
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, { signature }),
+        ),
+        privateKey: accessKeyPrivateKey,
+      },
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      async signOut(session, options) {
+        if (session?.refreshToken) {
+          revoked.push(session.refreshToken)
+          await options?.onRevoked?.()
+        }
+        for (const entry of options?.pending ?? []) {
+          revoked.push(entry.refreshToken)
+          await entry.onRevoked()
+        }
+      },
+      store,
+    })
+    await instance.change().commit(initial)
+
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    await update.commit({
+      ...initial,
+      accessToken: 'access-2',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-2',
+    })
+    await instance.exclusive(() => Promise.resolve())
+    const beforeRecovery = [...revoked]
+
+    // Another process recorded a rotation to `refresh-2` while rotations were unreadable here.
+    await backing.setItem('tempo-id:session:rotated', [
+      { at: Date.now(), from: '0xother', to: 'refresh-2' },
+    ])
+    failRotations = false
+    await instance.signOut()
+
+    expect({ beforeRecovery, revoked }).toMatchInlineSnapshot(`
+      {
+        "beforeRecovery": [],
+        "revoked": [],
       }
     `)
   })

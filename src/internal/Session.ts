@@ -1484,13 +1484,14 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Removes `refreshToken` from the instance's retained tokens and the store's unanswered entry.
-   * Runs under the lock. Rejects nothing.
+   * Removes `refreshToken` from the instance's deferred and retained tokens and the store's
+   * unanswered entry. Runs under the lock. Rejects nothing.
    */
   async function dropUnanswered(
     refreshToken: string,
     current?: readonly string[],
   ) {
+    deferred.delete(refreshToken)
     retained.delete(refreshToken)
     if (!store) return
     const tokens = current ?? (await unanswered.read())
@@ -1509,7 +1510,7 @@ export function create(options: create.Options): create.ReturnType {
     session: Session.Any,
     started: machines.session.Context,
     options: {
-      queued: 'retained' | 'store' | undefined
+      queued: 'deferred' | 'retained' | 'store' | undefined
       rotated: boolean
       since: number
     },
@@ -1555,7 +1556,7 @@ export function create(options: create.Options): create.ReturnType {
             entries,
             queued: options.queued,
             received: refreshToken,
-            retained: retained.has(refreshToken),
+            retained: deferred.has(refreshToken) || retained.has(refreshToken),
             rotated: options.rotated,
             rotatedLocally: rotated.has(refreshToken),
             since: options.since,
@@ -1567,6 +1568,7 @@ export function create(options: create.Options): create.ReturnType {
             if (decision === 'drop') await dropUnanswered(refreshToken, pending)
             return { failed: undefined, settled: true }
           }
+          deferred.delete(refreshToken)
           // No store holds the token, so a revocation without an answer keeps it for the next
           // sign-out.
           let dropped = false
@@ -1768,6 +1770,22 @@ export function create(options: create.Options): create.ReturnType {
   // Each token maps to the count of other tabs' logouts when it entered, since a later logout ends
   // it, and a second revocation counts as a reuse.
   const retained = new Map<string, number>()
+  // The refresh tokens of expired updates whose rotation check could not run because the rotations
+  // read failed, keyed by refresh token. They stay out of `unanswered` and `retained` until a later
+  // rotations read confirms they are unshared and unrotated, so no sign-out revokes a rotated token.
+  const deferred = new Map<
+    string,
+    {
+      /** Whether the expired update rotated an earlier refresh token into this token. */
+      rotated: boolean
+      /** Epoch time, in milliseconds, when this instance obtained its session. */
+      since: number
+      /**
+       * The context when the expired update started, so a logout since then drops the token.
+       */
+      started: machines.session.Context
+    }
+  >()
 
   // The authorizations that run now, each settled to `undefined`, which `settled` waits for.
   const authorizations = new Set<Promise<void>>()
@@ -2170,7 +2188,7 @@ export function create(options: create.Options): create.ReturnType {
                 set(undefined, { renewing: kept })
                 if (sent) rotated.set(sent, undefined)
                 let launchRevoke = false
-                let queued: 'retained' | 'store' | undefined
+                let queued: 'deferred' | 'retained' | 'store' | undefined
                 const recordExpired =
                   sent || kept.refreshToken
                     ? (async () => {
@@ -2245,6 +2263,14 @@ export function create(options: create.Options): create.ReturnType {
                             : retained.has(queue)
                               ? 'retained'
                               : undefined
+                        if (decision === 'keep' && kept.refreshToken) {
+                          deferred.set(kept.refreshToken, {
+                            rotated: !!sent,
+                            since,
+                            started,
+                          })
+                          queued = 'deferred'
+                        }
                       })()
                     : undefined
                 const [saved] = await Promise.all([
@@ -2706,6 +2732,8 @@ export function create(options: create.Options): create.ReturnType {
     // The session empties at once, also while a refresh in another tab holds the lock.
     actor?.send({ type: 'signOut' })
     const ownSignIns = actor ? context().signIns : 0
+    const deferredRotated =
+      deferred.size > 0 ? new Set(rotated.keys()) : undefined
     rotated.clear()
     const emptied = settle(writes?.flush())
 
@@ -2723,7 +2751,7 @@ export function create(options: create.Options): create.ReturnType {
           emptied.then(async (failed) => ({ failed, stored: await read() })),
           unanswered.read(),
           revoked.read(),
-          unsaved ? rotations.read() : undefined,
+          unsaved || deferred.size > 0 ? rotations.read() : undefined,
         ],
       )
       // After a failed write, another context without a shared channel, such as another process, can
@@ -2792,10 +2820,52 @@ export function create(options: create.Options): create.ReturnType {
         remote: actor ? context().logouts.remote : undefined,
         retained,
       })
+      // Deferred expired-update tokens re-check rotations once readable; those confirmed unshared
+      // and unrotated join this sign-out's pending revocations, and those shared or rotated drop.
+      const deferredRevoking: { remote: number; token: string }[] = []
+      if (deferred.size > 0) {
+        const now = actor ? context() : undefined
+        const spansContexts =
+          typeof indexedDB !== 'undefined' &&
+          !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+        for (const [token, meta] of deferred) {
+          if (
+            token === revoking?.refreshToken ||
+            token === options.revoked ||
+            (now &&
+              machines.restored({ current: now, started: meta.started }) ===
+                true)
+          ) {
+            deferred.delete(token)
+            continue
+          }
+          const decision = machines.revokesExpired({
+            digest: digest(token),
+            digests,
+            entries,
+            received: token,
+            rotated: meta.rotated,
+            rotatedLocally: !!deferredRotated?.has(token) || rotated.has(token),
+            since: meta.since,
+            spansContexts,
+            stored: stored?.refreshToken,
+          })
+          if (decision === 'drop') deferred.delete(token)
+          else if (decision === 'revoke') {
+            deferred.delete(token)
+            deferredRevoking.push({
+              remote: meta.started.logouts.remote,
+              token,
+            })
+          }
+        }
+      }
+      const deferredTokens = deferredRevoking.map((entry) => entry.token)
       const pending = [
         ...new Set([
           ...(earlier ?? []),
           ...resent,
+          ...deferredTokens,
           ...(unsavedToken ? [unsavedToken] : []),
         ]),
       ].filter(
@@ -2845,6 +2915,16 @@ export function create(options: create.Options): create.ReturnType {
           unrevoked: skipped,
         }),
       )
+      if (actor && deferred.size > 0) {
+        const after = context()
+        for (const [token, meta] of deferred) {
+          if (
+            machines.restored({ current: after, started: meta.started }) ===
+            true
+          )
+            deferred.delete(token)
+        }
+      }
       // Only a sign-out that rejects leaves its token live, since a page's logout ends it.
       const live = pending.filter((token) => !answered.has(token))
       if (
@@ -2890,11 +2970,20 @@ export function create(options: create.Options): create.ReturnType {
       // erases what the first one left. A token of an earlier sign-out stays in the entry that the
       // store refused to replace.
       const refusal = ending.empty ? saved : failed
+      const priorRetained =
+        deferredRevoking.length > 0
+          ? new Map([
+              ...retained,
+              ...deferredRevoking.map(
+                (entry) => [entry.token, entry.remote] as const,
+              ),
+            ])
+          : retained
       const kept = machines.retains({
         live,
         logouts,
         persisted,
-        retained,
+        retained: priorRetained,
         unsaved: [
           ...(revoking?.refreshToken && !refusal
             ? [revoking.refreshToken]
@@ -2914,6 +3003,7 @@ export function create(options: create.Options): create.ReturnType {
       // received its answer already, so it was not sent.
       const unsent = [
         ...(unsavedToken ? [unsavedToken] : []),
+        ...deferredTokens,
         ...resent,
         ...(ended ? [] : (earlier ?? [])),
       ]
@@ -4846,21 +4936,21 @@ export namespace machines {
    * without counting as a reuse of a token that another context holds, rotated, or already revoked,
    * and without dropping a queued token after a transient store read failure.
    *
-   * | Case                                                                          | Result   |
-   * | ----------------------------------------------------------------------------- | -------- |
-   * | The revoked digests hold the token                                            | `drop`   |
-   * | Queued in the store, and the unanswered entry is unreadable                   | `keep`   |
-   * | Queued in the store, and the unanswered entry no longer holds the token       | `drop`   |
-   * | Queued in retained, no longer retained, and the unanswered entry is unreadable| `keep`   |
-   * | Queued in retained, no longer retained, and absent from the unanswered entry  | `drop`   |
-   * | Rotated update, and the store holds the token                                 | `drop`   |
-   * | Rotated update, rotations are unreadable, and Web Locks do not span contexts  | `keep`   |
-   * | Rotated update, and `shares` marks the token shared                           | `drop`   |
-   * | Unrotated update, and this instance rotated the token                         | `drop`   |
-   * | Unrotated update, and the store holds another refresh token                   | `drop`   |
-   * | Unrotated update, and rotations are unreadable                                | `keep`   |
-   * | Unrotated update, and rotations lack history or rotated the token             | `drop`   |
-   * | Otherwise                                                                     | `revoke` |
+   * | Case                                                                                   | Result   |
+   * | -------------------------------------------------------------------------------------- | -------- |
+   * | The revoked digests hold the token                                                     | `drop`   |
+   * | Queued in the store, and the unanswered entry is unreadable                            | `keep`   |
+   * | Queued in the store, and the unanswered entry no longer holds the token                | `drop`   |
+   * | Queued in deferred or retained, no longer held, and the unanswered entry is unreadable | `keep`   |
+   * | Queued in deferred or retained, no longer held, and absent from the unanswered entry   | `drop`   |
+   * | Rotated update, and the store holds the token                                          | `drop`   |
+   * | Rotated update, rotations are unreadable, and Web Locks do not span contexts           | `keep`   |
+   * | Rotated update, and `shares` marks the token shared                                    | `drop`   |
+   * | Unrotated update, and this instance rotated the token                                  | `drop`   |
+   * | Unrotated update, and the store holds another refresh token                            | `drop`   |
+   * | Unrotated update, and rotations are unreadable                                         | `keep`   |
+   * | Unrotated update, and rotations lack history or rotated the token                      | `drop`   |
+   * | Otherwise                                                                              | `revoke` |
    */
   export function revokesExpired(
     options: machines.revokesExpired.Options,
@@ -4884,7 +4974,7 @@ export namespace machines {
       if (!unanswered) return 'keep'
       if (!unanswered.includes(received)) return 'drop'
     }
-    if (queued === 'retained' && !retained) {
+    if ((queued === 'deferred' || queued === 'retained') && !retained) {
       if (!unanswered) return 'keep'
       if (!unanswered.includes(received)) return 'drop'
     }
@@ -4915,10 +5005,10 @@ export namespace machines {
       /** The store's rotations, or `undefined` after a failed read. */
       entries: readonly Rotation[] | undefined
       /** Where `commit` queued the token before revoking it, if anywhere. */
-      queued?: 'retained' | 'store' | undefined
+      queued?: 'deferred' | 'retained' | 'store' | undefined
       /** The refresh token of the expired update session. */
       received: string
-      /** Whether this instance still holds `received` in its retained tokens. */
+      /** Whether this instance still holds `received` in its deferred or retained tokens. */
       retained?: boolean | undefined
       /** Whether the update rotated an earlier refresh token into `received`. */
       rotated: boolean
