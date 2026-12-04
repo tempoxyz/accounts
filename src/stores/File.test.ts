@@ -12,6 +12,7 @@ import { WebCryptoP256 } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as CliStore from '../internal/CliStore.js'
+import * as Node from '../internal/Node.js'
 import * as Session from '../Session.js'
 import * as File from './File.js'
 
@@ -937,6 +938,20 @@ describe('Store.file', () => {
       [
         "store.json",
       ]
+    `)
+  })
+
+  test('behavior: a Windows path with a drive and no separator resolves against the working directory of its drive', () => {
+    const path = Node.absolute('C:store.json', { Os, Path: Path.win32 })
+
+    expect({
+      drives: path.split('C:').length - 1,
+      file: path.endsWith('\\store.json'),
+    }).toMatchInlineSnapshot(`
+      {
+        "drives": 1,
+        "file": true,
+      }
     `)
   })
 })

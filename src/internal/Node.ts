@@ -74,6 +74,9 @@ export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
     ? `${Os.homedir()}${Path.sep}${path.slice(2)}`
     : path
   if (Path.isAbsolute(full)) return full
+  // A Windows path with a drive and no separator, such as `C:store.json`, names a file of the
+  // working directory of its drive, which only `Path.resolve` reads.
+  if (Path.parse(full).root) return Path.resolve(full)
   return `${process.cwd()}${Path.sep}${full}`
 }
 
