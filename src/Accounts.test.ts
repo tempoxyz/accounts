@@ -8113,6 +8113,9 @@ describe('Plugin.Context.session.refresh', () => {
     // The refresh names the refresh token of an earlier session, which another user's sign-in
     // replaced.
     const session = await contexts[0]!.session.refresh({
+      after: () => {
+        events.push('after')
+      },
       before: () => {
         events.push('before')
         return Promise.resolve()
@@ -8202,6 +8205,9 @@ describe('Plugin.Context.session.refresh', () => {
       .catch((error: Accounts.RequestError) => error.reason)
     const kept = context!.session.get()?.accessToken
     const refreshed = await context!.session.refresh({
+      after: (session) => {
+        events.push(`after ${session.accessToken}`)
+      },
       before: () => {
         events.push('before')
         return Promise.resolve()
@@ -8220,6 +8226,7 @@ describe('Plugin.Context.session.refresh', () => {
         "events": [
           "before",
           "/oauth2/token refresh-token-0",
+          "after access-token-1",
         ],
         "failed": "The record failed.",
         "kept": "access-token-0",

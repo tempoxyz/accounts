@@ -22,7 +22,7 @@ export function refresh(
   context: Plugin.Context,
   options: refresh.Options = {},
 ): Promise<Session.Any | undefined> {
-  const { before, margin } = options
+  const { after, before, margin } = options
   // The instance's session, and the time, when the call starts, before it waits for the lock.
   const started = context.session.get()
   const startedAt = Date.now()
@@ -324,7 +324,11 @@ export function refresh(
       idToken: tokens.idToken ?? current.idToken,
     }
     return change.commit(session).then(
-      () => session,
+      () => {
+        const committed = context.session.get()
+        if (committed?.accessToken === session.accessToken) after?.(committed)
+        return session
+      },
       (error: unknown) => {
         if (error instanceof SupersededError) return context.session.get()
         throw error
@@ -335,6 +339,11 @@ export function refresh(
 
 export declare namespace refresh {
   type Options = {
+    /**
+     * Runs under the lock once the call's own tokens commit, with the committed session. A call
+     * that sends no request, or that another change overtakes, runs none.
+     */
+    after?: ((session: Session.Any) => void) | undefined
     /**
      * Runs under the lock once the call sends a request, before the request, such as the caller's
      * record of the request in the store. A rejection sends no request, and the call rejects with it.

@@ -385,11 +385,12 @@ export declare namespace tempoId {
      * access token. If the access token expires within 5 seconds, the read waits for the refresh
      * of `session.accessToken`. If Tempo ID refuses the live access token, the read refreshes the
      * tokens once, and reads again with the new access token. If Tempo ID also refuses the new
-     * access token, the read throws that refusal, as does the refused read of each later session
-     * for a minute, also in another instance on the store, such as another tab. If the store fails
-     * to read or write the record of that refresh, the read throws the refusal, and sends no
-     * refresh. A refused refresh token ends the session, and the read throws the refusal of the
-     * access token.
+     * access token, the read throws that refusal, as does the refused read of any session in that
+     * refresh token's rotation lineage for a minute, also in another instance on the store, such
+     * as another tab. A later independent sign-in refreshes once as usual. If the store fails to
+     * read or write the record of that refresh, the read throws the refusal, and sends no refresh.
+     * A refused refresh token ends the session, and the read throws the refusal of the access
+     * token.
      *
      * @throws {AccountUnavailableError} When the session holds no access key, and Tempo ID returned
      *   no Tempo Account for the app. A third-party client ID, such as an origin, sends no read, so
@@ -825,6 +826,8 @@ const recoveryWindow = 60_000
 type Recovery = {
   /** When the refresh wrote the record, in milliseconds since the epoch. */
   at: number
+  /** The SHA-256 digest of the refresh token that the refresh sent. */
+  refreshToken: string
   /** The SHA-256 digest of the refused access token. */
   refused: string
 }
@@ -846,24 +849,53 @@ type Reads = {
 }
 
 /**
- * Returns whether `value` is the record of a refresh that a refused read of another session
- * followed: the record names another refused access token than `refused`, and the refused read
- * started at `sentAt`, within the window after the record. A record dated after `sentAt` came
- * after the read started, such as after the device clock stepped backward, so it blocks nothing.
+ * Returns whether `value` is the record of a refresh that `refreshToken` followed after a refused
+ * read: the record names another refused access token than `refused`, the refused read started at
+ * `sentAt` within the window after the record, and `refreshToken` matches or follows the recorded
+ * refresh token in `rotations`. A record dated after `sentAt` came after the read started, such as
+ * after the device clock stepped backward, so it blocks nothing. Unreadable rotations fail closed
+ * within the window.
  */
 function follows(value: unknown, options: follows.Options) {
-  const { refused, sentAt } = options
+  const { refreshToken, refused, rotations, sentAt } = options
   if (typeof value !== 'object' || value === null) return false
-  const { at, refused: recorded } = value as Partial<Recovery>
-  if (typeof at !== 'number' || typeof recorded !== 'string') return false
+  const {
+    at,
+    refreshToken: recordedRefreshToken,
+    refused: recorded,
+  } = value as Partial<Recovery>
+  if (
+    typeof at !== 'number' ||
+    typeof recordedRefreshToken !== 'string' ||
+    typeof recorded !== 'string'
+  )
+    return false
   if (recorded === refused) return false
-  return at <= sentAt && sentAt < at + recoveryWindow
+  if (!(at <= sentAt && sentAt < at + recoveryWindow)) return false
+  if (
+    Hash.sha256(Bytes.fromString(refreshToken), { as: 'Hex' }) ===
+    recordedRefreshToken
+  )
+    return true
+  if (!rotations) return true
+  let from = recordedRefreshToken
+  for (const _ of rotations) {
+    const entry = rotations.find((entry) => entry.from === from)
+    if (!entry?.to) return false
+    if (entry.to === refreshToken) return true
+    from = Hash.sha256(Bytes.fromString(entry.to), { as: 'Hex' })
+  }
+  return false
 }
 
 declare namespace follows {
   type Options = {
+    /** The refresh token of the session whose account read Tempo ID refused. */
+    refreshToken: string
     /** The SHA-256 digest of the access token that Tempo ID refused. */
     refused: string
+    /** The store's refresh token rotations, or `undefined` when their read failed. */
+    rotations: readonly InternalSession.Rotation[] | undefined
     /** When the refused read sent the access token, in milliseconds since the epoch. */
     sentAt: number
   }
@@ -1688,10 +1720,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       const refused = Hash.sha256(Bytes.fromString(held.accessToken), {
         as: 'Hex',
       })
-      const stored = await store?.getItem(key).catch(() => {
+      const [stored, rotations] = await Promise.all([
+        store?.getItem(key).catch(() => {
+          throw error
+        }),
+        context!.session.rotations(),
+      ])
+      if (follows(stored, { refreshToken, refused, rotations, sentAt }))
         throw error
-      })
-      if (follows(stored, { refused, sentAt })) throw error
       // Another read's refresh can commit its session while the record loads.
       const replaced = context!.session.get()
       if (!replaced) throw error
@@ -1703,8 +1739,21 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // the refresh, such as a network error, keeps the session, and the read throws that failure.
       const latest = await context!.session
         .refresh({
+          after(session) {
+            // Only the session that this refusal's own refresh issued is marked recovered, so a
+            // joined refresh or adopted tokens from another context keep their own recovery and
+            // expiry refresh.
+            if (Session.subject(session) === Session.subject(held))
+              reads.recovered.add(session)
+          },
           async before() {
-            const recovery: Recovery = { at: Date.now(), refused }
+            const recovery: Recovery = {
+              at: Date.now(),
+              refreshToken: Hash.sha256(Bytes.fromString(refreshToken), {
+                as: 'Hex',
+              }),
+              refused,
+            }
             await store
               ?.setItem(key, recovery, {
                 expiresAt: recovery.at + recoveryWindow,
@@ -1728,10 +1777,6 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           },
         )
       if (!latest || latest.accessToken === held.accessToken) throw error
-      // A refresh after the refusal issued the tokens of the same user, so their refused read
-      // throws, also after the window of the record.
-      if (Session.subject(latest) === Session.subject(held))
-        reads.recovered.add(latest)
       return joinRead(latest)
     }
 

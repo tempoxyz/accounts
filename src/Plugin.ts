@@ -278,6 +278,12 @@ export type Context = {
      */
     refresh: (options: {
       /**
+       * Runs under the lock once the refresh's own tokens commit, with the committed session. A
+       * joined refresh, a refresh that returns stored tokens without a request, or a refresh that
+       * another change overtakes runs none.
+       */
+      after?: ((session: Session.Any) => void) | undefined
+      /**
        * Runs under the lock once the refresh sends a request, before the request. A rejection sends
        * no request, and the call rejects with it. A joined refresh runs none.
        */
