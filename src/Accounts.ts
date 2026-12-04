@@ -2712,14 +2712,17 @@ export function create<
           })
         return result
       },
-      get: async () =>
-        (
-          await loadAccountActions().catch((error: unknown) =>
-            Api.unloaded(error, { noun: 'connection read' }),
-          )
-        ).connection(config, {
-          accessToken: await accessToken(),
-        }),
+      get: async () => {
+        // Capture the active or renewing session before loading account actions so a concurrent
+        // session change during the chunk load cannot supply another session's access token.
+        const captured = context.session.renewing() ?? context.session.get()
+        const AccountActions = await loadAccountActions().catch(
+          (error: unknown) => Api.unloaded(error, { noun: 'connection read' }),
+        )
+        return AccountActions.connection(config, {
+          accessToken: await accessTokenFor(captured),
+        })
+      },
     },
     connections: {
       connect: async (parameters: Connections.attach.connect.Parameters) =>
