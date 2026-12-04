@@ -69,7 +69,164 @@ async function run(
   return (await response.json()) as unknown
 }
 
-describe('Sessions.durableObject', () => {
+// Each test bundles a Worker and starts workerd for it, several at once, which outlasts the default
+// timeout on a loaded machine.
+describe('Sessions.durableObject', { timeout: 30_000 }, () => {
+  test('behavior: redeems the callback of a sealed start in the object, which holds no stored sign-in', async () => {
+    const result = await run([
+      'const sealing = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      "  plugins: [backend({ secret: 'a-secret-of-at-least-32-characters!', sessions: Sessions.durableObject(namespace) })],",
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const { id, sealed, url } = await sealing.backend.start({ accessKey: false, par: false })',
+      'const objects = names.length',
+      "const state = new URL(url).searchParams.get('state')",
+      // Nothing listens at the URL, so the object's code exchange rejects without a response.
+      'const completed = await sealing.backend',
+      '  .complete({ id, sealed, url: `https://app.example.com/callback?code=1&state=${state}` })',
+      '  .catch((e) => ({ name: e.name, status: e.status }))',
+      'return Response.json({ completed, objects: [objects, names.length] })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "completed": {
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "objects": [
+          0,
+          1,
+        ],
+      }
+    `)
+  })
+
+  test('behavior: opens no object for a non-matching sealed callback, while consuming a matching refusal', async () => {
+    const result = await run([
+      "const secret = 'a-secret-of-at-least-32-characters!'",
+      'const sealing = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ secret, sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const otherIssuer = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'app',",
+      "  clientSecret: 'secret',",
+      '  plugins: [backend({ secret, sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  url: 'http://127.0.0.1:10',",
+      '})',
+      'const first = await sealing.backend.start({ accessKey: false, par: false, prompt: "none" })',
+      'const second = await sealing.backend.start({ accessKey: false, par: false })',
+      "const firstState = new URL(first.url).searchParams.get('state')",
+      "const secondState = new URL(second.url).searchParams.get('state')",
+      // A multi-tab callback checks every sealed cookie, so non-matching tabs open no object.
+      'const mismatched = await sealing.backend',
+      '  .complete({ id: second.id, sealed: second.sealed, url: `https://app.example.com/callback?code=1&state=${firstState}` })',
+      '  .catch((e) => ({ code: e.code, field: e.field, name: e.name, status: e.status }))',
+      'const afterMismatch = names.length',
+      'const missingState = await sealing.backend',
+      "  .complete({ id: second.id, sealed: second.sealed, url: 'https://app.example.com/callback?code=1' })",
+      '  .catch((e) => ({ code: e.code, field: e.field, name: e.name, status: e.status }))',
+      'const afterMissingState = names.length',
+      'const wrongIssuer = await otherIssuer.backend',
+      '  .complete({ id: second.id, sealed: second.sealed, url: `https://app.example.com/callback?code=1&state=${secondState}` })',
+      '  .catch((e) => ({ name: e.name }))',
+      'const afterWrongIssuer = names.length',
+      // A matching refusal still reaches the object so the sign-in is consumed once.
+      'const refused = await sealing.backend',
+      '  .complete({ id: first.id, sealed: first.sealed, url: `https://app.example.com/callback?error=login_required&state=${firstState}` })',
+      '  .catch((e) => ({ code: e.code, name: e.name, status: e.status }))',
+      'const afterRefusal = names.length',
+      'const replayed = await sealing.backend',
+      '  .complete({ id: first.id, sealed: first.sealed, url: `https://app.example.com/callback?code=1&state=${firstState}` })',
+      '  .catch((e) => ({ name: e.name }))',
+      // The second tab's matching callback still reaches its object to redeem.
+      'const matched = await sealing.backend',
+      '  .complete({ id: second.id, sealed: second.sealed, url: `https://app.example.com/callback?code=1&state=${secondState}` })',
+      '  .catch((e) => ({ name: e.name, status: e.status }))',
+      'return Response.json({ matched, mismatched, missingState, objects: [afterMismatch, afterMissingState, afterWrongIssuer, afterRefusal, names.length], refused, replayed, wrongIssuer })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "matched": {
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "mismatched": {
+          "code": "invalid_request",
+          "field": "state",
+          "name": "Accounts.RequestError",
+          "status": 400,
+        },
+        "missingState": {
+          "code": "invalid_request",
+          "field": "state",
+          "name": "Accounts.RequestError",
+          "status": 400,
+        },
+        "objects": [
+          0,
+          0,
+          0,
+          1,
+          3,
+        ],
+        "refused": {
+          "code": "login_required",
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "replayed": {
+          "name": "Accounts.PendingNotFoundError",
+        },
+        "wrongIssuer": {
+          "name": "Accounts.PendingNotFoundError",
+        },
+      }
+    `)
+  })
+
+  test('behavior: refuses the callback of a sealed start in an object whose configuration names another scope, before the code exchange', async () => {
+    const result = await run(
+      [
+        'const sealing = Accounts.create({',
+        '  chain: 42431,',
+        "  clientId: 'app',",
+        "  clientSecret: 'secret',",
+        "  plugins: [backend({ secret: 'a-secret-of-at-least-32-characters!', sessions: Sessions.durableObject(namespace) })],",
+        "  redirectUri: 'https://app.example.com/callback',",
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'const { id, sealed, url } = await sealing.backend.start({ accessKey: false, par: false })',
+        "const state = new URL(url).searchParams.get('state')",
+        'const completed = await sealing.backend',
+        '  .complete({ id, sealed, url: `https://app.example.com/callback?code=1&state=${state}` })',
+        '  .catch((e) => ({ code: e.code, name: e.name, status: e.status }))',
+        'return Response.json(completed)',
+      ],
+      { config: "() => ({ clientSecret: 'secret', scope: 'openid' })" },
+    )
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_request",
+        "name": "Accounts.RequestError",
+        "status": 400,
+      }
+    `)
+  })
+
   test('behavior: refuses an `id` of `start` and `save` that is no session ID before it reaches an object', async () => {
     const result = await run([
       "const ids = ['a b', 'a'.repeat(2000)]",
@@ -167,6 +324,44 @@ describe('Sessions.durableObject', () => {
     `)
   })
 
+  test("behavior: restores a session from objects of a class without `config`, which use the instance's Tempo ID and scope", async () => {
+    const contents = [
+      'const app = Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'https://app.example.com',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      "  scope: 'offline_access api:read',",
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const started = new URL((await app.backend.start({ par: false })).url)',
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await app.backend.save({ session })',
+      'const page = new Request("https://app.example.com/", { headers: { cookie: `__Host-tempo-id.sid=${id}` } })',
+      'names.length = 0',
+      'const restored = await app.session.get(page).then((value) => value.user.email, (e) => `${e.name}: ${e.message}`)',
+      'return Response.json({',
+      '  authorize: started.origin + started.pathname,',
+      "  clientId: started.searchParams.get('client_id'),",
+      '  objects: names.length,',
+      '  restored,',
+      "  scope: started.searchParams.get('scope'),",
+      '})',
+    ]
+
+    const result = await run(contents, { config: '' })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "authorize": "http://127.0.0.1:9/oauth2/authorize",
+        "clientId": "https://app.example.com",
+        "objects": 1,
+        "restored": "user@example.com",
+        "scope": "openid email offline_access api:read",
+      }
+    `)
+  })
+
   test("behavior: refuses a call of an instance whose DPoP key differs from the DPoP key of the object's `config`", async () => {
     const [a, b] = await Promise.all([jwk(), jwk()])
     const config = (key: JsonWebKey | undefined) =>
@@ -229,6 +424,41 @@ describe('Sessions.durableObject', () => {
         "ended",
         "ended",
       ]
+    `)
+  })
+
+  test('behavior: keeps a session whose tokens Tempo ID issued after the `issuedAt` of `end` without `sid`', async () => {
+    const result = await run([
+      'const issuedAt = 1800000000000',
+      'const token = (iat) => `e30.${btoa(JSON.stringify({ iat }))}.signature`',
+      'const end = async (iat, options) => {',
+      '  const session = { accessToken: token(iat), expiresAt: Date.now() + 3600000, refreshToken: "refresh-token", user: { email: "user@example.com", id: "user_1" } }',
+      '  const { id } = await accounts.backend.save({ session })',
+      '  const ended = await accounts.backend.end({ id, issuedAt, ...options }).then(() => "resolved", (e) => e.name)',
+      '  return { ended, kept: !!(await accounts.backend.get({ id })) }',
+      '}',
+      'return Response.json({',
+      '  discardEarlier: await end(issuedAt / 1000 - 60, { revoke: false }),',
+      '  discardLater: await end(issuedAt / 1000 + 60, { revoke: false }),',
+      '  endLater: await end(issuedAt / 1000 + 60, {}),',
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "discardEarlier": {
+          "ended": "resolved",
+          "kept": false,
+        },
+        "discardLater": {
+          "ended": "resolved",
+          "kept": true,
+        },
+        "endLater": {
+          "ended": "resolved",
+          "kept": true,
+        },
+      }
     `)
   })
 })

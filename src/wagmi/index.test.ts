@@ -1,6 +1,6 @@
 /**
- * Tests of the wagmi connector's chain, the access token of the wagmi plugin's account read, and
- * of the connector's machine of `disconnect` calls.
+ * Tests of the wagmi connector's chain, the access token of the wagmi plugin's account read, the
+ * initial load of a wagmi app, and of the connector's machine of `disconnect` calls.
  * @module
  */
 import {
@@ -28,8 +28,9 @@ import { KeyAuthorization } from 'ox/tempo'
 import { custom, MethodNotSupportedRpcError } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import { sendTransaction, signTransaction } from 'viem/actions'
-import { Actions } from 'viem/tempo'
+import { Actions, Transaction } from 'viem/tempo'
 import { tempo, tempoDevnet, tempoModerato } from 'viem/tempo/chains'
+import { rolldown } from 'vite/rolldown'
 import { describe, expect, test } from 'vite-plus/test'
 import { createActor, getNextSnapshot, initialTransition } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
@@ -37,6 +38,8 @@ import * as Accounts from '../Accounts.js'
 import { device } from '../plugins/device.js'
 import { dialog } from '../plugins/dialog.js'
 import { email } from '../plugins/email.js'
+import { relay } from '../plugins/relay.js'
+import { viem } from '../plugins/viem.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as InternalSession from '../internal/Session.js'
 import * as Plugin from '../Plugin.js'
@@ -851,6 +854,84 @@ describe('tempoId', () => {
     expect(methods).toMatchInlineSnapshot(`[]`)
   })
 
+  test('signs the calldata of a wallet request that names it `input`, on the provider and the client', async () => {
+    const raw: string[] = []
+    const store = await sessionStore()
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: {
+        // An RPC that records each signed transaction, and refuses every other method.
+        [tempo.id]: custom(
+          {
+            request(args) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0x1079')
+              // The keychain's `getKey` read of an access key that the chain has not registered.
+              if (
+                args.method === 'eth_call' &&
+                (
+                  args.params as readonly { data?: string }[]
+                )[0]?.data?.startsWith('0xbc298553')
+              )
+                return Promise.resolve(`0x${'00'.repeat(160)}`)
+              if (args.method === 'eth_sendRawTransaction') {
+                raw.push((args.params as readonly string[])[0]!)
+                return Promise.resolve(`0x${'11'.repeat(32)}`)
+              }
+              return Promise.reject(new Error('Method not supported.'))
+            },
+          },
+          { retryCount: 0 },
+        ),
+      },
+    })
+    await reconnect(config)
+    const { address } = getConnection(config)
+    const connector = config.connectors[0]!
+    const provider = await connector.getProvider()
+    const client = (await connector.getClient!()) as unknown as {
+      request: (parameters: unknown) => Promise<unknown>
+    }
+    const request = {
+      feeToken: '0x20c0000000000000000000000000000000000000',
+      from: address!,
+      gas: '0x186a0',
+      input: '0x12345678',
+      maxFeePerGas: '0x1',
+      maxPriorityFeePerGas: '0x1',
+      nonce: '0x0',
+      to: '0x0000000000000000000000000000000000000001',
+    }
+    const calldata = (serialized: unknown) =>
+      Transaction.deserialize(serialized as `0x76${string}`).calls?.map(
+        (call) => call.data,
+      )
+
+    const signed = await provider.request({
+      method: 'eth_signTransaction',
+      params: [request],
+    } as never)
+    await client.request({ method: 'eth_sendTransaction', params: [request] })
+
+    expect(calldata(signed)).toMatchInlineSnapshot(`
+      [
+        "0x12345678",
+      ]
+    `)
+    expect(calldata(raw[0])).toMatchInlineSnapshot(`
+      [
+        "0x12345678",
+      ]
+    `)
+  })
+
   test('reconnects to a session that another context saved with the DPoP key of the connector, over a held session that another DPoP key binds', async () => {
     const dpop = await Dpop.create()
     const token = (key: Dpop.Dpop) =>
@@ -1380,6 +1461,65 @@ describe('tempoId', () => {
     expect(error).toMatchInlineSnapshot(`"Accounts.SignedOutError"`)
   })
 
+  test("refuses a wallet request of the provider with code 4100 for a value that is no address in the address's position", async () => {
+    const store = await sessionStore()
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      // A closed port: a call that reaches the RPC rejects.
+      transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+    })
+    await reconnect(config)
+    const { address } = getConnection(config)
+    const provider = await config.connectors[0]!.getProvider()
+    const refusal = (request: Promise<unknown>) =>
+      request.then(
+        () => 'resolved',
+        (error: Error & { code?: number }) => `${error.name} ${error.code}`,
+      )
+
+    const refusals = [
+      // The parameters in the order of `eth_sign`: the message is in the address's position.
+      await refusal(
+        provider.request({
+          method: 'personal_sign',
+          params: [address!, '0x68656c6c6f'],
+        }),
+      ),
+      await refusal(
+        provider.request({
+          method: 'eth_sendTransaction',
+          params: [
+            {
+              from: '0x1234',
+              to: '0x0000000000000000000000000000000000000001',
+            },
+          ],
+        } as never),
+      ),
+      await refusal(
+        provider.request({
+          method: 'eth_signTypedData_v4',
+          params: ['hello', '{}'],
+        } as never),
+      ),
+    ]
+
+    expect(refusals).toMatchInlineSnapshot(`
+      [
+        "Provider.UnauthorizedError 4100",
+        "Provider.UnauthorizedError 4100",
+        "Provider.UnauthorizedError 4100",
+      ]
+    `)
+  })
+
   test("disconnects at the access key's expiry, as the session's status signs out, and once", async () => {
     const config = createConfig({
       chains: [tempo],
@@ -1712,6 +1852,122 @@ describe('wagmi', () => {
     expect(requests).toMatchInlineSnapshot(`
       [
         "GET /v1/account Bearer access-token",
+      ]
+    `)
+  })
+
+  test('sends a payment with the access key without a `viem` plugin, also after `relay`, as with one', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const cases = {
+      'relay(), wagmi()': [relay({ apiKey: 'key', verify: false }), wagmi()],
+      'viem(), wagmi()': [viem(), wagmi()],
+      'wagmi()': [wagmi()],
+    } as const
+
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, plugins]) => {
+        const store = Store.memory()
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+          {
+            state: {
+              session: Session.from({
+                accessKey: createAccessKey({ chainId: 1337, owner }),
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const accounts = Accounts.create({
+          chain: 1337,
+          clientId: 'client_1',
+          plugins,
+          store,
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.session.get()
+
+        const error = await accounts
+          .pay({
+            amount: '1',
+            to: '0x0000000000000000000000000000000000000001',
+            token: '0x20c0000000000000000000000000000000000000',
+          })
+          .then(
+            () => undefined,
+            (error: Error) => error,
+          )
+        return [name, error?.name] as const
+      }),
+    )
+
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "relay(), wagmi()": "ContractFunctionExecutionError",
+        "viem(), wagmi()": "ContractFunctionExecutionError",
+        "wagmi()": "ContractFunctionExecutionError",
+      }
+    `)
+  })
+
+  test('keeps the actions of guest sessions out of the initial load of an app that builds its wagmi config from the instance', async () => {
+    const source = (path: string) =>
+      JSON.stringify(Path.join(import.meta.dirname, '..', path))
+    const build = await rolldown({
+      external: ['react', 'react/jsx-runtime'],
+      input: 'entry',
+      onLog: () => undefined,
+      platform: 'browser',
+      plugins: [
+        {
+          load: (id) =>
+            id === 'entry'
+              ? [
+                  `import { create } from ${source('internal/DefaultAccounts.ts')}`,
+                  `import { viem } from ${source('plugins/viem.ts')}`,
+                  `import { wagmi } from ${source('wagmi/index.ts')}`,
+                  "export const accounts = create({ accessKey: () => ({ expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] }), chain: 'testnet', plugins: [viem(), wagmi()] })",
+                ].join('\n')
+              : undefined,
+          name: 'entry',
+          resolveId: (id) => (id === 'entry' ? id : undefined),
+        },
+      ],
+    })
+    const output = await build.generate({ format: 'esm' })
+    await build.close()
+
+    // The initial load is the entry chunk and each chunk that it imports statically.
+    const chunks = new Map(
+      output.output.flatMap((chunk) =>
+        chunk.type === 'chunk' ? [[chunk.fileName, chunk] as const] : [],
+      ),
+    )
+    const initial = new Set<string>()
+    const pending = [...chunks.values()]
+      .filter((chunk) => chunk.isEntry)
+      .map((chunk) => chunk.fileName)
+    while (pending.length > 0) {
+      const file = pending.pop()!
+      if (initial.has(file)) continue
+      initial.add(file)
+      pending.push(...(chunks.get(file)?.imports ?? []))
+    }
+    const actions = [...initial]
+      .flatMap((file) => Object.entries(chunks.get(file)!.modules))
+      .filter(([, module]) => module.renderedLength > 0)
+      .map(([path]) =>
+        Path.relative(Path.join(import.meta.dirname, '..'), path),
+      )
+      .filter((path) => path.startsWith('actions/'))
+      .sort()
+
+    expect(actions).toMatchInlineSnapshot(`
+      [
+        "actions/funding.ts",
       ]
     `)
   })

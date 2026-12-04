@@ -43,6 +43,8 @@ export async function start() {
             ...App.funding(),
           }),
         ),
+      'Sign in silently': async () =>
+        App.describe(await accounts.redirect.signIn({ prompt: 'none' })),
       'Switch to the second chain': () =>
         accounts.switchChain({ chainId: tempoDevnet.id }),
     },

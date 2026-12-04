@@ -31,9 +31,11 @@ const maxNameSize = 1024
  * index of its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
  * `discard`. Its `store` keeps each entry in the object that the entry's key names, so every
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
- * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `take`, `unlink`, and the
+ * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
- * error, so during a rollout such a sign-in reuses the browser's Tempo ID session.
+ * error, so during a rollout such a sign-in reuses the browser's Tempo ID session, and a silent
+ * sign-in of `handler.authenticate` may show Tempo ID's sign-in page. Deploy the object before a
+ * page that runs `authenticate` in `silent` mode.
  *
  * A session ID whose object name exceeds 1024 bytes, such as the value of a crafted cookie, names
  * no session. `get`, `headers`, `end`, and `take` then return without a call, and `complete`
@@ -91,15 +93,16 @@ export function durableObject(
     return {
       async complete(options) {
         if (!named(options.id)) throw new PendingNotFoundError()
+        const { pending, ...rest } = options
+        const call = { ...rest, jkt, scope, tempoIdUrl }
+        // An object of an earlier release reads no `pending`, and would find no sign-in in its
+        // store. It has no `redeem`, so a sealed sign-in's call throws there instead.
         return current(
           Rpc.fromWire(
             Rpc.unwrap(
-              await stub(options.id).complete({
-                ...options,
-                jkt,
-                scope,
-                tempoIdUrl,
-              }),
+              pending
+                ? await stub(options.id).redeem({ ...call, pending })
+                : await stub(options.id).complete(call),
             ),
           ),
           options.id,
@@ -124,13 +127,16 @@ export function durableObject(
             }),
           )
         // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
-        // `discard`, so the call throws instead. An object that has `discard` but reads no `issuedAt`
-        // ends the session of any issue.
+        // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
+        // or `end` ends the session of any issue.
         else if (revoke === false)
           Rpc.unwrap(
             await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl }),
           )
-        else Rpc.unwrap(await stub(id).end({ id, jkt, scope, tempoIdUrl }))
+        else
+          Rpc.unwrap(
+            await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
+          )
       },
       async get(options) {
         if (!named(options.id)) return undefined

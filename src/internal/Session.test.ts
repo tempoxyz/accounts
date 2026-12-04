@@ -5,10 +5,20 @@
  * @module
  */
 import * as Session from '../Session.js'
+import * as Store from '../Store.js'
+import * as Fs from 'node:fs/promises'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
 import { Address, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { createActor } from 'xstate'
-import { beforeAll, describe, expect, test } from 'vite-plus/test'
+import {
+  beforeAll,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+} from 'vite-plus/test'
 import { getShortestPaths } from 'xstate/graph'
 import { create, machines, toChain } from './Session.js'
 
@@ -115,7 +125,10 @@ describe('machines.session', () => {
 
       // A logout in progress is a run of a sign-out in progress, and a run never ends below zero.
       const inconsistent = snapshots.filter((snapshot) => {
-        const { logouts, signingOut } = snapshot.context
+        const { deferred, loaded, logouts, reads, signingOut } =
+          snapshot.context
+        if (reads < 0) return true
+        if (deferred && (loaded || reads === 0)) return true
         if (logouts.running < 0) return true
         if (logouts.running > logouts.started) return true
         if (signingOut && signingOut.runs < 1) return true
@@ -123,6 +136,45 @@ describe('machines.session', () => {
       })
 
       expect(inconsistent).toEqual([])
+    })
+
+    test('defers a subscription load while reads run before load, and resumes only when the last read settles without loading', () => {
+      const resumed: number[] = []
+      const actor = createActor(
+        machines.session.provide({
+          actions: {
+            resume: () => {
+              resumed.push(1)
+            },
+          },
+        }),
+      ).start()
+
+      expect(machines.hydrates(actor.getSnapshot())).toBe(true)
+      // Two overlapping reads start before load; a subscription defers while they run.
+      actor.send({ type: 'read.start' })
+      actor.send({ type: 'read.start' })
+      expect(machines.hydrates(actor.getSnapshot())).toBe(false)
+      actor.send({ type: 'hydrate.defer' })
+      expect(actor.getSnapshot().context.deferred).toBe(true)
+      // First read settles without loading: second read still holds off resumption.
+      actor.send({ type: 'read.end' })
+      expect(resumed).toEqual([])
+      expect(actor.getSnapshot().context.deferred).toBe(true)
+      // Last read settles without loading: `resume` runs once and clears `deferred`.
+      actor.send({ type: 'read.end' })
+      expect(resumed).toEqual([1])
+      expect(actor.getSnapshot().context.deferred).toBe(false)
+      expect(machines.hydrates(actor.getSnapshot())).toBe(true)
+
+      // When a read loads the session before settling, `deferred` clears and `resume` does not run.
+      actor.send({ type: 'read.start' })
+      actor.send({ type: 'hydrate.defer' })
+      actor.send({ type: 'load' })
+      actor.send({ type: 'read.end' })
+      expect(resumed).toEqual([1])
+      expect(actor.getSnapshot().context.deferred).toBe(false)
+      expect(machines.hydrates(actor.getSnapshot())).toBe(false)
     })
 
     test('reads the store for the kept expired session once while authorizations run, until another one starts, a change, or the last one ends', () => {
@@ -2686,6 +2738,13 @@ describe('machines.session', () => {
       { expired: false, session: renewed, type: 'hydrate' },
       { expired: false, session: undefined, type: 'hydrate' },
     ],
+    // A subscription defers only while an unloaded read is in flight.
+    'hydrate.defer': (snapshot) =>
+      !snapshot.context.loaded &&
+      snapshot.context.reads > 0 &&
+      !snapshot.context.deferred
+        ? [{ type: 'hydrate.defer' }]
+        : [],
     'lapsed.checked': () => [{ type: 'lapsed.checked' }],
     load: () => [{ type: 'load' }],
     'logout.remote': () => [{ type: 'logout.remote' }],
@@ -2695,6 +2754,14 @@ describe('machines.session', () => {
     // A logout in a run can have an unknown outcome, and an overtaken sign-in's starts after a
     // sign-out, in any state.
     'logout.unknown': () => [{ type: 'logout.unknown' }],
+    // A read ends only after it starts.
+    'read.end': (snapshot) =>
+      snapshot.context.reads > 0 ? [{ type: 'read.end' }] : [],
+    // Reads affect transitions only before `load`, and at most one is explored in the graph.
+    'read.start': (snapshot) =>
+      !snapshot.context.loaded && snapshot.context.reads < 1
+        ? [{ type: 'read.start' }]
+        : [],
     // A refusal's end follows only its refusal.
     'refusal.end': (snapshot) =>
       snapshot.context.refusing.map((userId) => ({
@@ -2781,11 +2848,14 @@ describe('machines.session', () => {
       ...events['delegate.end'](snapshot),
       ...events['delegate.start'](snapshot),
       ...events.hydrate(snapshot),
+      ...events['hydrate.defer'](snapshot),
       ...events['lapsed.checked'](snapshot),
       ...events.load(snapshot),
       ...events['logout.remote'](snapshot),
       ...events['logout.succeed'](snapshot),
       ...events['logout.unknown'](snapshot),
+      ...events['read.end'](snapshot),
+      ...events['read.start'](snapshot),
       ...events['refusal.end'](snapshot),
       ...events['refusal.start'](snapshot),
       ...events['renewing.move'](snapshot),
@@ -2804,11 +2874,13 @@ describe('machines.session', () => {
       const {
         authorizations,
         checked,
+        deferred,
         delegations,
         expired,
         loaded,
         logouts,
         marked,
+        reads,
         refusing,
         renewing,
         session,
@@ -2820,11 +2892,13 @@ describe('machines.session', () => {
         snapshot.value,
         authorizations,
         checked === version,
+        deferred,
         delegations,
         session !== undefined && session === expired,
         loaded,
         logouts.running,
         marked,
+        !loaded ? reads : 0,
         refusing.length > 0,
         renewing?.refreshToken,
         session?.refreshToken,
@@ -2836,6 +2910,34 @@ describe('machines.session', () => {
 })
 
 describe('create', () => {
+  test('reads the store again at a load after a failed preload with `retry`', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    // A directory at the store's path fails each read, until the directory goes.
+    const path = Path.join(directory, 'store.json')
+    await Fs.mkdir(path)
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.file(path),
+    })
+
+    await instance.preload({ retry: true })
+    await Fs.rmdir(path)
+    const loaded = await instance.load().then(
+      (session) => ({ session }),
+      (error: Error) => ({ error: (error as { code?: string }).code }),
+    )
+
+    expect(loaded).toMatchInlineSnapshot(`
+      {
+        "session": undefined,
+      }
+    `)
+  })
+
   test('clears the signed-out mark at a sign-in of an instance without a session machine', async () => {
     const session = Session.from({
       accessToken: 'a',
@@ -2859,6 +2961,148 @@ describe('create', () => {
       {
         "signedIn": false,
         "signedOut": true,
+      }
+    `)
+  })
+
+  test("overtakes a restore at another instance's sign-in of the same user for another Tempo Account", async () => {
+    const store = Store.memory()
+    const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
+    const session = (address: `0x${string}`) =>
+      Session.from({
+        accessToken: `access-${address}`,
+        address,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${address}`,
+        user,
+      })
+    const instance = () =>
+      create({
+        chainId: () => 42431,
+        enabled: true,
+        name: 'tempo-id:session',
+        signOut: () => Promise.resolve(),
+        store,
+      })
+    const a = instance()
+    const b = instance()
+    await a.change().commit(session('0xa'))
+    await b.load()
+
+    const restore = a.change({ restore: true })
+    await b.change().commit(session('0xb'))
+    await expect.poll(() => a.get()?.address).toBe('0xb')
+
+    expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
+  })
+
+  test("applies another instance's sign-out at once while a revocation of a discarded session holds the lock", async () => {
+    const store = Store.memory()
+    const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
+    const session = (token: string) =>
+      Session.from({
+        accessToken: `access-${token}`,
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: `refresh-${token}`,
+        user,
+      })
+    // The revocation of `refresh-discarded` answers only at the release.
+    const revoking: (() => void)[] = []
+    const instance = () =>
+      create({
+        chainId: () => 42431,
+        enabled: true,
+        name: 'tempo-id:session',
+        signOut: async (session) => {
+          if (session?.refreshToken !== 'refresh-discarded') return
+          await new Promise<void>((resolve) => revoking.push(resolve))
+        },
+        store,
+      })
+    const a = instance()
+    const b = instance()
+    await a.change().commit(session('signed-in'))
+    await b.load()
+    b.discard(session('discarded'))
+    await expect.poll(() => revoking.length).toBe(1)
+
+    const restore = b.change({ restore: true })
+    const signOut = a.signOut()
+    await expect.poll(() => b.get()).toBeUndefined()
+    const overtaken = restore.overtaken()
+    for (const release of revoking) release()
+    await signOut
+
+    expect(overtaken).toMatchInlineSnapshot(`true`)
+  })
+
+  test('resumes a deferred status subscription load when a tracked read rejects before loading', async () => {
+    const signOut = async () => {}
+    const empty = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut,
+      store: Store.memory(),
+    })
+    const store = Store.memory()
+    const saved = Session.from({
+      accessToken: 'access-saved',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-saved',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    await create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut,
+      store,
+    })
+      .change()
+      .commit(saved)
+    const restored = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut,
+      store,
+    })
+
+    const emptyRead = empty.read(async () => {
+      await Promise.resolve()
+      throw new Error('load failed')
+    })
+    const restoredRead = restored.read(async () => {
+      await Promise.resolve()
+      throw new Error('load failed')
+    })
+    empty.hydrate()
+    restored.hydrate()
+    const during = {
+      empty: empty.status.get().status,
+      restored: restored.status.get().status,
+    }
+    await Promise.allSettled([emptyRead, restoredRead])
+    await expect.poll(() => empty.status.get().status).toBe('signedOut')
+    await expect.poll(() => restored.status.get().status).toBe('signedIn')
+
+    expect({
+      during,
+      settled: {
+        empty: empty.status.get().status,
+        restored: restored.status.get().status,
+      },
+    }).toMatchInlineSnapshot(`
+      {
+        "during": {
+          "empty": "pending",
+          "restored": "pending",
+        },
+        "settled": {
+          "empty": "signedOut",
+          "restored": "signedIn",
+        },
       }
     `)
   })

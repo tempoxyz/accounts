@@ -80,6 +80,30 @@ describe('local.create', () => {
     expect(accounts.viem.account.address).toBe(session.address)
   })
 
+  test('throws `invalid_expiry` for an expiry in milliseconds or of NaN, and stores no owner key', async () => {
+    const { accounts } = instance()
+
+    const errors = await Promise.all(
+      [Date.now() + 3_600_000, Number.NaN].map((expiry) =>
+        accounts.local.create({ accessKey: { expiry } }).then(
+          () => undefined,
+          (error: Accounts.RequestError) => error.reason,
+        ),
+      ),
+    )
+    const owner = await accounts.local.get()
+
+    expect({ errors, owner }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "invalid_expiry",
+          "invalid_expiry",
+        ],
+        "owner": undefined,
+      }
+    `)
+  })
+
   test('throws ExistsError while the store holds an owner key, and keeps it', async () => {
     const { accounts } = instance()
     const { address } = await accounts.local.create()
@@ -129,6 +153,31 @@ describe('local.signIn', () => {
     expect(session.accessKey!.keyAuthorization).toEqual(
       created.accessKey!.keyAuthorization,
     )
+  })
+
+  test('throws `invalid_expiry` for an expiry in milliseconds, and keeps the access key', async () => {
+    const { accounts } = instance()
+    const created = await accounts.local.create()
+
+    const error = await accounts.local
+      .signIn({ accessKey: { expiry: Date.now() + 3_600_000 } })
+      .then(
+        () => undefined,
+        (error: Accounts.RequestError) => error.reason,
+      )
+    const session = await accounts.session.get()
+
+    expect({
+      error,
+      kept:
+        session?.accessKey?.keyAuthorization.keyId ===
+        created.accessKey!.keyAuthorization.keyId,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "invalid_expiry",
+        "kept": true,
+      }
+    `)
   })
 
   test('signs a new access key for new permissions', async () => {

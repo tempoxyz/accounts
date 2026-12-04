@@ -3,12 +3,13 @@
  * `Actions.passkey.signIn`.
  * @module
  */
-import { Authentication, type Types } from 'ox/webauthn'
+import type { Authentication, Types } from 'ox/webauthn'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import type { WithAccount } from '../Permissions.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
 import { request } from './Request.js'
 import type { Tokens } from './Tokens.js'
 
@@ -44,22 +45,22 @@ export async function authorize(
           json: { client_id: auth.clientId },
         }),
       )
+    const json = request(auth, {
+      accessKey: resolved &&
+        accessKey && { ...accessKey, account: resolved.signer },
+      challenge,
+    })
+    // The access key's lifetime counts from the request, so a slow response leaves it whole.
+    const span = lifetime(json)
     // Tempo ID issues the tokens during the request that returns them, so their lifetime counts
     // from its start.
-    const { response, sentAt } = await post(auth, {
-      getFn,
-      json: request(auth, {
-        accessKey: resolved &&
-          accessKey && { ...accessKey, account: resolved.signer },
-        challenge,
-      }),
-    })
+    const { response, sentAt } = await post(auth, { getFn, json })
     const body = await Api.json<Api.Headless>(response)
     const authorization = await revoking(auth, {
       body,
       fn: () => {
         const authorization = resolved
-          ? Api.authorization(body, {
+          ? ApiAccount.authorization(body, {
               ...resolved,
               challenged: challenge !== undefined,
               sentAt,
@@ -73,7 +74,7 @@ export async function authorize(
       },
     })
     return {
-      ...authorization,
+      ...withLifetime(authorization, { lifetime: span }),
       upgradeAvailable: body.upgrade_available === true,
     }
   } catch (error) {
@@ -133,7 +134,7 @@ export async function complete(
       body: signed,
       fn: () => {
         const authorization = resolved
-          ? Api.authorization(signed, {
+          ? ApiAccount.authorization(signed, {
               ...resolved,
               challenged: options.request.challenge !== undefined,
               sentAt,
@@ -147,7 +148,7 @@ export async function complete(
       },
     })
     return {
-      ...authorization,
+      ...withLifetime(authorization, { lifetime: options.lifetime }),
       upgradeAvailable: signed.upgrade_available === true,
     }
   } catch (error) {
@@ -168,6 +169,11 @@ export declare namespace complete {
       /** The signed-in user. */
       user: { id: string }
     }
+    /**
+     * The lifetime of the access key of `authorize`, from {@link prepare}. Absent, the session counts
+     * it from the response.
+     */
+    lifetime?: lifetime.ReturnType
     /** The sign-in's options, for a response whose `result` holds no authorization. */
     request: prepare.Options
     /**
@@ -198,19 +204,72 @@ export type Completion =
     }
 
 /**
- * Returns the access key, or none without `accessKey`, and the authorization request that a sign-in
- * sends: an emailed-code sign-in with its code, and a passkey sign-in with its options.
+ * Returns the access key, or none without `accessKey`, the authorization request that a sign-in
+ * sends, and the access key's lifetime from the request: an emailed-code sign-in with its code, and
+ * a passkey sign-in with its options.
  */
 export async function prepare(auth: Config, options: prepare.Options) {
   const { accessKey } = options
   const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
+  const authorize = request(auth, {
+    accessKey: resolved &&
+      accessKey && { ...accessKey, account: resolved.signer },
+    challenge: options.challenge,
+  })
+  return { accessKey: resolved, authorize, lifetime: lifetime(authorize) }
+}
+
+/**
+ * Returns the expiry of the access key that the authorization request `json` names, in Unix seconds,
+ * and the seconds from now to it, which a renewal requests again. Returns `undefined` without an
+ * access key, or for one that never expires. Call it beside the creation of the request, so the
+ * lifetime counts from the request.
+ */
+export function lifetime(json: lifetime.Request): lifetime.ReturnType {
+  const expiry = json.key_authorization?.expiry
+  if (!expiry) return undefined
+  return { expiry, seconds: expiry - Math.floor(Date.now() / 1000) }
+}
+
+export declare namespace lifetime {
+  type Request = {
+    /** The key authorization request, absent without an access key. */
+    key_authorization?: { expiry?: number | undefined } | undefined
+  }
+
+  type ReturnType =
+    | {
+        /** The expiry that the request named, in Unix seconds. */
+        expiry: number
+        /** The seconds from the request to `expiry`. */
+        seconds: number
+      }
+    | undefined
+}
+
+/**
+ * Returns `authorization` with the seconds of `options.lifetime` as its access key's `lifetime`, as a
+ * redirect records it. An expiry earlier than the request's means that Tempo ID shortened it, so the access
+ * key keeps no `lifetime`, and the session counts it from the granted expiry.
+ */
+export function withLifetime<
+  authorization extends Authorization | Api.WithoutAccessKey,
+>(authorization: authorization, options: withLifetime.Options): authorization {
+  const { lifetime: span } = options
+  if (!span || !('accessKey' in authorization)) return authorization
+  const { expiry: raw } = authorization.accessKey.keyAuthorization
+  const granted = raw != null ? Number(raw) : undefined
+  if (!granted || granted < span.expiry) return authorization
   return {
-    accessKey: resolved,
-    authorize: request(auth, {
-      accessKey: resolved &&
-        accessKey && { ...accessKey, account: resolved.signer },
-      challenge: options.challenge,
-    }),
+    ...authorization,
+    accessKey: { ...authorization.accessKey, lifetime: span.seconds },
+  }
+}
+
+export declare namespace withLifetime {
+  type Options = {
+    /** The lifetime that {@link lifetime} read from the request. Absent, the authorization stays as it is. */
+    lifetime: lifetime.ReturnType
   }
 }
 
@@ -341,6 +400,7 @@ export async function sign(
   options: sign.Options,
 ): Promise<sign.ReturnType> {
   const { getFn, json, step } = options
+  const { Authentication } = await import('./WebAuthn.js')
   const deserialized = Authentication.deserializeOptions(step.next.options)
   const signed = await Authentication.sign(
     // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.

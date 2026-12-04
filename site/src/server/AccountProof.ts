@@ -26,6 +26,21 @@ const maxChallengeLength = 160
 /** Greatest length of a message of a request, in characters. */
 const maxMessageLength = 256
 
+/** Creates the server's instance of the app at `origin`, which is the app's client ID. */
+function create(origin: string) {
+  return Accounts.create({
+    chain: 'testnet',
+    clientId: origin,
+    plugins: [viem()],
+  })
+}
+
+/**
+ * The instance of each origin that the Worker serves, such as a preview URL. The `viem` plugin
+ * caches Tempo ID's key set, so each origin keeps one instance.
+ */
+const instances = new Map<string, ReturnType<typeof create>>()
+
 /** Answers a request to a route of the topic. */
 export function fetch(request: Request): Promise<Response> | Response {
   const { pathname } = new URL(request.url)
@@ -107,11 +122,10 @@ async function verify_message(request: Request) {
   )
     return refuse('invalid_request', 400)
 
-  const accounts = Accounts.create({
-    chain: 'testnet',
-    clientId: new URL(request.url).origin,
-    plugins: [viem()],
-  })
+  const clientId = new URL(request.url).origin
+  const accounts = instances.get(clientId) ?? create(clientId)
+  instances.set(clientId, accounts)
+
   try {
     const valid = await accounts.verifyMessage({
       accessToken,

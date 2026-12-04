@@ -23,7 +23,7 @@ declare global {
 }
 
 /** The session of each session ID, in the object's storage. */
-export const SESSIONS = DurableObject.sessions(() => ({}))
+export const SESSIONS = DurableObject.sessions()
 
 /**
  * The instance, on Tempo testnet. Without a registration, the app's origin is its client ID. Each

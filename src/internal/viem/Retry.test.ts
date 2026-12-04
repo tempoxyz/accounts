@@ -953,4 +953,53 @@ describe('wrap', () => {
       ]
     `)
   })
+
+  test('requests an access key for a send that names an account of `follows`, and rejects a send of another account as it is', async () => {
+    const retry = Retry.create()
+    const fixes: string[] = []
+    // The account that the preparation of a transaction bound, and the account's root key.
+    const bound = { address: '0x0000000000000000000000000000000000000001' }
+    const root = { address: '0x0000000000000000000000000000000000000002' }
+    const client = retry.wrap(
+      {
+        account: { address: bound.address },
+        // The send's parameters name the account that signs it.
+        sendTransaction: (parameters: { account: unknown }) =>
+          Promise.reject(
+            Object.assign(new AccessKeyRequiredError(), {
+              account: parameters.account,
+            }),
+          ),
+      },
+      {
+        enabled: () => true,
+        fix: (failure) => {
+          fixes.push(failure.kind)
+          return Promise.reject(new Error('The dialog closed.'))
+        },
+        follows: (account) => account === bound,
+        signal: undefined,
+        skip: new Set(),
+        snapshot: () => undefined,
+        transport: retry.transport(http('http://127.0.0.1:9')),
+      },
+    )
+
+    const other = await client
+      .sendTransaction({ account: root })
+      .catch((error: Error) => error.name)
+    const sent = await client
+      .sendTransaction({ account: bound })
+      .catch((error: Error) => error.message)
+
+    expect({ fixes, other, sent }).toMatchInlineSnapshot(`
+      {
+        "fixes": [
+          "accessKey",
+        ],
+        "other": "Accounts.AccessKeyRequiredError",
+        "sent": "The dialog closed.",
+      }
+    `)
+  })
 })

@@ -272,7 +272,10 @@ export function create(): create.ReturnType {
             // nothing and reject as they are.
             return new Proxy(member, {
               apply: (fn, _, args: readonly unknown[]) =>
-                follows(args, { account: Reflect.get(target, 'account') })
+                follows(args, {
+                  account: Reflect.get(target, 'account'),
+                  own: options.follows,
+                })
                   ? call(fn as never, object, args)
                   : Reflect.apply(fn, object, args),
             })
@@ -351,6 +354,11 @@ export declare namespace wrap {
   type Options = {
     /** Returns whether a failure of `kind` retries. */
     enabled: (kind: Kind) => boolean
+    /**
+     * Returns whether a call that names `account` signs with the client's account, such as an account
+     * that the preparation of a transaction bound. Absent, only the client's own account does.
+     */
+    follows?: ((account: unknown) => boolean) | undefined
     /**
      * Shows the screen that resolves `failure`, and resolves once the transaction can send again.
      * Rejects when the user closes it. `parameters` is the call's first argument, such as a
@@ -734,13 +742,19 @@ function follows(args: readonly unknown[], options: follows.Options) {
   if (!parameters || typeof parameters !== 'object') return true
   const { account, hash } = parameters as { account?: unknown; hash?: unknown }
   if (hash !== undefined) return false
-  return account === undefined || account === options.account
+  return (
+    account === undefined ||
+    account === options.account ||
+    !!options.own?.(account)
+  )
 }
 
 declare namespace follows {
   type Options = {
     /** The client's own account, which follows the session. */
     account: unknown
+    /** Returns whether `account` stands for the client's own account. */
+    own?: ((account: unknown) => boolean) | undefined
   }
 }
 

@@ -15,7 +15,7 @@ import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Address, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress } from 'ox/tempo'
-import { createClient, http, type Transport } from 'viem'
+import { createClient, custom, http, type Transport } from 'viem'
 import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Guest from '../actions/guest.js'
@@ -459,6 +459,95 @@ describe('mpp', () => {
     expect(reads.length).toMatchInlineSnapshot(`1`)
   })
 
+  test('refuses the first charge of `fetch` of a new instance with Accounts.SignedOutError, before the access key signs, once another instance on the store signs out during the wait for its 402', async () => {
+    const store = Store.memory()
+    const endpoint = server()
+    // Another process on the same entries, whose messages never reach the first instance.
+    const second = instance({
+      store: Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await second.session.get()
+    // The sign-out lands after the first instance loaded its session and sent its request.
+    const first = instance({
+      fetch: async (input, init) => {
+        if (endpoint.credentials.length === 0)
+          await second.signOut().catch(() => undefined)
+        return endpoint.fetch(input, init)
+      },
+      store,
+    })
+
+    const error = await first
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({ credentials: endpoint.credentials, error }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test('refuses a later charge of `fetch` of a new instance with Accounts.SignedOutError, before the access key signs, once another instance on the store signs out after a first request that the endpoint served without a charge', async () => {
+    const store = Store.memory()
+    const endpoint = server()
+    const second = instance({
+      store: Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await second.session.get()
+    // The endpoint serves the first request free, so no charge of it reads the store.
+    const statuses: number[] = []
+    const first = instance({
+      fetch: async (input, init) => {
+        if (statuses.length === 0) return new Response('free')
+        return endpoint.fetch(input, init)
+      },
+      store,
+    })
+    statuses.push((await first.fetch('http://mpp.test/proof')).status)
+
+    // Nothing listens at Tempo ID's URL, so the revocation fails, but the sign-out empties the store.
+    await second.signOut().catch(() => undefined)
+    const error = await first
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error,
+      statuses,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "statuses": [
+          200,
+        ],
+      }
+    `)
+  })
+
   test('refuses the first request of a session manager created before the restore with Accounts.SignedOutError once another instance on the store signs out', async () => {
     const store = Store.memory()
     await store.setItem(name, {
@@ -815,6 +904,90 @@ describe('mpp', () => {
           false,
         ],
         "error": [Error: The request timed out.],
+      }
+    `)
+  })
+
+  test("signs and sends no charge of an MCP tool call in `push` mode once the call's signal aborts during the charge's preparation", async () => {
+    const controller = new AbortController()
+    const events: string[] = []
+    // The node aborts the call at the first read of the charge's preparation, and answers it.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string; params?: unknown }) {
+        if (request.method === 'eth_sendRawTransactionSync') {
+          events.push('broadcast')
+          throw new Error('The node refused the transaction.')
+        }
+        if (!controller.signal.aborted) {
+          events.push(`abort at ${request.method}`)
+          controller.abort(new Error('The call was cancelled.'))
+        }
+        if (request.method === 'eth_chainId') return '0xa5bf'
+        if (request.method !== 'eth_fillTransaction')
+          throw new Error(`The node does not answer ${request.method}.`)
+        const [tx] = request.params as [Record<string, unknown>]
+        return {
+          tx: {
+            ...tx,
+            gas: '0x30d40',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x3b9aca00',
+            nonce: '0x0',
+          },
+        }
+      },
+    })
+    const store = Store.memory()
+    const accounts = instance({ store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'charge',
+      realm: 'mcp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    // The tool answers each call without a credential with a charge of 0.01.
+    const client = {
+      callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+        if (params._meta?.['org.paymentauth/credential'] !== undefined) {
+          events.push('paid call')
+          return Promise.resolve({ content: [] })
+        }
+        events.push('payment required')
+        return Promise.reject(
+          Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [challenge] },
+          }),
+        )
+      },
+    }
+
+    const error = await accounts
+      .mpp({ mode: 'push' })
+      .mcp(client)
+      .callTool({ arguments: {}, name: 'fortune' }, undefined, {
+        signal: controller.signal,
+      })
+      .catch((error: unknown) => error)
+
+    expect({ error, events }).toMatchInlineSnapshot(`
+      {
+        "error": [Error: The call was cancelled.],
+        "events": [
+          "payment required",
+          "abort at eth_fillTransaction",
+        ],
       }
     `)
   })
@@ -1540,6 +1713,65 @@ describe('mpp', () => {
       [
         false,
         true,
+      ]
+    `)
+  })
+
+  test("sends no access token of the instance's session to the `relay` route from a payer of a fixed session", async () => {
+    const relay = 'https://app.example.com/relay'
+    const relayed: { authorization: string | null; method: string }[] = []
+    // The app's relay route records each request, and refuses it.
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const body = (await request.json()) as { id: number; method: string }
+      relayed.push({
+        authorization: request.headers.get('authorization'),
+        method: body.method,
+      })
+      return Response.json({
+        error: { code: -32000, message: 'refused' },
+        id: body.id,
+        jsonrpc: '2.0',
+      })
+    }) as typeof globalThis.fetch
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'instance-access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'one@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch,
+      plugins: [
+        viem({
+          relay,
+          transport: http('http://127.0.0.1:9', { retryCount: 0 }),
+        }),
+        mpp({ fetch: server({ amount: '0.01' }).fetch }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    await accounts
+      .mpp({ session: session({ expiry: 3600 }) })
+      .fetch('http://mpp.test/paid')
+      .catch(() => undefined)
+
+    expect(relayed).toMatchInlineSnapshot(`
+      [
+        {
+          "authorization": null,
+          "method": "eth_fillTransaction",
+        },
       ]
     `)
   })
