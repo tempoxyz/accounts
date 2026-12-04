@@ -2983,6 +2983,7 @@ describe('authenticate', () => {
         null,
         "__Host-tempo-id.return=%2Fnotes%3Ftab%3D1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
         "__Host-tempo-id.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.switch=<id>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
         "__Host-tempo-id.presence=b; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
       ]
     `)
@@ -3032,7 +3033,7 @@ describe('authenticate', () => {
       [
         302,
         "/notes?tab=1",
-        "__Host-tempo-id.presence=b; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+        "__Host-tempo-id.presence=b; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=60",
       ]
     `)
     expect(again.type).toMatchInlineSnapshot(`"session"`)
@@ -3507,6 +3508,7 @@ function masked(cookie: string) {
         `${prefix}<id>=${start ? '<start>' : ''}`,
     )
     .replace(/^(__Host-tempo-id\.pending=)[\w-]+/, '$1<id>')
+    .replace(/^(__Host-tempo-id\.switch=)[\w-]+/, '$1<id>')
 }
 
 /**

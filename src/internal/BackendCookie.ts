@@ -31,8 +31,8 @@ export const names = {
    */
   pendings: '__Host-tempo-id.pendings',
   /**
-   * The value of Tempo ID's presence mark (`tempo-id-signed-in`) at the app's first sign-in or its
-   * last check of the session. If the presence mark differs, the browser switched to another Tempo ID session,
+   * The value of Tempo ID's presence mark (`tempo-id-signed-in`) at the app's last check of the
+   * session. If the presence mark differs, the browser switched to another Tempo ID session,
    * so `handler.authenticate` checks the app's session silently. It lasts as long as a session cookie.
    */
   presence: '__Host-tempo-id.presence',
@@ -47,6 +47,11 @@ export const names = {
   signedOut: '__Host-tempo-id.signed-out',
   /** The session ID of a SIWE sign-in in progress, for 10 minutes. */
   siwe: '__Host-tempo-id.siwe',
+  /**
+   * The session ID of the newest check after a switch of Tempo ID session, then `!` if its page
+   * requires an access key, for 10 minutes. Only the callback of that check replaces a session.
+   */
+  switch: '__Host-tempo-id.switch',
 } as const
 
 /**
