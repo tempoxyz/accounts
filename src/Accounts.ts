@@ -3405,17 +3405,14 @@ export function create<
 
             // A session that an authorization in flight sets needs no second authorization.
             await context.session.settled()
-            if (ineligible) {
-              const loaded = await session.authorize(
+            if (ineligible)
+              return await session.authorize(
                 async () => {
-                  await restore()
+                  await restore(() => session.delegate(runRestore))
                   return await context.session.load()
                 },
                 { status: false },
               )
-              if (loaded || !(await context.session.settled())) return loaded
-              return await context.session.load()
-            }
 
             const fn = (() => {
               if (typeof reauthorize === 'function')

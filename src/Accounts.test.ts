@@ -4478,7 +4478,7 @@ describe('session.get', () => {
     expect(peer.session.status.get().status).toBe('signedIn')
   })
 
-  test('releases the authorization lock before waiting for a queued authorization when an ineligible restore loads no session', async () => {
+  test('resolves an empty ineligible restore without deadlocking a concurrent reauthorize callback that awaits it', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
     const lockName = `${name}:authorize`
@@ -4516,12 +4516,12 @@ describe('session.get', () => {
     await holding.promise
 
     const delegatedEntered = Promise.withResolvers<void>()
-    const releaseDelegated = Promise.withResolvers<void>()
     const ineligibleRead = first.session.get({ reauthorize: true })
     const delegatedRead = first.session.get({
       reauthorize: async () => {
         delegatedEntered.resolve()
-        await releaseDelegated.promise
+        const restored = await ineligibleRead
+        expect(restored).toBeUndefined()
         return await first.local.signIn()
       },
     })
@@ -4531,18 +4531,13 @@ describe('session.get', () => {
     const started = Date.now()
     release.resolve()
     await hold
-    // `ineligibleRead` finishes its restore, releases the lock, and waits on `settled()`
-    // for `delegatedRead` without holding `${name}:authorize`.
-    await expect.poll(heldLocks).toBe(0)
-    releaseDelegated.resolve()
     const [a, b] = await Promise.all([ineligibleRead, delegatedRead])
     const elapsed = Date.now() - started
 
     expect(elapsed).toBeLessThan(1000)
-    expect(a?.accessKey?.keyAuthorization).toBeDefined()
-    expect(a?.accessKey?.keyAuthorization).toEqual(
-      b?.accessKey?.keyAuthorization,
-    )
+    expect(await heldLocks()).toBe(0)
+    expect(a).toBeUndefined()
+    expect(b?.accessKey?.keyAuthorization).toBeDefined()
     expect(first.session.status.get().status).toBe('signedIn')
   })
 
@@ -4692,6 +4687,95 @@ describe('session.get', () => {
         "error": undefined,
         "sessionToken": "access-token",
         "settledBeforeCommit": false,
+      }
+    `)
+  })
+
+  test('waits for a peer session adoption during an ineligible reauthorize before reading session.accessToken', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const lockName = `${name}:authorize`
+    const pendingLocks = async () =>
+      (await navigator.locks.query()).pending?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
+    const saved = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({
+              commit: async () => {
+                const change = context.session.change({ restore: true })
+                await change.commit(saved)
+                return saved
+              },
+            }),
+            id: 'peer',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+
+    const first = create()
+    const second = create()
+    await second.session.get()
+
+    const holding = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const hold = first.session.get({
+      reauthorize: async () => {
+        holding.resolve()
+        await release.promise
+        return await first.peer.commit()
+      },
+    })
+    await holding.promise
+
+    const restoring = second.session.get({ reauthorize: true })
+    await expect.poll(pendingLocks).toBe(1)
+    const statusDuringWait = second.session.status.get().status
+
+    let settled = false
+    let error: unknown
+    const token = second.session
+      .accessToken()
+      .catch((value: unknown) => {
+        error = value
+        return undefined
+      })
+      .finally(() => {
+        settled = true
+      })
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const settledBeforeCommit = settled
+
+    release.resolve()
+    const [, session, accessToken] = await Promise.all([hold, restoring, token])
+
+    expect({
+      accessToken,
+      error: error instanceof Error ? error.name : undefined,
+      sessionToken: session?.accessToken,
+      settledBeforeCommit,
+      statusAfter: second.session.status.get().status,
+      statusDuringWait,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token",
+        "error": undefined,
+        "sessionToken": "access-token",
+        "settledBeforeCommit": false,
+        "statusAfter": "signedIn",
+        "statusDuringWait": "signedOut",
       }
     `)
   })

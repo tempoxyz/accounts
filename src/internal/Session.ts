@@ -1741,7 +1741,7 @@ export function create(options: create.Options): create.ReturnType {
       // Only the first authorization of the instance takes the lock. A nested one, or one beside
       // another, runs as it is, since the one that holds the lock can wait for it.
       const first = authorizations.size === 0 && context().delegations === 0
-      if (status) actor.send({ type: 'authorize.start' })
+      actor.send({ type: status ? 'authorize.start' : 'restore.start' })
       const promise = first && lock ? serialized(fn) : fn()
       const entry = promise.then(
         () => undefined,
@@ -1752,7 +1752,7 @@ export function create(options: create.Options): create.ReturnType {
         return await promise
       } finally {
         authorizations.delete(entry)
-        if (status) actor.send({ type: 'authorize.end' })
+        actor.send({ type: status ? 'authorize.end' : 'restore.end' })
       }
     },
     change(options = {}) {
@@ -2750,7 +2750,7 @@ export declare namespace create {
         /**
          * Whether the authorization holds the status at `pending` or `reauthorizing` while `fn`
          * runs. With `false`, the call still serializes under the authorization lock and tracks
-         * `settled`, without changing the status or `idle`. Defaults to `true`.
+         * `settled` and `idle`, without changing the status. Defaults to `true`.
          */
         status?: boolean | undefined
       },
@@ -3500,6 +3500,14 @@ export namespace machines {
         session: undefined,
         version: args.context.version + 1,
       })),
+      /** Counts a status-free authorization that ended. */
+      restoreEnd: assign((args) => ({
+        restores: args.context.restores - 1,
+      })),
+      /** Counts a status-free authorization that started, holding `idle` false without changing the status. */
+      restoreStart: assign((args) => ({
+        restores: args.context.restores + 1,
+      })),
       /**
        * Loads the saved session after the last read that deferred a subscription's load settled
        * without loading it. `Session.ts` provides it.
@@ -3650,6 +3658,7 @@ export namespace machines {
       refusals: 0,
       refusing: [],
       renewing: undefined,
+      restores: 0,
       session: undefined,
       signedOut: undefined,
       signingOut: undefined,
@@ -3692,6 +3701,9 @@ export namespace machines {
       'refusal.end': { actions: 'refused' },
       'refusal.start': { actions: 'refusing' },
       'renewing.move': { actions: 'move', target: '.settling' },
+      // Status-free authorizations hold `idle` false without changing `select`.
+      'restore.end': { actions: 'restoreEnd' },
+      'restore.start': { actions: 'restoreStart' },
       save: { actions: 'save' },
       // The write follows the assignment, so it saves the new session, unless the store holds it.
       set: [
@@ -3827,6 +3839,8 @@ export namespace machines {
        * after a change sets a session, after a sign-out, and after a refusal outside an authorization.
        */
       renewing: Session.Any | undefined
+      /** The number of status-free authorizations in progress, which hold `idle` false without changing the status. */
+      restores: number
       /** The signed-in session, or `undefined` while signed out. */
       session: Session.Any | undefined
       /** The `version` that the latest sign-out produced, until another change follows it. */
@@ -3961,6 +3975,14 @@ export namespace machines {
            * overtaken sign-in started it.
            */
           type: 'logout.unknown'
+        }
+      | {
+          /** A status-free authorization ended. */
+          type: 'restore.end'
+        }
+      | {
+          /** A status-free authorization started. */
+          type: 'restore.start'
         }
       | {
           /** Saves the current session again, such as after a sign-out read a stale copy in the store. */
@@ -5146,8 +5168,8 @@ export namespace machines {
 
   export function idle(snapshot: machines.session.Snapshot) {
     if (snapshot.matches('signedIn')) return true
-    const { authorizations, delegations } = snapshot.context
-    return authorizations <= delegations
+    const { authorizations, delegations, restores } = snapshot.context
+    return authorizations + restores <= delegations
   }
 
   /**
