@@ -6,8 +6,6 @@
 import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
 import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
-import * as RedirectActions from '../actions/redirect.js'
-import * as Callback from '../internal/Callback.js'
 import type * as Funding from '../internal/Funding.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as SignIn from '../internal/SignIn.js'
@@ -119,12 +117,20 @@ export function redirect(options: redirect.Options = {}) {
   // The removal of the email that each instance's own sign-out started, so its `afterSignOut` sends
   // no second removal.
   const removals = new WeakMap<Plugin.Context['config'], Promise<void>>()
-  // The read of each instance's asset list, so the calls of a page load send one request. A read
-  // that lists no assets, such as a failed one, is not kept.
+  // The read of each instance's asset list, and the Tempo ID URL that it read, so the calls of a page
+  // load send one request. A read that lists no assets or rejects is not kept, and a change of the
+  // URL reads the list again.
   const prefetched = new WeakMap<
     Plugin.Context['config'],
-    Promise<readonly string[]>
+    { read: Promise<readonly string[]>; url: string }
   >()
+  // Removes the kept read of an instance, unless a later read replaced it.
+  const drop = (
+    config: Plugin.Context['config'],
+    read: Promise<readonly string[]>,
+  ) => {
+    if (prefetched.get(config)?.read === read) prefetched.delete(config)
+  }
   // Removes the stored email. A store that throws or rejects marks the instance as unhinted.
   const unhint = async (context: Plugin.Context) => {
     hinted.delete(context.config)
@@ -148,7 +154,7 @@ export function redirect(options: redirect.Options = {}) {
          * a browser, it prefetches nothing. Never throws. Only a page on Tempo ID's site gains from
          * it, since a browser partitions its cache by site. The instance reads the list once, so
          * a later call, such as at each render, sends no request. After a failed read, the next
-         * call reads the list again.
+         * call, or a call after a change of `url`, reads the list again.
          *
          * @example
          * ```ts
@@ -156,14 +162,24 @@ export function redirect(options: redirect.Options = {}) {
          * ```
          */
         prefetch: (): Promise<readonly string[]> => {
+          const { url } = config
           const pending = prefetched.get(config)
-          if (pending) return pending
+          if (pending?.url === url) return pending.read
 
-          const read = RedirectActions.prefetch(config).then((urls) => {
-            if (urls.length === 0) prefetched.delete(config)
-            return urls
-          })
-          prefetched.set(config, read)
+          const read: Promise<readonly string[]> =
+            import('../actions/redirect.js')
+              .then((RedirectActions) => RedirectActions.prefetch(config))
+              .then(
+                (urls) => {
+                  if (urls.length === 0) drop(config, read)
+                  return urls
+                },
+                (error: unknown) => {
+                  drop(config, read)
+                  throw error
+                },
+              )
+          prefetched.set(config, { read, url })
           return read
         },
         /**
@@ -320,16 +336,36 @@ export function redirect(options: redirect.Options = {}) {
             if (unhinted.has(context.config)) return undefined
             return typeof email === 'string' ? email : undefined
           }
+          // A silent sign-in shows no Tempo ID page, so it requests nothing that needs one.
+          const silent = parameters.prompt === 'none'
+          if (
+            silent &&
+            (parameters.accessKey ||
+              parameters.challenge !== undefined ||
+              parameters.funding !== undefined)
+          )
+            throw new TypeError(
+              'Invalid `prompt: "none"`: a silent sign-in shows no Tempo ID page, so it takes no `accessKey`, `challenge`, or `funding`. Remove them, or remove `prompt`.',
+            )
           /** Returns the request, on the selected chain. */
           const request = () => ({
-            accessKey: SignIn.accessKey(context, parameters.accessKey, {
-              challenge: parameters.challenge !== undefined,
-            }),
+            accessKey: silent
+              ? undefined
+              : SignIn.accessKey(context, parameters.accessKey, {
+                  challenge: parameters.challenge !== undefined,
+                }),
             challenge: parameters.challenge,
             funding: parameters.funding,
+            ...(silent ? { prompt: 'none' as const } : {}),
             resource: parameters.resource,
           })
           if (!change) {
+            // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
+            // sign-in after it would sign the user straight back in.
+            if (silent && (await context.session.signedOut())) return undefined
+            // A refused silent sign-in returns to the page, which would start another one, so a tab
+            // tries once an hour.
+            if (silent && !silentAllowed(context.config)) return undefined
             // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
             // that runs, such as at a switch of account, revokes its refresh token first. The
             // revocation and the logout each settle within their own deadline.
@@ -341,6 +377,9 @@ export function redirect(options: redirect.Options = {}) {
             // A sign-out that started during the reads holds requests in flight too. Without one,
             // `ended` resolves at once.
             await context.session.ended()
+            // A sign-out that started during the reads keeps the Tempo ID session too.
+            if (silent && (await context.session.signedOut())) return undefined
+            const RedirectActions = await import('../actions/redirect.js')
             await RedirectActions.start(config, { ...request(), loginHint })
             return undefined
           }
@@ -406,6 +445,13 @@ export function redirect(options: redirect.Options = {}) {
           const unread = read && own === landed ? undefined : own
           // A custom store may return `null` for a missing item.
           const signedOut = ending || unread !== undefined || stored != null
+          // After a sign-out, the system browser keeps its Tempo ID session, so a silent sign-in
+          // would sign the user straight back in.
+          if (silent && signedOut) {
+            if (change.overtaken()) throw new SupersededError()
+            return undefined
+          }
+          const RedirectActions = await import('../actions/redirect.js')
           const { pending, url } = await RedirectActions.createUrl(config, {
             ...request(),
             loginHint,
@@ -414,6 +460,7 @@ export function redirect(options: redirect.Options = {}) {
           const callback = await open(url, { redirectUri: pending.redirectUri })
           if (!callback) return undefined
           const result = await (async () => {
+            const Callback = await import('../internal/Callback.js')
             const returned = Callback.url(callback)
             // `open` resolves with any URL that the browser returns, so the code of a URL outside
             // the redirect URI never reaches the token endpoint.
@@ -427,8 +474,11 @@ export function redirect(options: redirect.Options = {}) {
           })().catch((error: unknown) => {
             // The user selected "Continue as guest", which issues no tokens.
             if (SignIn.guestSelected(context, error)) return undefined
+            // A browser without a Tempo ID session refuses a silent sign-in, which leaves no session.
+            if (silent && SignIn.interactive(error)) return 'signedOut' as const
             return change.fail(error)
           })
+          if (result === 'signedOut') return undefined
           // A guest selection keeps the browser's Tempo ID session, so the signed-out flag stays, and
           // the next sign-in still sends `prompt=login`.
           if (!result) return await SignIn.guest(context, { change })
@@ -550,6 +600,7 @@ export function redirect(options: redirect.Options = {}) {
           const change = context.session.change()
           const config = configOf(context)
           // A page holds one result for each app and chain, a failure too, which applies once.
+          const RedirectActions = await import('../actions/redirect.js')
           const result = await RedirectActions.complete(config).catch(
             (error: unknown) => {
               if (typeof error === 'object' && error !== null) {
@@ -558,6 +609,8 @@ export function redirect(options: redirect.Options = {}) {
               }
               // The user selected "Continue as guest", which issues no tokens.
               if (SignIn.guestSelected(context, error)) return 'guest' as const
+              // A silent sign-in that found no Tempo ID session restores no session, and no error.
+              if (SignIn.interactive(error)) return undefined
               return change.fail(error)
             },
           )
@@ -579,6 +632,27 @@ export function redirect(options: redirect.Options = {}) {
     },
     id: 'redirect',
   })
+}
+
+/** How long a tab waits before another silent sign-in, in milliseconds: an hour. */
+const silentInterval = 60 * 60 * 1000
+
+/**
+ * Returns whether the tab may start a silent sign-in of the app of `config`, and marks its start in
+ * `sessionStorage`. A tab that cannot read or write the mark never may, since each load of its
+ * page would start another one.
+ */
+function silentAllowed(config: Plugin.Context['config']) {
+  const key = `tempo-id:silent:${config.clientId}`
+  try {
+    const last = Number(sessionStorage.getItem(key))
+    if (last && Date.now() - last < silentInterval) return false
+    const now = String(Date.now())
+    sessionStorage.setItem(key, now)
+    return sessionStorage.getItem(key) === now
+  } catch {
+    return false
+  }
 }
 
 export declare namespace redirect {
@@ -643,6 +717,14 @@ export declare namespace redirect {
        * editable. Defaults to the saved session's email.
        */
       loginHint?: string | undefined
+      /**
+       * `none` signs in only a browser that holds a Tempo ID session, and shows no Tempo ID page, as
+       * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
+       * and no error. It requests no access key, and takes no `accessKey`, `challenge`, or
+       * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
+       * loops. With `open`, a sign-out before it returns `undefined` without a request.
+       */
+      prompt?: 'none' | undefined
       /**
        * The [registered resources](https://github.com/tempoxyz/id/blob/main/docs/resources.md)
        * (RFC 8707) that the tokens are for, such as `https://mercator.sh/mcp`. Each access token

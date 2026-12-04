@@ -19,12 +19,13 @@
  */
 import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
+import type * as ServerHandler from './internal/handlers/Server.js'
 import * as BackendOperations from './internal/BackendOperations.js'
-import * as AccountActions from './actions/account.js'
+import type * as AccountActions from './actions/account.js'
 import type * as PasskeyActions from './actions/passkey.js'
 import type * as GuestActions from './actions/guest.js'
-import * as AccessKey_internal from './internal/AccessKey.js'
-import * as Actions from './internal/Actions.js'
+import * as AccessKey_internal from './internal/AccessKeyMeta.js'
+import type * as Actions from './internal/Actions.js'
 import type * as Connections from './internal/Connections.js'
 import * as Handler from './internal/Handler.js'
 import type { Dpop } from './internal/Dpop.js'
@@ -32,13 +33,14 @@ import * as Api from './internal/Api.js'
 import * as Chains from './internal/Chains.js'
 import * as ClientId from './internal/ClientId.js'
 import * as CliStore from './internal/CliStore.js'
-import * as Core from './internal/Core.js'
+import type * as Core from './internal/Core.js'
 import * as DefaultStore from './internal/DefaultStore.js'
 import * as Hint from './internal/Hint.js'
 import * as InstanceChain from './internal/InstanceChain.js'
 import * as InternalSession from './internal/Session.js'
 import type * as KeySet from './internal/KeySet.js'
-import * as Payment from './internal/Payment.js'
+import type * as Payment from './internal/Payment.js'
+import * as ViemSettings from './internal/ViemSettings.js'
 import type { Permissions } from './Permissions.js'
 import * as Plugin from './Plugin.js'
 import type { backend } from './plugins/backend.js'
@@ -1217,7 +1219,7 @@ export type Accounts<
      * app.all('/accounts/*', (c) => accounts.handler.fetch(c.req.raw))
      * ```
      */
-    handler: Handler.Handler
+    handler: AccountsHandler
     /**
      * Requests one payment from the user's Tempo Account on Tempo ID's payment page, in a frame in
      * a dialog or in a popup window, and resolves with the hash of the transaction once the chain
@@ -1390,8 +1392,9 @@ export type Accounts<
        * @throws {SignedOutError} Without a session, when the access token expires within 5 seconds
        *   and the session holds no refresh token, such as after a sign-in without `offline_access`,
        *   when Tempo ID refuses the refresh token of an expired access token, such as a revoked one,
-       *   with its `RequestError` as `cause`, when the refresh finds another user's session or
-       *   none, and when the renewal signs in another user.
+       *   with its `RequestError` as `cause`, when the refresh finds another user's or another
+       *   resource's session or none, and when the renewal signs in another user or for another
+       *   resource.
        *
        * @example
        * ```ts
@@ -1460,8 +1463,8 @@ export type Accounts<
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
-       * A session without a refresh token, a failed refresh, and a sign-in of another user return
-       * the first response. A refused refresh token ends the session.
+       * A session without a refresh token, a failed refresh, and a sign-in of another user or for
+       * another resource return the first response. A refused refresh token ends the session.
        *
        * A cross-origin API that answers with no such body must list `WWW-Authenticate` in
        * `Access-Control-Expose-Headers`. Without it, the page cannot read the challenge, and the
@@ -1476,7 +1479,8 @@ export type Accounts<
        *   and the session holds no refresh token, and when Tempo ID refuses the refresh token of an
        *   expired access token, such as a revoked one, with Tempo ID's `RequestError` as `cause`. The call sends
        *   no request to the API. The refresh reads the store first, so it also throws when another
-       *   context, such as another tab, signed out or signed in another user before that read.
+       *   context, such as another tab, signed out or signed in another user or for another
+       *   resource before that read.
        * @throws {RequestError} With `invalid_dpop_proof` and status 400, when the access token is a
        *   DPoP token, and the instance holds no `dpop` key or another one than the one that bound
        *   it. The call sends no request.
@@ -2070,11 +2074,23 @@ export function create<
       'Invalid `handler.relay`: `plugins` holds no `relay` plugin, so the handler answers each relay request with 404. Add `relay()` to `plugins`, or remove `handler.relay`.',
     )
 
-  // A session belongs to one deployment, app, and configured chain, so another one never restores
-  // it. The JSON tuple keeps the key unique, since an origin and a client ID can both hold a colon.
-  // Its `[` keeps the name apart from the `backend` plugin's sessions in a shared store, whose keys
-  // follow the same prefix with a session ID, which holds no bracket.
-  const name = `tempo-id:session:${JSON.stringify([new URL(config.url).origin, config.clientId, config.chainId])}`
+  // A session belongs to one deployment, app, configured chain, and configured resource set, so
+  // another instance never restores it. The JSON tuple keeps the key unique, since an origin, a
+  // client ID, and a resource can each hold a colon. Its `[` keeps the name apart from the
+  // `backend` plugin's sessions in a shared store, whose keys follow the same prefix with a session
+  // ID, which holds no bracket.
+  const resources = (() => {
+    const { resource } = config
+    if (resource === undefined) return []
+    const list = typeof resource === 'string' ? [resource] : resource
+    return [...new Set(list)].sort()
+  })()
+  const name = `tempo-id:session:${JSON.stringify([
+    new URL(config.url).origin,
+    config.clientId,
+    config.chainId,
+    ...(resources.length > 0 ? [resources] : []),
+  ])}`
   const store = DefaultStore.get(config.store)
   const chain = InstanceChain.create({
     chainId: config.chainId,
@@ -2097,6 +2113,34 @@ export function create<
   // from a failed erasure of the stored session, which can reject with the same class.
   const unanswered = new WeakSet<object>()
 
+  let core: Promise<typeof import('./internal/Core.js')> | undefined
+  /** Loads `Core` on demand, so startup keeps authorize, refresh, and account flows out of the initial chunk. */
+  const loadCore = () =>
+    (core ??= import('./internal/Core.js').catch((error: unknown) => {
+      core = undefined
+      throw error
+    }))
+
+  let accountActions: Promise<typeof import('./actions/account.js')> | undefined
+  let loadedAccountActions: typeof import('./actions/account.js') | undefined
+  /** Loads `actions/account` on demand. */
+  const loadAccountActions = () =>
+    (accountActions ??= import('./actions/account.js')
+      .then((module) => (loadedAccountActions = module))
+      .catch((error: unknown) => {
+        accountActions = undefined
+        throw error
+      }))
+
+  /** Discards any preloaded payment frame without loading `actions/account` when none was loaded. */
+  const discardPay = () => {
+    if (loadedAccountActions) return loadedAccountActions.pay_discard(config)
+    void accountActions?.then(
+      (module) => module.pay_discard(config),
+      () => undefined,
+    )
+  }
+
   const session = InternalSession.create({
     chainId: chain.get,
     enabled,
@@ -2111,7 +2155,7 @@ export function create<
     },
     async onSignOut() {
       // The preloaded payment frame shows the payment of the session that loaded it.
-      AccountActions.pay_discard(config)
+      discardPay()
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
     // The revocation ends the app's session, and keeps the user's Tempo ID session unless `logout`.
@@ -2370,6 +2414,23 @@ export function create<
   }
 
   /**
+   * Returns whether two sessions belong to the same user and, when both are Tempo ID sessions,
+   * carry access tokens for the same audience.
+   */
+  function sameSession(
+    session: Session.Any,
+    options: { other: Session.Any },
+  ): boolean {
+    if (Session.subject(session) !== Session.subject(options.other))
+      return false
+    if (!Session.tempoId(session) || !Session.tempoId(options.other))
+      return true
+    return Api.sameAudience(session.accessToken, {
+      other: options.other.accessToken,
+    })
+  }
+
+  /**
    * Returns whether `error`, a failure of a refresh, ended the session: Tempo ID refused the refresh
    * token, and the session is empty. Any other failure, such as a store that refuses the empty
    * session, keeps the session.
@@ -2399,17 +2460,19 @@ export function create<
       await context.session.load()
     const current = context.session.get()
     if (!current) throw new SignedOutError()
-    // A renewal that signs in another user sends none of that user's tokens to a call that started
-    // for the renewed user.
-    if (renewing && Session.subject(current) !== Session.subject(renewing))
+    // A renewal that signs in another user, or for another resource, sends none of that session's
+    // tokens to a call that started for the renewed session.
+    if (renewing && !sameSession(current, { other: renewing }))
       throw new SignedOutError()
     if (Session.guest(current)) throw new GuestSessionError()
     if (Session.local(current)) throw new LocalSessionError()
     const token = await (async () => {
       if (current.expiresAt - 30_000 > Date.now()) return current.accessToken
-      refreshing ??= Core.refresh(context, { margin: 30_000 }).finally(() => {
-        refreshing = undefined
-      })
+      refreshing ??= loadCore()
+        .then((Core) => Core.refresh(context, { margin: 30_000 }))
+        .finally(() => {
+          refreshing = undefined
+        })
       // A token that stays valid for the request serves it while the refresh runs beside it, so no
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
@@ -2427,12 +2490,14 @@ export function create<
           throw error
         })) ?? context.session.get()
       if (!latest) throw new SignedOutError()
-      // A call that started for one user never sends the token of another user that another
-      // context signed in.
+      // A call that started for one user and audience never sends the token of another user or
+      // another resource that another context signed in.
       if (Session.subject(latest) !== Session.subject(current))
         throw new SignedOutError()
       if (Session.guest(latest)) throw new GuestSessionError()
       if (Session.local(latest)) throw new LocalSessionError()
+      if (!Api.sameAudience(current.accessToken, { other: latest.accessToken }))
+        throw new SignedOutError()
       // A session without a refresh token keeps its access token until its expiry. A token that
       // expires within 5 seconds can expire before the request arrives, so the call sends none.
       // A refreshed session keeps the token that Tempo ID issued, whatever its lifetime.
@@ -2458,25 +2523,57 @@ export function create<
     return attached
   }
 
-  // The `viem` plugin's defaults, for a guest payment outside a page on an instance without the
-  // plugin. One namespace serves every payment, since each subscribes to the session's status.
-  let fallback: viem.Namespace | undefined
-
   // The router loads at the first request, so a page's bundle holds none of it.
-  let server: Promise<Handler.Handler> | undefined
+  let server: Promise<ServerHandler.create.ReturnType> | undefined
+
+  /** Returns the instance's server routes, which it loads at the first request. */
+  function serve() {
+    server ??= import('./internal/handlers/Server.js').then((module) =>
+      module.create({
+        accessKeys: connectionsOptions
+          ? async () => (await connections()).accessKeyEndpoint
+          : undefined,
+        // The `backend` plugin's actions sit on the instance under its `id`.
+        backend: (instance as { backend?: BackendHandler.create.Actions })
+          .backend,
+        basePath: handlerOptions.basePath,
+        metadata: metadata && {
+          ...metadata,
+          authorizationServer:
+            connectionsOptions?.issuer ?? new URL(config.url).origin,
+          chainId: config.chainId,
+          clientId: config.clientId,
+          resource: connectionsOptions.resource,
+        },
+        redirectUri: config.redirectUri,
+        // The relay spends the fee payer's balance, so it is served only on request. The `relay` plugin's
+        // `extend` adds its route to the instance after this object.
+        relay: handlerOptions.relay
+          ? () => (instance as { relay: Handler.Handler }).relay
+          : undefined,
+        // The `siwe` plugin's `extend` adds its actions to the instance after this object.
+        siwe: (instance as { siwe?: BackendHandler.create.Siwe }).siwe,
+      }),
+    )
+    return server
+  }
 
   /** Refreshes the session's tokens. Overlapping calls share one request. */
   const refresh = () =>
-    (rotating ??= Core.refresh(context).finally(() => {
-      rotating = undefined
-    }))
+    (rotating ??= loadCore()
+      .then((Core) => Core.refresh(context))
+      .finally(() => {
+        rotating = undefined
+      }))
 
   /** Returns the user's Tempo Account, and saves one that the session's access token read. */
   const getAccount = async (parameters: Core.getAccount.Parameters = {}) => {
     const read = async (accessToken: string | undefined) => {
       // The default resolves after the token, whose read loads the stored chain.
       const chainId = parameters.chainId ?? chain.get()
-      const account = await Core.getAccount(context, {
+      const account = await (
+        await loadCore()
+      ).getAccount(context, {
         ...parameters,
         accessToken,
         chainId,
@@ -2530,11 +2627,11 @@ export function create<
     ...namespaces,
     account: {
       get: getAccount,
-      upgrade: (parameters?: Core.upgradeAccount.Parameters) =>
-        Core.upgradeAccount(context, parameters),
+      upgrade: async (parameters?: Core.upgradeAccount.Parameters) =>
+        (await loadCore()).upgradeAccount(context, parameters),
     },
-    authorize: (parameters?: Core.authorize.Parameters) =>
-      Core.authorize(context, {
+    authorize: async (parameters?: Core.authorize.Parameters) =>
+      (await loadCore()).authorize(context, {
         ...parameters,
         renew: accessKey_option === undefined && merged.account !== false,
       }),
@@ -2550,7 +2647,9 @@ export function create<
           started && started.accessToken === token
             ? started.refreshToken
             : undefined
-        const result = await AccountActions.disconnect(config, {
+        const result = await (
+          await loadAccountActions()
+        ).disconnect(config, {
           accessToken: token,
         })
         // Tempo ID revoked every token of the app for the user, so a session of the user ends here
@@ -2570,7 +2669,9 @@ export function create<
         return result
       },
       get: async () =>
-        AccountActions.connection(config, { accessToken: await accessToken() }),
+        (await loadAccountActions()).connection(config, {
+          accessToken: await accessToken(),
+        }),
     },
     connections: {
       connect: async (parameters: Connections.attach.connect.Parameters) =>
@@ -2584,35 +2685,20 @@ export function create<
       ) => (await connections()).revokeAccessKey(parameters),
     },
     handler: {
+      async authenticate(
+        request: Request,
+        options: BackendHandler.authenticate.Options = {},
+      ) {
+        const { authenticate } = await serve()
+        // Only the `backend` plugin's sessions and callback route serve it.
+        if (!authenticate)
+          throw new Error(
+            'Missing plugin: `handler.authenticate` needs the `backend` plugin. Add `backend()` to `plugins`.',
+          )
+        return authenticate(request, options)
+      },
       async fetch(request: Request) {
-        server ??= import('./internal/handlers/Server.js').then((module) =>
-          module.create({
-            accessKeys: connectionsOptions
-              ? async () => (await connections()).accessKeyEndpoint
-              : undefined,
-            // The `backend` plugin's actions sit on the instance under its `id`.
-            backend: (instance as { backend?: BackendHandler.create.Actions })
-              .backend,
-            basePath: handlerOptions.basePath,
-            metadata: metadata && {
-              ...metadata,
-              authorizationServer:
-                connectionsOptions?.issuer ?? new URL(config.url).origin,
-              chainId: config.chainId,
-              clientId: config.clientId,
-              resource: connectionsOptions.resource,
-            },
-            redirectUri: config.redirectUri,
-            // The relay spends the fee payer's balance, so it is served only on request. The `relay` plugin's
-            // `extend` adds its route to the instance after this object.
-            relay: handlerOptions.relay
-              ? () => (instance as { relay: Handler.Handler }).relay
-              : undefined,
-            // The `siwe` plugin's `extend` adds its actions to the instance after this object.
-            siwe: (instance as { siwe?: BackendHandler.create.Siwe }).siwe,
-          }),
-        )
-        return (await server).fetch(request)
+        return (await serve()).fetch(request)
       },
     },
     guest: {
@@ -2628,6 +2714,10 @@ export function create<
       options: AccountActions.pay.Parameters & Pick<Payment.Payment, 'session'>,
     ) => {
       const { session: fixed, ...parameters } = options
+      const [AccountActions, Payment] = await Promise.all([
+        loadAccountActions(),
+        import('./internal/Payment.js'),
+      ])
       // A load of the stored session also loads the stored chain, so the default chain resolves
       // again after it.
       const chainOf = () => parameters.chainId ?? chain.get()
@@ -2670,28 +2760,23 @@ export function create<
                 device?: { fundGuest?: GuestActions.pay.Options['fund'] }
               }
             ).device
-            const [Guest, Viem, { createClient }] = await Promise.all([
-              import('./actions/guest.js'),
-              import('./plugins/viem.js'),
-              import('viem'),
-            ])
-            // The `viem` plugin's settings, or its defaults, name the chain and its RPC, which read
-            // the receipt of the guest account's transfer.
-            const namespace =
-              (instance as { viem?: viem.Namespace }).viem ??
-              (fallback ??= Viem.viem().actions!(context) as viem.Namespace)
-            const settings = namespace[
-              Viem.settings as never
-            ] as unknown as viem.Settings
+            const Guest = await import('./actions/guest.js')
+            // The `viem` plugin's settings, if installed, name the chain and its RPC; otherwise
+            // Tempo's default RPC reads the receipt without loading the `viem` plugin.
+            const namespace = (instance as { viem?: viem.Namespace }).viem
+            const settings = namespace?.[
+              ViemSettings.settings as never
+            ] as unknown as viem.Settings | undefined
             return await Guest.pay(config, {
               amount: parameters.amount,
               chainId: chainOf(),
               current: () => context.session.get(),
               fund: device?.fundGuest,
               getClient: (options) => {
+                if (!settings) return Guest.defaultClient(options.chainId)
                 const chain = settings.chain(options.chainId)
                 if (!chain) return undefined
-                return createClient({
+                return Guest.client({
                   chain,
                   transport: settings.rpc(options.chainId),
                 })
@@ -2954,9 +3039,11 @@ export function create<
           })
         }
         const token = await until(accessToken())
-        // The call started for the user of this token, so its retry never sends another user's token.
+        // The call started for the user and audience of this token, so its retry never sends
+        // another user's or another resource's token.
         const started = context.session.get()
         const subject = started && Session.subject(started)
+        const Actions = await import('./internal/Actions.js')
         const response = await Actions.fetch(config, {
           ...parameters,
           accessToken: token,
@@ -2983,12 +3070,18 @@ export function create<
         // A stream body reads once, so the call returns the first response. The refresh still ran,
         // so the next call sends the new token, and a refused refresh token ends the session.
         if (!Api.resendable(parameters.init?.body)) return response
-        // The resend takes the token of the session that the subject check read, so a sign-in of
-        // another user during the cancel of the first body never authenticates the request.
+        // The resend takes the token of the session that the subject and audience checks read, so a
+        // sign-in of another user or for another resource during the call never authenticates the
+        // request.
         const latest = context.session.get()
         if (!latest || Session.subject(latest) !== subject) return response
         const renewed = latest.accessToken
-        if (!renewed || renewed === token) return response
+        if (
+          !renewed ||
+          renewed === token ||
+          !Api.sameAudience(token, { other: renewed })
+        )
+          return response
         await response.body?.cancel()
         return Actions.fetch(config, {
           ...parameters,
@@ -3007,8 +3100,10 @@ export function create<
                 ] as { token?: boolean } | undefined
               )?.token === true,
           })
-        const read = (reauthorize: Core.getSession.Parameters['reauthorize']) =>
-          Core.getSession(context, {
+        const read = async (
+          reauthorize: Core.getSession.Parameters['reauthorize'],
+        ) =>
+          (await loadCore()).getSession(context, {
             ...parameters,
             declined: () =>
               session.actor !== undefined &&
@@ -3156,7 +3251,9 @@ export function create<
     if (ClientId.thirdParty(config.clientId) || !withAccount(moved)) return
     const chainId = chain.get()
     void (async () => {
-      const account = await Core.getAccount(context, {
+      const account = await (
+        await loadCore()
+      ).getAccount(context, {
         accessToken: moved.accessToken,
         chainId,
       })
@@ -3208,7 +3305,9 @@ export function create<
           !ClientId.thirdParty(config.clientId) &&
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
-            ? await Core.getAccount(context, {
+            ? await (
+                await loadCore()
+              ).getAccount(context, {
                 accessToken: await accessToken(),
                 chainId,
               })
@@ -3298,7 +3397,7 @@ export function create<
     // call ends no session.
     if (options.everywhere && ClientId.thirdParty(config.clientId))
       throw new EverywhereNotAllowedError()
-    AccountActions.pay_discard(config)
+    discardPay()
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
     const before = (async () => {
@@ -3343,7 +3442,9 @@ export function create<
             )?.account)
           : undefined)
       if (!account) return preloaded
-      await AccountActions.pay_preload(config, {
+      await (
+        await loadAccountActions()
+      ).pay_preload(config, {
         ...parameters,
         account,
         chainId,
@@ -3586,6 +3687,56 @@ export type SessionFetch<plugins extends readonly Plugin.Plugin[]> =
       ) => Promise<Response | undefined>
     : unknown) &
     ((parameters: Actions.fetch.Parameters) => Promise<Response>)
+
+/** `handler` of an instance: its server routes, and `authenticate` of the `backend` plugin. */
+export type AccountsHandler = Handler.Handler & {
+  /**
+   * Returns the session of a server request's cookie, or else signs the browser in through
+   * Tempo ID, before the page renders. Call it on each page request, as middleware does.
+   *
+   * With `mode: 'required'`, the default, a navigation without a session receives a 302 to
+   * Tempo ID's authorization endpoint. Its only I/O is the store write of the pending sign-in, with
+   * no pushed request.
+   * A browser that holds a Tempo ID session of a first-party app returns at once with a
+   * code, through `GET /auth/callback`, and shows no Tempo ID page. Any other browser signs
+   * in on Tempo ID's page. Any other request without a session receives a 401
+   * `login_required`, never a redirect. A page that a refused sign-in returned to, with
+   * `error`, receives a 401 page with a link to sign in again, for 5 minutes, so the browser
+   * never loops and the page never renders without a session. An `error` that no refused
+   * sign-in set, such as one in a typed URL, still receives the redirect, unless the browser
+   * sends no cookie and so cannot finish a sign-in. A request
+   * with an `Authorization` header, and a request to the handler's own routes, return
+   * `signedOut`, so the route itself reads the session.
+   *
+   * With `mode: 'silent'`, a navigation without a session goes to Tempo ID with
+   * `prompt=none` only if a hint cookie of Tempo ID shows a likely session. A browser without
+   * a Tempo ID session returns to the page signed out, with no `error`, and is checked again
+   * after an hour. Any other request returns `signedOut`.
+   *
+   * After `POST /auth/logout`, the browser keeps its Tempo ID session. Until the next
+   * sign-in, `required` sends `prompt=login`, and `silent` returns `signedOut`.
+   *
+   * The sign-in requests no access key by default, since an access key opens the approval
+   * page. Without an access key, the redirect is not pushed, which saves a round. With one,
+   * it follows the instance's `par`. An app that requires pushed requests passes `par: true`.
+   *
+   * @throws {Error} Without the `backend` plugin.
+   *
+   * @example
+   * ```ts
+   * app.use('*', async (c, next) => {
+   *   const result = await accounts.handler.authenticate(c.req.raw)
+   *   if (result.type === 'response') return result.response
+   *   if (result.type === 'session') c.set('session', result.session)
+   *   await next()
+   * })
+   * ```
+   */
+  authenticate: (
+    request: Request,
+    options?: BackendHandler.authenticate.Options,
+  ) => Promise<BackendHandler.authenticate.ReturnType>
+}
 
 /**
  * `session.get` of an instance of `plugins`: the page's, and, with the `backend` plugin, the read

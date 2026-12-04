@@ -12,9 +12,10 @@ import type { OneOf } from 'viem'
 import { Account, Secp256k1 } from 'viem/tempo'
 import { RequestError } from '../Accounts.js'
 import type { WithAccount } from '../Permissions.js'
+import * as AccessKeyMeta from './AccessKeyMeta.js'
 
 /** The expiry of a sign-in's access key that names none. */
-export const defaultExpiry = '1d' as const
+export const defaultExpiry = AccessKeyMeta.defaultExpiry
 
 /**
  * An app's access key, as the session holds it. A browser access key is a non-extractable WebCrypto
@@ -86,8 +87,7 @@ export class SignerRequiredError extends Error {
  * ```
  */
 export function expired(accessKey: AccessKey) {
-  const at = expiry(accessKey)
-  return at !== undefined && at <= Date.now()
+  return AccessKeyMeta.expired(accessKey)
 }
 
 /**
@@ -101,8 +101,7 @@ export function expired(accessKey: AccessKey) {
  * ```
  */
 export function expiry(accessKey: AccessKey) {
-  const { expiry } = KeyAuthorization.fromRpc(accessKey.keyAuthorization)
-  return expiry ? expiry * 1000 : undefined
+  return AccessKeyMeta.expiry(accessKey)
 }
 
 /**
@@ -117,7 +116,7 @@ export function expiry(accessKey: AccessKey) {
  * ```
  */
 export function held(accessKey: Material | undefined): boolean {
-  return Boolean(accessKey?.keyPair || accessKey?.privateKey)
+  return AccessKeyMeta.held(accessKey)
 }
 
 /**
