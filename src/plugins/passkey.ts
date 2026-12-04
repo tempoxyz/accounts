@@ -167,13 +167,14 @@ export function passkey(options: passkey.Options = {}) {
       // Returns whether the browser offers every passkey. A sign-out without `everywhere` keeps the
       // browser's Tempo ID session, for whose user alone Tempo ID offers passkeys, so another user of
       // the page could pick none. Until the next sign-in, the browser thus offers every passkey.
+      // An instance that holds a session reads the mark too, since another process on the store,
+      // such as a replica on one `Store.postgres` table, posts it no message of its sign-out.
       async function select(
         parameters: Pick<passkey.signIn.Parameters, 'credentialId' | 'select'>,
       ): Promise<boolean | undefined> {
         if (parameters.select !== undefined) return parameters.select
         // `credentialId` names the passkeys to offer, which `select` would replace.
         if (parameters.credentialId !== undefined) return undefined
-        if (context.session.get()) return undefined
         return (await context.session.signedOut()) || undefined
       }
 
