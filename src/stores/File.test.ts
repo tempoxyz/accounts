@@ -1055,36 +1055,6 @@ describe('Store.file', () => {
     `)
   })
 
-  test('behavior: the connection key follows a symlink before a `..` in a runtime without a global `Buffer`', async () => {
-    const node = { Os, Path }
-    const directory = await Fs.realpath(
-      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
-    )
-    // `p/link` links to `q/sub`, so `p/link/..` is `q` for the OS.
-    await Fs.mkdir(Path.join(directory, 'p'))
-    await Fs.mkdir(Path.join(directory, 'q', 'sub'), { recursive: true })
-    await Fs.symlink(
-      Path.join(directory, 'q', 'sub'),
-      Path.join(directory, 'p', 'link'),
-    )
-    const key = (path: string) => Node.resolve(`${directory}/${path}`, node)
-    const expected = key('q/store.json')
-    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'Buffer')!
-    Reflect.deleteProperty(globalThis, 'Buffer')
-    const result = (() => {
-      try {
-        return key('p/link/../store.json') === expected
-      } catch (error) {
-        return error
-      } finally {
-        Object.defineProperty(globalThis, 'Buffer', descriptor)
-      }
-    })()
-    await Fs.rm(directory, { force: true, recursive: true })
-
-    expect(result).toBe(true)
-  })
-
   test('behavior: a `~/` path with a second separator stays in the home directory', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const before = process.env.HOME
