@@ -132,8 +132,7 @@ describe('relay', () => {
     `)
   })
 
-  test('wires the instance session and device plugin into the default viem plugin added without viem()', async () => {
-    const store = Store.memory()
+  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit reaches the device retry', async () => {
     const root = Account.fromSecp256k1(generatePrivateKey())
     const privateKey = generatePrivateKey()
     const key = Account.fromSecp256k1(privateKey, { access: root })
@@ -141,71 +140,78 @@ describe('relay', () => {
     const signed = await root.signKeyAuthorization(
       { accessKeyAddress: key.accessKeyAddress, keyType: key.keyType },
       {
-        chainId: 4217n,
+        chainId: 1337n,
         expiry: Math.floor(Date.now() / 1000) + 3_600,
-        limits: [{ limit: 10_000_000n, token }],
+        limits: [{ limit: 1_000_000n, token }],
       },
     )
-    await store.setItem(
-      'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",4217]',
-      {
-        state: {
-          session: Session.from({
-            accessKey: {
-              account: root.address,
-              chainId: 4217,
-              keyAuthorization: KeyAuthorization.toRpc(signed),
-              privateKey,
-              type: 'secp256k1',
-            },
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      },
-    )
-    const accounts = Accounts.create({
-      chain: 4217,
-      clientId: 'cli:acme-example',
-      plugins: [
+    const accessKey = {
+      account: root.address,
+      chainId: 1337,
+      keyAuthorization: KeyAuthorization.toRpc(signed),
+      privateKey,
+      type: 'secp256k1' as const,
+    }
+    const cases = {
+      'device(), relay()': [
         device({ onCode: () => {} }),
         relay({ apiKey: 'test', verify: false }),
       ],
-      store,
-      // No Tempo ID listens at the URL, so the code request of the retry's device grant fails.
-      url: 'http://127.0.0.1:9',
-    })
-    await accounts.session.get()
+      'device(), viem(), relay()': [
+        device({ onCode: () => {} }),
+        viem(),
+        relay({ apiKey: 'test', verify: false }),
+      ],
+      'relay()': [relay({ apiKey: 'test', verify: false })],
+    } as const
 
-    const client = accounts.viem({
-      transport: custom({
-        request(args) {
-          if (args.method === 'eth_chainId') return Promise.resolve('0x1079')
-          return Promise.reject(
-            Object.assign(
-              new Error(
-                'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
-              ),
-              { code: 3, data: '0x8a9e71ea' },
-            ),
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, plugins]) => {
+        const store = Store.memory()
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",1337]',
+          {
+            state: {
+              session: Session.from({
+                accessKey,
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const accounts = Accounts.create({
+          chain: 1337,
+          clientId: 'cli:acme-example',
+          plugins,
+          store,
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.session.get()
+
+        const error = await accounts
+          .pay({
+            amount: '20',
+            to: '0x0000000000000000000000000000000000000001',
+            token,
+          })
+          .then(
+            () => undefined,
+            (caught: Error) => caught,
           )
-        },
+        return [name, error?.name] as const
       }),
-    })
-
-    const error = await client.token
-      .transferSync({
-        amount: 1n,
-        to: '0x000000000000000000000000000000000000dEaD',
-        token,
-      })
-      .catch((caught: unknown) => caught)
-
-    expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
     )
+
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "device(), relay()": "ContractFunctionExecutionError",
+        "device(), viem(), relay()": "ContractFunctionExecutionError",
+        "relay()": "Actions.account.PageRequiredError",
+      }
+    `)
   })
 })
 

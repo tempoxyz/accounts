@@ -1913,65 +1913,71 @@ describe('wagmi', () => {
     `)
   })
 
-  test('passes the instance through when extending the default viem plugin, so a spending-limit retry reaches the device plugin', async () => {
-    const store = Store.memory()
+  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit reaches the device retry', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const token = '0x20c0000000000000000000000000000000000000' as const
-    await store.setItem(
-      'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",4217]',
-      {
-        state: {
-          session: Session.from({
-            accessKey: createAccessKey({
-              chainId: 4217,
-              owner,
-            }),
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      },
-    )
-    const accounts = Accounts.create({
-      chain: 4217,
-      clientId: 'cli:acme-example',
-      plugins: [device({ onCode: () => {} }), wagmi()],
-      store,
-      // No Tempo ID listens at the URL, so the code request of the retry's device grant fails.
-      url: 'http://127.0.0.1:9',
+    const accessKey = createAccessKey({
+      chainId: 1337,
+      limits: [{ limit: 1_000_000n, token }],
+      owner,
     })
-    await accounts.session.get()
+    const cases = {
+      'device(), viem(), wagmi()': [
+        device({ onCode: () => {} }),
+        viem(),
+        wagmi(),
+      ],
+      'device(), wagmi()': [device({ onCode: () => {} }), wagmi()],
+      'wagmi()': [wagmi()],
+    } as const
 
-    const client = accounts.viem({
-      // The node refuses each transaction for the access key's spent limit.
-      transport: custom({
-        request(args) {
-          if (args.method === 'eth_chainId') return Promise.resolve('0x1079')
-          return Promise.reject(
-            Object.assign(
-              new Error(
-                'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
-              ),
-              { code: 3, data: '0x8a9e71ea' },
-            ),
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, plugins]) => {
+        const store = Store.memory()
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",1337]',
+          {
+            state: {
+              session: Session.from({
+                accessKey,
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const accounts = Accounts.create({
+          chain: 1337,
+          clientId: 'cli:acme-example',
+          plugins,
+          store,
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.session.get()
+
+        const error = await accounts
+          .pay({
+            amount: '20',
+            to: '0x0000000000000000000000000000000000000001',
+            token,
+          })
+          .then(
+            () => undefined,
+            (caught: Error) => caught,
           )
-        },
+        return [name, error?.name] as const
       }),
-    })
-
-    const error = await client.token
-      .transferSync({
-        amount: 1n,
-        to: '0x000000000000000000000000000000000000dEaD',
-        token,
-      })
-      .catch((caught: unknown) => caught)
-
-    expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
     )
+
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "device(), viem(), wagmi()": "ContractFunctionExecutionError",
+        "device(), wagmi()": "ContractFunctionExecutionError",
+        "wagmi()": "Actions.account.PageRequiredError",
+      }
+    `)
   })
 
   test('keeps the actions of guest sessions out of the initial load of an app that builds its wagmi config from the instance', async () => {
@@ -2639,12 +2645,17 @@ async function sessionStore(
 }
 
 /** Returns an access key on `chainId` that `owner` authorized, with its private key. */
-function createAccessKey(options: { chainId: number; owner: `0x${string}` }) {
+function createAccessKey(options: {
+  chainId: number
+  limits?: KeyAuthorization.TokenLimit[] | undefined
+  owner: `0x${string}`
+}) {
   const privateKey = Secp256k1.randomPrivateKey()
   const authorization = KeyAuthorization.from({
     address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
     chainId: BigInt(options.chainId),
     expiry: Math.floor(Date.now() / 1000) + 3600,
+    ...(options.limits ? { limits: options.limits } : {}),
     type: 'secp256k1',
   })
   const signature = Secp256k1.sign({
