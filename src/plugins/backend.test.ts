@@ -526,6 +526,109 @@ describe('backend', () => {
     `)
   })
 
+  test('keeps a session that another instance saves under the ID after the end reads the replacement that a logout token ends', async () => {
+    const database = new PGlite()
+    await database.exec(
+      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
+    )
+    const base = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const config = Accounts.from({ clientId: 'https://app.example.com' })
+    const other = BackendSessions.create(config, { store: base })
+    const third = BackendSessions.create(config, { store: base })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    // Both sessions hold tokens that Tempo ID issued in the same second.
+    const accessToken = [
+      part({ alg: 'RS256' }),
+      part({ iat: Math.floor(Date.now() / 1000) }),
+      'signature',
+    ].join('.')
+    const id = 'session_1'
+    const closes: (readonly BackendSessions.Entry[])[] = []
+    let replaced = false
+    let later: string | undefined
+    // Another instance saves and links a session under the ID once the end deletes the ended one.
+    // A third instance closes the index at a logout token once the end drops the entry.
+    const store = Store.from({
+      ...base,
+      async removeItem(key) {
+        await base.removeItem(key)
+        if (key !== `tempo-id:session:${id}` || replaced) return
+        replaced = true
+        const replacement = {
+          ...session({ expiry: 60 }),
+          accessToken,
+          idToken,
+        }
+        await other.save({ id, session: replacement })
+        await other.link({
+          expiresAt: BackendSessions.expiresAt(replacement),
+          id,
+          issuedAt: BackendSessions.issuedAt(accessToken),
+          sid: 'sid_1',
+        })
+      },
+      // Once the end reads the replacement and restores its entry, a later sign-in saves a session of
+      // another `sid` under the ID.
+      async update(key, fn) {
+        const result = await base.update!(key, fn)
+        if (key !== 'tempo-id:sid:sid_1' || !replaced) return result
+        if (closes.length === 0)
+          closes.push(await third.close({ sid: 'sid_1' }))
+        else if (!later) {
+          later = [
+            part({ alg: 'RS256' }),
+            part({ iat: Math.floor(Date.now() / 1000) + 10 }),
+            'signature',
+          ].join('.')
+          await other.save({
+            id,
+            session: {
+              ...session({ expiry: 60 }),
+              accessToken: later,
+              idToken: [
+                part({ alg: 'RS256' }),
+                part({ sid: 'sid_2' }),
+                'signature',
+              ].join('.'),
+            },
+          })
+        }
+        return result
+      },
+    })
+    const sessions = BackendSessions.create(config, { store })
+    await sessions.save({
+      id,
+      session: { ...session({ expiry: 60 }), accessToken, idToken },
+    })
+    await sessions.link({
+      id,
+      issuedAt: BackendSessions.issuedAt(accessToken),
+      sid: 'sid_1',
+    })
+
+    await sessions.end({ id, revoke: false })
+    const kept = await sessions.get({ id })
+
+    expect({
+      kept: !!kept && 'accessToken' in kept && kept.accessToken === later,
+      saved: later !== undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": true,
+        "saved": true,
+      }
+    `)
+  })
+
   test('writes no index at an end on a store without lock or update, so a link of another instance at the same time stays, and the entry stays for a logout token', async () => {
     const memory = Store.memory()
     const writes: string[] = []

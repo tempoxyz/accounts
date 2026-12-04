@@ -255,7 +255,24 @@ export function create(
         return
       // Tempo ID revoked the session's refresh token at the logout, and reads a second revocation
       // as reuse. So the session goes without a revocation, and the closed index keeps its ID.
-      await store.removeItem(sessionKey(id))
+      // Another process can save a session under the ID after the read, which stays.
+      const examined = (value: unknown) =>
+        !!value &&
+        typeof value === 'object' &&
+        'accessToken' in value &&
+        value.accessToken === current.accessToken
+      if (store.update)
+        await store.update(sessionKey(id), (value) =>
+          examined(value)
+            ? { result: undefined, value: undefined }
+            : {
+                ...(value ? lifetime(value as Stored) : {}),
+                result: undefined,
+                value,
+              },
+        )
+      else if (examined(await store.getItem(sessionKey(id))))
+        await store.removeItem(sessionKey(id))
     }).catch(() => undefined)
   }
 
