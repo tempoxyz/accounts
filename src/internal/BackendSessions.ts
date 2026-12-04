@@ -228,14 +228,34 @@ export function create(
       // that another process saves after the read links after the removal.
       const current = await read(id)
       if (!current || !('sid' in current) || current.sid !== sid) return
-      await rewriteIndex(sid, (index) => ({
+      const restored = issuedAt(current.accessToken)
+      // A logout token of the `sid` can close the index between the removal and this write, and
+      // miss the session. As in `link`, a closed index or a logout key then ends the session.
+      const closed = await rewriteIndex(sid, (index) => ({
         index: withEntry(index, {
           expiresAt: expiresAt(current),
           id,
-          issuedAt: issuedAt(current.accessToken),
+          issuedAt: restored,
         }),
-        result: undefined,
+        result: !!index.closed && !issuedAfter(restored, index.closedAt),
       }))
+      const [logout, closedAt] = closed
+        ? [true, undefined]
+        : await Promise.all([
+            store.getItem(logoutKey(sid)),
+            store.getItem(logoutIssuedAtKey(sid)),
+          ])
+      if (
+        logout !== true ||
+        issuedAfter(
+          restored,
+          typeof closedAt === 'number' ? closedAt : undefined,
+        )
+      )
+        return
+      // Tempo ID revoked the session's refresh token at the logout, and reads a second revocation
+      // as reuse. So the session goes without a revocation, and the closed index keeps its ID.
+      await store.removeItem(sessionKey(id))
     }).catch(() => undefined)
   }
 
