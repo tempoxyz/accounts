@@ -2582,6 +2582,12 @@ describe('machines.session', () => {
         false,
         30_000,
       ],
+      [
+        'a non-finite start',
+        { at: 0, from, sentAt: Number.NaN },
+        false,
+        undefined,
+      ],
     ] as const
 
     for (const [name, entry, shared, expected] of cases)

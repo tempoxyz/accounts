@@ -98,6 +98,11 @@ export type Rotation = {
   /** The SHA-256 digest of the refresh token that the refresh sent. */
   from: string
   /**
+   * The attempt that opened the replay window of this pending rotation. Present only while that
+   * attempt owns the window, so only it can clear `sentAt` after a client error.
+   */
+  id?: string | undefined
+  /**
    * When the replay window of the sent token started, in milliseconds since the epoch on the clock
    * of the context that recorded it: the record of the first fetch that sent the token, which a
    * refresh that joins the window keeps. Absent with `to`, for a token that no refresh sent, after
@@ -145,6 +150,26 @@ export type Failure = FailOptions & {
   error: unknown
 }
 
+/** What `prepare` decides to write for a pending rotation after reading the store again. */
+export type PrepareJoin = {
+  /** Whether the replay window already passed, so `prepare` skips the write and aborts the send. */
+  abort: boolean
+  /** The replay window start on this context's clock, when this refresh joins a window. */
+  earlier?: number | undefined
+  /** The `sentAt` timestamp to keep in the store, or `undefined` to start a new window now. */
+  sentAt?: number | undefined
+}
+
+/** What `prepare` recorded for a refresh's first fetch. */
+export type PrepareResult = {
+  /** Whether `join` found the replay window already passed, so `prepare` wrote nothing. */
+  aborted: boolean
+  /** The replay window start on this context's clock discovered by `join`, if any. */
+  earlier?: number | undefined
+  /** When this refresh opened its own replay window, in milliseconds since the epoch. */
+  openedAt?: number | undefined
+}
+
 /**
  * A change to the session. A sign-out overtakes every change that started before it. Any other
  * change overtakes an update, such as a refresh, so an update never writes an earlier user's tokens.
@@ -177,19 +202,19 @@ export type Change = {
    */
   prepare: (options?: {
     /**
+     * Decides what the record keeps from the pending rotation of the token that the store holds.
+     * Must have no side effects because conditional updates can run it more than once. Present
+     * where another context can send or rotate the token without the lock, such as another process
+     * on a store without one. The record then reads the rotations again, since that context can
+     * record its send or rotation during the client assertion. Takes the place of `sentAt`.
+     */
+    join?: ((entry: Rotation | undefined) => PrepareJoin) | undefined
+    /**
      * The start of the replay window that another refresh's sends of the token opened, as the store
      * holds it, which the record keeps. Absent, the record starts its own window now.
      */
-    /**
-     * Returns the start of the replay window that the record keeps, from the pending rotation of the
-     * token that the store holds, or `undefined` to start its own window. Present where another
-     * context can send or rotate the token without the lock, such as another process on a store
-     * without one. The record then reads the rotations again, since that context can record its
-     * send or rotation during the client assertion. Takes the place of `sentAt`.
-     */
-    join?: ((entry: Rotation | undefined) => number | undefined) | undefined
     sentAt?: number | undefined
-  }) => Promise<void>
+  }) => Promise<PrepareResult>
   /**
    * Removes the start of the replay window from the pending rotation that `prepare` recorded, after
    * a refresh whose attempts rotated nothing, since Tempo ID refused each with a client error. A
@@ -972,6 +997,40 @@ export function create(options: create.Options): create.ReturnType {
       return token
     },
     /**
+     * Returns `entries` with the rotation of `from` to `to` at the end, in place of an earlier
+     * entry of `from`. Without `entries`, after a failed read, the rotation starts a list that
+     * marks earlier rotations as unknown. Without `to`, the rotation is pending or ended, and holds
+     * `sentAt` and `id` if provided.
+     */
+    next(
+      entries: readonly Rotation[] | undefined,
+      options: {
+        expiresAt?: number | undefined
+        from: string
+        id?: string | undefined
+        sentAt?: number | undefined
+        to?: string | undefined
+      },
+    ): readonly Rotation[] {
+      const { expiresAt, from, id, sentAt, to } = options
+      const key = digest(from)
+      const [first, ...rest] = [
+        ...(entries ?? []).filter((entry) => entry.from !== key),
+        {
+          at: Date.now(),
+          ...(to && expiresAt ? { expiresAt } : {}),
+          from: key,
+          ...(!to && id ? { id } : {}),
+          ...(!to && sentAt !== undefined ? { sentAt } : {}),
+          ...(to ? { to } : {}),
+        },
+      ].slice(-rotationLimit)
+      // A list that lacks earlier rotations keeps its mark on its first entry, also after the entry
+      // that carried it moves or leaves, until the list fills.
+      const truncated = !entries || entries.some((entry) => entry.truncated)
+      return [{ ...first!, ...(truncated ? { truncated: true } : {}) }, ...rest]
+    },
+    /**
      * Writes `entries` with the rotation of `from` to `to` at the end, in place of an earlier entry
      * of `from`, and returns them. Without `entries`, after a failed read, the rotation starts a list
      * that marks earlier rotations as unknown. Without `to`, the rotation is pending or ended, and
@@ -982,29 +1041,12 @@ export function create(options: create.Options): create.ReturnType {
       options: {
         expiresAt?: number | undefined
         from: string
+        id?: string | undefined
         sentAt?: number | undefined
         to?: string | undefined
       },
     ): Promise<readonly Rotation[]> {
-      const { expiresAt, from, sentAt, to } = options
-      const key = digest(from)
-      const [first, ...rest] = [
-        ...(entries ?? []).filter((entry) => entry.from !== key),
-        {
-          at: Date.now(),
-          ...(to && expiresAt ? { expiresAt } : {}),
-          from: key,
-          ...(!to && sentAt !== undefined ? { sentAt } : {}),
-          ...(to ? { to } : {}),
-        },
-      ].slice(-rotationLimit)
-      // A list that lacks earlier rotations keeps its mark on its first entry, also after the entry
-      // that carried it moves or leaves, until the list fills.
-      const truncated = !entries || entries.some((entry) => entry.truncated)
-      const next = [
-        { ...first!, ...(truncated ? { truncated: true } : {}) },
-        ...rest,
-      ]
+      const next = rotations.next(entries, options)
       await store?.setItem(`${name}:rotated`, next)
       return next
     },
@@ -1699,7 +1741,7 @@ export function create(options: create.Options): create.ReturnType {
           fail: (error) => Promise.reject(error),
           overtaken: () => false,
           refused: () => false,
-          async prepare() {},
+          prepare: () => Promise.resolve({ aborted: false }),
           async unsent() {},
         }
 
@@ -2040,57 +2082,173 @@ export function create(options: create.Options): create.ReturnType {
         },
         overtaken,
         refused: () => machines.refused({ current: context(), started }),
-        async prepare({ join, sentAt: given } = {}) {
-          if (!options.sent || !store || !history) return
+        async prepare(prepareOptions = {}) {
+          const { join, sentAt: given } = prepareOptions
+          if (!options.sent || !store || !history) return { aborted: false }
           const sent = options.sent
-          // A write from the earlier read would drop a successor that another context recorded since.
-          // After a failed read, the record starts from the earlier read.
-          const known =
-            (join ? await rotations.read() : undefined) ?? (await history)
+          const key = digest(sent)
+          const attempt = crypto.randomUUID()
+          // On an unserialized shared store with conditional writes, read, check, and write
+          // atomically so concurrent completed rotations and newer replay windows stay intact.
+          if (join && store.update) {
+            const aborted = Symbol('aborted')
+            const completed = Symbol('completed')
+            const outcome = await store
+              .update(`${name}:rotated`, (value) => {
+                const known = Array.isArray(value)
+                  ? (value as readonly Rotation[])
+                  : []
+                if (known.some((entry) => entry.from === key && entry.to))
+                  throw completed
+                const decision = join(
+                  known.find((entry) => entry.from === key && !entry.to),
+                )
+                if (decision.abort)
+                  throw { earlier: decision.earlier, tag: aborted }
+                const openedAt =
+                  decision.sentAt === undefined ? Date.now() : undefined
+                const next = rotations.next(known, {
+                  from: sent,
+                  id: openedAt !== undefined ? attempt : undefined,
+                  sentAt: decision.sentAt ?? openedAt,
+                })
+                return {
+                  result: {
+                    earlier: decision.earlier,
+                    entries: next,
+                    openedAt,
+                  },
+                  value: next,
+                }
+              })
+              .catch((error: unknown) => {
+                if (error === completed) return { completed: true as const }
+                if (
+                  typeof error === 'object' &&
+                  error !== null &&
+                  'tag' in error &&
+                  (error as { tag: unknown }).tag === aborted
+                )
+                  return {
+                    aborted: true as const,
+                    earlier: (error as { earlier?: number | undefined })
+                      .earlier,
+                  }
+                sending = 'refused'
+                throw error
+              })
+            if ('completed' in outcome) {
+              sending = 'possible'
+              return { aborted: false }
+            }
+            if ('aborted' in outcome) {
+              sending = 'refused'
+              return { aborted: true, earlier: outcome.earlier }
+            }
+            sending = 'possible'
+            history = Promise.resolve(outcome.entries)
+            opened =
+              outcome.openedAt !== undefined
+                ? outcome.entries.find(
+                    (entry) => entry.from === key && !entry.to,
+                  )
+                : undefined
+            return {
+              aborted: false,
+              earlier: outcome.earlier,
+              openedAt: outcome.openedAt,
+            }
+          }
+          // A write from the earlier read would drop a successor that another context recorded
+          // since. After a failed read, the record starts from the earlier read.
+          const known = join
+            ? ((await rotations.read()) ?? (await history))
+            : await history
           // A context without a shared lock, such as another process, can have rotated the token
           // already. Its record of the successor stays, and the refresh writes none.
-          if (known?.some((entry) => entry.from === digest(sent) && entry.to))
-            return
+          if (known?.some((entry) => entry.from === key && entry.to)) {
+            sending = 'possible'
+            return { aborted: false }
+          }
           // The window of a send that another context recorded since the earlier read bounds this one.
-          const sentAt = join
-            ? join(
-                known?.find(
-                  (entry) => entry.from === digest(sent) && !entry.to,
-                ),
-              )
-            : given
+          const decision = join
+            ? join(known?.find((entry) => entry.from === key && !entry.to))
+            : { abort: false, sentAt: given }
+          if (decision.abort) {
+            sending = 'refused'
+            return { aborted: true, earlier: decision.earlier }
+          }
+          const openedAt =
+            decision.sentAt === undefined ? Date.now() : undefined
           // The fetch follows the record at once, so a window that the record opens starts at the send.
           const entries = await rotations
-            .write(known, { from: sent, sentAt: sentAt ?? Date.now() })
+            .write(known, {
+              from: sent,
+              id: openedAt !== undefined ? attempt : undefined,
+              sentAt: decision.sentAt ?? openedAt,
+            })
             .catch((error) => {
               sending = 'refused'
               throw error
             })
+          sending = 'possible'
           history = Promise.resolve(entries)
           opened =
-            sentAt === undefined
-              ? entries.find(
-                  (entry) => entry.from === digest(sent) && !entry.to,
-                )
+            openedAt !== undefined
+              ? entries.find((entry) => entry.from === key && !entry.to)
               : undefined
+          return {
+            aborted: false,
+            earlier: decision.earlier,
+            openedAt,
+          }
         },
         async unsent() {
           if (!options.sent || !store || !opened) return
           const sent = options.sent
+          const key = digest(sent)
           const record = opened
-          // Another process can have rotated the token since the record, so the write starts from
-          // the store's current rotations, and only clears the window that this record opened.
-          const current = await rotations.read()
-          const entry = current?.find(
-            (entry) => entry.from === digest(sent) && !entry.to,
-          )
           // Another refresh that joined the window rewrote the entry at a later time, and may have sent.
-          if (
-            !current ||
-            entry?.at !== record.at ||
-            entry.sentAt !== record.sentAt
-          )
+          const matches = (entries: readonly Rotation[] | undefined) => {
+            const entry = entries?.find(
+              (entry) => entry.from === key && !entry.to,
+            )
+            return (
+              !!entry &&
+              entry.at === record.at &&
+              entry.id === record.id &&
+              entry.sentAt === record.sentAt
+            )
+          }
+          if (store.update) {
+            const unchanged = Symbol('unchanged')
+            const entries = await store
+              .update(`${name}:rotated`, (value) => {
+                const current = Array.isArray(value)
+                  ? (value as readonly Rotation[])
+                  : undefined
+                if (!current || !matches(current)) throw unchanged
+                const next = rotations.next(current, { from: sent })
+                return { result: next, value: next }
+              })
+              .catch((error: unknown) => {
+                if (error === unchanged) return undefined
+                throw error
+              })
+            if (entries) history = Promise.resolve(entries)
             return
+          }
+          // Without a conditional write, clear only where the lock spans every context on the store.
+          // Elsewhere another process can save a completed rotation between the read and the write.
+          const locks = !!(
+            globalThis.navigator as { locks?: unknown } | undefined
+          )?.locks
+          const exclusiveStore =
+            (typeof indexedDB !== 'undefined' && locks) ||
+            (store.local === true && (locks || !!store.lock))
+          if (!exclusiveStore) return
+          const current = await rotations.read()
+          if (!current || !matches(current)) return
           history = Promise.resolve(
             await rotations.write(current, { from: sent }),
           )
@@ -5110,7 +5268,13 @@ export namespace machines {
     options: machines.replayStart.Options,
   ): machines.replayStart.ReturnType {
     const { entry, now, shared } = options
-    if (!entry || entry.to || entry.sentAt === undefined) return undefined
+    if (
+      !entry ||
+      entry.to ||
+      typeof entry.sentAt !== 'number' ||
+      !Number.isFinite(entry.sentAt)
+    )
+      return undefined
     const start = Math.min(entry.sentAt + (shared ? 0 : replaySkew), now)
     return now - start <= replayWindow ? start : undefined
   }

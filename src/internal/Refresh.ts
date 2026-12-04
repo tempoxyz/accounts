@@ -152,6 +152,12 @@ export function refresh(
     // When the first attempt's fetch started, after its client assertion and DPoP proof. Absent, no
     // attempt reached the network, so no rotation can have started.
     let firstSentAt: number | undefined
+    // When this refresh opened its own pending rotation record, if any.
+    let openedAt: number | undefined
+    // Whether this refresh recorded its pending rotation in the store.
+    let prepared = false
+    // Whether the current attempt reached the fetch dispatch.
+    let attemptDispatched = false
     // The pending rotation of the sent token that another refresh recorded, such as another tab's,
     // whose attempts went unanswered while this one waited for the lock.
     const joined = latest?.find(
@@ -170,52 +176,86 @@ export function refresh(
      * Returns when the replay window of the sent token started, or `undefined` before any send. The
      * window of another refresh's sends also bounds this refresh's first send, which resends the token.
      */
-    const windowStart = () =>
-      firstSentAt === undefined
-        ? earlier
-        : Math.min(firstSentAt, earlier ?? firstSentAt)
+    const windowStart = () => {
+      const own =
+        firstSentAt === undefined
+          ? openedAt
+          : Math.min(firstSentAt, openedAt ?? firstSentAt)
+      return own === undefined ? earlier : Math.min(own, earlier ?? own)
+    }
     // The refusal of a resend whose fetch would start past the replay window, which sends nothing.
     // The client assertion and the DPoP proof of a resend can take long, so the check runs at the
     // fetch.
     const late = new Error('The replay window of the refresh passed.')
     // The attempts share a deadline, since the loop resends an unanswered one within the replay window.
-    const send = () =>
-      Api.refresh(context.config, {
-        refreshToken,
-        async sent() {
-          // The store records the pending rotation before Tempo ID can rotate the token, so no
-          // context revokes a rotated token as a reuse. The record follows the client assertion and
-          // the DPoP proof, so its replay window starts at the send. A refresh whose record fails
-          // sends no request.
-          if (firstSentAt === undefined)
-            await change.prepare(
-              serialized
-                ? { sentAt: earlier === undefined ? undefined : joined?.sentAt }
-                : {
-                    // Another context can record its send of the token during the client
-                    // assertion, so its window, as the record reads it again, bounds this send.
-                    // A window that this refresh joined keeps bounding it, also once the second
-                    // read finds it past, so the check below refuses the send.
-                    join(entry) {
-                      const start = InternalSession.machines.replayStart({
-                        entry,
-                        now: Date.now(),
-                        shared,
-                      })
-                      const kept = Math.min(
-                        earlier ?? Number.POSITIVE_INFINITY,
-                        start ?? Number.POSITIVE_INFINITY,
-                      )
-                      if (kept === Number.POSITIVE_INFINITY) return undefined
-                      earlier = kept
-                      // The record keeps a live send that the second read finds, also a newer one,
-                      // so a send that the earlier window refuses replaces no newer window.
-                      return start === undefined
-                        ? joined?.sentAt
-                        : entry?.sentAt
+    const send = () => {
+      attemptDispatched = false
+      return Api.refresh(context.config, {
+        // The store records the pending rotation before Tempo ID can rotate the token, so no
+        // context revokes a rotated token as a reuse. The record follows the client assertion and
+        // the DPoP proof, so its replay window starts at the send. A refresh whose record fails
+        // sends no request.
+        prepare: prepared
+          ? undefined
+          : async () => {
+              const before = windowStart()
+              if (
+                before !== undefined &&
+                Date.now() - before > InternalSession.replayWindow
+              )
+                throw late
+              const record = await change.prepare(
+                serialized
+                  ? {
+                      sentAt:
+                        earlier === undefined ? undefined : joined?.sentAt,
+                    }
+                  : {
+                      // Another context can record its send of the token during the client
+                      // assertion, so its window, as the record reads it again, bounds this send.
+                      // A window that this refresh joined keeps bounding it, also once the second
+                      // read finds it past, so the record skips writing and refuses the send.
+                      join(entry) {
+                        const now = Date.now()
+                        const start = InternalSession.machines.replayStart({
+                          entry,
+                          now,
+                          shared,
+                        })
+                        const kept = Math.min(
+                          earlier ?? Number.POSITIVE_INFINITY,
+                          start ?? Number.POSITIVE_INFINITY,
+                        )
+                        if (kept === Number.POSITIVE_INFINITY)
+                          return { abort: false }
+                        if (now - kept > InternalSession.replayWindow)
+                          return { abort: true, earlier: kept }
+                        // The record keeps a live send that the second read finds, also a newer
+                        // one, so a send that the earlier window allows replaces no newer window.
+                        return {
+                          abort: false,
+                          earlier: kept,
+                          sentAt:
+                            start === undefined
+                              ? joined?.sentAt
+                              : entry?.sentAt,
+                        }
+                      },
                     },
-                  },
-            )
+              )
+              if (record.earlier !== undefined) earlier = record.earlier
+              if (record.aborted) throw late
+              prepared = true
+              if (record.openedAt !== undefined) openedAt = record.openedAt
+              const after = windowStart()
+              if (
+                after !== undefined &&
+                Date.now() - after > InternalSession.replayWindow
+              )
+                throw late
+            },
+        refreshToken,
+        sent() {
           const start = windowStart()
           if (
             start !== undefined &&
@@ -223,11 +263,14 @@ export function refresh(
           )
             throw late
           firstSentAt ??= Date.now()
+          attemptDispatched = true
           // Every attempt waits until one deadline after the first, so a slow answer still arrives,
           // and an attempt that the deadline aborts leaves no time for a resend.
-          return firstSentAt + Api.refreshTimeout - Date.now()
+          const deadline = Math.min(firstSentAt, openedAt ?? firstSentAt)
+          return deadline + Api.refreshTimeout - Date.now()
         },
       })
+    }
     // The error of the last attempt that reached the network, which a late resend ends with.
     let lastError: unknown
     // The error of the last attempt without an answer. The replay window guards only a rotation that
@@ -266,15 +309,18 @@ export function refresh(
         if (result.error === late)
           throw (
             lastUnanswered ??
-            (earlier === undefined
-              ? (refusalError ?? lastError)
-              : new RequestError({
-                  code: 'temporarily_unavailable',
-                  message:
-                    'No answer to an earlier send of the refresh token within its replay window. Retry later.',
-                  status: 0,
-                }))
+            (earlier === undefined ? (refusalError ?? lastError) : undefined) ??
+            new RequestError({
+              code: 'temporarily_unavailable',
+              message:
+                'No answer to an earlier send of the refresh token within its replay window. Retry later.',
+              status: 0,
+            })
           )
+        // A failure before dispatch, such as a rejected store write in `prepare` or a failed
+        // signer, reached no network and must never retry as an unanswered send or mark the token
+        // as rotated.
+        if (!attemptDispatched) throw refusalError ?? result.error
         lastError = result.error
         if (
           !(
