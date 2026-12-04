@@ -36,6 +36,7 @@
     "viem": "catalog:",
     "vite": "catalog:",
     "vite-plus": "catalog:",
+    "whatwg-fetch": "catalog:",
     "zile": "catalog:"
   },
   "engines": {
