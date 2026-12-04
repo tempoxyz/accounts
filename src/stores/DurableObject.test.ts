@@ -193,6 +193,46 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: alarm whose deletion fails throws without setting the alarm of the live entry', async () => {
+    const { result } = await run([
+      'const storage = this.ctx.storage',
+      'const failing = DurableObjectStore.create({',
+      "  delete: () => Promise.reject(new Error('delete failed')),",
+      '  get: (key) => storage.get(key),',
+      '  getAlarm: () => storage.getAlarm(),',
+      '  list: (options) => storage.list(options),',
+      '  put: (key, value) => storage.put(key, value),',
+      '  setAlarm: (time) => storage.setAlarm(time),',
+      '})',
+      'const expiresAt = Date.now() - 1',
+      // The entries are written without an alarm, so only this call of `alarm` sets one.
+      "await storage.put('value:expired', { expiresAt, value: 'expired' })",
+      "await storage.put('expires:expired', expiresAt)",
+      'const live = Date.now() + 3_600_000',
+      "await storage.put('value:live', { expiresAt: live, value: 'live' })",
+      "await storage.put('expires:live', live)",
+      'const error = await failing.alarm().then(',
+      '  () => undefined,',
+      '  (error) => error.message,',
+      ')',
+      'const keys = [...(await storage.list()).keys()]',
+      'return Response.json({ alarm: await storage.getAlarm(), error, keys })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": null,
+        "error": "delete failed",
+        "keys": [
+          "expires:expired",
+          "expires:live",
+          "value:expired",
+          "value:live",
+        ],
+      }
+    `)
+  }, 30_000)
+
   test('behavior: takeItem returns a value to one of concurrent calls, and no expired value', async () => {
     const { result } = await run([
       "await store.setItem('challenge', 'value')",

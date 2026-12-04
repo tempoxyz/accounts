@@ -78,17 +78,18 @@ export function create(storage: create.Storage): create.ReturnType {
         if (next === undefined || expiresAt < next) next = expiresAt
       }
       // An alarm can fire more than once, so it deletes only expired entries, and sets the next one.
-      // The deletions and the next alarm are independent, so they run together.
-      await Promise.all([
-        ...Array.from(
+      await Promise.all(
+        Array.from(
           { length: Math.ceil(expired.length / deleteLimit) },
           (_, index) =>
             storage.delete(
               expired.slice(index * deleteLimit, (index + 1) * deleteLimit),
             ),
         ),
-        next === undefined ? undefined : storage.setAlarm(next),
-      ])
+      )
+      // The next alarm waits for the deletions: if one fails, the alarm throws before it sets a later
+      // time, so the runtime retries it, and the retry deletes the expired entries.
+      if (next !== undefined) await storage.setAlarm(next)
     },
     // The instances in the object hear each other's saved changes through it. A Worker with a
     // compatibility date before 2025-05-05 has no `WeakRef`, so its instances read sign-outs from
