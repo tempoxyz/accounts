@@ -811,6 +811,13 @@ function addressOf(session: Session.Any | undefined) {
 }
 
 /**
+ * The time, in milliseconds, for which the store keeps a recovery record, well past
+ * {@link recoveryWindow}, so a slow refusal of a read that started within the window still reads
+ * the record on a store that enforces entry expiry.
+ */
+const recoveryLife = 10 * 60_000
+
+/**
  * The time, in milliseconds, after a refresh that followed a refused account read, in which the
  * refused read of another session throws, and sends no refresh.
  */
@@ -830,6 +837,11 @@ type Recovery = {
   refreshToken: string
   /** The SHA-256 digest of the refused access token. */
   refused: string
+  /**
+   * The SHA-256 digest of the refresh token that the recovery refresh received, once committed, so
+   * another instance identifies it without the rotation list.
+   */
+  successor?: string | undefined
 }
 
 /**
@@ -851,10 +863,11 @@ type Reads = {
 /**
  * Returns whether `value` is the record of a refresh that `refreshToken` followed after a refused
  * read: the record names another refused access token than `refused`, the refused read started at
- * `sentAt` within the window after the record, and `refreshToken` matches or follows the recorded
- * refresh token in `rotations`. A record dated after `sentAt` came after the read started, such as
- * after the device clock stepped backward, so it blocks nothing. Unreadable rotations fail closed
- * within the window.
+ * `sentAt` within the window after the record, and `refreshToken` matches the recorded refresh
+ * token, its recorded `successor`, or follows them in `rotations`. A record dated after `sentAt`
+ * came after the read started, such as after the device clock stepped backward, so it blocks
+ * nothing. Unreadable, pending, or incomplete rotations since the record fail closed within the
+ * window.
  */
 function follows(value: unknown, options: follows.Options) {
   const { refreshToken, refused, rotations, sentAt } = options
@@ -863,28 +876,54 @@ function follows(value: unknown, options: follows.Options) {
     at,
     refreshToken: recordedRefreshToken,
     refused: recorded,
+    successor,
   } = value as Partial<Recovery>
   if (
     typeof at !== 'number' ||
     typeof recordedRefreshToken !== 'string' ||
-    typeof recorded !== 'string'
+    typeof recorded !== 'string' ||
+    (successor !== undefined && typeof successor !== 'string')
   )
     return false
   if (recorded === refused) return false
   if (!(at <= sentAt && sentAt < at + recoveryWindow)) return false
+  const digest = Hash.sha256(Bytes.fromString(refreshToken), { as: 'Hex' })
+  if (digest === recordedRefreshToken) return true
+  if (successor !== undefined && digest === successor) return true
+  if (!rotations) return true
+  const start = rotations.find((entry) => entry.from === recordedRefreshToken)
+  let from: string | undefined
+  let anchored = false
+  if (start) {
+    anchored = true
+    if (start.to) {
+      if (start.to === refreshToken) return true
+      from = Hash.sha256(Bytes.fromString(start.to), { as: 'Hex' })
+    } else if (successor !== undefined) {
+      from = successor
+    } else {
+      return true
+    }
+  } else if (successor !== undefined) {
+    from = successor
+  }
+  if (from !== undefined) {
+    for (const _ of rotations) {
+      const entry = rotations.find((entry) => entry.from === from)
+      if (!entry) break
+      anchored = true
+      if (!entry.to) return true
+      if (entry.to === refreshToken) return true
+      from = Hash.sha256(Bytes.fromString(entry.to), { as: 'Hex' })
+    }
+  }
+  // Without an anchor in the rotation list, a full or truncated list may have evicted the lineage
+  // since the recovery, so fail closed.
   if (
-    Hash.sha256(Bytes.fromString(refreshToken), { as: 'Hex' }) ===
-    recordedRefreshToken
+    !anchored &&
+    InternalSession.machines.lacks({ entries: rotations, since: at })
   )
     return true
-  if (!rotations) return true
-  let from = recordedRefreshToken
-  for (const _ of rotations) {
-    const entry = rotations.find((entry) => entry.from === from)
-    if (!entry?.to) return false
-    if (entry.to === refreshToken) return true
-    from = Hash.sha256(Bytes.fromString(entry.to), { as: 'Hex' })
-  }
   return false
 }
 
@@ -1737,14 +1776,34 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // the refreshed session reads the record too. A failed write sends no request. A refused
       // refresh token ends the session, and the read throws its own refusal. Any other failure of
       // the refresh, such as a network error, keeps the session, and the read throws that failure.
+      let written: Recovery | undefined
       const latest = await context!.session
         .refresh({
           after(session) {
             // Only the session that this refusal's own refresh issued is marked recovered, so a
             // joined refresh or adopted tokens from another context keep their own recovery and
-            // expiry refresh.
+            // expiry refresh. Runs before subscribers, so the replacement read sees the mark.
             if (Session.subject(session) === Session.subject(held))
               reads.recovered.add(session)
+            // Persist the successor refresh token's digest beside the commit's store writes, so
+            // another instance identifies the recovered session even if the rotation write fails
+            // or earlier rotations leave the list.
+            if (!written || !session.refreshToken || !store) return
+            const successor = Hash.sha256(
+              Bytes.fromString(session.refreshToken),
+              { as: 'Hex' },
+            )
+            try {
+              return store
+                .setItem(
+                  key,
+                  { ...written, successor },
+                  { expiresAt: written.at + recoveryLife },
+                )
+                .catch(() => undefined)
+            } catch {
+              return undefined
+            }
           },
           async before() {
             const recovery: Recovery = {
@@ -1756,11 +1815,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             }
             await store
               ?.setItem(key, recovery, {
-                expiresAt: recovery.at + recoveryWindow,
+                expiresAt: recovery.at + recoveryLife,
               })
               .catch(() => {
                 throw error
               })
+            written = recovery
           },
           refreshToken,
         })

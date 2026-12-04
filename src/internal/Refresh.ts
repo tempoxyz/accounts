@@ -108,6 +108,7 @@ export function refresh(
     // after the read of the rotations. The change then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation.
     const change = context.session.change({
+      onSet: after,
       rotations:
         refreshToken === loaded?.refreshToken
           ? Promise.resolve(rotations)
@@ -152,16 +153,13 @@ export function refresh(
         (locks || !!context.config.store.lock))
     // The check of the store's lock, where a refusal under it can be final.
     const check = !final && !pending && hold.store ? hold.check : undefined
-    // The caller's record of the request lands before the record of the pending rotation, so a
-    // failed record of the caller leaves no pending rotation. A failed record sends no request,
-    // and its error rejects as it is: Tempo ID refused no token, so the session stays.
-    if (before) await before()
     // The store records the pending rotation before Tempo ID can rotate the token, so no context
     // revokes a rotated token as a reuse. A refresh whose record fails sends no request. Where a
-    // refusal can be final, the record lands in a conditional write, so it drops no record of
-    // another process that sends the same token, such as a process whose lease ended.
+    // refusal can be final, or `before` can abort before the send, the record lands atomically so
+    // it drops no other process's record and can be withdrawn if a pre-send check or `before`
+    // rejects.
     const recorded = await change
-      .prepare({ atomic: !!check })
+      .prepare({ atomic: !!check || !!before })
       .catch(change.fail)
     // A process records its pending rotation, then checks its hold before it sends. So a process
     // whose lease ended sends no token, and removes its record, which a later sign-in reads as a
@@ -178,6 +176,16 @@ export function refresh(
           },
         )
       : false
+    // The caller's record of the request lands after the pending rotation and lock check, right
+    // before the send, so a failed preparation or lost lock leaves no caller record. If `before`
+    // rejects, the pending rotation is withdrawn and no request is sent; its error rejects as it
+    // is unless overtaken, since Tempo ID refused no token and the session stays.
+    if (before)
+      await before().catch(async (error: unknown) => {
+        await change.withdraw()
+        if (change.overtaken()) await change.fail(error)
+        throw error
+      })
     /**
      * Returns whether a refusal is final, after the check of the store's lock passes, and while the
      * store holds the record of the pending rotation that this refresh wrote.
@@ -389,11 +397,7 @@ export function refresh(
       idToken: tokens.idToken ?? current.idToken,
     }
     return change.commit(session).then(
-      () => {
-        const committed = context.session.get()
-        if (committed?.accessToken === session.accessToken) after?.(committed)
-        return session
-      },
+      () => session,
       (error: unknown) => {
         if (error instanceof SupersededError) return context.session.get()
         throw error
@@ -405,10 +409,12 @@ export function refresh(
 export declare namespace refresh {
   type Options = {
     /**
-     * Runs under the lock once the call's own tokens commit, with the committed session. A call
-     * that sends no request, or that another change overtakes, runs none.
+     * Runs under the lock right before the call's own tokens set the session, with the committed
+     * session, so subscribers observe any synchronous effect it performs. Any returned promise is
+     * awaited beside the commit's store writes. A call that sends no request, or that another
+     * change overtakes, runs none.
      */
-    after?: ((session: Session.Any) => void) | undefined
+    after?: ((session: Session.Any) => Promise<void> | void) | undefined
     /**
      * Runs under the lock once the call sends a request, before the request, such as the caller's
      * record of the request in the store. A rejection sends no request, and the call rejects with it.

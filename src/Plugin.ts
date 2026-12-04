@@ -274,15 +274,18 @@ export type Context = {
     /**
      * Refreshes the session's tokens after Tempo ID refused its live access token, and returns the
      * session. The call joins a refresh in progress in the instance, which then sends no second
-     * request, and `session.accessToken` joins this one. Rejects as `session.refresh` does.
+     * request, and `session.accessToken` joins this one. If a joined refresh resolves while the
+     * session still holds `refreshToken`, the call starts a fresh refresh for `refreshToken`.
+     * Rejects as `session.refresh` does.
      */
     refresh: (options: {
       /**
-       * Runs under the lock once the refresh's own tokens commit, with the committed session. A
-       * joined refresh, a refresh that returns stored tokens without a request, or a refresh that
-       * another change overtakes runs none.
+       * Runs under the lock right before the refresh's own tokens set the session, with the
+       * committed session, so subscribers observe any synchronous effect it performs. Any returned
+       * promise is awaited beside the commit's store writes. A joined refresh, a refresh that
+       * returns stored tokens without a request, or a refresh that another change overtakes runs none.
        */
-      after?: ((session: Session.Any) => void) | undefined
+      after?: ((session: Session.Any) => Promise<void> | void) | undefined
       /**
        * Runs under the lock once the refresh sends a request, before the request. A rejection sends
        * no request, and the call rejects with it. A joined refresh runs none.
