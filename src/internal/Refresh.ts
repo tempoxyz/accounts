@@ -122,16 +122,18 @@ export function refresh(
     })
     // Another context recorded a pending rotation of this token, and its sends can have rotated it
     // since this call started, also while the call waited for the lock.
-    const recorded = !!rotations?.some(
+    const recorded_remote = !!rotations?.some(
       (entry) => entry.from === sentDigest && !entry.to,
     )
-    const pending = !rotations || recorded
+    const pending = !rotations || recorded_remote
     // A call that waited for the lock behind another context's retries shares a window from its
     // own start, so calls that start together on one store end together, while each still retries
     // its own unanswered send. A call that got the lock at once keeps its full retry schedule, also
     // after an earlier failed refresh or a pending rotation from another clock.
     const deadline =
-      recorded && waited >= retryDelays[0] ? startedAt + retryWindow : undefined
+      recorded_remote && waited >= retryDelays[0]
+        ? startedAt + retryWindow
+        : undefined
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
