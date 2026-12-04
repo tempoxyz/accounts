@@ -983,7 +983,7 @@ describe('Store.file', () => {
     `)
   })
 
-  test("behavior: the connection key of a path names the file that the OS opens, after an ordinary folder's `..` and a symlink's", async () => {
+  test("behavior: the connection key of a path names the file that the OS opens, after an ordinary folder's `..` and a symlink's, and keeps the name of a symlinked file, which a write replaces", async () => {
     const node = { Os, Path }
     const directory = await Fs.realpath(
       await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
@@ -1002,11 +1002,32 @@ describe('Store.file', () => {
       linked: key('p/link/store.json') === key('q/sub/store.json'),
       missing: key('p/new/../store.json') === key('p/store.json'),
     }
+    // A write renames a new file over a symlinked file, so the key of the file stays its own.
+    await Fs.writeFile(Path.join(directory, 'q', 'target.json'), '{}')
+    await Fs.symlink(
+      Path.join(directory, 'q', 'target.json'),
+      Path.join(directory, 'p', 'store.json'),
+    )
+    const before = key('p/store.json')
+    await File.create(`${directory}/p/store.json`).setItem(
+      'session',
+      'session-1',
+    )
+    const file = {
+      replaced: !(
+        await Fs.lstat(Path.join(directory, 'p', 'store.json'))
+      ).isSymbolicLink(),
+      same: key('p/store.json') === before,
+    }
     await Fs.rm(directory, { force: true, recursive: true })
 
-    expect(keys).toMatchInlineSnapshot(`
+    expect({ ...keys, file }).toMatchInlineSnapshot(`
       {
         "dot": true,
+        "file": {
+          "replaced": true,
+          "same": true,
+        },
         "folder": true,
         "link": true,
         "linked": true,

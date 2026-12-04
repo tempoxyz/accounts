@@ -85,7 +85,8 @@ export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
  * OS opens for it, so each spelling of one file keys one file. Windows folds each `..` before it
  * reads a folder, so its key is the normalized path. Elsewhere a `..` follows a symlink, so the key
  * is the real path of the deepest folder of the path that exists, with the rest of the path after
- * it, which holds no symlink yet.
+ * it, which holds no symlink yet. The key keeps the file's own name, also of a symlink, since a
+ * write renames a new file over it, which replaces the symlink.
  */
 export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const { Path } = node
@@ -94,8 +95,8 @@ export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const process = Reflect.get(globalThis, 'process') as Process | undefined
   // The native `realpath` of the OS follows a symlink before a `..`, which Node's own folds first.
   const realpath = process?.getBuiltinModule?.('node:fs')?.realpathSync.native
-  const rest: string[] = []
-  let head = full
+  const rest = [Path.basename(full)]
+  let head = Path.dirname(full)
   while (realpath) {
     try {
       return Path.join(realpath(head), ...rest)
