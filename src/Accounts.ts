@@ -1787,8 +1787,13 @@ export type Accounts<
      *   nothing.
      * @throws {SignedOutError} When Tempo ID refuses the session's access token and its refresh
      *   token (with the refresh's `RequestError` as `cause`), when the session ends during the
-     *   refresh (with the read's refusal as `cause`), or when another user signs in during the
-     *   refresh.
+     *   refresh (with the read's refusal as `cause`), when another call replaces the refused
+     *   token with an expiring one and the session holds no refresh token (with `expired: true`),
+     *   or when another user signs in during the refresh.
+     * @throws {RequestError} When Tempo ID refuses the account read (including `invalid_token`
+     *   when the session holds no refresh token, the token targets an external `resource`, or the
+     *   renewed token does not replace it), or when the refresh after `invalid_token` fails
+     *   without ending the session, with the refresh's error as `session.refresh` throws it.
      *
      * @example
      * ```ts
@@ -3648,41 +3653,42 @@ export function create<
                 return await read(token).catch(async (error: unknown) => {
                   // Tempo ID refuses a live access token when the device clock lags or the user's
                   // Tempo ID session ended elsewhere. One refresh separates the two cases, as
-                  // `account.get` does. Tokens issued for an external resource are always refused
-                  // on Tempo ID's own routes, so skip refreshing them.
+                  // `account.get` does.
                   if (
                     !(error instanceof RequestError) ||
-                    error.reason !== 'invalid_token' ||
-                    Api.grant(config, token).resource
+                    error.reason !== 'invalid_token'
                   )
                     throw error
                   const current = context.session.get()
-                  if (!current) throw new SignedOutError({ cause: error })
-                  if (Session.subject(current) !== subject)
-                    throw new SignedOutError()
-                  const replaced = current.accessToken !== token
-                  if (
-                    !replaced ||
-                    (current.expiresAt !== undefined &&
-                      current.expiresAt - 5_000 <= Date.now())
-                  ) {
-                    if (!current.refreshToken)
-                      throw replaced
-                        ? new SignedOutError({ expired: true })
-                        : error
+                  const ended = await (async () => {
+                    if (!current) return { cause: error }
+                    if (Session.subject(current) !== subject)
+                      throw new SignedOutError()
+                    if (current.accessToken !== token) {
+                      if (current.expiresAt === undefined) return undefined
+                      if (current.expiresAt - 5_000 > Date.now())
+                        return undefined
+                      if (!current.refreshToken)
+                        throw new SignedOutError({ expired: true })
+                    } else if (!current.refreshToken) {
+                      throw error
+                    }
+                    // A token issued for an external resource is always refused on Tempo ID's own
+                    // routes, so refreshing it cannot yield a token that this read accepts.
+                    if (Api.grant(config, current.accessToken).resource)
+                      throw error
                     const refusal = await refresh().then(
                       () => undefined,
                       (refusal: unknown) => refusal,
                     )
-                    if (refusal === undefined) {
-                      if (!context.session.get())
-                        throw new SignedOutError({ cause: error })
-                    } else if (endedBy(refusal)) {
-                      throw new SignedOutError({ cause: refusal })
-                    } else {
-                      throw refusal
-                    }
-                  }
+                    if (refusal === undefined)
+                      return context.session.get()
+                        ? undefined
+                        : { cause: error }
+                    if (!endedBy(refusal)) throw refusal
+                    return { cause: refusal }
+                  })()
+                  if (ended) throw new SignedOutError(ended)
                   const latest = context.session.get()
                   if (!latest || Session.subject(latest) !== subject)
                     throw new SignedOutError()
@@ -3690,7 +3696,7 @@ export function create<
                   if (
                     !renewed ||
                     renewed === token ||
-                    !Api.sameAudience(token, { other: renewed })
+                    Api.grant(config, renewed).resource
                   )
                     throw error
                   return await read(renewed)
