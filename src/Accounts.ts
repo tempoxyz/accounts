@@ -2592,8 +2592,15 @@ export function create<
     // tokens, and it throws the earlier refresh's error, such as a refused refresh token.
     const earlier = adopting
     const own = loadCore().then((Core) => Core.refresh(context, options))
+    // Both refreshes settle before this one does, so it never rejects while its own exchange runs.
     const promise = (
-      earlier ? Promise.all([earlier, own]).then(([, session]) => session) : own
+      earlier
+        ? Promise.allSettled([earlier, own]).then(([first, second]) => {
+            if (first.status === 'rejected') throw first.reason
+            if (second.status === 'rejected') throw second.reason
+            return second.value
+          })
+        : own
     ).finally(() => {
       if (exchanging === promise) exchanging = undefined
     })
