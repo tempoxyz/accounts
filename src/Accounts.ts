@@ -3673,10 +3673,22 @@ export function create<
               .commit(next)
               .catch(async (error: unknown) => {
                 // A session that replaced the moved one during the save, such as a sign-in, holds
-                // the selected chain, so the selection stays with it.
+                // the selected chain, so the selection stays with it. An expired-update commit
+                // moves the session to `renewing` before its failed empty write, which still rolls
+                // back the selection.
                 const current = session.get()
+                if (!current) {
+                  const renewing = session.renewing()
+                  if (
+                    renewing &&
+                    renewing.accessToken === next.accessToken &&
+                    renewing.accessKey?.keyAuthorization.keyId ===
+                      next.accessKey?.keyAuthorization.keyId
+                  )
+                    throw error
+                  return
+                }
                 if (
-                  !current ||
                   current.accessToken !== next.accessToken ||
                   current.accessKey?.keyAuthorization.keyId !==
                     next.accessKey?.keyAuthorization.keyId

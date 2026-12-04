@@ -1488,7 +1488,7 @@ export function create(options: create.Options): create.ReturnType {
   async function revokeExpiredUpdate(
     session: Session.Any,
     started: machines.session.Context,
-    options: { rotated: boolean },
+    options: { rotated: boolean; since: number },
   ) {
     const { refreshToken } = session
     if (!actor || !refreshToken) return
@@ -1536,9 +1536,14 @@ export function create(options: create.Options): create.ReturnType {
             )
               return true
           } else {
+            if (rotated.has(refreshToken)) return true
             if (stored?.refreshToken && stored.refreshToken !== refreshToken)
               return true
-            if (entries?.some((entry) => entry.from === digest(refreshToken)))
+            if (
+              !entries ||
+              machines.lacks({ entries, since: options.since }) ||
+              entries.some((entry) => entry.from === digest(refreshToken))
+            )
               return true
           }
           // No store holds the token, so a revocation without an answer keeps it for the next
@@ -1731,6 +1736,9 @@ export function create(options: create.Options): create.ReturnType {
 
   // The authorizations that run now, each settled to `undefined`, which `settled` waits for.
   const authorizations = new Set<Promise<void>>()
+  // The revocations of expired updates that run beside their commits, which an ordinary sign-out
+  // awaits before resolving so no successor stays live after sign-out completes.
+  const expiredRevocations = new Set<Promise<void>>()
 
   /**
    * Runs `fn`, an authorization, while no authorization of another instance on the store runs, such
@@ -2098,6 +2106,13 @@ export function create(options: create.Options): create.ReturnType {
           // the session for renewal, marks the rotated token ended so a waiting sign-out skips it,
           // and revokes the unused refresh token.
           if (options.update && kept && Session.expired(kept)) {
+            let finishRevoke: (() => void) | undefined
+            const revoking = kept.refreshToken
+              ? new Promise<void>((resolve) => {
+                  finishRevoke = resolve
+                })
+              : undefined
+            if (revoking) expiredRevocations.add(revoking)
             set(undefined, { renewing: kept })
             const sent =
               options.sent && options.sent !== kept.refreshToken
@@ -2132,7 +2147,14 @@ export function create(options: create.Options): create.ReturnType {
             ])
             // The revocation runs beside the commit, so the update waits for no round trip, and it
             // rejects nothing.
-            void revokeExpiredUpdate(kept, started, { rotated: !!sent })
+            if (revoking)
+              void revokeExpiredUpdate(kept, started, {
+                rotated: !!sent,
+                since,
+              }).finally(() => {
+                expiredRevocations.delete(revoking)
+                finishRevoke?.()
+              })
             if (saved) throw saved.error
             return
           }
@@ -2548,7 +2570,7 @@ export function create(options: create.Options): create.ReturnType {
     // The revocation waits for the lock that a refresh holds, so it revokes the refresh token that
     // is current, never one that a refresh rotated. A refresh in another tab can save its rotated
     // token after the sign-out, so the store is read and emptied again.
-    return exclusive(async () => {
+    await exclusive(async () => {
       // The empty session saves first, so the store holds another context's session only when that
       // context saved it after the sign-out. After a failed save, the store holds this instance's
       // earlier copy, or a newer one that another context saved since.
@@ -2766,6 +2788,27 @@ export function create(options: create.Options): create.ReturnType {
           status: 0,
         })
     })
+    // An ordinary sign-out resolves only after any expired-update successor revocation settles,
+    // unless an `everywhere` logout starts meanwhile (which waits for this sign-out first).
+    if (!options.everywhere && expiredRevocations.size > 0) {
+      const pending = [...expiredRevocations]
+      await new Promise<void>((resolve) => {
+        if (actor && actor.getSnapshot().context.logouts.running > 0) {
+          resolve()
+          return
+        }
+        const subscription = actor?.subscribe((snapshot) => {
+          if (snapshot.context.logouts.running > 0) {
+            subscription?.unsubscribe()
+            resolve()
+          }
+        })
+        void Promise.all(pending).finally(() => {
+          subscription?.unsubscribe()
+          resolve()
+        })
+      })
+    }
   }
 }
 

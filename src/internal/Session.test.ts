@@ -3472,6 +3472,101 @@ describe('create', () => {
 
     expect(revoked).toMatchInlineSnapshot(`[]`)
   })
+
+  test('ordinary signOut waits for an expired update successor revocation before resolving', async () => {
+    const memory = Store.memory()
+    let gated = false
+    let releaseRevokedWrite: (() => void) | undefined
+    let markSentStarted: (() => void) | undefined
+    const markSentPending = new Promise<void>((resolve) => {
+      markSentStarted = resolve
+    })
+    const store: Store.Store = {
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      async setItem(key, value) {
+        if (!gated && key === 'tempo-id:session:revoked') {
+          gated = true
+          markSentStarted?.()
+          await new Promise<void>((resolve) => {
+            releaseRevokedWrite = resolve
+          })
+        }
+        await memory.setItem(key, value)
+      },
+    }
+    const revoked: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const expiry = Math.floor(Date.now() / 1_000) + 1
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const accessKey = {
+      account: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: owner }),
+      ),
+      chainId: 1337,
+      keyAuthorization: KeyAuthorization.toRpc(
+        KeyAuthorization.from(authorization, { signature }),
+      ),
+      privateKey: accessKeyPrivateKey,
+    } as const
+    const initial = Session.from({
+      accessKey,
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: async (session, options) => {
+        if (session?.refreshToken) {
+          revoked.push(session.refreshToken)
+          await options?.onRevoked?.()
+        }
+      },
+      store,
+    })
+    await instance.change().commit(initial)
+
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    const committing = instance.exclusive(() =>
+      update.commit({
+        ...initial,
+        accessToken: 'access-2',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-2',
+      }),
+    )
+    await markSentPending
+    // The empty session write has finished while predecessor bookkeeping is still pending.
+    const signingOut = instance.signOut()
+    releaseRevokedWrite?.()
+    await signingOut
+
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-2",
+      ]
+    `)
+    await committing
+  })
 })
 
 describe('toChain', () => {
