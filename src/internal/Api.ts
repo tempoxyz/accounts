@@ -672,12 +672,25 @@ export async function refusesToken(response: Response) {
  */
 async function readBody(response: Response): Promise<unknown> {
   // A fetch without streams, such as the polyfill of React Native, holds the whole body already.
-  if (!response.body)
-    return response
-      .clone()
-      .text()
-      .then((text) => JSON.parse(text) as unknown)
-      .catch(() => undefined)
+  if (!response.body) {
+    const signal = AbortSignal.timeout(refusalBodyTimeout)
+    const text = await Promise.race([
+      response.clone().text(),
+      new Promise<undefined>((resolve) =>
+        signal.addEventListener('abort', () => resolve(undefined), {
+          once: true,
+        }),
+      ),
+    ]).catch(() => undefined)
+    if (text === undefined) return undefined
+    if (new TextEncoder().encode(text).byteLength > refusalBodyLimit)
+      return undefined
+    try {
+      return JSON.parse(text) as unknown
+    } catch {
+      return undefined
+    }
+  }
 
   // Reading a clone pulls the shared source, so the caller still reads the body.
   const reader = response.clone().body?.getReader()

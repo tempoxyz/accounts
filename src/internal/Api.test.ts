@@ -483,6 +483,21 @@ describe('refusesToken', () => {
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
   })
 
+  test('does not refuse for a 401 whose JSON body exceeds 64 KiB, without a body stream', async () => {
+    const response = new Polyfill.Response(
+      JSON.stringify({
+        error: 'invalid_token',
+        padding: 'x'.repeat(64 * 1_024),
+      }),
+      {
+        headers: { 'content-type': 'application/json' },
+        status: 401,
+      },
+    )
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
   test('does not refuse for a 401 whose JSON body exceeds 64 KiB', async () => {
     const response = Response.json(
       { error: 'invalid_token', padding: 'x'.repeat(64 * 1_024) },
