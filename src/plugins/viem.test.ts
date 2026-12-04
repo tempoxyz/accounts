@@ -5,7 +5,7 @@
  * passkey owner of a coordinated transaction, the machine of a retry's screen, and the machine of the hold of a registration.
  * @module
  */
-import { Address, P256, Secp256k1 } from 'ox'
+import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import { type BaseError, custom, encodeErrorResult, http } from 'viem'
 import * as TempoViem from 'viem/tempo'
@@ -391,6 +391,106 @@ describe('viem', () => {
     expect(error).toMatchInlineSnapshot(
       `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
     )
+  })
+
+  test('ignores a falsy client feeToken of 0n when raising the limit of a retried standalone transfer', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const path = '0x20c0000000000000000000000000000000000000' as const
+    const ousd = Tokens.ousd(4217).address
+    const accessKey = createAccessKey({
+      chainId: 4217,
+      limits: [
+        { limit: 1_000_000n, token: path },
+        { limit: 1_000_000n, token: ousd },
+      ],
+      owner,
+    })
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requested: unknown[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'cli:acme-example',
+      fetch: (_input, init) => {
+        const encoded = new URLSearchParams(String(init?.body ?? '')).get(
+          'key_authorization',
+        )
+        if (encoded) {
+          const parsed = JSON.parse(Base64.toString(encoded)) as {
+            limits?: unknown
+          }
+          requested.push(parsed.limits)
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'access_denied' }), {
+            headers: { 'content-type': 'application/json' },
+            status: 400,
+          }),
+        )
+      },
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          chain: tempo.extend({ feeToken: ousd }),
+          transport: custom({
+            request(args) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0x1079')
+              if (args.method === 'eth_call')
+                return Promise.resolve(`0x${'00'.repeat(32)}`)
+              return Promise.reject(
+                Object.assign(
+                  new Error(
+                    'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                  ),
+                  { code: 3, data: '0x8a9e71ea' },
+                ),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    const client = accounts.viem({ feeToken: 0n })
+
+    await client.token
+      .transferSync({
+        amount: 1_000_000n,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: path,
+      })
+      .catch(() => undefined)
+
+    expect(requested).toMatchInlineSnapshot(`
+      [
+        [
+          {
+            "limit": "0xf4240",
+            "token": "0x20C0000000000000000000000000000000000000",
+          },
+          {
+            "limit": "0xf4240",
+            "token": "0x20c0000000000000000000006a37DA5C996874BE",
+          },
+        ],
+      ]
+    `)
   })
 
   test('throws SignedOutError that names the `session` override for an instance without a store outside a browser, which keeps no session of a sign-in', async () => {

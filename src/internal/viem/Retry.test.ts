@@ -1048,6 +1048,7 @@ describe('feeToken', () => {
         { fallback: alpha },
       ),
       fallbackWhenNoOverride: Retry.feeToken({}, { fallback: path }),
+      fallbackZeroIdIgnored: Retry.feeToken({}, { fallback: 0n }),
       nullChainClearsFallback: Retry.feeToken(
         { chain: null },
         { fallback: path },
@@ -1064,6 +1065,7 @@ describe('feeToken', () => {
         "chainWithoutFeeTokenClearsFallback": undefined,
         "chainZeroIdIgnored": undefined,
         "fallbackWhenNoOverride": "0x20c0000000000000000000000000000000000000",
+        "fallbackZeroIdIgnored": undefined,
         "nullChainClearsFallback": undefined,
       }
     `)

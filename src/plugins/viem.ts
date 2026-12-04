@@ -4,7 +4,7 @@
  * @module
  */
 import { Address } from 'ox'
-import { KeyAuthorization, TokenId } from 'ox/tempo'
+import { KeyAuthorization } from 'ox/tempo'
 import {
   type Chain,
   type Client,
@@ -1303,6 +1303,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           fix: (failure, options) =>
             fix_joined(failure, {
               ...options,
+              feeToken: feeTokenOf(options.chainId),
               parameters: undefined,
               relayed: !!relayOf(options.chainId),
               // The check of a spent limit only reads the chain, so it needs no relay route.
@@ -1780,19 +1781,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
-       * Returns the address of the token that pays the fees of a client on the chain of `chainId`:
-       * `value`, such as the client's own `feeToken`, else the options', else the chain's.
-       * Returns `undefined` without one, or for a value that names no token.
+       * Returns the address of the token that pays the fees of the default client on the chain of
+       * `chainId`: the options' `feeToken`, else the chain's, matching Viem's `createClient` and
+       * chain hook. Returns `undefined` without one, or for a value that names no token.
        */
-      function feeTokenOf(chainId: number, value?: unknown) {
+      function feeTokenOf(chainId: number) {
         const chain = chainOf(chainId)
-        const token =
-          value ??
-          resolve(chainId).feeToken ??
-          (chain && 'feeToken' in chain ? chain.feeToken : undefined)
-        if (typeof token === 'bigint') return TokenId.toAddress(token)
-        if (typeof token === 'string' && Address.validate(token)) return token
-        return undefined
+        return Retry.feeToken({
+          chain: {
+            feeToken:
+              resolve(chainId).feeToken ||
+              (chain && 'feeToken' in chain ? chain.feeToken : undefined),
+          },
+        })
       }
 
       /**
@@ -2362,8 +2363,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           chainId: number
           /** The error of the failure, which a rejection throws or names as its cause. */
           error: unknown
-          /** The fee token of the client that sent the call, such as its own `feeToken`. */
-          feeToken?: unknown
+          /** The resolved fee token address of the client that sent the call. */
+          feeToken: `0x${string}` | undefined
           /**
            * Whether the failure's `amount` holds the fee already, such as a shortfall that a shared
            * deposit left. Defaults to `false`.
@@ -2405,7 +2406,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // The amount that the new access key's limit of its token adds to the old limit.
         let raise: Retry.Spend | undefined
         const feeToken = Retry.feeToken(parameters, {
-          fallback: feeTokenOf(chainId, options.feeToken),
+          fallback: options.feeToken,
         })
         const sponsored = Retry.sponsored(parameters, {
           account: address,
@@ -3079,7 +3080,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               address: extended.account.address,
               chainId,
               error,
-              feeToken: clientOptions.feeToken,
+              feeToken: Retry.feeToken({ chain: extended.chain }),
               parameters,
               // A client's own `transport` sends past the relay route.
               relayed: !transport && !!relayOf(chainId),
