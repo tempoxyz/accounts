@@ -1901,7 +1901,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // a transaction fails.
         if (failure.kind === 'balance' && page) {
           const [Funding, allowed] = await Promise.all([
-            import('../actions/funding.js'),
+            import('../internal/FundingLoader.js'),
             allowance.catch(() => 0n),
           ])
           const result = await Funding.open(config, {
@@ -2169,7 +2169,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 }
                 return authorization
               }
-              const Dialog = await import('../actions/dialog.js')
+              const Dialog = await import('../internal/DialogActionsLoader.js')
               return await Dialog.signIn(config, {
                 accessKey,
                 mode: 'iframe',

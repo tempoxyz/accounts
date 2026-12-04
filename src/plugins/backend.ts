@@ -21,10 +21,12 @@ import * as Api from '../internal/Api.js'
 import * as BackendCookie from '../internal/BackendCookie.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
+import * as Callback from '../internal/Callback.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as Seal from '../internal/Seal.js'
 import * as LogoutToken from '../LogoutToken.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
 import * as Plugin from '../Plugin.js'
 import * as Session_ from '../Session.js'
@@ -110,6 +112,13 @@ export function backend(options: backend.Options) {
   if (secret !== undefined && secret.length < Seal.minLength)
     throw new TypeError(
       `Invalid \`secret\`: it holds ${secret.length} characters, below ${Seal.minLength}. Use at least ${Seal.minLength} random characters, such as from \`openssl rand -base64 32\`.`,
+    )
+  const cookie = {
+    prefix: options.cookie?.prefix ?? BackendCookie.defaultScope.prefix,
+  }
+  if (!/^[\w-]+$/.test(cookie.prefix))
+    throw new TypeError(
+      `Invalid \`cookie.prefix\`: "${cookie.prefix}" holds a character other than letters, digits, \`-\`, and \`_\`. Use a name such as \`tempo-console\`.`,
     )
   return Plugin.from({
     actions: (context) => {
@@ -705,6 +714,15 @@ export function backend(options: backend.Options) {
           : undefined
         if (!opened || opened.createdAt + opened.lifetime <= Date.now())
           throw new PendingNotFoundError()
+        // Check `state` and `issuer` before calling `sessions.complete`, so a non-matching sealed
+        // cookie (such as from another tab) wakes no session store while matching callbacks still
+        // pass through `sessions.complete` to consume the sign-in.
+        Callback.checkState(Callback.url(url), { state: opened.pending.state })
+        if (
+          opened.pending.issuer !== undefined &&
+          opened.pending.issuer !== Verifier.issuerOf(config)
+        )
+          throw new PendingNotFoundError()
         // The sessions redeem the code in the same order with a sign-out as a stored sign-in's.
         return sessions.complete({ id, pending: opened.pending, url })
       }
@@ -719,13 +737,17 @@ export function backend(options: backend.Options) {
 
       /** Returns the session ID that the request's session cookie names. */
       function idOf(request: Request) {
-        return BackendCookie.get(request, { name: BackendCookie.names.session })
+        return BackendCookie.get(request, {
+          name: BackendCookie.names.session,
+          scope: cookie,
+        })
       }
 
       // The operations stay off the namespace's enumerable members, so the instance's type omits them.
       Object.defineProperty(namespace, BackendOperations.key, {
         value: {
           complete: redeem,
+          cookie,
           async fetch(request, options) {
             const id = idOf(request)
             if (!id) return undefined
@@ -817,6 +839,8 @@ export declare namespace backend {
         replace?: (() => Promise<void>) | undefined
       },
     ) => Promise<Session.TempoId>
+    /** The prefix of the cookies of the routes and of `session.get(request)`. */
+    cookie: BackendCookie.Scope
     /**
      * Sends a request with the access token of the session that the request's
      * `__Host-tempo-id.sid` cookie names, as `fetch` does. Returns `undefined` without the cookie's
@@ -926,6 +950,24 @@ export declare namespace backend {
            */
           url?: string | ((request: Request) => string) | undefined
         })
+      | undefined
+    /**
+     * The prefix of the cookies of the routes and of `session.get(request)`, for an app that
+     * shares its origin with other apps, such as `{ prefix: 'tempo-console' }` at
+     * `https://tempo.com/console`. Each name starts with `__Host-` and `prefix`, at the path `/`, so
+     * a sibling host cannot set one. A change ends the sessions and sign-ins in progress of the old
+     * cookies. Without a valid `returnTo`, the callback returns to `/`, so an app under a path passes
+     * `returnTo` on each sign-in. A callback in a tab that no script opened always returns to
+     * `/?error=invalid_request`. Defaults to `{ prefix: 'tempo-id' }`.
+     */
+    cookie?:
+      | {
+          /**
+           * The name of the cookies after `__Host-`, of letters, digits, `-`, and `_`. Defaults to
+           * `tempo-id`.
+           */
+          prefix?: string | undefined
+        }
       | undefined
     /**
      * The options of the verifier of `logout`, as `LogoutToken.create` takes them, such as

@@ -4,15 +4,15 @@
  */
 /* istanbul ignore file -- Each action needs a browser window, for the dialog or the popup. */
 import * as Accounts from '../Accounts.js'
-import * as AccountActions from '../actions/account.js'
+import type * as AccountActions from '../actions/account.js'
 import * as DialogActions from '../actions/dialog.js'
 import * as Api from '../internal/Api.js'
+import * as PopupWindow from '../internal/PopupWindow.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Handler from '../internal/Handler.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Popup from '../internal/Popup.js'
-import { pushes } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -475,7 +475,7 @@ export function dialog<const options extends dialog.Options = {}>(
          * if (await accounts.dialog.callback()) return
          * ```
          */
-        callback: (): Promise<boolean> => DialogActions.callback(config),
+        callback: async (): Promise<boolean> => DialogActions.callback(config),
         /**
          * Revokes the app's own access key on Tempo ID's approval page, in the dialog or, with
          * `mode: 'popup'`, in a popup window. The account's owner signs on the page, a passkey
@@ -532,15 +532,40 @@ export function dialog<const options extends dialog.Options = {}>(
             context.session.get() ?? (await sessionOf(parameters)),
             parameters,
           )
-
-          const result = await AccountActions.revokeAccessKey(config, {
-            ...revoked,
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
+          const mode = modeOf(parameters.mode)
+          const redirectUri =
+            parameters.redirectUri ?? backendRedirectUri(config)
+          const reserved = PopupWindow.reserve(config, {
+            mode,
+            redirectUri,
             signal: parameters.signal,
           })
-          await drop(revoked)
-          return result
+          let handed = false
+          try {
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'revocation' }),
+              ),
+              parameters.signal,
+            )
+            handed = true
+            const result = await AccountActions.revokeAccessKey(
+              config,
+              PopupWindow.attach(
+                {
+                  ...revoked,
+                  mode,
+                  redirectUri,
+                  signal: parameters.signal,
+                },
+                reserved,
+              ),
+            )
+            await drop(revoked)
+            return result
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
         },
         /**
          * Returns the session that the page shows, for a page that restores a returning user's
@@ -745,7 +770,7 @@ export function dialog<const options extends dialog.Options = {}>(
          * }
          * ```
          */
-        signMessage: (
+        signMessage: async (
           parameters: dialog.signMessage.Parameters,
         ): Promise<dialog.signMessage.ReturnType> =>
           DialogActions.signMessage(config, {
@@ -782,18 +807,60 @@ export function dialog<const options extends dialog.Options = {}>(
          */
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
-        ): Promise<dialog.updateAccessKey.ReturnType> =>
-          AccountActions.updateAccessKey(config, {
-            ...target(
-              context.session.get() ?? (await sessionOf(parameters)),
-              parameters,
-            ),
-            limits: parameters.limits,
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
-            scopes: parameters.scopes,
-            signal: parameters.signal,
-          }),
+        ): Promise<dialog.updateAccessKey.ReturnType> => {
+          const updated = target(
+            context.session.get() ?? (await sessionOf(parameters)),
+            parameters,
+          )
+          const mode = modeOf(parameters.mode)
+          const redirectUri =
+            parameters.redirectUri ?? backendRedirectUri(config)
+          const limits = parameters.limits ?? []
+          const validLimits =
+            limits.every((entry) => entry.limit >= 0n) &&
+            limits.every(
+              (entry, index) =>
+                !limits
+                  .slice(0, index)
+                  .some(
+                    (earlier) =>
+                      earlier.token.toLowerCase() === entry.token.toLowerCase(),
+                  ),
+            )
+          const reserved = validLimits
+            ? PopupWindow.reserve(config, {
+                mode,
+                redirectUri,
+                signal: parameters.signal,
+              })
+            : undefined
+          let handed = false
+          try {
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'change' }),
+              ),
+              parameters.signal,
+            )
+            handed = true
+            return await AccountActions.updateAccessKey(
+              config,
+              PopupWindow.attach(
+                {
+                  ...updated,
+                  limits: parameters.limits,
+                  mode,
+                  redirectUri,
+                  scopes: parameters.scopes,
+                  signal: parameters.signal,
+                },
+                reserved,
+              ),
+            )
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
+        },
       }
     },
     // The plugin adds no member. It follows the status of the context's session, whose subscriptions
@@ -1339,7 +1406,7 @@ function framed(config: Plugin.Context['config']) {
     new URL(redirectUri, window.location.origin).origin ===
       window.location.origin &&
     !Popup.http({ page: window.location.href, url: config.url }) &&
-    !pushes(config)
+    !(config.par ?? Boolean(config.clientSecret || config.clientAssertion))
   )
 }
 
