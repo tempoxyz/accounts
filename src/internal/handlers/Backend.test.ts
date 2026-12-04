@@ -1885,11 +1885,8 @@ describe('fetch', () => {
 })
 
 describe('fetch with cookie', () => {
-  test('GET /login and GET /callback name the cookies with the prefix, under the path, and with __Secure- for a path other than /', async () => {
-    const accounts = scopedInstance({
-      path: '/console',
-      prefix: 'tempo-console',
-    })
+  test('GET /login and GET /callback name the cookies with the prefix, and keep __Host- at the path /', async () => {
+    const accounts = scopedInstance({ prefix: 'tempo-console' })
     const login = await accounts.handler.fetch(
       new Request(`${origin}/console/auth/login?returnTo=/console/keys`),
     )
@@ -1906,10 +1903,10 @@ describe('fetch with cookie', () => {
 
     expect(login.headers.getSetCookie().map(masked)).toMatchInlineSnapshot(`
       [
-        "__Secure-tempo-console.pending.<id>=<start>:%2Fconsole%2Fkeys; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
-        "__Secure-tempo-console.pending=<id>; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
-        "__Secure-tempo-console.return=%2Fconsole%2Fkeys; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
-        "__Secure-tempo-console.dialog=; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.pending.<id>=<start>:%2Fconsole%2Fkeys; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        "__Host-tempo-console.pending=<id>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        "__Host-tempo-console.return=%2Fconsole%2Fkeys; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600",
+        "__Host-tempo-console.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
     `)
     expect(response.headers.get('location')).toMatchInlineSnapshot(
@@ -1917,23 +1914,20 @@ describe('fetch with cookie', () => {
     )
     expect(response.headers.getSetCookie().map(masked)).toMatchInlineSnapshot(`
       [
-        "__Secure-tempo-console.pending.<id>=; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-        "__Secure-tempo-console.dialog=; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-        "__Secure-tempo-console.pending=; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-        "__Secure-tempo-console.return=; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-        "__Secure-tempo-console.failed=1; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=300",
+        "__Host-tempo-console.pending.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.pending=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.return=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.failed=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=300",
       ]
     `)
   })
 
   test("GET /session, POST /logout, and session.get read only the prefix's session cookie, and keep another app's cookie on the origin", async () => {
-    const accounts = scopedInstance({
-      path: '/console',
-      prefix: 'tempo-console',
-    })
+    const accounts = scopedInstance({ prefix: 'tempo-console' })
     const { id } = await accounts.backend.save({ session: session() })
     const other = await accounts.backend.save({ session: session() })
-    const cookie = `__Host-tempo-id.sid=${other.id}; __Secure-tempo-console.sid=${id}`
+    const cookie = `__Host-tempo-id.sid=${other.id}; __Host-tempo-console.sid=${id}`
 
     const read = await accounts.handler.fetch(
       new Request(`${origin}/console/auth/session`, { headers: { cookie } }),
@@ -1968,8 +1962,8 @@ describe('fetch with cookie', () => {
     expect(held?.method).toMatchInlineSnapshot(`"tempo-id"`)
     expect(logout.headers.getSetCookie()).toMatchInlineSnapshot(`
       [
-        "__Secure-tempo-console.sid=; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
-        "__Secure-tempo-console.signed-out=1; Path=/console; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+        "__Host-tempo-console.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-console.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
       ]
     `)
     expect(
@@ -1977,26 +1971,11 @@ describe('fetch with cookie', () => {
     ).toMatchInlineSnapshot(`"tempo-id"`)
   })
 
-  test('GET /login keeps __Host- for a prefix at the path /', async () => {
-    const accounts = scopedInstance({ prefix: 'tempo-console' })
-
-    const response = await accounts.handler.fetch(
-      new Request(`${origin}/console/auth/login`),
-    )
-
-    expect(
-      response.headers.getSetCookie().map(masked)[0],
-    ).toMatchInlineSnapshot(
-      `"__Host-tempo-console.pending.<id>=<start>:%2F; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600"`,
-    )
-  })
-
-  test('backend refuses a prefix or a path that a cookie cannot hold', () => {
+  test('backend refuses a prefix that a cookie name cannot hold', () => {
     const refusals = [
       { prefix: 'tempo id' },
       { prefix: 'tempo;id' },
-      { path: 'console' },
-      { path: '/console; Domain=evil.example' },
+      { prefix: 'tempo.console' },
     ].map((cookie) => {
       try {
         backend({ cookie, store: Store.memory() })
@@ -2010,8 +1989,7 @@ describe('fetch with cookie', () => {
       [
         "Invalid \`cookie.prefix\`: "tempo id" holds a character other than letters, digits, \`-\`, and \`_\`. Use a name such as \`tempo-console\`.",
         "Invalid \`cookie.prefix\`: "tempo;id" holds a character other than letters, digits, \`-\`, and \`_\`. Use a name such as \`tempo-console\`.",
-        "Invalid \`cookie.path\`: "console" does not start with \`/\`, or holds a space, \`;\`, or \`,\`. Use a path such as \`/console\`.",
-        "Invalid \`cookie.path\`: "/console; Domain=evil.example" does not start with \`/\`, or holds a space, \`;\`, or \`,\`. Use a path such as \`/console\`.",
+        "Invalid \`cookie.prefix\`: "tempo.console" holds a character other than letters, digits, \`-\`, and \`_\`. Use a name such as \`tempo-console\`.",
       ]
     `)
   })
@@ -3644,11 +3622,11 @@ function cookies(...responses: readonly Response[]) {
 function masked(cookie: string) {
   return cookie
     .replace(
-      /^(__(?:Host|Secure)-[\w-]+\.pending\.)[\w-]+=([0-9a-z]+(?=[!~:]))?/,
+      /^(__Host-[\w-]+\.pending\.)[\w-]+=([0-9a-z]+(?=[!~:]))?/,
       (_, prefix: string, start?: string) =>
         `${prefix}<id>=${start ? '<start>' : ''}`,
     )
-    .replace(/^(__(?:Host|Secure)-[\w-]+\.pending=)[\w-]+/, '$1<id>')
+    .replace(/^(__Host-[\w-]+\.pending=)[\w-]+/, '$1<id>')
     .replace(/^(__Host-tempo-id\.switch=)[\w-]+/, '$1<id>')
 }
 

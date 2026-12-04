@@ -3,6 +3,7 @@
  * the context that sealed it, and unchanged.
  * @module
  */
+import { Base64 } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Seal from './Seal.js'
 
@@ -14,7 +15,9 @@ describe('open', () => {
       { returnTo: '/notes', state: 'state-1' },
       { context: 'state-1', secret },
     )
-    const changed = `${sealed.slice(0, -2)}${sealed.endsWith('AA') ? 'AB' : 'AA'}`
+    const bytes = Uint8Array.from(Base64.toBytes(sealed))
+    bytes[bytes.length - 1]! ^= 1
+    const changed = Base64.fromBytes(bytes, { pad: false, url: true })
 
     const results = await Promise.all([
       Seal.open(sealed, { context: 'state-1', secret }),
@@ -34,6 +37,26 @@ describe('open', () => {
         undefined,
         undefined,
         undefined,
+      ]
+    `)
+  })
+})
+
+describe('seal', () => {
+  test('throws for a secret below Seal.minLength, such as an unset variable read as a string', async () => {
+    const refusals = await Promise.all(
+      ['', 'undefined', 'a'.repeat(Seal.minLength - 1)].map((short) =>
+        Seal.seal({}, { context: 'state-1', secret: short }).catch(
+          (error: Error) => error.message,
+        ),
+      ),
+    )
+
+    expect(refusals).toMatchInlineSnapshot(`
+      [
+        "Invalid \`secret\`: it holds 0 characters, below 32. Use at least 32 random characters, such as from \`openssl rand -base64 32\`.",
+        "Invalid \`secret\`: it holds 9 characters, below 32. Use at least 32 random characters, such as from \`openssl rand -base64 32\`.",
+        "Invalid \`secret\`: it holds 31 characters, below 32. Use at least 32 random characters, such as from \`openssl rand -base64 32\`.",
       ]
     `)
   })

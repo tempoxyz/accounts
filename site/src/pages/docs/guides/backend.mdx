@@ -465,7 +465,7 @@ const opened = await Seal.open(sealed, { context: state, secret })
 
 ### Share an origin with other apps
 
-The cookies start with `__Host-tempo-id.` at the path `/` by default. An app under a path of an origin that other apps share, such as `https://tempo.com/console`, sets <SourceLink name="backend" path="src/plugins/backend.ts">`cookie`</SourceLink>. The routes then read and write only its own cookies, and keep the cookies of the other apps.
+The cookies start with `__Host-tempo-id.` by default. An app under a path of an origin that other apps share, such as `https://tempo.com/console`, sets <SourceLink name="backend" path="src/plugins/backend.ts">`cookie`</SourceLink>. The routes then read and write only the cookies of its prefix, and keep the cookies of the other apps.
 
 ```ts [tempo.config.ts]
 export const accounts = Accounts.create({
@@ -474,14 +474,14 @@ export const accounts = Accounts.create({
   plugins: [
     backend({
       // [!code hl]
-      cookie: { path: '/console', prefix: 'tempo-console' },
+      cookie: { prefix: 'tempo-console' },
       sessions: Sessions.durableObject(env.SESSIONS),
     }),
   ],
 })
 ```
 
-The routes and the app's pages lie under `path`. At a path other than `/`, each cookie starts with `__Secure-` in place of `__Host-`, which needs the path `/`. A sibling host can set a `__Secure-` cookie, so prefer an origin of the app's own where the app can have one.
+Each cookie keeps `__Host-` and the path `/`, so a sibling host cannot set one. The browser sends the cookies to each path of the origin, so each app there reads only its own prefix.
 
 ### Write sign-in routes
 

@@ -4,8 +4,8 @@
  * sign-in in progress, the path to return to after it, the mark of a sign-in in the dialog, and the
  * marks of a sign-out, of a refused sign-in, and of a silent check, and the presence mark that the
  * app last saw. It also reads the hint cookies of Tempo ID. Each is `HttpOnly`, `Secure`, and `SameSite=Lax`,
- * with the `__Host-` prefix, so a sibling host cannot set one. A {@link Scope} renames the cookies and
- * limits them to a path, for an app that shares its origin with other apps.
+ * with the `__Host-` prefix, so a sibling host cannot set one. A {@link Scope} renames the cookies,
+ * for an app that shares its origin with other apps.
  * @module
  */
 
@@ -72,22 +72,17 @@ export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
 export const pendingPrefix = '__Host-tempo-id.pending.'
 
 /**
- * The prefix and path of the cookies of one app. The {@link names} hold the default scope's names. A
- * scope replaces their `tempo-id` with its `prefix`. A scope with another path than `/` also
- * replaces `__Host-` with `__Secure-`, since `__Host-` needs `Path=/`.
+ * The prefix of the cookies of one app. The {@link names} hold the default scope's names. A scope
+ * replaces their `tempo-id` with its `prefix`. Each cookie keeps `__Host-` and `Path=/`, so a
+ * sibling host cannot set one, and the prefix alone keeps the apps of one origin apart.
  */
 export type Scope = {
-  /** The path that the browser sends the cookies to, such as `/console`. */
-  path: string
-  /** The part of each name after `__Host-` or `__Secure-`, such as `tempo-console`. */
+  /** The part of each name after `__Host-`, such as `tempo-console`. */
   prefix: string
 }
 
-/** The scope of the {@link names}: the prefix `tempo-id` at `/`. */
-export const defaultScope = {
-  path: '/',
-  prefix: 'tempo-id',
-} as const satisfies Scope
+/** The scope of the {@link names}: the prefix `tempo-id`. */
+export const defaultScope = { prefix: 'tempo-id' } as const satisfies Scope
 
 /** The start of each name of the default scope, except the hint cookies. */
 const defaultStart = `__Host-${defaultScope.prefix}.`
@@ -200,12 +195,7 @@ export declare namespace list {
  */
 export function serialize(options: serialize.Options): string {
   const { maxAge, name, scope, value } = options
-  const attributes = [
-    `Path=${scope?.path ?? defaultScope.path}`,
-    'HttpOnly',
-    'Secure',
-    'SameSite=Lax',
-  ]
+  const attributes = ['Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax']
   if (value === undefined) attributes.push('Max-Age=0')
   else if (maxAge !== undefined) attributes.push(`Max-Age=${maxAge}`)
   return [`${rename(name, scope)}=${value ?? ''}`, ...attributes].join('; ')
@@ -229,6 +219,5 @@ export declare namespace serialize {
  */
 function rename(name: string, scope: Scope | undefined) {
   if (!scope || !name.startsWith(defaultStart)) return name
-  const start = scope.path === '/' ? '__Host-' : '__Secure-'
-  return `${start}${scope.prefix}.${name.slice(defaultStart.length)}`
+  return `__Host-${scope.prefix}.${name.slice(defaultStart.length)}`
 }

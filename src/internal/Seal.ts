@@ -20,6 +20,7 @@ export const minLength = 32
 /**
  * Returns `data` sealed under `secret` and bound to `context`, as URL-safe Base64 of a random
  * initialization vector and the ciphertext.
+ * @throws {TypeError} When `secret` holds fewer than {@link minLength} characters.
  *
  * @example
  * ```ts
@@ -29,6 +30,7 @@ export const minLength = 32
  * ```
  */
 export async function seal(data: unknown, options: seal.Options) {
+  check(options.secret)
   const iv = crypto.getRandomValues(new Uint8Array(ivLength))
   const ciphertext = new Uint8Array(
     await crypto.subtle.encrypt(
@@ -55,6 +57,7 @@ export declare namespace seal {
 /**
  * Returns the value that `sealed` holds, or `undefined` for a value that another secret or context
  * sealed, or that is malformed or changed.
+ * @throws {TypeError} When `secret` holds fewer than {@link minLength} characters.
  *
  * @example
  * ```ts
@@ -67,6 +70,7 @@ export async function open(
   sealed: string,
   options: open.Options,
 ): Promise<unknown> {
+  check(options.secret)
   try {
     const bytes = Uint8Array.from(Base64.toBytes(sealed))
     const plaintext = await crypto.subtle.decrypt(
@@ -86,6 +90,17 @@ export async function open(
 
 export declare namespace open {
   type Options = seal.Options
+}
+
+/**
+ * Throws for a `secret` below {@link minLength} characters, such as an unset variable that reads
+ * as `"undefined"`, so no value seals under a secret that a search finds offline.
+ */
+function check(secret: string) {
+  if (secret.length < minLength)
+    throw new TypeError(
+      `Invalid \`secret\`: it holds ${secret.length} characters, below ${minLength}. Use at least ${minLength} random characters, such as from \`openssl rand -base64 32\`.`,
+    )
 }
 
 /** Returns the UTF-8 bytes of `value`. */
