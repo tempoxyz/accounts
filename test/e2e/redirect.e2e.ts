@@ -257,6 +257,57 @@ test.describe('redirect', () => {
     })
   })
 
+  test('surfaces login_required at the return of an interactive redirect, even with another silent ticket in sessionStorage', async ({
+    capture,
+    page,
+  }) => {
+    await page.goto(url)
+
+    const state =
+      await test.step('starts an interactive sign-in, and captures its state', async () => {
+        const authorize = page.waitForRequest(
+          (request) =>
+            request.isNavigationRequest() &&
+            request.url().startsWith(`${TempoId.url}/oauth2/authorize?`),
+        )
+        await Playwright.start(page, { name: 'Sign in' })
+        const request = await authorize
+        await page.waitForURL(`${TempoId.url}/**`)
+        await capture('Tempo ID')
+        const value = new URL(request.url()).searchParams.get('state')
+        expect(value).toBeTruthy()
+        return value!
+      })
+
+    await test.step('starts a silent sign-in in the same tab so sessionStorage holds a silent ticket for another state', async () => {
+      await page.goto(url)
+      await page.route(`${TempoId.url}/oauth2/authorize*`, (route) =>
+        route.fulfill({
+          body: '<!doctype html><link href="data:," rel="icon">',
+          contentType: 'text/html',
+        }),
+      )
+      await Playwright.start(page, { name: 'Sign in silently' })
+      await page.waitForURL(`${TempoId.url}/oauth2/authorize*`)
+      await page.unroute(`${TempoId.url}/oauth2/authorize*`)
+      await capture('silent ticket stored')
+    })
+
+    await test.step('surfaces login_required when the interactive redirect returns', async () => {
+      await page.goto(
+        `${url}?error=login_required&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(TempoId.url)}`,
+      )
+
+      expect(await Playwright.failure(page)).toMatchObject({
+        code: 'login_required',
+        name: 'Accounts.RequestError',
+        status: 0,
+      })
+      expect(page.url()).toBe(url)
+      await capture('refused')
+    })
+  })
+
   test('signs in silently with the Tempo ID session of an earlier sign-in, and shows no page', async ({
     browser,
     capture,
@@ -779,6 +830,12 @@ test.describe('redirect', () => {
     capture,
     page,
   }) => {
+    // The reads of Tempo ID's asset list, which the page sends.
+    const reads: string[] = []
+    page.on('request', (request) => {
+      if (request.url().startsWith(`${TempoId.url}/v1/auth/assets`))
+        reads.push(`${request.method()} ${new URL(request.url()).pathname}`)
+    })
     await page.goto(url)
     const links = page.locator('link[rel="prefetch"]')
     await expect(links).toHaveCount(0)
@@ -796,11 +853,12 @@ test.describe('redirect', () => {
         return assets
       })
 
-    await test.step('adds no link at a second prefetch', async () => {
+    await test.step('adds no link and reads no asset list at a second prefetch', async () => {
       expect((await Playwright.run(page, { name: 'Prefetch' })).value).toEqual(
         assets,
       )
       await expect(links).toHaveCount(assets.length)
+      expect(reads).toEqual(['GET /v1/auth/assets'])
       await capture('prefetched again')
     })
   })
