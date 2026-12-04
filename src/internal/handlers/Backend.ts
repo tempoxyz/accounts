@@ -671,9 +671,11 @@ export function create(options: create.Options): create.ReturnType {
       : undefined
     // Only the newest `prompt=none` sign-in observed the saved mark.
     const newest = entry.silent && check.id === entry.id
-    if (entry.silent && (previous || entry.check)) {
+    // A later `prompt=none` sign-in, or an interactive one, supersedes an earlier silent one, whose
+    // callback then replaces no session.
+    if (entry.silent && (previous || entry.check || !newest)) {
       const outcome = (() => {
-        if (entry.check && check.id !== entry.id) return 'superseded'
+        if (!newest) return 'superseded'
         if (entry.check && held === 'unknown') return 'unknown'
         // A sign-out in another tab, or a check of a page with an access key, ended the held session.
         if (entry.check && (held === undefined || !previous)) return 'ended'
