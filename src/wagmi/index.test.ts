@@ -1896,6 +1896,111 @@ describe('tempoId', () => {
       }
     `)
   }, 10_000)
+
+  test("stays disconnected after a failed `disconnect` in an unconnected tab when another tab's session expires and is replaced", async () => {
+    const store = Store.memory()
+    const firstOwner = Secp256k1.randomPrivateKey()
+    const secondOwner = Secp256k1.randomPrivateKey()
+    const thirdOwner = Secp256k1.randomPrivateKey()
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+    })
+    const otherHolder: { context?: Plugin.Context } = {}
+    Accounts.create({
+      chain: tempo.id,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          id: 'capture',
+          setup(context) {
+            otherHolder.context = context
+          },
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const connector = config.connectors[0]!
+    const instance = await connector.getInstance()
+    await instance.session.get()
+    await otherHolder.context!.session.change().commit(
+      Session.from({
+        accessKey: createAccessKey({ chainId: tempo.id, owner: firstOwner }),
+        accessToken: 'first-access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'first-refresh-token',
+        user: { email: 'first@example.com', id: 'user_1' },
+      }),
+    )
+    await expect
+      .poll(() => instance.session.status.get().status)
+      .toBe('signedIn')
+    const beforeDisconnect = getConnection(config).status
+    const disconnectError = await connector
+      .disconnect()
+      .catch((error: Error) => error.name)
+    const afterDisconnect = getConnection(config).status
+
+    const expiringKey = createAccessKey({
+      chainId: tempo.id,
+      expiresIn: 2,
+      owner: secondOwner,
+    })
+    await otherHolder.context!.session.change().commit(
+      Session.from({
+        accessKey: expiringKey,
+        accessToken: 'second-access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'second@example.com', id: 'user_2' },
+      }),
+    )
+    await expect
+      .poll(() => instance.session.status.get().status)
+      .toBe('signedIn')
+    const duringSecond = getConnection(config).status
+    await expect
+      .poll(() => instance.session.status.get().status, { timeout: 5_000 })
+      .toBe('signedOut')
+    const afterExpiry = getConnection(config).status
+
+    await otherHolder.context!.session.change().commit(
+      Session.from({
+        accessKey: createAccessKey({ chainId: tempo.id, owner: thirdOwner }),
+        accessToken: 'third-access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        user: { email: 'third@example.com', id: 'user_3' },
+      }),
+    )
+    await expect
+      .poll(() => instance.session.status.get().status)
+      .toBe('signedIn')
+
+    expect({
+      afterDisconnect,
+      afterExpiry,
+      afterReplacement: getConnection(config).status,
+      beforeDisconnect,
+      disconnectError,
+      duringSecond,
+    }).toMatchInlineSnapshot(`
+      {
+        "afterDisconnect": "disconnected",
+        "afterExpiry": "disconnected",
+        "afterReplacement": "disconnected",
+        "beforeDisconnect": "disconnected",
+        "disconnectError": "Accounts.RequestError",
+        "duringSecond": "disconnected",
+      }
+    `)
+  }, 10_000)
 })
 
 describe('wagmi', () => {
@@ -2360,7 +2465,8 @@ describe('machines.disconnect', () => {
   test('signs out until the last of two overlapping sign-outs settles', () => {
     const [initial] = initialTransition(machines.disconnect)
 
-    const first = step(initial, { type: 'signOut.start' })
+    const connected = step(initial, { type: 'connection.start' })
+    const first = step(connected, { type: 'signOut.start' })
     const second = step(first, { type: 'signOut.start' })
     const one = step(second, { type: 'signOut.finish' })
     const none = step(one, { type: 'signOut.finish' })
@@ -2379,7 +2485,19 @@ describe('machines.disconnect', () => {
 
     const failed = step(
       initial,
+      { type: 'connection.start' },
       { type: 'signOut.start' },
+      { type: 'signOut.fail' },
+    )
+    const unconnected = step(
+      initial,
+      { type: 'signOut.start' },
+      { type: 'signOut.fail' },
+    )
+    const connectedDuringClear = step(
+      initial,
+      { type: 'signOut.start' },
+      { type: 'connection.start' },
       { type: 'signOut.fail' },
     )
     const addressed = step(failed, { addressed: true, type: 'session.change' })
@@ -2396,6 +2514,11 @@ describe('machines.disconnect', () => {
     expect(failed.value).toMatchInlineSnapshot(`"held"`)
     expect(machines.held(failed)).toMatchInlineSnapshot(`true`)
     expect(machines.stale(failed)).toMatchInlineSnapshot(`true`)
+    expect(unconnected.value).toMatchInlineSnapshot(`"idle"`)
+    expect(machines.held(unconnected)).toMatchInlineSnapshot(`false`)
+    expect(machines.stale(unconnected)).toMatchInlineSnapshot(`false`)
+    expect(connectedDuringClear.value).toMatchInlineSnapshot(`"held"`)
+    expect(machines.held(connectedDuringClear)).toMatchInlineSnapshot(`true`)
     expect(addressed.value).toMatchInlineSnapshot(`"connected"`)
     expect(machines.stale(addressed)).toMatchInlineSnapshot(`false`)
     expect(unaddressed.value).toMatchInlineSnapshot(`"idle"`)
@@ -2514,6 +2637,7 @@ describe('machines.disconnect', () => {
 
     expect([...reached].sort()).toMatchInlineSnapshot(`
       [
+        "clearing",
         "connected",
         "expired",
         "held",
