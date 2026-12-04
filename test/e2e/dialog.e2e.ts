@@ -715,7 +715,7 @@ test.describe('dialog', () => {
     })
 
     // The browser logs the load that the test refused.
-    errors.splice(0)
+    expect(errors.splice(0)).toEqual([Web.consoleErrors[503]])
   })
 
   test('rejects a sign-in in a browser without a connection at once, and offers no popup', async ({

@@ -48,6 +48,7 @@ export const consoleErrors = {
   401: 'Failed to load resource: the server responded with a status of 401 (Unauthorized)',
   403: 'Failed to load resource: the server responded with a status of 403 (Forbidden)',
   404: 'Failed to load resource: the server responded with a status of 404 (Not Found)',
+  503: 'Failed to load resource: the server responded with a status of 503 (Service Unavailable)',
 } as const
 
 /**
