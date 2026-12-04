@@ -208,16 +208,19 @@ export async function signIn<
             : undefined,
       },
     ).catch((error: unknown) => {
-      // A success response spent the code, so a retry with the code is refused, also where its body
-      // does not arrive.
+      // A success response with the `Tempo-Id-Signed-In` header spent the code, so a retry with the
+      // code is refused, also where its body does not arrive. Without the header, the code may not
+      // have verified, so the error keeps the session as it is.
       if (
         !response.ok ||
+        response.headers.get('Tempo-Id-Signed-In') !== 'true' ||
         !(error instanceof RequestError) ||
         error.status !== 0
       )
         throw error
       return Api.signedIn(
         new RequestError({
+          cause: error.cause,
           code: error.code,
           message:
             'The sign-in response ended before its body arrived, so the code is spent. Check the connection, then request a new code.',
