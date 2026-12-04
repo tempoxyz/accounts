@@ -1360,7 +1360,10 @@ export type Accounts<
        * rejects.
        *
        * The preloaded payment's `pay`, or the next `pay` of the same payment, takes the frame. Without `account`, the frame pays from
-       * the session's account on the payment's chain, and without either it loads nothing. A
+       * the session's account on the payment's chain, and without either it loads nothing. Before
+       * the stored session loads, such as at the page's start, it waits for that read, unless a
+       * plugin restores, such as the `redirect` plugin, whose restore only `session.get` runs. A
+       * sign-out, a `pay`, or a later `preload` during that read makes the call load nothing. A
        * plugin's send, such as the `viem` plugin's, runs first, and the frame shows only if it sends
        * nothing. It loads nothing where `Actions.account.pay_preload` loads nothing. A sign-out
        * closes the frame.
@@ -2149,6 +2152,8 @@ export function create<
         throw error
       }))
 
+  // The latest `pay.preload` call, which a sign-out, a `pay`, or a later `pay.preload` replaces, so
+  // a call that waits meanwhile loads no frame.
   let payPreloadGeneration = 0
   /** Discards any preloaded payment frame without loading `actions/account` when none was loaded. */
   const discardPay = () => {
@@ -2777,6 +2782,8 @@ export function create<
       options: AccountActions.pay.Parameters & Pick<Payment.Payment, 'session'>,
     ) => {
       const { session: fixed, ...parameters } = options
+      // The payment shows the preloaded frame, or loads its own, so a preload that waits loads none.
+      payPreloadGeneration += 1
       // A load of the stored session also loads the stored chain, so the default chain resolves
       // again after it.
       const chainOf = () => parameters.chainId ?? chain.get()
@@ -3747,6 +3754,22 @@ export function create<
             ...options,
           }),
       }
+      payPreloadGeneration += 1
+      const generation = payPreloadGeneration
+      // A page reads the stored session with the instance, so a preload at the page's start waits
+      // for that read, and sends no request. The read loads the stored chain too. A session whose
+      // access key expired stays for the restore's renewal. The read runs no restore hook, such as a
+      // redirect's callback, which only `session.get` completes and reports, so an instance with one
+      // reads nothing here and keeps the status `pending`, as `session.status.subscribe` does.
+      if (
+        parameters.account === undefined &&
+        !restores &&
+        !context.session.get()
+      )
+        await session.load({ expired: 'keep' }).catch(() => undefined)
+      // A sign-out, a `pay`, or a later preload during the read ended this call's payment, or
+      // loaded the frame of its own.
+      if (payPreloadGeneration !== generation) return preloaded
       // The session's account, or its access key on the payment's chain, names the account without a
       // read, as `pay` names it.
       const chainId = parameters.chainId ?? chain.get()
@@ -3760,7 +3783,6 @@ export function create<
             )?.account)
           : undefined)
       if (!account) return preloaded
-      const generation = payPreloadGeneration
       const AccountActions = await loadAccountActions().catch(() => undefined)
       if (!AccountActions || payPreloadGeneration !== generation)
         return preloaded
