@@ -6214,6 +6214,72 @@ describe('session.refresh', () => {
     `)
   }, 60_000)
 
+  test('keeps the rotation that another process completes during the client assertion, on a store without a lock', async () => {
+    // Tempo ID answers no send, as during an outage.
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, such as a database, without a lock.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    let rotated = false
+    const accounts = Accounts.create({
+      // Another process rotates the token while the first client assertion runs.
+      async clientAssertion() {
+        if (rotated) return 'client-assertion'
+        rotated = true
+        await store.setItem(`${name}:rotated`, [
+          {
+            at: Date.now(),
+            from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+            to: 'refresh-token-2',
+          },
+        ])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    const rotations = (await store.getItem(`${name}:rotated`)) as
+      | readonly { to?: string | undefined }[]
+      | undefined
+    expect(rotations?.map((entry) => entry.to)).toMatchInlineSnapshot(`
+      [
+        "refresh-token-2",
+      ]
+    `)
+  }, 60_000)
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')

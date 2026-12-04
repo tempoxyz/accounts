@@ -180,6 +180,12 @@ export type Change = {
      * The start of the replay window that another refresh's sends of the token opened, as the store
      * holds it, which the record keeps. Absent, the record starts its own window now.
      */
+    /**
+     * Whether another context can rotate the token without the lock, such as another process on a
+     * store without one. The record then reads the rotations again, since that rotation can end
+     * during the client assertion. Defaults to `false`.
+     */
+    reread?: boolean | undefined
     sentAt?: number | undefined
   }) => Promise<void>
   /**
@@ -2032,10 +2038,13 @@ export function create(options: create.Options): create.ReturnType {
         },
         overtaken,
         refused: () => machines.refused({ current: context(), started }),
-        async prepare({ sentAt } = {}) {
+        async prepare({ reread, sentAt } = {}) {
           if (!options.sent || !store || !history) return
           const sent = options.sent
-          const known = await history
+          // A write from the earlier read would drop a successor that another context recorded since.
+          // After a failed read, the record starts from the earlier read.
+          const known =
+            (reread ? await rotations.read() : undefined) ?? (await history)
           // A context without a shared lock, such as another process, can have rotated the token
           // already. Its record of the successor stays, and the refresh writes none.
           if (known?.some((entry) => entry.from === digest(sent) && entry.to))

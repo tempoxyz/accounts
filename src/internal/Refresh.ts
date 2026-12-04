@@ -124,6 +124,12 @@ export function refresh(
     })
     const pending =
       !latest || latest.some((entry) => entry.from === sentDigest && !entry.to)
+    // Whether the lock serializes every refresh of the store's token, so no other context rotates it
+    // while this refresh holds the lock.
+    const serialized =
+      spansContexts ||
+      (context.config.store?.local === true &&
+        (locks || !!context.config.store.lock))
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
@@ -182,6 +188,7 @@ export function refresh(
           // sends no request.
           if (firstSentAt === undefined)
             await change.prepare({
+              reread: !serialized,
               sentAt: earlier === undefined ? undefined : joined?.sentAt,
             })
           const start = windowStart()
