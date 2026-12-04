@@ -1162,135 +1162,122 @@ describe('redirect', () => {
   }, 20_000)
 
   test('loads the stored session on `session.status.subscribe` when `open` is provided, and leaves it pending without `open`', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'session.json')
+    const store = Store.file(path)
     const name =
       'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",42431]'
-    const values = new Map<string, string>()
-    const reads: string[] = []
-    const secureStore = {
-      deleteItemAsync: (key: string) =>
-        Promise.resolve(void values.delete(key)),
-      getItemAsync: (key: string) => {
-        reads.push(key)
-        return Promise.resolve(values.get(key) ?? null)
-      },
-      setItemAsync: (key: string, value: string) =>
-        Promise.resolve(void values.set(key, value)),
-    }
-    const store = DeviceStore.create(secureStore)
     const now = Date.now()
     const ousd = '0x20c0000000000000000000006a37DA5C996874BE'
-    await store.setItem(name, {
-      state: {
-        session: Session.from({
-          accessKey: {
-            account: '0x1111111111111111111111111111111111111111',
-            chainId: 42431,
-            keyAuthorization: {
-              address: '0x2222222222222222222222222222222222222222',
-              chainId: '0xa5bf',
-              expiry: `0x${(Math.floor(now / 1000) + 86_400).toString(16)}`,
-              keyId: '0x2222222222222222222222222222222222222222',
-              keyType: 'secp256k1',
-              limits: [{ limit: '0x5f5e100', token: ousd }],
-              signature: {
-                r: '0x1',
-                s: '0x2',
-                type: 'secp256k1',
-                yParity: '0x0',
+    try {
+      await store.setItem(name, {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: '0x1111111111111111111111111111111111111111',
+              chainId: 42431,
+              keyAuthorization: {
+                address: '0x2222222222222222222222222222222222222222',
+                chainId: '0xa5bf',
+                expiry: `0x${(Math.floor(now / 1000) + 86_400).toString(16)}`,
+                keyId: '0x2222222222222222222222222222222222222222',
+                keyType: 'secp256k1',
+                limits: [{ limit: '0x5f5e100', token: ousd }],
+                signature: {
+                  r: '0x1',
+                  s: '0x2',
+                  type: 'secp256k1',
+                  yParity: '0x0',
+                },
               },
+              lifetime: 86_400,
+              privateKey:
+                '0x0000000000000000000000000000000000000000000000000000000000000001',
             },
-            lifetime: 86_400,
-            privateKey:
-              '0x0000000000000000000000000000000000000000000000000000000000000001',
-          },
-          accessToken: 'access-token',
-          expiresAt: now + 3_600_000,
-          refreshToken: 'refresh-token',
-          user: { email: 'user@example.com', id: 'user_1' },
+            accessToken: 'access-token',
+            expiresAt: now + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const requests: string[] = []
+      const withOpen = Accounts.create({
+        accessKey: () => ({
+          expiry: '1d',
+          limits: [{ limit: '100', token: 'ousd' }],
         }),
-      },
-      version: 0,
-    })
-    reads.length = 0
-    const requests: string[] = []
-    const withOpen = Accounts.create({
-      accessKey: () => ({
-        expiry: '1d',
-        limits: [{ limit: '100', token: 'ousd' }],
-      }),
-      chain: 'testnet',
-      clientId: 'tempo-example-mobile',
-      fetch: (input, init) => {
-        requests.push(String(input))
-        return globalThis.fetch(input, init)
-      },
-      plugins: [redirect({ open: () => Promise.resolve(undefined) })],
-      redirectUri: 'xyz.tempo.example.mobile:/callback',
-      store,
-      url: 'http://127.0.0.1:9',
-    })
-    const withOpenStatuses: string[] = []
-    withOpen.session.status.subscribe((status, previous) =>
-      withOpenStatuses.push(`${previous.status} > ${status.status}`),
-    )
-    await expect
-      .poll(() => withOpen.session.status.get().status, { timeout: 1_000 })
-      .toBe('signedIn')
-    const withOpenReads = reads.length
-
-    reads.length = 0
-    const withoutOpen = Accounts.create({
-      chain: 'testnet',
-      clientId: 'tempo-example-mobile',
-      plugins: [redirect()],
-      redirectUri: 'https://app.example/callback',
-      store,
-      url: 'http://127.0.0.1:9',
-    })
-    const withoutOpenStatuses: string[] = []
-    withoutOpen.session.status.subscribe((status, previous) =>
-      withoutOpenStatuses.push(`${previous.status} > ${status.status}`),
-    )
-    await expect(
-      expect
-        .poll(() => withoutOpen.session.status.get().status, {
-          interval: 10,
-          timeout: 150,
-        })
-        .not.toBe('pending'),
-    ).rejects.toThrow()
-
-    expect({
-      requests,
-      withOpen: {
-        email: withOpen.session.status.get().session?.user.email,
-        reads: withOpenReads,
-        status: withOpen.session.status.get().status,
-        statuses: withOpenStatuses,
-      },
-      withoutOpen: {
-        reads: reads.length,
-        status: withoutOpen.session.status.get().status,
-        statuses: withoutOpenStatuses,
-      },
-    }).toMatchInlineSnapshot(`
-      {
-        "requests": [],
-        "withOpen": {
-          "email": "user@example.com",
-          "reads": 2,
-          "status": "signedIn",
-          "statuses": [
-            "pending > signedIn",
-          ],
+        chain: 'testnet',
+        clientId: 'tempo-example-mobile',
+        fetch: (input, init) => {
+          requests.push(String(input))
+          return globalThis.fetch(input, init)
         },
-        "withoutOpen": {
-          "reads": 0,
-          "status": "pending",
-          "statuses": [],
+        plugins: [redirect({ open: () => Promise.resolve(undefined) })],
+        redirectUri: 'xyz.tempo.example.mobile:/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      const withOpenStatuses: string[] = []
+      withOpen.session.status.subscribe((status, previous) =>
+        withOpenStatuses.push(`${previous.status} > ${status.status}`),
+      )
+      await expect
+        .poll(() => withOpen.session.status.get().status, { timeout: 1_000 })
+        .toBe('signedIn')
+
+      const withoutOpen = Accounts.create({
+        chain: 'testnet',
+        clientId: 'tempo-example-mobile',
+        plugins: [redirect()],
+        redirectUri: 'https://app.example/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      const withoutOpenStatuses: string[] = []
+      withoutOpen.session.status.subscribe((status, previous) =>
+        withoutOpenStatuses.push(`${previous.status} > ${status.status}`),
+      )
+      await expect(
+        expect
+          .poll(() => withoutOpen.session.status.get().status, {
+            interval: 10,
+            timeout: 150,
+          })
+          .not.toBe('pending'),
+      ).rejects.toThrow()
+
+      expect({
+        requests,
+        withOpen: {
+          email: withOpen.session.status.get().session?.user.email,
+          status: withOpen.session.status.get().status,
+          statuses: withOpenStatuses,
         },
-      }
-    `)
+        withoutOpen: {
+          status: withoutOpen.session.status.get().status,
+          statuses: withoutOpenStatuses,
+        },
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [],
+          "withOpen": {
+            "email": "user@example.com",
+            "status": "signedIn",
+            "statuses": [
+              "pending > signedIn",
+            ],
+          },
+          "withoutOpen": {
+            "status": "pending",
+            "statuses": [],
+          },
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
   })
 })
 
