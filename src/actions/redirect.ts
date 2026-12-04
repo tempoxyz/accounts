@@ -15,6 +15,7 @@ import type { Authorization } from '../internal/Authorization.js'
 import type * as Funding from '../internal/Funding.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
@@ -780,7 +781,7 @@ function finish(
         user: Api.user(tokens),
       }
     }
-    const authorization = Api.authorization(
+    const authorization = ApiAccount.authorization(
       {
         account: body.account,
         ...(body.challenge_signature

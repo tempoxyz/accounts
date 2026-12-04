@@ -48,8 +48,8 @@ export function plugin(): Dialog {
 
   /** Loads the dialog plugin once. A failed load, such as offline, lets the next call try again. */
   function load() {
-    loading ??= import('../plugins/dialog.js')
-      .then((module) => (loaded_plugin = module.dialog()))
+    loading ??= import('./DefaultDialogLoader.js')
+      .then((module) => (loaded_plugin = module.create()))
       .catch((error: unknown) => {
         loading = undefined
         throw error
