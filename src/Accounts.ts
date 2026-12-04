@@ -713,8 +713,9 @@ export type Accounts<
        * ID refuses the refresh token too, the session ends, and the status is `signedOut`.
        *
        * @throws {SignedOutError} Outside a page, without a session, such as after a sign-out. The
-       *   call sends no request, since no session cookie reaches Tempo ID there, and waits for no
-       *   authorization in progress, which can wait for the read.
+       *   call sends no account read, since no session cookie reaches Tempo ID there, and waits for
+       *   no authorization in progress, which can wait for the read. If the load finds an expired
+       *   session, it revokes the session's refresh token in the background.
        * @throws {SignedOutError} Outside a page, when Tempo ID refuses the access token and the
        *   refresh token. `cause` holds the refresh's `RequestError`. On a page, the read sends the
        *   session cookie instead.
@@ -2351,7 +2352,7 @@ export function create<
    * shares the page's session without its DPoP key, leaves the read to the cookie, as does a page whose
    * session holds no live access token. Returns `undefined` then, and on a page without a session.
    * Outside a page, an instance without a session throws `SignedOutError` after one load of the
-   * session, and sends no request.
+   * session, and sends no account read. The load revokes an expired session's refresh token.
    */
   async function ownAccessToken() {
     const page = Api.page()
@@ -2359,7 +2360,7 @@ export function create<
     await context.session.load()
     const current = context.session.get()
     // Outside a page, no session cookie reaches Tempo ID, so a read without a session's token can
-    // only be refused, and the call throws without a request. It waits for no authorization in
+    // only be refused, and the call throws without an account read. It waits for no authorization in
     // progress, which can itself wait for the read, such as from the instance's `fetch`, and the
     // one load above is its only read of the store.
     if (!current && page === undefined) throw new SignedOutError()
