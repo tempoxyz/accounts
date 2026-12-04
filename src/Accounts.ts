@@ -2358,12 +2358,17 @@ export function create<
   // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let exchanging: Promise<Session.Any | undefined> | undefined
-  // The refresh in progress after a refusal, by the refused access token, with when its request
-  // read that access token. Every later refusal of that access token awaits it, so a refresh that
-  // fails is sent once, not once for each refusal.
+  // The refreshes in progress after a refusal, by the refused access token, in the order of when
+  // their requests read that access token. Each refusal of that access token awaits the first one
+  // whose request read it no earlier, so a refresh that fails is sent once, not once for each
+  // refusal. `startedAt` is when the refresh started, after the refusal.
   const recovering = new Map<
     string,
-    { promise: Promise<Session.Any | undefined>; requestedAt: number }
+    {
+      promise: Promise<Session.Any | undefined>
+      requestedAt: number
+      startedAt: number
+    }[]
   >()
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
@@ -2560,21 +2565,35 @@ export function create<
     // refresh after a refusal of the same access token, whose tokens replace that access token.
     const { refusedToken, requestedAt } = options
     if (refusedToken !== undefined && requestedAt !== undefined) {
-      const pending = recovering.get(refusedToken)
-      if (pending && requestedAt <= pending.requestedAt) return pending.promise
+      const entries = recovering.get(refusedToken) ?? []
+      const joined = entries.find((entry) => requestedAt <= entry.requestedAt)
+      if (joined) return joined.promise
       // The pending refresh can adopt tokens that another context received before this request
-      // read its access token. After it, this refresh checks them against its own read time, and
-      // sends no request for tokens that the pending refresh received. A failure is shared. Later
-      // refusals that read the access token no later than this request join this refresh.
+      // read its access token. After it, this refresh checks them against its own read time. It
+      // sends no request for tokens that were received after the pending refresh started, since the
+      // API refused the access token before them. A failure is shared.
+      const pending = entries.at(-1)
       const promise: Promise<Session.Any | undefined> = (
         pending
-          ? pending.promise.then(() => Core.refresh(context, options))
+          ? pending.promise.then((session) =>
+              !session ||
+              (session.receivedAt !== undefined &&
+                session.receivedAt >= pending.startedAt)
+                ? session
+                : Core.refresh(context, options),
+            )
           : Core.refresh(context, options)
       ).finally(() => {
-        if (recovering.get(refusedToken)?.promise === promise)
-          recovering.delete(refusedToken)
+        const rest = (recovering.get(refusedToken) ?? []).filter(
+          (entry) => entry.promise !== promise,
+        )
+        if (rest.length > 0) recovering.set(refusedToken, rest)
+        else recovering.delete(refusedToken)
       })
-      recovering.set(refusedToken, { promise, requestedAt })
+      recovering.set(refusedToken, [
+        ...entries,
+        { promise, requestedAt, startedAt: Date.now() },
+      ])
       return promise
     }
     if (requestedAt !== undefined) return Core.refresh(context, options)
