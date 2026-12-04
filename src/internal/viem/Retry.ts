@@ -57,6 +57,12 @@ export type Spend = {
   token: Address.Address
 }
 
+/**
+ * Ends a hold of {@link resends}, such as that of a send after a fix. A second call changes
+ * nothing.
+ */
+export type Release = () => void
+
 /** The transactions that one transport of a retry sent, which the calls of its clients read. */
 type Sent = {
   /** The transactions that wait for the node's answer. */
@@ -360,16 +366,17 @@ export declare namespace wrap {
      */
     follows?: ((account: unknown) => boolean) | undefined
     /**
-     * Shows the screen that resolves `failure`, and resolves once the transaction can send again.
-     * Rejects when the user closes it. `parameters` is the call's first argument, such as a
-     * transfer's `amount` and `token`, and `state` is what `snapshot` returned when the call started.
+     * Shows the screen that resolves `failure`, and resolves once the transaction can send again,
+     * with the end of its hold of the send, as {@link attempt} reads it. Rejects when the user
+     * closes it. `parameters` is the call's first argument, such as a transfer's `amount` and
+     * `token`, and `state` is what `snapshot` returned when the call started.
      */
     fix: (
       failure: Failure,
       error: unknown,
       parameters: unknown,
       state: unknown,
-    ) => Promise<void>
+    ) => Promise<Release | undefined | void>
     /** Rejects a call that waits for a fix with the signal's reason, before it sends again. */
     signal: AbortSignal | undefined
     /** The members of the target that are its settings, not its actions. */
@@ -392,7 +399,8 @@ export declare namespace wrap {
 /**
  * Calls `send`, and after a rejection with a failure of an enabled kind, runs `options.fix`, then
  * calls `send` again. Each kind retries once, so a second failure of the kind rejects. A result that
- * is no promise returns as it is.
+ * is no promise returns as it is. The fix can resolve with the end of its hold of the next send,
+ * which runs once that send settles, before a fix of its own failure, or at once if it never sends.
  *
  * @example
  * ```ts
@@ -405,20 +413,43 @@ export function attempt<value>(
 ): value {
   const { classify, enabled, fix, signal, surface } = options
 
-  /** Calls `send`, and retries after a failure of a kind outside `tried`. */
-  function call(tried: ReadonlySet<Kind>): unknown {
-    const result = send()
+  /**
+   * Calls `send`, and retries after a failure of a kind outside `tried`. `release` ends the hold of
+   * the fix that let `send` run again, once its send settles.
+   */
+  function call(tried: ReadonlySet<Kind>, release?: Release | void): unknown {
+    let result: unknown
+    try {
+      result = send()
+    } finally {
+      if (!(result instanceof Promise)) release?.()
+    }
     if (!(result instanceof Promise)) return result
-    return result.catch(async (error: unknown) => {
-      const failure = classify(error)
-      if (!failure || tried.has(failure.kind) || !enabled(failure.kind))
-        throw surface ? surface(error) : error
-      // A fix that another call started serves this one too, so this call's signal ends its own
-      // wait, and stops its own send.
-      await abortable(fix(failure, error), { signal })
-      if (signal?.aborted) throw aborted(signal)
-      return call(new Set([...tried, failure.kind]))
-    })
+    return result
+      .finally(() => release?.())
+      .catch(async (error: unknown) => {
+        const failure = classify(error)
+        if (!failure || tried.has(failure.kind) || !enabled(failure.kind))
+          throw surface ? surface(error) : error
+        // A fix that another call started serves this one too, so this call's signal ends its own
+        // wait, and stops its own send. A fix that resolves after the abort holds a send that never
+        // follows, so its hold ends.
+        const fixing = fix(failure, error)
+        const held = await abortable(fixing, { signal }).catch(
+          (reason: unknown) => {
+            void fixing.then(
+              (late) => late?.(),
+              () => undefined,
+            )
+            throw reason
+          },
+        )
+        if (signal?.aborted) {
+          held?.()
+          throw aborted(signal)
+        }
+        return call(new Set([...tried, failure.kind]), held)
+      })
   }
 
   return call(new Set()) as value
@@ -431,10 +462,13 @@ export declare namespace attempt {
     /** Returns whether a failure of `kind` retries. */
     enabled: (kind: Kind) => boolean
     /**
-     * Shows the screen that resolves `failure`, and resolves once `send` can run again. Rejects when
-     * the user closes it.
+     * Shows the screen that resolves `failure`, and resolves once `send` can run again, with the end
+     * of its hold of that send. Absent, the fix holds nothing. Rejects when the user closes it.
      */
-    fix: (failure: Failure, error: unknown) => Promise<void>
+    fix: (
+      failure: Failure,
+      error: unknown,
+    ) => Promise<Release | undefined | void>
     /** Rejects a call that waits for a fix with the signal's reason, before it sends again. */
     signal: AbortSignal | undefined
     /**
@@ -551,6 +585,37 @@ type Call = {
 }
 
 /**
+ * Returns whether the limit of `token` pays the network fee of a call besides its spend: whether
+ * `options.feeToken` is `token`, or, without a fee token, what `options.pays` reads, such as
+ * whether `token` is a `USD` stablecoin. A call with a fee token reads nothing.
+ *
+ * @example
+ * ```ts
+ * const charged = await Retry.charges(token, {
+ *   feeToken: undefined,
+ *   pays: () => Promise.resolve(true),
+ * }) // true
+ * ```
+ */
+export async function charges(
+  token: Address.Address,
+  options: charges.Options,
+): Promise<boolean> {
+  const { feeToken, pays } = options
+  if (feeToken) return Address.isEqual(feeToken, token)
+  return await pays()
+}
+
+export declare namespace charges {
+  type Options = {
+    /** The token that pays the call's fees, such as its `feeToken`. Absent without one. */
+    feeToken: Address.Address | undefined
+    /** Reads whether `token` pays network fees, for a call without a fee token. */
+    pays: () => Promise<boolean>
+  }
+}
+
+/**
  * Returns the limits of `authorization` whose spending counts toward the refusal of
  * `options.refused`. Each transaction spends part of a limit that pays only network fees, so such a
  * limit counts for no refusal that names a spend. It counts for a refusal of the fee payment, and
@@ -624,6 +689,81 @@ export declare namespace within {
 }
 
 /**
+ * Returns the amount that a new access key's limit adds to the old limit of the token of `spend`,
+ * which a spending limit refused. A new access key holds no spend, so only the whole limit decides.
+ *
+ * | `within`    | `band`  | Returns                            |
+ * | ----------- | ------- | ---------------------------------- |
+ * | `false`     | any     | `spend`                            |
+ * | `true`      | `true`  | {@link fees} of the token of `spend` |
+ * | `true`      | `false` | `undefined`                        |
+ * | `undefined` | any     | `undefined`                        |
+ *
+ * @example
+ * ```ts
+ * const raise = Retry.raise({ amount: 2_000_000n, token }, { band: false, within: false })
+ * // { amount: 2000000n, token }
+ * ```
+ */
+export function raise(spend: Spend, options: raise.Options): Spend | undefined {
+  const { band, within } = options
+  if (within === false) return spend
+  if (within === true && band) return { amount: fees, token: spend.token }
+  return undefined
+}
+
+export declare namespace raise {
+  type Options = {
+    /**
+     * Whether the fee allowance takes the spend above the whole limit, whose token pays the fee. A
+     * sponsor or another token can pay the fee instead.
+     */
+    band: boolean
+    /** Whether the whole limit holds the spend, as {@link within} returns it. */
+    within: boolean | undefined
+  }
+}
+
+/**
+ * Returns `limits` with the limit of `options.token` that the access key has left. The chain's
+ * remaining limit counts the spend of earlier sends, the reset of a periodic limit, and an update
+ * of the limit. Without `options.remaining`, such as for an access key that the chain does not
+ * hold yet, returns `limits` as they are.
+ *
+ * @example
+ * ```ts
+ * const limits = Retry.rest([{ limit: 3_000_000n, token }], { remaining: 1_000_000n, token })
+ * // [{ limit: 1000000n, token }]
+ * ```
+ */
+export function rest<const limit extends rest.Limit>(
+  limits: readonly limit[] | undefined,
+  options: rest.Options,
+): readonly (limit | rest.Limit)[] | undefined {
+  const { remaining, token } = options
+  if (remaining === undefined) return limits
+  return limits?.map((entry) =>
+    Address.isEqual(entry.token, token)
+      ? { ...entry, limit: remaining }
+      : entry,
+  )
+}
+
+export declare namespace rest {
+  type Limit = { limit: bigint | `0x${string}`; token: `0x${string}` }
+
+  type Options = {
+    /**
+     * The limit of `token` that the chain holds for the access key, in base units. Absent for an
+     * access key that the chain does not hold.
+     */
+    remaining: bigint | undefined
+    /** The token's address. */
+    token: Address.Address
+  }
+}
+
+/**
  * Returns what a retry does with the headless renewal of an expired access key, and whether the retry
  * revokes the renewal's refresh token. A sign-in or a sign-out that replaced the chain's access key
  * during the renewal supersedes it, and the renewal's own change ends its tokens. Another retry's
@@ -686,6 +826,117 @@ export declare namespace renewal {
     action: 'abort' | 'commit' | 'fallback' | 'supersede'
     /** Whether the retry revokes the renewal's refresh token itself. */
     revoke: boolean
+  }
+}
+
+/**
+ * Creates the record of the sends that a retry lets each access key send again, by the access key's
+ * address: each holds from the check that lets it send until the send settles. The checks of one
+ * access key run one at a time, so a check reads the chain after the sends of the checks before it.
+ *
+ * @example
+ * ```ts
+ * const resends = Retry.resends()
+ * const release = await resends.check(keyId, async () => {
+ *   await resends.settled(keyId, { timeout: 30_000 })
+ *   return resends.hold(keyId)
+ * })
+ * ```
+ */
+export function resends(): resends.ReturnType {
+  // The holds of each access key whose send has not settled, by the access key's address in
+  // lowercase.
+  const holds = new Map<string, Set<Promise<void>>>()
+  // The latest check of each access key, which the next check of the access key waits for.
+  const checks = new Map<string, Promise<void>>()
+
+  function check<value>(accessKey: string, fn: () => Promise<value>) {
+    const key = accessKey.toLowerCase()
+    const result = (checks.get(key) ?? Promise.resolve()).then(fn)
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    checks.set(key, tail)
+    void tail.then(() => {
+      if (checks.get(key) === tail) checks.delete(key)
+    })
+    return result
+  }
+
+  function hold(accessKey: string): Release {
+    const key = accessKey.toLowerCase()
+    let end: () => void = () => undefined
+    const held = new Promise<void>((resolve) => {
+      end = resolve
+    })
+    let entries = holds.get(key)
+    if (!entries) holds.set(key, (entries = new Set()))
+    entries.add(held)
+    return () => {
+      end()
+      entries.delete(held)
+      if (entries.size === 0 && holds.get(key) === entries) holds.delete(key)
+    }
+  }
+
+  async function settled(
+    accessKey: string,
+    options: { signal?: AbortSignal | undefined; timeout: number },
+  ) {
+    const { signal, timeout } = options
+    const key = accessKey.toLowerCase()
+    if (!holds.get(key)?.size) return true
+    if (signal?.aborted) return false
+
+    let stop: () => void = () => undefined
+    const stopped = new Promise<true>((resolve) => {
+      stop = () => resolve(true)
+    })
+    const timer = setTimeout(stop, timeout)
+    signal?.addEventListener('abort', stop, { once: true })
+    try {
+      // A hold that starts during the wait counts too.
+      for (
+        let entries = holds.get(key);
+        entries?.size;
+        entries = holds.get(key)
+      )
+        if (
+          await Promise.race([Promise.all(entries).then(() => false), stopped])
+        )
+          return false
+      return true
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', stop)
+    }
+  }
+
+  return { check, hold, settled }
+}
+
+export declare namespace resends {
+  type ReturnType = {
+    /**
+     * Runs `fn` once each earlier check of `accessKey` settled, and returns its result. A hold that
+     * `fn` takes counts for each later check.
+     */
+    check: <value>(
+      accessKey: string,
+      fn: () => Promise<value>,
+    ) => Promise<value>
+    /** Holds a send of `accessKey` until the returned function ends the hold. */
+    hold: (accessKey: string) => Release
+    /**
+     * Resolves with `true` once no send of `accessKey` holds it, also one that a hold during the
+     * wait added. Resolves with `false` once `options.timeout` passes, in milliseconds, or once
+     * `options.signal` aborts.
+     */
+    settled: (
+      accessKey: string,
+      options: { signal?: AbortSignal | undefined; timeout: number },
+    ) => Promise<boolean>
   }
 }
 

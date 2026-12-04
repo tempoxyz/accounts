@@ -380,9 +380,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The failure that each screen resolves, the account of its deposit, and, outside a page, the
       // balance that its deposit reaches.
       const resolving = new WeakMap<machines.screen.Actor, Screen>()
-      // The spend that the call of each raised limit sends with the new access key, by the access
-      // key's address, so a call that the new access key replaced counts it as spent.
-      const reserved = new Map<string, Retry.Spend>()
+      // The sends that each retry lets an access key send again, until each settles. A check of a
+      // spent limit reads the chain after them, and a sign-in commits the access key that replaces
+      // theirs only after them, so none signs with an access key that its check did not read.
+      const resends = Retry.resends()
       // The clients without overrides beyond `chainId`, one for each chain.
       const clients = new Map<number, viem.Client>()
       // The refusals of `refuse` for the instance's session, whose call's rejection starts the read
@@ -1812,11 +1813,46 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         },
       ) {
         const { chainId, feeToken, transport } = options
-        if (feeToken) return Address.isEqual(feeToken, token) ? Retry.fees : 0n
-        const paying = await pays(token, { chainId, transport }).catch(
-          () => false,
-        )
-        return paying ? Retry.fees : 0n
+        const charged = await Retry.charges(token, {
+          feeToken,
+          pays: () => pays(token, { chainId, transport }).catch(() => false),
+        })
+        return charged ? Retry.fees : 0n
+      }
+
+      /**
+       * Returns the limit of `options.token` that `accessKey` has left on the chain of
+       * `options.chainId`, read through `options.transport` in one round. The chain counts each
+       * send, the reset of a periodic limit at the time of its latest block, and each update of the
+       * limit. Returns `undefined` for an access key that the chain does not hold yet, whose signed
+       * limit stands, and for a failed read.
+       */
+      async function remaining(
+        accessKey: NonNullable<Session.Any['accessKey']>,
+        options: {
+          chainId: number
+          token: `0x${string}`
+          transport: Transport
+        },
+      ) {
+        const { chainId, token, transport } = options
+        const { keyId } = accessKey.keyAuthorization
+        const client = createClient({ chain: chainOf(chainId), transport })
+        const read = await Promise.all([
+          Actions.accessKey.getMetadata(client, {
+            accessKey: keyId,
+            account: accessKey.account,
+          }),
+          Actions.accessKey.getRemainingLimit(client, {
+            accessKey: keyId,
+            account: accessKey.account,
+            token,
+          }),
+        ]).catch(() => undefined)
+        if (!read) return undefined
+        const [metadata, limit] = read
+        if (!Address.isEqual(metadata.address, keyId)) return undefined
+        return limit.remaining
       }
 
       /**
@@ -1878,6 +1914,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           allowance: Promise<bigint>
           chainId: number
           error: unknown
+          /**
+           * Holds the send of the call that started the screen, with the new access key's address,
+           * at the approval. Absent for a call that sends again only after a deposit.
+           */
+          hold?: ((accessKey: string) => void) | undefined
           /** The amount that the new access key's limit of its token adds to the old limit. */
           raise?: Retry.Spend | undefined
           /** The balance that a deposit needs, in the token's units. Absent for no deposit. */
@@ -1885,8 +1926,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           /** The screen, whose `funding` the fix sets outside a page. */
           screen: Screen
           signal: AbortSignal | undefined
-          /** The spend that the call of a raised limit sends with the new access key. Absent for no raise. */
-          spend?: Retry.Spend | undefined
           /** The session that the call started with. Absent for a call without one. */
           state: Session.Any | undefined
         },
@@ -1896,11 +1935,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           allowance,
           chainId,
           error,
+          hold,
           needs,
           raise,
           screen,
           signal,
-          spend,
           state,
         } = options
         // The screens load from chunks of their own, so a bundle of the client holds them only once
@@ -2223,25 +2262,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const granted = KeyAuthorization.fromRpc(
             session.accessKey.keyAuthorization,
           )
-          if (raise && spend) {
-            // The oldest entry goes first, so a long-running process holds a bounded set.
-            if (reserved.size >= registeredLimit)
-              reserved.delete(reserved.keys().next().value!)
-            reserved.set(
-              session.accessKey.keyAuthorization.keyId.toLowerCase(),
-              spend,
-            )
-          }
-          // The user's access keys on other chains stay, since this sign-in only adds an access key
-          // on this chain. A switch during the sign-in leaves the session on another chain, so the
-          // commit moves the new access key to `accessKeys`. They come from the latest session of the
-          // same user, so a retry on another chain that committed during this one stays.
-          const latest = context.session.get()
-          const held = Session.same(latest, before) ? latest : before
-          const others = [held.accessKey, ...(held.accessKeys ?? [])].filter(
-            (entry): entry is NonNullable<typeof entry> =>
-              !!entry && Number(entry.chainId) !== chainId,
-          )
+          const { keyId } = session.accessKey.keyAuthorization
+          // The call that started the screen sends again with the new access key, so a check of the
+          // new access key's limit reads the chain after that send.
+          hold?.(keyId)
           const next =
             kept !== undefined && granted.expiry && granted.expiry >= kept
               ? {
@@ -2252,24 +2276,49 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   },
                 }
               : session
-          // The session follows the instance's chain, so an access key on another chain, such as a
-          // named chain's client, or after a switch during the sign-in, waits in `accessKeys`.
-          const moved = InternalSession.toChain(
-            others.length ? { ...next, accessKeys: others } : next,
-            { chainId: context.chain.get() },
-          )
-          // An access key on another chain than the instance's leaves the account that the instance
-          // read on its own chain in place.
-          await change.commit(
-            moved.accessKey ||
-              moved === next ||
-              Session.guest(moved) ||
-              !Session.same(latest, moved) ||
-              !latest.account ||
-              latest.accessKey
-              ? moved
-              : { ...moved, account: latest.account },
-          )
+          /** Commits the session of the new access key. */
+          const commit = async () => {
+            // The user's access keys on other chains stay, since this sign-in only adds an access
+            // key on this chain. A switch during the sign-in leaves the session on another chain, so
+            // the commit moves the new access key to `accessKeys`. They come from the latest session
+            // of the same user, so a retry on another chain that committed during this one stays.
+            const latest = context.session.get()
+            const held = Session.same(latest, before) ? latest : before
+            const others = [held.accessKey, ...(held.accessKeys ?? [])].filter(
+              (entry): entry is NonNullable<typeof entry> =>
+                !!entry && Number(entry.chainId) !== chainId,
+            )
+            // The session follows the instance's chain, so an access key on another chain, such as a
+            // named chain's client, or after a switch during the sign-in, waits in `accessKeys`.
+            const moved = InternalSession.toChain(
+              others.length ? { ...next, accessKeys: others } : next,
+              { chainId: context.chain.get() },
+            )
+            // An access key on another chain than the instance's leaves the account that the
+            // instance read on its own chain in place.
+            await change.commit(
+              moved.accessKey ||
+                moved === next ||
+                Session.guest(moved) ||
+                !Session.same(latest, moved) ||
+                !latest.account ||
+                latest.accessKey
+                ? moved
+                : { ...moved, account: latest.account },
+            )
+          }
+          // A send that a check let the replaced access key send again signs with the access key
+          // that the session holds at its preparation. So the commit waits for those sends, up to
+          // `sendLimit`, and the checks of the replaced access key run after the commit, which
+          // read the new access key.
+          const replaced = accessKeyOn(context.session.get(), { chainId })
+            ?.keyAuthorization.keyId
+          if (!replaced || Address.isEqual(replaced, keyId))
+            return await commit()
+          await resends.check(replaced, async () => {
+            await resends.settled(replaced, { timeout: sendLimit })
+            await commit()
+          })
         }
         // A renewal is an authorization of the browser's Tempo ID session, so the status shows
         // `reauthorizing` with the expired session until the commit, as a renewal at a mount does.
@@ -2355,13 +2404,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
 
       /**
        * Resolves `failure` of a transaction or a payment that the session's access key sent on the
-       * chain of `options.chainId`, and resolves once it can send again. Concurrent failures that one
-       * screen resolves share it: a deposit of one token to one account on one chain, or one sign-in
-       * on one chain.
+       * chain of `options.chainId`, and resolves once it can send again, with the end of the hold of
+       * that send, which the retry calls once the send settles. Concurrent failures that one screen
+       * resolves share it: a deposit of one token to one account on one chain, or one sign-in on one
+       * chain.
        * A spent limit requests a higher limit for a send above the whole limit that Viem's error
        * names. It rejects with `options.error`, without a screen, for a call above the whole limit
        * without that error, and for a refusal without an amount when the access key spent none of
-       * its limits. It resolves without a screen once an earlier sign-in replaced the access key.
+       * its limits. It resolves without a screen once an earlier sign-in replaced the access key, and
+       * the limit that the chain holds for the new access key holds the spend.
        * Outside a page, a deposit shares the sign-in, then waits for its own balance. It rejects with
        * `options.error` for a balance without an amount and token, and with `RetryAccountError` once
        * the session holds another user or account.
@@ -2376,11 +2427,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           error: unknown
           /** The fee token of the client that sent the call, such as its own `feeToken`. */
           feeToken?: unknown
-          /**
-           * Whether the call joined another call's sign-in, whose call spends part of the new access
-           * key's limit. Defaults to `false`.
-           */
-          joined?: boolean | undefined
           /**
            * Whether the failure's `amount` holds the fee already, such as a shortfall that a shared
            * deposit left. Defaults to `false`.
@@ -2401,7 +2447,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           /** Reads the spending of the access key on the chain. */
           transport: Transport
         },
-      ) {
+      ): Promise<Retry.Release | undefined> {
         const { address, chainId, error, parameters, signal, transport } =
           options
         // A new access key with the same limits sends no more than a whole limit, so a call above
@@ -2420,30 +2466,29 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           named !== undefined && Retry.refused(error) === undefined
         // The amount that the new access key's limit of its token adds to the old limit.
         let raise: Retry.Spend | undefined
+        // The token that pays the call's fees: the call's `feeToken` or the client's, else the
+        // options' or the chain's. Absent without one, so the token of a `USD` spend pays them.
+        const feeToken = feeTokenOf(
+          chainId,
+          (parameters as { feeToken?: unknown } | undefined)?.feeToken ??
+            options.feeToken,
+        )
         // Whether `limits` hold a named spend within a fee allowance of its whole limit, which the
-        // fee takes. The limit of a token that pays the transaction's fee pays the fee too. The
+        // fee takes. Only the limit of the token that pays the transaction's fee pays the fee. The
         // relay's fee payer pays each fee of a chain with a relay route. Only that band reads the
-        // token.
+        // token, and only for a call without a fee token.
         let paying = options.paying
         const band = async (limits: Parameters<typeof Retry.within>[0]) =>
           !!named &&
           !options.relayed &&
           !Retry.within(limits, { fees: Retry.fees, parameters: named }) &&
-          (await (paying ??= pays(named.token, { chainId, transport }).catch(
-            () => false,
-          )))
-        // Returns the limits of `accessKey` that hold this call's spend. The call that raised a limit
-        // sends its spend with the new access key, so only the rest of that limit holds this call's.
-        const unreserved = (accessKey: NonNullable<typeof current>) => {
-          const spend = reserved.get(
-            accessKey.keyAuthorization.keyId.toLowerCase(),
-          )
-          return accessKey.keyAuthorization.limits?.map((entry) =>
-            spend && Address.isEqual(entry.token, spend.token)
-              ? { ...entry, limit: BigInt(entry.limit) - spend.amount }
-              : entry,
-          )
-        }
+          (await Retry.charges(named.token, {
+            feeToken,
+            pays: () =>
+              (paying ??= pays(named.token, { chainId, transport }).catch(
+                () => false,
+              )),
+          }))
         // Returns the session, once it holds the user and account that failed. The retry sends only
         // from the account that failed, and the session can change to another user or account
         // during the read of `band`.
@@ -2460,27 +2505,57 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             throw new RetryAccountError({ cause: error, kind: failure.kind })
           return after
         }
-        // Whether the session's access key, such as one that another call's sign-in granted,
-        // sends the named spend of a refused limit, with the fee that the band holds.
-        const fits = async () => {
+        // Holds the call's send with the session's access key, once the checks of that access key
+        // before it settled, and returns the end of the hold. With `checks`, a named spend of a
+        // refused limit waits for the sends that hold the access key, such as that of the call that
+        // started a sign-in, and the limit that the chain holds after their spend decides. Returns
+        // `undefined` for a spend above that limit, with the fee that the band holds. A commit
+        // during the check replaced the access key, so the check runs again.
+        const resend = async (
+          checks: boolean,
+        ): Promise<Retry.Release | undefined> => {
           const next = accessKeyOn(context.session.get(), { chainId })
-          if (failure.kind !== 'limit' || !named || !next) return true
-          const limits = unreserved(next)
-          if (Retry.within(limits, { parameters: named }) === false)
-            return false
-          const fee = await band(limits)
-          same()
-          return !fee
+          if (!next) return () => undefined
+          const { keyId } = next.keyAuthorization
+          const result = await resends.check(keyId, async () => {
+            if (checks && failure.kind === 'limit' && named) {
+              await resends.settled(keyId, { signal, timeout: sendLimit })
+              const limits = Retry.rest(next.keyAuthorization.limits, {
+                remaining: await remaining(next, {
+                  chainId,
+                  token: named.token,
+                  transport,
+                }),
+                token: named.token,
+              })
+              const fits =
+                Retry.within(limits, { parameters: named }) !== false &&
+                !(await band(limits))
+              same()
+              if (!fits) return 'refused'
+            }
+            if (signal?.aborted) throw Retry.aborted(signal)
+            const latest = accessKeyOn(context.session.get(), { chainId })
+            if (
+              !latest ||
+              !Address.isEqual(latest.keyAuthorization.keyId, keyId)
+            )
+              return 'replaced'
+            return resends.hold(keyId)
+          })
+          if (result === 'replaced') return await resend(checks)
+          if (result === 'refused') return undefined
+          return result
         }
-        // Signs in again from the access key that another call's sign-in granted, whose limit the
-        // call's spend is above.
-        const again = (): Promise<void> =>
-          fix_joined(failure, {
+        // Sends again with the access key that another call's sign-in granted, if its limit holds
+        // the call's spend, else signs in again from it.
+        const again = async (): Promise<Retry.Release | undefined> =>
+          (await resend(true)) ??
+          (await fix_joined(failure, {
             ...options,
-            joined: true,
             paying,
             state: same(),
-          })
+          }))
         if (failure.kind === 'limit' && before && current) {
           // A sign-in that ended since the call started replaced the access key, which the retry
           // sends with, so a second sign-in would replace it again. The retry sends only from the
@@ -2508,48 +2583,45 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               })
             return true
           }
-          if (replaced()) return (await fits()) ? undefined : await again()
+          if (replaced()) return await again()
           // The call's own `amount` counts only without Viem's error, since a fee refusal, or the
           // amount of a mint or a DEX call, is not the limited spend. A refusal that names no spend,
           // with Viem's error or without it, can be one of the fee payment, which a new access key
           // resolves.
-          // The new access key holds no spend, so its limit derives from the whole limit. The rest
-          // of a raised limit decides only whether the replaced access key holds this call's spend.
+          // The new access key holds no spend, so only the whole limit decides its limit, also for
+          // a call whose spend the rest of another call's new access key did not hold.
           const limits = current.keyAuthorization.limits
           const within = Retry.within(limits, {
             parameters: named === undefined ? parameters : named,
           })
-          // A named spend within the whole limit, whose fee the limit pays too, needs a higher limit.
-          // So does a joined call, since `fits` found the rest of the raised limit below its spend
-          // and fee. A later call reads the whole limit, as the chain holds the raising call's spend.
-          const fee =
-            within === true &&
-            (!!options.joined || (!requested && (await band(limits))))
           // Only a spend that Viem's error or a transaction request's transfer names raises a limit,
           // since the call's own `amount` can be that of a mint or a DEX call, which spends none of
-          // the limit. A spend within the
-          // whole limit raises it by the fee allowance alone, since a sponsor or another token can
-          // pay the fee.
-          if (named && within === false) raise = named
-          else if (named && fee)
-            raise = { amount: Retry.fees, token: named.token }
-          else if (
-            within === false ||
-            ((within === undefined || requested) &&
-              !(
-                failure.spent &&
-                Address.isEqual(failure.spent, current.keyAuthorization.keyId)
-              ) &&
-              !(await spent(current, {
-                chainId,
-                limits: Retry.counted(current.keyAuthorization, {
-                  refused: requested ? undefined : named,
-                }),
-                transport,
-              }).catch(() => true)))
+          // the limit. A named spend within the whole limit, whose fee the limit pays too, raises it
+          // by the fee allowance alone, since a sponsor or another token can pay the fee.
+          raise = named
+            ? Retry.raise(named, {
+                band: within === true && !requested && (await band(limits)),
+                within,
+              })
+            : undefined
+          if (
+            !raise &&
+            (within === false ||
+              ((within === undefined || requested) &&
+                !(
+                  failure.spent &&
+                  Address.isEqual(failure.spent, current.keyAuthorization.keyId)
+                ) &&
+                !(await spent(current, {
+                  chainId,
+                  limits: Retry.counted(current.keyAuthorization, {
+                    refused: requested ? undefined : named,
+                  }),
+                  transport,
+                }).catch(() => true))))
           )
             throw error
-          if (replaced()) return (await fits()) ? undefined : await again()
+          if (replaced()) return await again()
         }
         // Outside a page, a deposit signs in, so it sends only from the user and account that
         // failed, as a limit does. Its funding hint is the balance that the transaction needs, so a
@@ -2585,11 +2657,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           !options.inclusive
             ? fee(failure.token, {
                 chainId,
-                feeToken: feeTokenOf(
-                  chainId,
-                  (parameters as { feeToken?: unknown } | undefined)
-                    ?.feeToken ?? options.feeToken,
-                ),
+                feeToken,
                 transport: options.transport,
               })
             : Promise.resolve(0n)
@@ -2631,6 +2699,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const joined = fixes.get(key)
         const shared = joined && !machines.settled(joined.getSnapshot())
         const screen: Screen = { address, failure }
+        // The hold of the call's send with the new access key of its own screen, which the fix takes
+        // at the approval, while the call still waits. A deposit's call sends only after the
+        // deposit, so it holds the access key then.
+        let sending: Retry.Release | undefined
         const actor = shared
           ? joined
           : createActor(
@@ -2642,11 +2714,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       allowance,
                       chainId,
                       error,
+                      hold:
+                        failure.kind === 'balance'
+                          ? undefined
+                          : (accessKey) => {
+                              if (!signal?.aborted)
+                                sending = resends.hold(accessKey)
+                            },
                       needs,
                       raise,
                       screen,
                       signal: args.signal,
-                      spend: named ?? undefined,
                       state: before,
                     }),
                   ),
@@ -2656,15 +2734,23 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         fixes.set(key, actor)
         if (!shared) resolving.set(actor, screen)
         try {
-          await join(actor, { signal })
-        } finally {
-          if (fixes.get(key) === actor) fixes.delete(key)
+          try {
+            await join(actor, { signal })
+          } finally {
+            if (fixes.get(key) === actor) fixes.delete(key)
+          }
+          held()
+        } catch (reason) {
+          // A call that left, or whose session changed, sends nothing again.
+          sending?.()
+          throw reason
         }
-        held()
-        // A sign-in that another call started requests that call's limits, which can be below
-        // this call's spend.
-        if (shared && !(await fits())) await again()
-        if (failure.kind !== 'balance') return
+        if (failure.kind !== 'balance') {
+          // A sign-in that another call started requests that call's limits, which can be below
+          // this call's spend, and that call spends part of them.
+          if (shared) return await again()
+          return sending ?? (await resend(false))
+        }
         const resolved = resolving.get(actor)!
         // Outside a page, the screen settles at the approval of its grant, so a limit that shares
         // the grant does not wait. Each balance of the deposit's token and account waits for one
@@ -2704,7 +2790,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           same()
         }
         // The deposit of its own screen funds the call.
-        if (resolved === screen) return
+        if (resolved === screen) return await resend(false)
         // A balance can join a screen whose deposit funds another amount, or, outside a page, the
         // grant of another failure, which funds another token or account, or none. A deposit can
         // hold more than its screen asked for, and the screen's own call can spend it first, so
@@ -2719,7 +2805,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         })()
         if (lacking === undefined || lacking <= 0n) {
           if (!page) same()
-          return
+          return await resend(false)
         }
         // A deposit page signs in for no access key, so the call's session, such as none for a
         // payer's named `account`, stays.
@@ -3693,10 +3779,10 @@ export declare namespace viem {
      */
     errorName: (error: unknown) => string | undefined
     /**
-     * Shows the screen that resolves `failure`, and resolves once the payment can send again: the
-     * deposit page for a balance, and a sign-in for a new access key for an access key or its
-     * limit. Joins the screen of another failure that it resolves too. Rejects with
-     * {@link RetryClosedError} when the user closes it.
+     * Shows the screen that resolves `failure`, and resolves once the payment can send again, with
+     * the end of the hold of that send: the deposit page for a balance, and a sign-in for a new
+     * access key for an access key or its limit. Joins the screen of another failure that it
+     * resolves too. Rejects with {@link RetryClosedError} when the user closes it.
      */
     fix: (
       failure: Retry.Failure,
@@ -3712,7 +3798,7 @@ export declare namespace viem {
         /** The session that the payment started with. */
         state: Session.Any | undefined
       },
-    ) => Promise<void>
+    ) => Promise<Retry.Release | undefined>
     /**
      * Returns the kinds of failure that retry on the chain of `chainId`: its options' `retry`, with
      * `call` over it. Returns `false` for none, and outside a page without the `device` plugin.
