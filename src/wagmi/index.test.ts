@@ -1898,6 +1898,94 @@ describe('tempoId', () => {
       }
     `)
   })
+
+  test('returns no accounts from `eth_accounts` and `getAccounts` on a denied restore, and still rejects on a server error', async () => {
+    const makeConfig = (error: Accounts.RequestError) => {
+      let restores = 0
+      return createConfig({
+        chains: [tempo, tempoModerato],
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              Plugin.from({
+                hooks: {
+                  restore() {
+                    restores += 1
+                    if (restores > 1) return Promise.resolve()
+                    return Promise.reject(error)
+                  },
+                },
+                id: 'callback',
+              }),
+            ],
+            store: Store.memory(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: {
+          [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+          [tempoModerato.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+        },
+      })
+    }
+    const denied = () =>
+      new Accounts.RequestError({
+        code: 'access_denied',
+        message: 'User denied access',
+        status: 0,
+      })
+    const failed = () =>
+      new Accounts.RequestError({
+        code: 'server_error',
+        message: 'Temporary failure',
+        status: 500,
+      })
+
+    const providerConnector = makeConfig(denied()).connectors[0]!
+    const provider = await providerConnector.getProvider()
+    await provider.request({ method: 'eth_chainId' })
+    const rpcDenied = await provider.request({ method: 'eth_accounts' })
+
+    const accountsConnector = makeConfig(denied()).connectors[0]!
+    const getAccountsDenied = await accountsConnector.getAccounts()
+
+    const failedProvider =
+      await makeConfig(failed()).connectors[0]!.getProvider()
+    const rpcFailed = await failedProvider
+      .request({ method: 'eth_accounts' })
+      .catch((error: Error & { code?: unknown }) => ({
+        code: error.code ?? null,
+        name: error.name,
+      }))
+
+    const getAccountsFailed = await makeConfig(failed())
+      .connectors[0]!.getAccounts()
+      .catch((error: Error & { code?: unknown }) => ({
+        code: error.code ?? null,
+        name: error.name,
+      }))
+
+    expect({
+      getAccountsDenied,
+      getAccountsFailed,
+      rpcDenied,
+      rpcFailed,
+    }).toMatchInlineSnapshot(`
+      {
+        "getAccountsDenied": [],
+        "getAccountsFailed": {
+          "code": "server_error",
+          "name": "Accounts.RequestError",
+        },
+        "rpcDenied": [],
+        "rpcFailed": {
+          "code": "server_error",
+          "name": "Accounts.RequestError",
+        },
+      }
+    `)
+  })
 })
 
 describe('wagmi', () => {

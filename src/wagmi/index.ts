@@ -868,15 +868,19 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // earlier chain again.
     const connects = createActor(machines.connect).start()
 
+    /** Returns whether `error` is a user close or denial. */
+    function isRejection(error: unknown) {
+      return (
+        (error as { name?: unknown } | undefined)?.name === 'AbortError' ||
+        Callback.denied(error)
+      )
+    }
+
     /** Rethrows `error`, wrapped as `UserRejectedRequestError` for a user close or denial. */
     function rethrowRejection(error: unknown): never {
       // wagmi and EIP-1193 read a refused request as code 4001, which a closed dialog or popup
       // is, and so is the user's denial.
-      if (
-        (error as { name?: unknown } | undefined)?.name === 'AbortError' ||
-        Callback.denied(error)
-      )
-        throw new UserRejectedRequestError(error as Error)
+      if (isRejection(error)) throw new UserRejectedRequestError(error as Error)
       throw error
     }
 
@@ -1010,7 +1014,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /** Returns the address of the instance's session as a list, empty while signed out. */
     async function getAccounts(): Promise<readonly Address.Address[]> {
-      const address = addressOf(await restored())
+      const address = addressOf(await restoredSession())
       return address ? [address] : []
     }
 
@@ -1288,7 +1292,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
        * the instance chain's. Empty while signed out.
        */
       async function accountsOf(): Promise<readonly Address.Address[]> {
-        if (!(await restored())) return []
+        if (!(await restoredSession())) return []
         // The client's account reads the session at each use, and throws while signed out.
         const address = (() => {
           try {
@@ -1526,6 +1530,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           snapshot.matches('signedIn') || snapshot.matches('signedOut'),
       )
       return instance.session.status.get().session
+    }
+
+    /** Returns {@link restored}, treating a user close or denial as signed out. */
+    function restoredSession() {
+      return restored().catch((error: unknown) => {
+        if (isRejection(error)) return undefined
+        throw error
+      })
     }
 
     /**
