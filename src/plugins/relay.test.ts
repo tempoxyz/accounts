@@ -577,6 +577,70 @@ describe('relay guard', () => {
     expect(error).toMatchInlineSnapshot(`"invalid_token"`)
   })
 
+  test('refuses authorization schemes other than Bearer and DPoP with 401 and invalid_token, without fetching the key set', async () => {
+    const keys = await issuer()
+    const { methods, plugin } = refusal()
+    let jwksFetches = 0
+    const token = await keys.sign()
+    const accounts = Accounts.create({
+      chain: 'testnet',
+      clientId: 'https://app.example',
+      fetch: (input, init) => {
+        jwksFetches++
+        return keys.fetch(input, init)
+      },
+      plugins: [
+        viem({
+          transport: custom({ request: () => Promise.resolve(undefined) }),
+        }),
+        relay({ plugins: [plugin] }),
+      ],
+      url,
+    })
+
+    const response = await accounts.relay.fetch(
+      new Request('https://app.example/api/relay', {
+        body: JSON.stringify({
+          id: 1,
+          jsonrpc: '2.0',
+          method: 'eth_fillTransaction',
+          params: [{}],
+        }),
+        headers: {
+          authorization: `Basic ${token}`,
+          'content-type': 'application/json',
+        },
+        method: 'POST',
+      }),
+    )
+
+    expect({
+      body: await response.json(),
+      challenge: response.headers.get('www-authenticate'),
+      jwksFetches,
+      methods,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "error": {
+            "code": -32002,
+            "data": {
+              "reason": "invalid_token",
+            },
+            "message": "Invalid access token: the request carries no valid access token of the app. Sign in again.",
+          },
+          "id": null,
+          "jsonrpc": "2.0",
+        },
+        "challenge": "Bearer error="invalid_token"",
+        "jwksFetches": 0,
+        "methods": [],
+        "status": 401,
+      }
+    `)
+  })
+
   test('refuses a repeated DPoP proof with 401 and invalid_dpop_proof, and relays a new proof and a repeated Bearer token', async () => {
     const keys = await issuer()
     const accounts = instance(keys)
