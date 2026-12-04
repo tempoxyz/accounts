@@ -646,12 +646,11 @@ export function feeToken(
           feeToken?: unknown
         })
       : undefined
-  const token =
-    request?.feeToken !== undefined
-      ? request.feeToken
-      : request?.chain !== undefined
-        ? request.chain?.feeToken
-        : options.fallback
+  const chainToken =
+    request?.chain !== undefined ? request.chain?.feeToken : options.fallback
+  // Viem's chain hook (`if (!request.feeToken && request.chain?.feeToken)`) replaces a falsy
+  // `feeToken` such as `0n` with a truthy chain fee token before filling or signing.
+  const token = request?.feeToken || chainToken || request?.feeToken
   if (typeof token === 'bigint') return TokenId.toAddress(token)
   if (typeof token === 'string' && Address.validate(token)) return token
   return undefined

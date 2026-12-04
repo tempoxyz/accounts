@@ -1015,6 +1015,22 @@ describe('feeToken', () => {
         { chain: { feeToken: beta }, feeToken: alpha },
         { fallback: path },
       ),
+      callPathAddressOverridesChain: Retry.feeToken(
+        { chain: { feeToken: beta }, feeToken: path },
+        { fallback: alpha },
+      ),
+      callZeroIdFallsBackToChain: Retry.feeToken(
+        { chain: { feeToken: beta }, feeToken: 0n },
+        { fallback: alpha },
+      ),
+      callZeroIdFallsBackToClientFallback: Retry.feeToken(
+        { feeToken: 0n },
+        { fallback: beta },
+      ),
+      callZeroIdWithoutChainTokenResolvesPath: Retry.feeToken(
+        { chain: {}, feeToken: 0n },
+        { fallback: beta },
+      ),
       chainBigIntOverridesFallback: Retry.feeToken(
         { chain: { feeToken: 1n } },
         { fallback: path },
@@ -1027,6 +1043,10 @@ describe('feeToken', () => {
         { chain: {} },
         { fallback: path },
       ),
+      chainZeroIdIgnored: Retry.feeToken(
+        { chain: { feeToken: 0n } },
+        { fallback: alpha },
+      ),
       fallbackWhenNoOverride: Retry.feeToken({}, { fallback: path }),
       nullChainClearsFallback: Retry.feeToken(
         { chain: null },
@@ -1035,9 +1055,14 @@ describe('feeToken', () => {
     }).toMatchInlineSnapshot(`
       {
         "callOverridesChainAndFallback": "0x20c0000000000000000000000000000000000001",
+        "callPathAddressOverridesChain": "0x20c0000000000000000000000000000000000000",
+        "callZeroIdFallsBackToChain": "0x20c0000000000000000000000000000000000002",
+        "callZeroIdFallsBackToClientFallback": "0x20c0000000000000000000000000000000000002",
+        "callZeroIdWithoutChainTokenResolvesPath": "0x20c0000000000000000000000000000000000000",
         "chainBigIntOverridesFallback": "0x20c0000000000000000000000000000000000001",
         "chainOverridesFallback": "0x20c0000000000000000000000000000000000002",
         "chainWithoutFeeTokenClearsFallback": undefined,
+        "chainZeroIdIgnored": undefined,
         "fallbackWhenNoOverride": "0x20c0000000000000000000000000000000000000",
         "nullChainClearsFallback": undefined,
       }
