@@ -88,7 +88,8 @@ export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
  * takes each folder of the path in turn, as the real path of the folder when it exists. A folder
  * that a write creates later holds no symlink, so its `..` names its parent, and a symlink after
  * it keys its target before and after the write. The key keeps the file's own name, also of a
- * symlink, since a write renames a new file over it, which replaces the symlink.
+ * symlink, since a write renames a new file over it, which replaces the symlink. The key spells
+ * each byte of the path as one character, so a folder whose name is not UTF-8 keys its own bytes.
  */
 export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const { Path } = node
@@ -98,26 +99,29 @@ export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   // The native `realpath` of the OS follows a symlink before a `..`, which Node's own folds first.
   const realpath = process?.getBuiltinModule?.('node:fs')?.realpathSync.native
   if (!realpath) return Path.resolve(full)
+  // Each byte as one character, since a UTF-8 decode of a name that is not UTF-8 names another
+  // folder. `realpath` reads the bytes back.
+  const bytes = (text: string) => Buffer.from(text).toString('latin1')
   const { root } = Path.parse(full)
   const segments = full.slice(root.length).split('/')
   const name = segments.pop()!
   // `folder` is a real path, or one under it that does not exist yet, so a `..` after it names its
-  // parent. A real path whose folder name is not UTF-8 decodes with U+FFFD and names another folder,
-  // so the path keeps its own spelling there.
-  let folder = root
+  // parent.
+  let folder = bytes(root)
   for (const segment of segments) {
     if (segment === '' || segment === '.') continue
     if (segment === '..') {
       folder = Path.dirname(folder)
       continue
     }
-    const next = Path.join(folder, segment)
+    const next = Path.join(folder, bytes(segment))
     try {
-      const real = realpath(next)
-      folder = real.includes('\uFFFD') ? next : real
+      folder = realpath(Buffer.from(next, 'latin1'), {
+        encoding: 'buffer',
+      }).toString('latin1')
     } catch {
       folder = next
     }
   }
-  return Path.join(folder, name)
+  return Path.join(folder, bytes(name))
 }

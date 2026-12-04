@@ -983,6 +983,36 @@ describe('Store.file', () => {
     expect(other).toBe(false)
   })
 
+  test('behavior: a `..` after a symlink to a folder whose name is not UTF-8 keys the parent of its target', async () => {
+    const node = { Os, Path }
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    // `p/bad` links to `q/<0xff>`, so `p/bad/..` is `q` for the OS.
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.mkdir(Path.join(directory, 'q'))
+    await Fs.mkdir(
+      Buffer.concat([Buffer.from(`${directory}/q/`), Buffer.from([0xff])]),
+    )
+    await Fs.symlink(
+      Buffer.concat([Buffer.from(`${directory}/q/`), Buffer.from([0xff])]),
+      Path.join(directory, 'p', 'bad'),
+    )
+    const key = (path: string) => Node.resolve(`${directory}/${path}`, node)
+    const keys = {
+      q: key('p/bad/../store.json') === key('q/store.json'),
+      p: key('p/bad/../store.json') === key('p/store.json'),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(keys).toMatchInlineSnapshot(`
+      {
+        "p": false,
+        "q": true,
+      }
+    `)
+  })
+
   test('behavior: a `~/` path with a second separator stays in the home directory', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const before = process.env.HOME
