@@ -983,7 +983,7 @@ describe('Store.file', () => {
     `)
   })
 
-  test("behavior: the connection key of a path names the file that the OS opens, after an ordinary folder's `..` and a symlink's, and keeps the name of a symlinked file, which a write replaces", async () => {
+  test("behavior: the connection key of a path names the file that the OS opens, after an ordinary folder's `..` and a symlink's, also before a write creates a folder of the path, and keeps the name of a symlinked file, which a write replaces", async () => {
     const node = { Os, Path }
     const directory = await Fs.realpath(
       await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
@@ -1001,6 +1001,17 @@ describe('Store.file', () => {
       link: key('p/link/../store.json') === key('q/store.json'),
       linked: key('p/link/store.json') === key('q/sub/store.json'),
       missing: key('p/new/../store.json') === key('p/store.json'),
+    }
+    // A write creates the missing folder, so the key of a symlink after its `..` stays the same.
+    const created = key('p/new/../link/store.json')
+    await File.create(`${directory}/p/new/../link/store.json`).setItem(
+      'session',
+      'session-1',
+    )
+    const mkdir = {
+      created: (await Fs.stat(Path.join(directory, 'p', 'new'))).isDirectory(),
+      same: key('p/new/../link/store.json') === created,
+      target: created === key('q/sub/store.json'),
     }
     // A write renames a new file over a symlinked file, so the key of the file stays its own.
     await Fs.writeFile(Path.join(directory, 'q', 'target.json'), '{}')
@@ -1021,7 +1032,7 @@ describe('Store.file', () => {
     }
     await Fs.rm(directory, { force: true, recursive: true })
 
-    expect({ ...keys, file }).toMatchInlineSnapshot(`
+    expect({ ...keys, file, mkdir }).toMatchInlineSnapshot(`
       {
         "dot": true,
         "file": {
@@ -1032,6 +1043,11 @@ describe('Store.file', () => {
         "link": true,
         "linked": true,
         "missing": true,
+        "mkdir": {
+          "created": true,
+          "same": true,
+          "target": true,
+        },
       }
     `)
   })

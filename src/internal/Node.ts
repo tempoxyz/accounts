@@ -84,9 +84,10 @@ export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
  * Returns the key of `path` in the registry that connects the stores of one file: the file that the
  * OS opens for it, so each spelling of one file keys one file. Windows folds each `..` before it
  * reads a folder, so its key is the normalized path. Elsewhere a `..` follows a symlink, so the key
- * is the real path of the deepest folder of the path that exists, with the rest of the path after
- * it, which holds no symlink yet. The key keeps the file's own name, also of a symlink, since a
- * write renames a new file over it, which replaces the symlink.
+ * takes each folder of the path in turn, as the real path of the folder when it exists. A folder
+ * that a write creates later holds no symlink, so its `..` names its parent, and a symlink after
+ * it keys its target before and after the write. The key keeps the file's own name, also of a
+ * symlink, since a write renames a new file over it, which replaces the symlink.
  */
 export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const { Path } = node
@@ -95,16 +96,25 @@ export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const process = Reflect.get(globalThis, 'process') as Process | undefined
   // The native `realpath` of the OS follows a symlink before a `..`, which Node's own folds first.
   const realpath = process?.getBuiltinModule?.('node:fs')?.realpathSync.native
-  const rest = [Path.basename(full)]
-  let head = Path.dirname(full)
-  while (realpath) {
+  if (!realpath) return Path.resolve(full)
+  const { root } = Path.parse(full)
+  const segments = full.slice(root.length).split('/')
+  const name = segments.pop()!
+  // `folder` is always a real path, or one under it that does not exist yet, so a `..` after it
+  // names its parent.
+  let folder = root
+  for (const segment of segments) {
+    if (segment === '' || segment === '.') continue
+    if (segment === '..') {
+      folder = Path.dirname(folder)
+      continue
+    }
+    const next = Path.join(folder, segment)
     try {
-      return Path.join(realpath(head), ...rest)
-    } catch {}
-    const parent = Path.dirname(head)
-    if (parent === head) break
-    rest.unshift(Path.basename(head))
-    head = parent
+      folder = realpath(next)
+    } catch {
+      folder = next
+    }
   }
-  return Path.resolve(full)
+  return Path.join(folder, name)
 }
