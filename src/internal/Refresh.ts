@@ -90,10 +90,6 @@ export function refresh(
         .commit(current)
       return context.session.get()
     }
-    // A run outside the store's lock that failed to mark the store can rotate the token unseen by
-    // the holder, whose refusal is then final. So it sends nothing, and records no pending rotation,
-    // which a later sign-in reads as a rotation and skips the revocation of the token.
-    if (hold.unmarked !== undefined) throw hold.unmarked
     // Another context saved other tokens during the reads, so its rotation can have completed
     // after the read of the rotations. The change then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation.
@@ -105,9 +101,6 @@ export function refresh(
       sent: refreshToken,
       update: true,
     })
-    // The store records the pending rotation before Tempo ID can rotate the token, so no context
-    // revokes a rotated token as a reuse. A refresh whose record fails sends no request.
-    const recorded = await change.prepare().catch(change.fail)
     const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
       ?.locks
     // Only a browser's Web Locks span every context on the store: its pages and workers, which
@@ -134,44 +127,54 @@ export function refresh(
       (context.config.store?.local === true &&
         !pending &&
         (locks || !!context.config.store.lock))
+    // The check of the store's lock, where a refusal under it can be final.
+    const check = !final && !pending && hold.store ? hold.check : undefined
+    // The store records the pending rotation before Tempo ID can rotate the token, so no context
+    // revokes a rotated token as a reuse. A refresh whose record fails sends no request. Where a
+    // refusal can be final, the record lands in a conditional write, so it drops no record of
+    // another process that sends the same token, such as a process whose lease ended.
+    const recorded = await change
+      .prepare({ atomic: !!check })
+      .catch(change.fail)
     // A process records its pending rotation, then checks its hold before it sends. So a process
-    // whose lease ended sends no token, also one whose record a later holder's record replaced. A
-    // mark of a run outside the lock keeps a refusal open, and stops no send. The check adds one
-    // round trip, only for a store whose lock has a check, and only where a refusal can be final.
-    const bypassed =
-      !final && !pending && hold.store && hold.check
-        ? await hold.check().then(
-            () => false,
-            (error: unknown) => {
-              if (error instanceof InternalSession.LockBypassedError)
-                return true
-              throw error
-            },
-          )
-        : false
+    // whose lease ended sends no token, and removes its record, which a later sign-in reads as a
+    // rotation and so skips the revocation of the token. A mark of a run outside the lock keeps a
+    // refusal open, and stops no send. The check adds one round trip, only for a store whose lock
+    // has a check, and only where a refusal can be final.
+    const passed = check
+      ? await check().then(
+          () => true,
+          async (error: unknown) => {
+            if (error instanceof InternalSession.LockBypassedError) return false
+            await change.withdraw()
+            return await change.fail(error)
+          },
+        )
+      : false
     /**
      * Returns whether a refusal is final, after the check of the store's lock passes, and while the
      * store holds the record of the pending rotation that this refresh wrote.
      */
     const finalRefusal = async () => {
       if (final) return true
-      if (bypassed || pending || !hold.store || !hold.check) return false
-      // A process of an earlier release, whose hold ended, can record the same token and send it
-      // after the check passes. Its record replaces the one of this refresh, so the refusal is then
-      // not final. The read runs beside the check, so it adds no round trip.
+      if (!passed || !check || !recorded || recorded.contested) return false
+      // Every process, also one of an earlier release whose hold ended, records the token before it
+      // sends it, and its record replaces the one of this refresh. The read lands in a conditional
+      // write, so it returns the latest list, also from a client that reads from a standby. It runs
+      // beside the check, so it adds no round trip.
       const [checked, latest] = await Promise.all([
-        hold.check().then(
+        check().then(
           () => true,
           () => false,
         ),
-        context.session.rotations(),
+        context.session.rotations({ latest: true }),
       ])
-      const own = recorded?.find((entry) => entry.from === sentDigest)
       const entry = latest?.find((entry) => entry.from === sentDigest)
+      const own = recorded.entry.id
       return (
         checked &&
         own !== undefined &&
-        entry?.at === own.at &&
+        entry?.id === own &&
         entry.to === undefined
       )
     }
@@ -232,6 +235,8 @@ export function refresh(
           (tokens) => ({ tokens }),
           (error: unknown) => ({ error }),
         )
+        // The time of the answer, before the check of a refusal, which bounds every later send.
+        const answeredAt = Date.now()
         if ('tokens' in result) return result.tokens
         if (result.error === late)
           throw lastUnanswered ?? refusalError ?? lastError
@@ -251,7 +256,7 @@ export function refresh(
         if (!refusal) rotating = true
         // A retry of a refusal after an unanswered attempt keeps the refusal, also on a local store.
         if (refusal && !spansContexts && refusedAt === undefined) {
-          refusedAt = Date.now()
+          refusedAt = answeredAt
           refusalError = result.error
         }
         const end = () => refusalError ?? result.error

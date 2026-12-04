@@ -85,12 +85,6 @@ export type Hold = {
    * as the lock file of `Store.file`. `false` for a store without one, and when it rejected before the run.
    */
   store: boolean
-  /**
-   * The rejection of the mark that a run writes to the store when the store's `lock` rejected.
-   * The holder's check then cannot detect the run, so the run sends no refresh token. Absent
-   * after a mark that succeeded, and for a run under the lock.
-   */
-  unmarked?: unknown
 }
 
 /** One refresh token rotation that the store records. */
@@ -104,6 +98,11 @@ export type Rotation = {
   expiresAt?: number | undefined
   /** The SHA-256 digest of the refresh token that the refresh sent. */
   from: string
+  /**
+   * A random identifier of the record of a pending rotation, so the refresh that wrote it finds it
+   * again. Absent with `to`, in the mark of a revoked token, and in entries of earlier versions.
+   */
+  id?: string | undefined
   /**
    * The refresh token that replaced it. Absent while the refresh waits for its answer, after a
    * refresh without one, and for a token that a sign-in revoked or a sign-in overtook the refresh of,
@@ -172,11 +171,34 @@ export type Change = {
   refused: () => boolean
   /**
    * Records the pending rotation of the refresh token that a change with `sent` sends, before its
-   * request. Resolves the rotations that it wrote, or `undefined` when it wrote none, such as
-   * without a store or after another context rotated the token. Rejects when the store cannot
-   * record it, so the change sends no request.
+   * request. Resolves the record, or `undefined` when it wrote none, such as without a store or
+   * after another context rotated the token. Rejects when the store cannot record it, so the change
+   * sends no request.
    */
-  prepare: () => Promise<readonly Rotation[] | undefined>
+  prepare: (options?: {
+    /**
+     * Whether the record lands in a conditional write of the store's `update`, so it never drops
+     * a record that another context wrote since the read of the rotations. Defaults to `false`.
+     */
+    atomic?: boolean | undefined
+  }) => Promise<
+    | {
+        /**
+         * Whether another context can send the same token beside the change: the store held a
+         * pending rotation of it at the write, or the record landed in no conditional write.
+         */
+        contested: boolean
+        /** The record, whose `id` names it. */
+        entry: Rotation
+      }
+    | undefined
+  >
+  /**
+   * Removes the record of `prepare` in a conditional write, while the store holds it, for a change
+   * that sends no request. The record stays without `update`, and after a failed write. Never
+   * rejects.
+   */
+  withdraw: () => Promise<void>
 }
 
 /**
@@ -570,24 +592,18 @@ export function create(options: create.Options): create.ReturnType {
     // the lock's holder. It marks the store first, so the holder's check throws for
     // `bypassWindow`, and the holder's refusal of the token is not final.
     const marker = `${name}:bypassed`
-    // A failed mark goes to `fn`, so a refresh sends no token that the holder's check cannot see.
-    // A sign-out still runs.
+    // A failed mark keeps the run. A refresh records its pending rotation before its send, and that
+    // record keeps the holder's refusal open without the mark.
     const bypass = async () => {
       const at = Date.now()
-      const unmarked = await store
+      await store
         ?.setItem(
           marker,
           at + crypto.getRandomValues(new Uint32Array(1))[0]! / 2 ** 32,
-          {
-            expiresAt: at + markLife,
-          },
+          { expiresAt: at + markLife },
         )
-        .then(
-          () => undefined,
-          (error: unknown) => error ?? new Error('Store refused the mark.'),
-        )
-      if (unmarked === undefined) return await unheld()
-      return await counted({ store: false, unmarked })()
+        .catch(() => undefined)
+      return await unheld()
     }
     /**
      * Runs `fn` under the store's lock, whose check also throws after a `bypass` since the hold
@@ -614,11 +630,16 @@ export function create(options: create.Options): create.ReturnType {
         check:
           check &&
           (async () => {
+            // The reads of the mark run beside the check of the lock, so the check takes one round
+            // trip. The error of the lock's check comes first, so its lock can run `fn` again.
+            const reads = Promise.all([started, store?.getItem(marker)]).then(
+              (values) => ({ values }),
+              (error: unknown) => ({ error }),
+            )
             await check()
-            const [initial, value] = await Promise.all([
-              started,
-              store?.getItem(marker),
-            ])
+            const read = await reads
+            if ('error' in read) throw read.error
+            const [initial, value] = read.values
             if (initial === undefined || initial.value !== value)
               throw new LockBypassedError()
             if (
@@ -997,20 +1018,34 @@ export function create(options: create.Options): create.ReturnType {
       return token
     },
     /**
-     * Writes `entries` with the rotation of `from` to `to` at the end, in place of an earlier entry
-     * of `from`, and returns them. Without `entries`, after a failed read, the rotation starts a list
-     * that marks earlier rotations as unknown. Without `to`, the rotation is pending or ended.
-     * Rejects when the write fails.
+     * Reads the rotations in a conditional write of the list that it read, so the read returns the
+     * list that the latest write left, also from a client that reads from a standby. Returns
+     * `undefined` for a store without `update`, and when the read or the write fails.
      */
-    async write(
+    async latest(): Promise<readonly Rotation[] | undefined> {
+      if (!store?.update) return undefined
+      return await store
+        .update(`${name}:rotated`, (value) => ({
+          result: Array.isArray(value) ? (value as readonly Rotation[]) : [],
+          value,
+        }))
+        .catch(() => undefined)
+    },
+    /**
+     * Returns `entries` with the rotation of `from` to `to` at the end, in place of an earlier entry
+     * of `from`. Without `entries`, after a failed read, the rotation starts a list that marks
+     * earlier rotations as unknown. Without `to`, the rotation is pending or ended.
+     */
+    next(
       entries: readonly Rotation[] | undefined,
       options: {
         expiresAt?: number | undefined
         from: string
+        id?: string | undefined
         to?: string | undefined
       },
-    ): Promise<readonly Rotation[]> {
-      const { expiresAt, from, to } = options
+    ): readonly Rotation[] {
+      const { expiresAt, from, id, to } = options
       const key = digest(from)
       const [first, ...rest] = [
         ...(entries ?? []).filter((entry) => entry.from !== key),
@@ -1018,16 +1053,29 @@ export function create(options: create.Options): create.ReturnType {
           at: Date.now(),
           ...(to && expiresAt ? { expiresAt } : {}),
           from: key,
+          ...(id && !to ? { id } : {}),
           ...(to ? { to } : {}),
         },
       ].slice(-rotationLimit)
       // A list that lacks earlier rotations keeps its mark on its first entry, also after the entry
       // that carried it moves or leaves, until the list fills.
       const truncated = !entries || entries.some((entry) => entry.truncated)
-      const next = [
-        { ...first!, ...(truncated ? { truncated: true } : {}) },
-        ...rest,
-      ]
+      return [{ ...first!, ...(truncated ? { truncated: true } : {}) }, ...rest]
+    },
+    /**
+     * Writes the list that {@link rotations.next} returns, and returns it. Rejects when the write
+     * fails.
+     */
+    async write(
+      entries: readonly Rotation[] | undefined,
+      options: {
+        expiresAt?: number | undefined
+        from: string
+        id?: string | undefined
+        to?: string | undefined
+      },
+    ): Promise<readonly Rotation[]> {
+      const next = rotations.next(entries, options)
       await store?.setItem(`${name}:rotated`, next)
       return next
     },
@@ -1723,6 +1771,7 @@ export function create(options: create.Options): create.ReturnType {
           overtaken: () => false,
           refused: () => false,
           prepare: () => Promise.resolve(undefined),
+          withdraw: () => Promise.resolve(),
         }
 
       // The context when the change starts, such as whether a sign-out runs, which a restore reads.
@@ -1740,6 +1789,8 @@ export function create(options: create.Options): create.ReturnType {
         : undefined
       // A refresh whose record of the pending rotation fails sends no request, so it rotated nothing.
       let sending: 'possible' | 'refused' = 'possible'
+      // The `id` of the record of the pending rotation that `prepare` wrote, which `withdraw` removes.
+      let recorded: string | undefined
       /** Returns whether a change that overtakes this one completed since it started. */
       const overtaken = () =>
         machines.overtaken({
@@ -2060,22 +2111,92 @@ export function create(options: create.Options): create.ReturnType {
         },
         overtaken,
         refused: () => machines.refused({ current: context(), started }),
-        async prepare() {
+        async prepare(parameters = {}) {
           if (!options.sent || !store || !history) return undefined
           const sent = options.sent
+          const key = digest(sent)
+          const id = crypto.randomUUID()
           const known = await history
           // A context without a shared lock, such as another process, can have rotated the token
           // already. Its record of the successor stays, and the refresh writes none.
-          if (known?.some((entry) => entry.from === digest(sent) && entry.to))
+          if (known?.some((entry) => entry.from === key && entry.to))
             return undefined
-          const entries = await rotations
-            .write(known, { from: sent })
-            .catch((error) => {
-              sending = 'refused'
-              throw error
+          const written = await (async () => {
+            // A write of the list that the refresh read drops a record that another context wrote
+            // since the read, such as a process whose lease ended, or one of an earlier release.
+            // The conditional write runs on the latest list instead, and reports such a record.
+            if (parameters.atomic && store.update) {
+              const result = await store
+                .update<{
+                  contested: boolean
+                  entries: readonly Rotation[] | undefined
+                }>(`${name}:rotated`, (value) => {
+                  const entries = Array.isArray(value)
+                    ? (value as readonly Rotation[])
+                    : []
+                  const entry = entries.find((entry) => entry.from === key)
+                  if (entry?.to)
+                    return {
+                      result: { contested: false, entries: undefined },
+                      value,
+                    }
+                  const next = rotations.next(entries, { from: sent, id })
+                  return {
+                    result: { contested: entry !== undefined, entries: next },
+                    value: next,
+                  }
+                })
+                .catch(() => undefined)
+              if (result) return result
+            }
+            // Without a conditional write, such as after a failed one, another context's record can
+            // be lost, so the record is contested.
+            return {
+              contested: true,
+              entries: await rotations.write(known, { from: sent, id }),
+            }
+          })().catch((error: unknown) => {
+            sending = 'refused'
+            throw error
+          })
+          if (!written.entries) return undefined
+          history = Promise.resolve(written.entries)
+          recorded = id
+          const entry = written.entries.find((entry) => entry.id === id)!
+          return { contested: written.contested, entry }
+        },
+        async withdraw() {
+          sending = 'refused'
+          const id = recorded
+          recorded = undefined
+          if (!id || !store?.update) return
+          await store
+            .update(`${name}:rotated`, (value) => {
+              const entries = Array.isArray(value)
+                ? (value as readonly Rotation[])
+                : []
+              if (!entries.some((entry) => entry.id === id))
+                return { result: undefined, value }
+              // The list keeps its mark of missing rotations, also of an entry that the record
+              // pushed out of a full list. A list that would hold no entry for the mark keeps the
+              // record.
+              const truncated =
+                entries.length >= rotationLimit ||
+                entries.some((entry) => entry.truncated)
+              const [first, ...rest] = entries.filter(
+                (entry) => entry.id !== id,
+              )
+              if (!first)
+                return { result: undefined, value: truncated ? value : [] }
+              return {
+                result: undefined,
+                value: [
+                  { ...first, ...(truncated ? { truncated: true } : {}) },
+                  ...rest,
+                ],
+              }
             })
-          history = Promise.resolve(entries)
-          return entries
+            .catch(() => undefined)
         },
       }
     },
@@ -2137,7 +2258,8 @@ export function create(options: create.Options): create.ReturnType {
     },
     reload,
     renewing: () => actor?.getSnapshot().context.renewing,
-    rotations: () => rotations.read(),
+    rotations: (options = {}) =>
+      options.latest ? rotations.latest() : rotations.read(),
     async settled() {
       if (authorizations.size === 0) return false
       await Promise.all(authorizations)
@@ -2719,7 +2841,14 @@ export declare namespace create {
      * Reads the store's refresh token rotations, for the `rotations` of a change with `sent`.
      * Resolves `undefined` when the read fails. Never rejects.
      */
-    rotations: () => Promise<readonly Rotation[] | undefined>
+    rotations: (options?: {
+      /**
+       * Whether the read lands in a conditional write of the list that it read, so it returns the
+       * list that the latest write left. Resolves `undefined` for a store without `update`.
+       * Defaults to `false`.
+       */
+      latest?: boolean | undefined
+    }) => Promise<readonly Rotation[] | undefined>
     /**
      * Resolves once every authorization that runs now, through `authorize`, settles, with whether one
      * ran. Resolves at once with `false` without one. Never rejects.

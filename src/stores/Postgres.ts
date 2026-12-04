@@ -35,9 +35,10 @@ class LockLostError extends Error {
  * row with a 30-second lease on the database's clock, and renews the lease each 10 seconds while the
  * hold runs, until the lease ends 120 seconds after the hold starts. So replicas that share the
  * table refresh a session's token once, also when the refresh outlasts the lease. `lock` passes
- * `fn` a check, which reads the lease in one query, and throws once the hold lost it. `lock` then runs
- * `fn` again under a new hold. A refusal of
- * a refresh token under a hold whose check passes is final, so the refresh sends no retry. A crashed
+ * `fn` a check, which reads the lease in one write on the primary, and throws once the hold lost it.
+ * `lock` then runs `fn` again under a new hold, up to 3 holds in all, and then rejects with the
+ * check's error. A refusal of a refresh token under a hold whose check passes is final while the
+ * table holds the refresh's own record of the pending rotation, so the refresh sends no retry. A crashed
  * holder's lock expires within 30 seconds, and a hung holder's at about 120 seconds. The instances on
  * one table hear each other's saved changes in memory through `connect`, also through another store
  * of the same `client`, so a sign-out empties the session of every such instance in the process at
@@ -166,8 +167,11 @@ export function create(
       // the lease.
       const value = `json_build_object('limit', ${now} + $4::bigint, 'token', $2::text, 'until', ${now} + $3::bigint)::text`
       // A hold that lost its lease runs `fn` again under a new hold, as `Store.file` does after a
-      // takeover, so a step that calls the check repeats instead of failing.
+      // takeover, so a step that calls the check repeats instead of failing. After `holdAttempts`
+      // holds, the call rejects with the check's error, so a callback that outlasts each lease ends.
+      let attempts = 0
       while (true) {
+        attempts += 1
         // Each hold writes a token of its own, so a holder whose lease expired deletes no lock that
         // another replica took since.
         const token = crypto.randomUUID()
@@ -209,14 +213,15 @@ export function create(
         ).start()
         // The check reads the lease on the database's clock. A lease that ended never returns to the
         // hold, since a renewal extends only a live lease and a new hold writes its own token. So a
-        // check that passes shows that no other replica held the lock since the hold started, and a
-        // refresh that Tempo ID refuses under it sends no retry.
+        // check that passes shows that no other replica held the lock since the hold started.
+        // The check is a write that changes no value, so a client that sends reads to a standby
+        // sends it to the primary, and it reads the latest lease.
         // Only the error of this hold's check runs `fn` again. A nested hold's check, such as that of
         // an outer lock, rejects the hold with its error, so no hold repeats `fn` without end.
         let lost: LockLostError | undefined
         const check = async () => {
           const { rows } = await query(
-            `select 1 from ${table} where key = $1 and value::json->>'token' = $2 and (value::json->>'until')::bigint > ${now}`,
+            `update ${table} set value = value where key = $1 and value::json->>'token' = $2 and (value::json->>'until')::bigint > ${now} returning key`,
             [name, token],
           )
           if (rows.length > 0) return
@@ -227,7 +232,8 @@ export function create(
         try {
           return await fn(check)
         } catch (error) {
-          if (lost !== undefined && error === lost) continue
+          if (lost !== undefined && error === lost && attempts < holdAttempts)
+            continue
           throw error
         } finally {
           renewal.send({ type: 'hold.end' })
@@ -363,6 +369,12 @@ const lease = 30_000
  * `fn` never settles frees the lock for other replicas.
  */
 const holdLimit = 120_000
+
+/**
+ * The most holds that one call of `lock` takes, the first and each after a lost lease, before it
+ * rejects with the error of the check.
+ */
+const holdAttempts = 3
 
 /**
  * The property of a client that holds the `connect` of each of its tables, by the quoted table name.
