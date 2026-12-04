@@ -3177,14 +3177,11 @@ function transaction(serialized: string) {
  * body of a `Request` is a stream that a copy holds in memory, so only a body of `init` copies.
  */
 function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
-  return (
-    resendable(input, init) &&
-    !(
-      input instanceof Request &&
-      init?.body === undefined &&
-      input.body instanceof ReadableStream
-    )
-  )
+  if (!resendable(input, init)) return false
+  // A null or absent `init.body` keeps the body of the `Request`.
+  if (init?.body !== undefined && init.body !== null)
+    return Api.resendable(init.body as RequestInit['body'])
+  return !(input instanceof Request && input.body instanceof ReadableStream)
 }
 
 /**
