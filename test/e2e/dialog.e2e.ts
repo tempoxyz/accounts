@@ -392,12 +392,6 @@ test.describe('dialog', () => {
     page,
   }) => {
     const message = 'Sign in to the web test app'
-    const key = await Web.enter_dialog(page, {
-      capture,
-      code,
-      email,
-      fund: false,
-    })
     await page.goto(
       Web.url({
         instanceResource: Apps.mcp.resource,
@@ -405,6 +399,18 @@ test.describe('dialog', () => {
         path: Apps.web.paths.dialog,
       }),
     )
+    const key =
+      await test.step('signs in through the popup for the resource', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
+        })
+        await window.waitForURL(`${TempoId.url}/**`)
+        await Playwright.signIn(window, { code, email })
+        const session = await Playwright.outcome(page, { name: 'Sign in' })
+        expect(session.state).toBe('fulfilled')
+        await capture('signed in')
+        return session.value.key as Web.Key
+      })
     await expect(page.locator('#status')).toHaveText('signedIn')
 
     await test.step('signs the message in the frame, since the signature keeps no token', async () => {

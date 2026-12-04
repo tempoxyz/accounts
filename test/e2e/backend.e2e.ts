@@ -315,6 +315,7 @@ test.describe('backend', () => {
         const popup = await Playwright.popup(page, {
           open: () => Playwright.choose(page, { name: 'Continue' }),
         })
+        await expect(Playwright.form(popup)).toBeVisible()
         await capture('Tempo ID', popup)
         await Playwright.signIn(popup, { code, email })
 
@@ -414,8 +415,10 @@ test.describe('backend', () => {
         const popup = await Playwright.popup(page, {
           open: () => Playwright.choose(page, { name: 'Continue' }),
         })
-        await Playwright.signIn(popup, { code, email })
+        // The popup closes once the sign-in ends, so the capture comes before it.
+        await expect(Playwright.form(popup)).toBeVisible()
         await capture('Tempo ID', popup)
+        await Playwright.signIn(popup, { code, email })
       })
 
       await test.step('rejects with `server_error`, status 0, and `signedIn`', async () => {

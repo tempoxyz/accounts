@@ -219,11 +219,13 @@ describe('Store.file', () => {
       other.update?.('key', insert('second')),
     ])
 
+    // Either instance can take the lock first, so either insert can land. Both read the one that did.
     expect([
       [...counted].sort((a, b) => Number(a) - Number(b)),
       await store.getItem('count'),
       inserted[0] === inserted[1],
-      await store.getItem('key'),
+      (await store.getItem('key')) === inserted[0],
+      ['first', 'second'].includes(inserted[0] as string),
     ]).toMatchInlineSnapshot(`
       [
         [
@@ -232,7 +234,8 @@ describe('Store.file', () => {
         ],
         2,
         true,
-        "first",
+        true,
+        true,
       ]
     `)
   })

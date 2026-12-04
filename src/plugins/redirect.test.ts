@@ -490,6 +490,58 @@ describe('redirect', () => {
       `)
   })
 
+  test('prompt none: opens with prompt=none and no access key, returns no session at login_required, and opens nothing after a sign-out', async () => {
+    const urls: URL[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const parsed = new URL(url)
+            urls.push(parsed)
+            const state = parsed.searchParams.get('state')
+            return Promise.resolve(
+              `com.example.app:/callback?error=login_required&state=${state}`,
+            )
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const refused = await accounts.redirect.signIn({ prompt: 'none' })
+    await accounts.signOut().catch(() => undefined)
+    const afterSignOut = await accounts.redirect.signIn({ prompt: 'none' })
+    const invalid = await accounts.redirect
+      .signIn({ accessKey: { expiry: 3600 }, prompt: 'none' })
+      .catch((error: unknown) => String(error))
+
+    expect({
+      afterSignOut,
+      invalid,
+      opened: urls.map((url) => [
+        url.searchParams.get('prompt'),
+        url.searchParams.has('key_authorization'),
+      ]),
+      refused,
+    }).toMatchInlineSnapshot(`
+      {
+        "afterSignOut": undefined,
+        "invalid": "TypeError: Invalid \`prompt: "none"\`: a silent sign-in shows no Tempo ID page, so it takes no \`accessKey\`, \`challenge\`, or \`funding\`. Remove them, or remove \`prompt\`.",
+        "opened": [
+          [
+            "none",
+            false,
+          ],
+        ],
+        "refused": undefined,
+      }
+    `)
+  })
+
   test('opens the browser with prompt=login while a sign-out at the call still runs', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","example-mobile",42431]'

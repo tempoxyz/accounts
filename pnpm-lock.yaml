@@ -123,6 +123,9 @@ catalogs:
     waku:
       specifier: 1.0.0-rc.5
       version: 1.0.0-rc.5
+    whatwg-fetch:
+      specifier: 3.6.20
+      version: 3.6.20
     wrangler:
       specifier: 4.161.0
       version: 4.161.0
@@ -411,6 +414,9 @@ importers:
       vite-plus:
         specifier: 'catalog:'
         version: 1.6.0(@types/node@26.6.6)(@vitest/ui@5.1.0(vitest@5.1.0))(esbuild@0.28.2)(jiti@2.7.0)(playwright@1.65.0)(terser@5.51.2)(tsx@4.23.15)(typescript@7.0.2)(yaml@2.9.1)
+      whatwg-fetch:
+        specifier: 'catalog:'
+        version: 3.6.20
       zile:
         specifier: 'catalog:'
         version: 0.0.29(patch_hash=86fad03d18306e20dee92b8b945ca5224e150dbc0704b2f29d6d8fbf7962fb25)(typescript@7.0.2)

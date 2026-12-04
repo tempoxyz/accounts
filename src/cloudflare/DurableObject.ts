@@ -10,6 +10,7 @@ import * as Accounts from '../Accounts.js'
 import * as InternalConnections from '../internal/Connections.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Dpop from '../internal/Dpop.js'
+import type * as Pending from '../internal/Pending.js'
 import * as Rpc from './Rpc.js'
 import * as Store from './Store.js'
 
@@ -336,6 +337,10 @@ export function sessions<env>(
           /** The thumbprint of the DPoP key of `config`. Absent without one. */
           jkt: string | undefined
           sessions: BackendSessions.create.ReturnType
+          /** The scope of the sessions: the `scope` of `config`, or the Worker's. */
+          scope: string
+          /** The Tempo ID of the sessions: the `url` of `config`, or the Worker's. */
+          url: string
         }>
       | undefined
 
@@ -450,12 +455,44 @@ export function sessions<env>(
       )
     }
 
-    start(
-      options: sessions.Call<BackendSessions.start.Options & { id: string }>,
-    ) {
-      return Rpc.wrap(async () =>
-        (await this.#sessions(options)).start(options),
+    start(options: sessions.Call<sessions.start.Options>) {
+      return Rpc.wrap(
+        async () => (await this.#sessions(options)).start(options),
+        {
+          permissionsErrors: options.permissionsErrors,
+        },
       )
+    }
+
+    /**
+     * Redeems the callback of a sealed sign-in, whose state the Worker opened from its cookie, and
+     * stores the session, in the same order with `end` as `complete`. The Worker built the sign-in
+     * with its own Tempo ID and scope, so a `url` or `scope` of `config` that names another refuses.
+     */
+    redeem(
+      options: sessions.Call<{
+        id: string
+        pending: Pending.WithoutAccessKey
+        url: string
+      }>,
+    ) {
+      return Rpc.wrap(async () => {
+        const { scope, url } = await this.#configure(options)
+        if (
+          (options.tempoIdUrl !== undefined &&
+            new URL(url).origin !== new URL(options.tempoIdUrl).origin) ||
+          (options.scope !== undefined && scope !== options.scope)
+        )
+          throw new Accounts.RequestError({
+            code: 'invalid_request',
+            message:
+              'Invalid configuration: a sealed sign-in started with another Tempo ID or scope than the configuration of the sessions. Set the same `url` and `scope` in both, or remove `secret`.',
+            status: 400,
+          })
+        return Rpc.toWire(
+          await (await this.#sessions(options)).complete(options),
+        )
+      })
     }
 
     take(options: sessions.Call<BackendSessions.take.Options>) {
@@ -508,17 +545,17 @@ export function sessions<env>(
         const configured = await config(this.env, { clientId })
         // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
         // each falls back to the Worker's instance.
+        const auth = Accounts.create({
+          ...configured,
+          clientId,
+          scope: configured.scope ?? scope,
+          url: configured.url ?? tempoIdUrl,
+        }).config
         return {
           jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
-          sessions: BackendSessions.create(
-            Accounts.create({
-              ...configured,
-              clientId,
-              scope: configured.scope ?? scope,
-              url: configured.url ?? tempoIdUrl,
-            }).config,
-            { store: this.#store },
-          ),
+          scope: auth.scope,
+          sessions: BackendSessions.create(auth, { store: this.#store }),
+          url: auth.url,
         }
       })().catch((error: unknown) => {
         this.#instance = undefined
@@ -640,8 +677,19 @@ export declare namespace sessions {
     }) => Promise<Rpc.Result<void>>
     /** Starts the session's redirect sign-in. */
     start: (
-      options: Call<BackendSessions.start.Options & { id: string }>,
+      options: Call<start.Options>,
     ) => Promise<Rpc.Result<{ id: string; url: string }>>
+    /**
+     * Redeems the callback of a sealed sign-in with its opened state, and stores the session. An
+     * object of an earlier release lacks it, so the call throws.
+     */
+    redeem: (
+      options: Call<{
+        id: string
+        pending: Pending.WithoutAccessKey
+        url: string
+      }>,
+    ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>
     /** Deletes a challenge of the session, and returns it, once. */
     take: (
       options: Call<BackendSessions.take.Options>,
@@ -685,4 +733,18 @@ export declare namespace sessions {
     Accounts.create.Options,
     'clientAssertion' | 'clientSecret' | 'dpop' | 'fetch' | 'scope' | 'url'
   >
+
+  namespace start {
+    /** The options of `start`, with the session ID. */
+    type Options = BackendSessions.start.Options & {
+      /** The session ID. */
+      id: string
+      /**
+       * Whether the Worker reads an error of `Permissions` as a refusal, which keeps its class. A
+       * Worker of an earlier release reads an unknown refusal as `Accounts.PendingNotFoundError`,
+       * so without it, the object throws the error. Absent from a Worker of an earlier release.
+       */
+      permissionsErrors?: boolean | undefined
+    }
+  }
 }

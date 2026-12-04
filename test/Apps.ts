@@ -44,6 +44,8 @@ export const backend = {
   /** The path of each page, and of each relay route that the sponsored page names. */
   paths: {
     asserted: '/asserted/',
+    authenticated: '/authenticated/',
+    authenticatedSilent: '/authenticated/silent/',
     backend: '/',
     connected: '/connected/',
     emailed: '/emailed/',

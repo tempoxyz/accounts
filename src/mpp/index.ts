@@ -145,7 +145,11 @@ export class LimitError extends Error {
   override readonly name = 'mpp.LimitError'
   /** The charge's amount, in the units of its token. */
   readonly amount: string
-  /** The access key's limit of the token that is left, in its units. Absent for a token that the limits do not name. */
+  /**
+   * The access key's limit of the token that is left, in its units. Absent if the access key holds
+   * no limit of the token that a charge spends: the signed limits do not name the token, its signed
+   * limit pays only network fees, or `updateLimit` raised a limit that the access key spent.
+   */
   readonly limit: string | undefined
   /** The charge's token. */
   readonly token: Address.Address
@@ -153,7 +157,7 @@ export class LimitError extends Error {
   constructor(options: LimitError.Options) {
     super(
       options.limit === undefined
-        ? `The charge is in token ${options.token}, which the access key's limits do not name. Sign in with an access key whose limits name the token.`
+        ? `The charge is in token ${options.token}, of which the access key holds no limit that a charge spends. Sign in with an access key whose limits name the token.`
         : `The charge of ${options.amount} exceeds the access key's limit of ${options.limit} left for token ${options.token}. Sign in with an access key whose limit covers the charge.`,
       options.cause === undefined ? undefined : { cause: options.cause },
     )
@@ -169,7 +173,11 @@ export declare namespace LimitError {
     amount: string
     /** The chain's refusal of the charge. Absent for a charge that the payer refuses before it signs. */
     cause?: unknown
-    /** The access key's limit of the token that is left, in its units. Absent for a token that the limits do not name. */
+    /**
+     * The access key's limit of the token that is left, in its units. Absent if the access key holds
+     * no limit of the token that a charge spends: the signed limits do not name the token, its signed
+     * limit pays only network fees, or `updateLimit` raised a limit that the access key spent.
+     */
     limit?: string | undefined
     /** The charge's token. */
     token: Address.Address
@@ -727,7 +735,7 @@ export function mpp(options: mpp.Options = {}) {
         // The dialog loads from a chunk of its own, so a backend's bundle holds it only if it pays a
         // subscription, which only a page does. The balance read runs beside the load.
         const [Dialog, missing] = await Promise.all([
-          import('../actions/dialog.js'),
+          import('../internal/DialogActionsLoader.js'),
           options.balance ? lacking(parameters) : undefined,
         ])
         if (missing) throw new BalanceError(missing)
@@ -765,13 +773,18 @@ export function mpp(options: mpp.Options = {}) {
        * before each signature, and the payer is not cached. With `signing.balance` off, a
        * subscription reads no balance before its dialog. With `signing.page`, Tempo ID's payment page
        * pays a charge of the instance's session that no access key pays, in a page, and an abort of
-       * `signing.signal` closes it. A payer with a signal is not cached.
+       * `signing.signal` closes it. A payer with a signal is not cached. With `signing.resend` off, the
+       * identity never resends a refused request, as for a streamed body.
        */
       /**
        * Returns the prover of the instance's session for `options.identity`, or `undefined` without
        * it. Each request reads the session's current tokens, and none once `ended` returns true.
+       * With `options.resend` off, the prover never resends a refused request.
        */
-      function prover(ended: () => boolean) {
+      function prover(
+        ended: () => boolean,
+        options: { resend?: boolean | undefined } = {},
+      ) {
         if (!scope) return undefined
         const read = async () => {
           if (ended()) throw new Accounts.SignedOutError()
@@ -796,7 +809,7 @@ export function mpp(options: mpp.Options = {}) {
             },
             scope,
           })
-        return {
+        const identity = {
           ...from(''),
           async prove(request, attempt) {
             // An endpoint without mppx's `requiresAuth` takes the credential in `Authorization`,
@@ -821,7 +834,51 @@ export function mpp(options: mpp.Options = {}) {
             if (accessToken === undefined) return request
             return from(accessToken).prove(request, attempt)
           },
+          // The endpoint refused a live access token, such as one that expired at the endpoint
+          // first. One refresh separates that case from a Tempo ID session that ended elsewhere, as
+          // `session.fetch` does. mppx resends an unpaid request once, and never a paid one.
+          async retry(response, { request }) {
+            // An abort during the read of the response starts no refresh. The hook reads a copy, so
+            // it returns no decision, and the caller gets the response and its body, as from fetch.
+            const refused = await Retry.abortable(Api.refusesToken(response), {
+              signal: request.signal,
+            }).catch(() => false)
+            if (!refused) return undefined
+            const sent = request.headers.get('Authorization')?.split(' ')[1]
+            const started = context.session.get()
+            if (!sent || !started?.refreshToken || ended()) return undefined
+            const subject = Session.subject(started)
+            // If another call replaced the refused token already, the resend sends its token. A
+            // refused refresh token ends the session, and the call returns the first response.
+            // An abort of the request's signal rejects the wait at once, as `session.fetch` does. The
+            // refresh continues for other calls.
+            if (started.accessToken === sent) {
+              const failed = await Retry.abortable(
+                instance.session.refresh().then(
+                  () => false,
+                  () => true,
+                ),
+                { signal: request.signal },
+              )
+              if (failed) return undefined
+            }
+            // The resend never sends the token of another user that signed in during the refresh.
+            const latest = context.session.get()
+            if (!latest || ended() || Session.subject(latest) !== subject)
+              return undefined
+            if (!latest.accessToken || latest.accessToken === sent)
+              return undefined
+            // An aborted request does not go again.
+            if (request.signal.aborted) throw Retry.aborted(request.signal)
+            return {}
+          },
         } satisfies ReturnType<typeof TempoId.Client.prover>
+        // mppx copies each request of a prover with `retry` before it sends it, so it can resend
+        // it. A copy of a streamed body holds the whole upload in memory, so a request that cannot
+        // go again takes the prover without `retry`.
+        return options.resend === false
+          ? { ...identity, retry: undefined }
+          : identity
       }
 
       function payer(
@@ -830,6 +887,7 @@ export function mpp(options: mpp.Options = {}) {
           balance?: boolean | undefined
           check?: (() => void) | undefined
           page?: boolean | undefined
+          resend?: boolean | undefined
           signal?: AbortSignal | undefined
         } = {},
       ) {
@@ -945,6 +1003,7 @@ export function mpp(options: mpp.Options = {}) {
               ends !== started ||
               !held ||
               !Session.same(context.session.get(), held),
+            { resend: signing.resend },
           )
           return create({
             ...settings,
@@ -1006,7 +1065,9 @@ export function mpp(options: mpp.Options = {}) {
         // sends its identity, and each request reads its current tokens. They go only with this
         // payer's user: once the session ends or holds another user, the request carries none of
         // that user's tokens beside this payer's payment.
-        const identity = held ? prover(ended) : undefined
+        const identity = held
+          ? prover(ended, { resend: signing.resend })
+          : undefined
         // The access key can expire, and the session can end, while the request waits for its 402,
         // so the charge checks both again before the access key signs. The payer signs nothing
         // that the chain refuses, and nothing for a session that ended.
@@ -1140,6 +1201,7 @@ export function mpp(options: mpp.Options = {}) {
           held ? started : null,
           marks,
           paged,
+          signing.resend !== false,
         ])
         const existing = byAccessKey.get(name)
         if (existing) return existing
@@ -1222,7 +1284,7 @@ export function mpp(options: mpp.Options = {}) {
               await context.session.load()
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
-              return payer(overrides)
+              return payer(overrides, { resend: copyable(input, init) })
                 .fetch(input, init)
                 .catch((error: unknown) => {
                   throw revoked(error)
@@ -1247,6 +1309,7 @@ export function mpp(options: mpp.Options = {}) {
                 return await payer(overrides, {
                   balance,
                   page: true,
+                  resend: copyable(input, init),
                   signal: signalOf(input, init),
                 }).fetch(input, tracked)
               } catch (error) {
@@ -1323,6 +1386,9 @@ export function mpp(options: mpp.Options = {}) {
           check: () => {
             if (closing.count === 0) check()
           },
+          // A session manager sends each request through one prover, which mppx reads at each send,
+          // so the prover keeps no `retry`, and a streamed body has no copy in memory.
+          resend: false,
         }).session(parameters)
         // The manager's getters read its own state, so the guard inherits them.
         return Object.create(manager, {
@@ -1449,6 +1515,9 @@ export function mpp(options: mpp.Options = {}) {
           check: () => {
             if (closing.count === 0) check()
           },
+          // A session manager sends each request through one prover, which mppx reads at each send,
+          // so the prover keeps no `retry`, and a streamed body has no copy in memory.
+          resend: false,
         }).session(parameters)
         // The manager keeps its access key, so only a deposit resolves a failure of its channel's
         // open or top-up, which the manager signs again at the next call.
@@ -1562,7 +1631,9 @@ export declare namespace mpp {
      * the access token, with a new proof of the instance's `dpop` key for a DPoP token, and the ID
      * token, which names the user's email address, until it expires. A token refresh may return no
      * ID token, and once the earlier one expires the requests carry none until the next sign-in, so
-     * an endpoint that requires the email can refuse a long session. A paid request to an endpoint
+     * an endpoint that requires the email can refuse a long session. If an endpoint refuses the
+     * live access token with `invalid_token`, as `session.fetch` reads it, the tokens refresh once,
+     * and an unpaid request goes again with the new access token. A paid request to an endpoint
      * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
      * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
      * identity.
@@ -2198,7 +2269,12 @@ async function assertLimit(options: {
   // sends nothing. More than the signed limit is a limit that the chain raised.
   const sends = fee === undefined || remaining > fee
   if (held && (metadata.isRevoked || (sends && amount <= remaining))) return
-  const left = held && sends ? remaining : limit
+  // The chain holds no limit of a token that the signed limits do not name, unless `updateLimit`
+  // raised one. It reads 0 both for no limit and for a raised limit that is spent, so the error
+  // names no limit for either. Its message states only that no limit spends the token, which also
+  // holds for a limit that pays only fees.
+  const named = limit !== undefined || remaining > 0n
+  const left = held && sends && named ? remaining : limit
   throw new LimitError({
     amount: formatUnits(amount, 6),
     limit: left === undefined ? undefined : formatUnits(left, 6),
@@ -3112,6 +3188,18 @@ function transaction(serialized: string) {
   } catch {
     return undefined
   }
+}
+
+/**
+ * Returns whether mppx can copy a request for the identity's resend without a copy of a stream. The
+ * body of a `Request` is a stream that a copy holds in memory, so only a body of `init` copies.
+ */
+function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
+  if (!resendable(input, init)) return false
+  // A null or absent `init.body` keeps the body of the `Request`.
+  if (init?.body !== undefined && init.body !== null)
+    return Api.resendable(init.body as RequestInit['body'])
+  return !(input instanceof Request && input.body instanceof ReadableStream)
 }
 
 /**

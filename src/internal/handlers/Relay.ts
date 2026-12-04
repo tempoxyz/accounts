@@ -135,7 +135,12 @@ export function create(options: create.Options): Handler.Handler {
       const [scheme, accessToken] = (
         request.headers.get('authorization') ?? ''
       ).split(' ')
-      if (!accessToken) return unauthorized(scheme)
+      if (
+        !scheme ||
+        !accessToken ||
+        !['bearer', 'dpop'].includes(scheme.toLowerCase())
+      )
+        return unauthorized(scheme)
 
       const token = await verifier
         .verify({

@@ -995,6 +995,75 @@ describe('resends', () => {
       ]
     `)
   })
+
+  test('check leaves the queue immediately when its signal aborts behind a pending check', async () => {
+    const resends = Retry.resends()
+    let releaseFirst: () => void = () => undefined
+    const firstDone = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const controller = new AbortController()
+    const first = resends.check(accessKey, () => firstDone)
+    const second = resends.check(
+      accessKey,
+      () => Promise.resolve('should-not-run'),
+      { signal: controller.signal },
+    )
+    controller.abort(new Error('caller left'))
+    const reason = await second.catch((error: Error) => error.message)
+    releaseFirst()
+    await first
+
+    expect(reason).toMatchInlineSnapshot(`"caller left"`)
+  })
+
+  test('check frees the queue for later callers when a pending check times out', async () => {
+    const resends = Retry.resends()
+    const stuck = resends
+      .check(accessKey, () => new Promise<string>(() => undefined), {
+        timeout: 20,
+      })
+      .catch((error: Error) => error.message)
+    const next = resends.check(accessKey, () => Promise.resolve('ran'))
+
+    expect(await Promise.all([stuck, next])).toMatchInlineSnapshot(`
+      [
+        "The check timed out.",
+        "ran",
+      ]
+    `)
+  })
+
+  test('records unconfirmed async hashes on hold release and prunes them on confirm', () => {
+    const resends = Retry.resends()
+    const txHash = `0x${'ab'.repeat(32)}` as const
+    const release = resends.hold(accessKey, {
+      spend: { amount: 2_000_000n, token: pathUsd },
+    })
+    release([txHash])
+    const before = resends
+      .pending(accessKey)
+      .map(({ amount, hash, token }) => ({
+        amount,
+        hash,
+        token,
+      }))
+    resends.confirm(accessKey, [txHash])
+    const after = resends.pending(accessKey)
+
+    expect({ after, before }).toMatchInlineSnapshot(`
+      {
+        "after": [],
+        "before": [
+          {
+            "amount": 2000000n,
+            "hash": "0xabababababababababababababababababababababababababababababababab",
+            "token": "0x20c0000000000000000000000000000000000000",
+          },
+        ],
+      }
+    `)
+  })
 })
 
 describe('wrap', () => {
@@ -1415,6 +1484,126 @@ describe('wrap', () => {
         ],
         "other": "Accounts.AccessKeyRequiredError",
         "sent": "The dialog closed.",
+      }
+    `)
+  })
+})
+
+describe('feeToken', () => {
+  const alpha = '0x20c0000000000000000000000000000000000001' as const
+  const beta = '0x20c0000000000000000000000000000000000002' as const
+  const path = '0x20c0000000000000000000000000000000000000' as const
+
+  test('prefers call feeToken, then transaction chain feeToken, then client fallback', () => {
+    expect({
+      callOverridesChainAndFallback: Retry.feeToken(
+        { chain: { feeToken: beta }, feeToken: alpha },
+        { fallback: path },
+      ),
+      callPathAddressOverridesChain: Retry.feeToken(
+        { chain: { feeToken: beta }, feeToken: path },
+        { fallback: alpha },
+      ),
+      callZeroIdFallsBackToChain: Retry.feeToken(
+        { chain: { feeToken: beta }, feeToken: 0n },
+        { fallback: alpha },
+      ),
+      callZeroIdFallsBackToClientFallback: Retry.feeToken(
+        { feeToken: 0n },
+        { fallback: beta },
+      ),
+      callZeroIdWithoutChainTokenResolvesPath: Retry.feeToken(
+        { chain: {}, feeToken: 0n },
+        { fallback: beta },
+      ),
+      chainBigIntOverridesFallback: Retry.feeToken(
+        { chain: { feeToken: 1n } },
+        { fallback: path },
+      ),
+      chainOverridesFallback: Retry.feeToken(
+        { chain: { feeToken: beta } },
+        { fallback: path },
+      ),
+      chainWithoutFeeTokenClearsFallback: Retry.feeToken(
+        { chain: {} },
+        { fallback: path },
+      ),
+      chainZeroIdIgnored: Retry.feeToken(
+        { chain: { feeToken: 0n } },
+        { fallback: alpha },
+      ),
+      fallbackWhenNoOverride: Retry.feeToken({}, { fallback: path }),
+      fallbackZeroIdIgnored: Retry.feeToken({}, { fallback: 0n }),
+      nullChainClearsFallback: Retry.feeToken(
+        { chain: null },
+        { fallback: path },
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "callOverridesChainAndFallback": "0x20c0000000000000000000000000000000000001",
+        "callPathAddressOverridesChain": "0x20c0000000000000000000000000000000000000",
+        "callZeroIdFallsBackToChain": "0x20c0000000000000000000000000000000000002",
+        "callZeroIdFallsBackToClientFallback": "0x20c0000000000000000000000000000000000002",
+        "callZeroIdWithoutChainTokenResolvesPath": "0x20c0000000000000000000000000000000000000",
+        "chainBigIntOverridesFallback": "0x20c0000000000000000000000000000000000001",
+        "chainOverridesFallback": "0x20c0000000000000000000000000000000000002",
+        "chainWithoutFeeTokenClearsFallback": undefined,
+        "chainZeroIdIgnored": undefined,
+        "fallbackWhenNoOverride": "0x20c0000000000000000000000000000000000000",
+        "fallbackZeroIdIgnored": undefined,
+        "nullChainClearsFallback": undefined,
+      }
+    `)
+  })
+})
+
+describe('sponsored', () => {
+  const sender = '0x0000000000000000000000000000000000000001' as const
+  const sponsor = '0x0000000000000000000000000000000000000002' as const
+
+  test('detects relay, boolean feePayer, distinct feePayer account, and feePayerSignature without treating self as sponsored', () => {
+    expect({
+      distinctAccount: Retry.sponsored(
+        { feePayer: { address: sponsor } },
+        { account: sender, relayed: false },
+      ),
+      distinctAddress: Retry.sponsored(
+        { feePayer: sponsor },
+        { account: sender, relayed: false },
+      ),
+      feePayerFalse: Retry.sponsored(
+        { feePayer: false },
+        { account: sender, relayed: false },
+      ),
+      feePayerSignature: Retry.sponsored(
+        { feePayerSignature: null },
+        { account: sender, relayed: false },
+      ),
+      feePayerTrue: Retry.sponsored(
+        { feePayer: true },
+        { account: sender, relayed: false },
+      ),
+      plain: Retry.sponsored({}, { account: sender, relayed: false }),
+      relayed: Retry.sponsored({}, { account: sender, relayed: true }),
+      selfAccount: Retry.sponsored(
+        { feePayer: { address: sender } },
+        { account: sender, relayed: false },
+      ),
+      selfAddress: Retry.sponsored(
+        { feePayer: sender },
+        { account: sender, relayed: false },
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "distinctAccount": true,
+        "distinctAddress": true,
+        "feePayerFalse": false,
+        "feePayerSignature": true,
+        "feePayerTrue": true,
+        "plain": false,
+        "relayed": true,
+        "selfAccount": false,
+        "selfAddress": false,
       }
     `)
   })

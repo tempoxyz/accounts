@@ -17,6 +17,7 @@ import type { Authorization } from '../internal/Authorization.js'
 import type * as AccessKey_public from '../internal/AccessKey.js'
 import type * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Headless from '../internal/Headless.js'
 import * as RegistrationOptions from '../internal/Registration.js'
 import { request } from '../internal/Request.js'
@@ -476,7 +477,7 @@ export async function register<
         })
       // The access key's lifetime counts from the request, so the ceremonies leave it whole.
       return Headless.withLifetime(
-        Api.authorization<ChainId<accessKey>>(signed, {
+        ApiAccount.authorization<ChainId<accessKey>>(signed, {
           ...headless.accessKey!,
           sentAt,
         }),
@@ -505,7 +506,7 @@ export async function register<
   const listed = (() => {
     const read = (registered.tempo ?? []).map((entry) => {
       try {
-        return Api.tempoAccount(entry, { getFn })
+        return ApiAccount.tempoAccount(entry, { getFn })
       } catch {
         return undefined
       }
@@ -1023,7 +1024,7 @@ async function verify(auth: Config, options: verify.Options) {
   // An account that the client cannot rebuild stays out, so the sign-in still sets its session.
   const account = (() => {
     try {
-      return first ? Api.tempoAccount(first, { getFn }) : undefined
+      return first ? ApiAccount.tempoAccount(first, { getFn }) : undefined
     } catch {
       return undefined
     }

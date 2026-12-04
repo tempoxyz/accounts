@@ -9,6 +9,7 @@
 import type { Config } from '../Accounts.js'
 import * as Chains from '../internal/Chains.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
+import * as FundingReturn from '../internal/FundingReturn.js'
 import * as Popup from '../internal/Popup.js'
 import type * as Sheet from '../internal/Sheet.js'
 
@@ -101,36 +102,7 @@ export function complete(
   auth: Config,
   options: complete.Options = {},
 ): complete.ReturnType | undefined {
-  const own = options.url === undefined
-  // A server render or a React Native app reads no page, so only a call with `url` holds a
-  // result there. React Native defines `window` without `location`, so the check reads `document`.
-  if (own && typeof document === 'undefined') return undefined
-  const url = new URL(options.url ?? window.location.href)
-  // A call with `url`, such as on a server, reads no page, so the default comes from `url`.
-  const redirectUri = new URL(
-    options.redirectUri ?? auth.redirectUri ?? `${url.origin}/`,
-  )
-  if (url.origin + url.pathname !== redirectUri.origin + redirectUri.pathname)
-    return undefined
-  // The return route keeps the redirect URI's own parameters first, so a URL without them, such as
-  // one with another tenant's state, is not the redirect URI.
-  for (const name of new Set(redirectUri.searchParams.keys())) {
-    const values = url.searchParams.getAll(name)
-    const fixed = redirectUri.searchParams.getAll(name)
-    if (fixed.some((value, index) => values[index] !== value)) return undefined
-  }
-  const result = parse(url, { redirectUri })
-  if (!result || !own) return result
-
-  // The return route appends its parameters after the redirect URI's own, so the redirect URI's
-  // values stay.
-  for (const name of ['deposit_amount', 'deposit_status']) {
-    url.searchParams.delete(name)
-    for (const value of redirectUri.searchParams.getAll(name))
-      url.searchParams.append(name, value)
-  }
-  window.history.replaceState(window.history.state, '', url.href)
-  return result
+  return FundingReturn.complete(auth, options)
 }
 
 export declare namespace complete {
@@ -294,7 +266,7 @@ export async function open(
   // and iPadOS open, so a dialog offers it, and the user's click on Continue opens it.
   if (mode === 'popup' && options.mode !== 'popup' && !Popup.activated()) {
     const address = await abortable(read(), { signal })
-    const Sheet = await import('../internal/Sheet.js')
+    const Sheet = await import('../internal/SheetLoader.js')
     return await new Promise((resolve, reject) => {
       const abort = () => {
         close()
@@ -400,7 +372,9 @@ export async function preload(
   preloads.set(auth, entry)
   entry.ready = (async () => {
     // A chunk that fails to load leaves no frame, and `open` loads its own.
-    const Sheet = await import('../internal/Sheet.js').catch(() => undefined)
+    const Sheet = await import('../internal/SheetLoader.js').catch(
+      () => undefined,
+    )
     // A script that runs before the body parses, such as one in the head, loads once it parses.
     if (!document.body)
       await new Promise((resolve) =>
@@ -454,7 +428,7 @@ async function watch(
         // not bundle it, and the dialog shows once the chunk loads unless the call settled before. A
         // chunk that fails to load leaves the page without the dialog, and the popup still settles
         // the call, so the import's own rejection handler makes it safe to leave unawaited.
-        void import('../internal/Sheet.js').then(
+        void import('../internal/SheetLoader.js').then(
           (Sheet) => {
             if (settled) return
             unblock = Sheet.waiting({
@@ -711,41 +685,6 @@ declare namespace abortable {
 }
 
 /**
- * Returns the result in the return URL `url`, or `undefined` without a `deposit_status` that the
- * return route appended.
- */
-function parse(
-  url: URL,
-  options: parse.Options,
-): complete.ReturnType | undefined {
-  // The return route appends its parameters after the redirect URI's own, so only the values past
-  // the redirect URI's count are the return's.
-  const appended = (name: string) =>
-    url.searchParams
-      .getAll(name)
-      .slice(options.redirectUri.searchParams.getAll(name).length)
-      .at(-1)
-  const status = appended('deposit_status')
-  if (status === 'continued') return { status }
-  if (status !== 'received') return undefined
-  const amount = appended('deposit_amount')
-  // Any page can link to the redirect URI, so only a decimal of the return route's form counts.
-  return amount === undefined || !decimal.test(amount)
-    ? { status }
-    : { amount, status }
-}
-
-/** The form of `deposit_amount` that Tempo ID's return route sends, such as `25.5`. */
-const decimal = /^(?:0|[1-9]\d{0,17})(?:\.\d{1,18})?$/
-
-declare namespace parse {
-  type Options = {
-    /** The redirect URI, whose own parameters the result leaves out. */
-    redirectUri: URL
-  }
-}
-
-/**
  * Shows the deposit page of `options.address` in a frame in a dialog, and resolves once the page
  * returns to the app or the user closes the dialog. A frame that requests a popup for a method, such
  * as Buy MACH, opens it at once within the user's click. Otherwise, or if the browser blocks it, the
@@ -757,7 +696,7 @@ async function frame(
 ): Promise<NonNullable<open.ReturnType>> {
   const { redirectUri, signal, toUrl } = options
   const address = await abortable(options.address, { signal })
-  const Sheet = await import('../internal/Sheet.js')
+  const Sheet = await import('../internal/SheetLoader.js')
   // An abort while the dialog's module loads fired before the listener below, so it rejects here.
   signal?.throwIfAborted()
 

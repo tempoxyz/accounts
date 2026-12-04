@@ -9,6 +9,7 @@
  * | `/apis/prepared/*`      | An API     | The API of the resource whose access key endpoint Tempo ID calls |
  * | `/app/*`                | `main`     | The app's own routes, which read the session's cookie           |
  * | `/assertion/*`          | `asserted` | A sign-in of the app with client assertions, and its logout token |
+ * | `/authenticated/*`      | `main`     | Pages that `handler.authenticate` guards: `silent/` in silent mode, any other in required mode |
  * | `/fund/*`               | `main`     | A sign-in with `funding`, through the `backend` plugin's calls  |
  * | `/headless/*`           | `headless` | A sign-in with an emailed code, from the app's own form         |
  * | `/headless/refused/*`   | `refused`  | The same for an app without backend sign-in                     |
@@ -41,6 +42,7 @@ import { env } from 'cloudflare:workers'
 import { type Context, Hono } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { csrf } from 'hono/csrf'
+import { html } from 'hono/html'
 import { createClient, http, parseUnits } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { Addresses, Relay } from 'viem/tempo'
@@ -797,6 +799,26 @@ export default new Hono()
   )
   .route('/app', routes(main))
   .route('/assertion', assertion)
+  // Each page renders only after `handler.authenticate`, as an app's middleware runs it.
+  .get('/authenticated/*', async (c) => {
+    const silent = c.req.path.startsWith('/authenticated/silent')
+    const result = await main.handler.authenticate(
+      c.req.raw,
+      silent ? { hint: false, mode: 'silent' } : {},
+    )
+    if (result.type === 'response') return result.response
+    const email =
+      result.type === 'session' && result.session.method === 'tempo-id'
+        ? result.session.user.email
+        : undefined
+    return c.html(
+      html`<!doctype html>
+        <title>Authenticated</title>
+        <output id="session"
+          >${email ? `Signed in as ${email}` : 'Signed out'}</output
+        >`,
+    )
+  })
   .route('/fund', fund)
   // The longer path comes first, since the first route that matches a path answers it.
   .route('/headless/refused', signingIn(refused))
