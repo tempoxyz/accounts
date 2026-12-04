@@ -580,13 +580,23 @@ export function audience(token: string): readonly string[] | undefined {
  * Returns whether two access tokens name the same `aud` entries. Two tokens that neither decode
  * with a string `aud` claim match.
  */
-export function sameAudience(first: string, second: string): boolean {
-  const left = audience(first)
-  const right = audience(second)
+export function sameAudience(
+  token: string,
+  options: sameAudience.Options,
+): boolean {
+  const left = audience(token)
+  const right = audience(options.other)
   if (left === undefined && right === undefined) return true
   if (left === undefined || right === undefined) return false
   if (left.length !== right.length) return false
   return left.every((entry, index) => entry === right[index])
+}
+
+export declare namespace sameAudience {
+  type Options = {
+    /** The other access token to compare against. */
+    other: string
+  }
 }
 
 /**

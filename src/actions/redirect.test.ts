@@ -12,7 +12,7 @@ import { Address, Base64, Secp256k1 } from 'ox'
 import { AccountConfig, KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import { create, from, RequestError } from '../Accounts.js'
+import { type Config, create, from, RequestError } from '../Accounts.js'
 import * as Pending from '../internal/Pending.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
@@ -40,6 +40,7 @@ const limits = [{ limit: '5', token: 'ousd' }] as const
  */
 async function config(options: {
   chain: number
+  resource?: Config['resource']
   selected?: number | undefined
   store: Store.Store
 }) {
@@ -56,6 +57,7 @@ async function config(options: {
         id: 'capture',
       }),
     ],
+    ...(options.resource !== undefined ? { resource: options.resource } : {}),
     store: options.store,
     url: 'https://id.example.com',
   })
@@ -832,6 +834,41 @@ describe('complete', () => {
       {
         "apart": true,
         "once": true,
+      }
+    `)
+  })
+
+  test('keeps the completion of each configured resource apart in one store, and completes instances with the same resources once', async () => {
+    const store = Store.memory()
+    const none = await config({ chain: 42431, store })
+    const a = await config({
+      chain: 42431,
+      resource: 'https://mcp-a.example/mcp',
+      store,
+    })
+    const ab = await config({
+      chain: 42431,
+      resource: ['https://mcp-a.example/mcp', 'https://mcp-b.example/mcp'],
+      store,
+    })
+    const ba = await config({
+      chain: 42431,
+      resource: ['https://mcp-b.example/mcp', 'https://mcp-a.example/mcp'],
+      store,
+    })
+
+    const completions = [none, a, ab, ba].map((auth) => complete(auth))
+    await Promise.allSettled(completions)
+
+    expect({
+      apartAB: completions[1] !== completions[2],
+      apartNoneA: completions[0] !== completions[1],
+      sameReordered: completions[2] === completions[3],
+    }).toMatchInlineSnapshot(`
+      {
+        "apartAB": true,
+        "apartNoneA": true,
+        "sameReordered": true,
       }
     `)
   })

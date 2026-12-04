@@ -1052,54 +1052,66 @@ describe('backend', () => {
     const tokenB = jwt(['https://mcp-b.example/mcp'], 'b-1')
     const store = Store.memory()
     const sent: string[] = []
-    const accounts = Accounts.create({
-      clientId: 'https://app.example.com',
-      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const request = new Request(input, init)
-        sent.push(request.headers.get('authorization') ?? '')
-        // Overwrite the session ID with a token for another resource while the first request runs.
-        await accounts.backend.save({
+    let id = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sent.push(String(request.headers.authorization ?? ''))
+      // Overwrite the session ID with a token for another resource while the first request runs.
+      accounts.backend
+        .save({
           id,
           session: {
             ...session({ expiry: 3600, refreshToken: 'refresh-b' }),
             accessToken: tokenB,
           },
         })
-        return Response.json(
-          { error: 'invalid_token' },
-          {
-            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
-            status: 401,
-          },
-        )
-      }) as typeof globalThis.fetch,
-      plugins: [backend({ store })],
-      url: 'http://127.0.0.1:9',
+        .then(() => {
+          response.writeHead(401, {
+            'content-type': 'application/json',
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end('{"error":"invalid_token"}')
+        })
+        .catch(() => {
+          response.writeHead(500).end()
+        })
     })
-    const { id } = await accounts.backend.save({
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store })],
+      url: origin,
+    })
+    ;({ id } = await accounts.backend.save({
       session: {
         ...session({ expiry: 3600, refreshToken: 'refresh-a' }),
         accessToken: tokenA,
       },
-    })
+    }))
 
-    const response = await accounts.backend.fetch({
-      id,
-      init: { body: '{}', method: 'POST' },
-      url: 'https://mcp-a.example/mcp',
-    })
+    try {
+      const response = await accounts.backend.fetch({
+        id,
+        init: { body: '{}', method: 'POST' },
+        url: `${origin}/mcp`,
+      })
 
-    expect({
-      requests: sent.length,
-      sentTokenB: sent.some((line) => line.includes(tokenB)),
-      status: response?.status,
-    }).toMatchInlineSnapshot(`
-      {
-        "requests": 1,
-        "sentTokenB": false,
-        "status": 401,
-      }
-    `)
+      expect({
+        requests: sent.length,
+        sentTokenB: sent.some((line) => line.includes(tokenB)),
+        status: response?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": 1,
+          "sentTokenB": false,
+          "status": 401,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 
   test('rejects fetch at the abort while it reads the JSON body of a 401 without a challenge', async () => {
