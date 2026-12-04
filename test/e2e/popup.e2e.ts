@@ -539,6 +539,8 @@ test.describe('popup', () => {
 
   test('honors signal abort, popup close, replacement, and sign-out while the default dialog chunk loads', async ({
     capture,
+    code,
+    email,
     page,
   }) => {
     let release!: () => void
@@ -607,11 +609,60 @@ test.describe('popup', () => {
         await capture('replaced before chunk load')
       })
 
+      await test.step('shares the pre-load replacement slot between signIn and signMessage', async () => {
+        const signInWindow = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+        })
+        expect(signInWindow.url()).toBe('about:blank')
+        const [messageWindow] = await Promise.all([
+          Playwright.popup(page, {
+            open: () =>
+              Playwright.start(page, { name: 'Sign a message in a popup' }),
+          }),
+          signInWindow.waitForEvent('close'),
+        ])
+        expect(messageWindow.url()).toBe('about:blank')
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            message: 'A later sign-in replaced this one.',
+            name: 'AbortError',
+          }),
+        })
+        await Promise.all([
+          messageWindow.waitForEvent('close'),
+          Playwright.start(page, { name: 'Sign a message' }),
+        ])
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign a message in a popup',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            message: 'A later sign-in replaced this one.',
+            name: 'AbortError',
+          }),
+        })
+        await capture('signMessage replaced before chunk load')
+      })
+
       await test.step('closes the reserved popup and rejects on sign-out while the chunk is held', async () => {
         const window = await Playwright.popup(page, {
           open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
         })
         expect(window.url()).toBe('about:blank')
+        expect(
+          await Playwright.outcome(page, { name: 'Sign a message' }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            message: 'A later sign-in replaced this one.',
+            name: 'AbortError',
+          }),
+        })
         await Promise.all([
           window.waitForEvent('close'),
           Playwright.start(page, { name: 'Sign out' }),
@@ -624,6 +675,59 @@ test.describe('popup', () => {
           value: expect.objectContaining({ name: 'Accounts.SupersededError' }),
         })
         await capture('superseded before chunk load')
+      })
+
+      await test.step('completes a newer cold sign-in after replacing an earlier cold signMessage', async () => {
+        const messageWindow = await Playwright.popup(page, {
+          open: () =>
+            Playwright.start(page, { name: 'Sign a message in a popup' }),
+        })
+        expect(messageWindow.url()).toBe('about:blank')
+        const [signInWindow] = await Promise.all([
+          Playwright.popup(page, {
+            open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+          }),
+          messageWindow.waitForEvent('close'),
+        ])
+        expect(signInWindow.url()).toBe('about:blank')
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign a message in a popup',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            message: 'A later sign-in replaced this one.',
+            name: 'AbortError',
+          }),
+        })
+        await Playwright.start(page, { name: 'Sign in with an invalid expiry' })
+        expect(signInWindow.isClosed()).toBe(false)
+        release()
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in with an invalid expiry',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            name: 'Accounts.RequestError',
+            reason: 'invalid_expiry',
+          }),
+        })
+        expect(signInWindow.isClosed()).toBe(false)
+        await signInWindow.waitForURL(`${TempoId.url}/**`)
+        const closing = signInWindow.waitForEvent('close')
+        await Playwright.signIn(signInWindow, { code, email })
+        await closing
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+        ).toMatchObject({
+          state: 'fulfilled',
+          value: { email },
+        })
+        await capture('newer sign-in completed after replacing signMessage')
       })
     } finally {
       release()

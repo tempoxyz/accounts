@@ -3,6 +3,7 @@
  * chunk, so an app that names its sign-in plugins bundles none of the dialog's code.
  * @module
  */
+import { Address } from 'ox'
 import {
   assertEvent,
   assign,
@@ -12,14 +13,35 @@ import {
   waitFor,
 } from 'xstate'
 import { SupersededError } from '../Accounts.js'
+import type { Permissions } from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import type { dialog } from '../plugins/dialog.js'
 import * as Session from '../Session.js'
 import * as Api from './Api.js'
+import type * as Funding from './Funding.js'
 import * as PopupWindow from './PopupWindow.js'
+import * as SignIn from './SignIn.js'
 
 /** Milliseconds between two checks of whether the user closed a reserved popup while loading. */
 const closeInterval = 100
+
+/** Seconds in each unit of a duration string, matching `Permissions.resolve`. */
+const durationUnits = {
+  d: 86_400,
+  h: 3_600,
+  m: 60,
+  s: 1,
+  w: 604_800,
+} as const
+
+/** Decimal funding amount of up to 18 digits and 18 decimals, matching `Request.fundingParameters`. */
+const fundingAmount = /^(?:0|[1-9]\d{0,17})(?:\.\d{1,18})?$/
+
+/** Smallest expiry that holds milliseconds in place of Unix seconds, matching `Request.millisecondExpiry`. */
+const millisecondExpiry = 1e12
+
+/** The zero address refused in scope recipients and limit spenders. */
+const zeroAddress = '0x0000000000000000000000000000000000000000'
 
 /** The IDs of the plugins that sign the user in. An instance with none receives {@link plugin}. */
 export const signInIds = new Set([
@@ -59,13 +81,18 @@ export function plugin(): Dialog {
   let loading: Promise<Dialog> | undefined
   // The loaded plugin, whose hooks run without a wait. A sign-in registers only once it loads.
   let loaded_plugin: Dialog | undefined
+  // Full sign-in validator from the loaded chunk, so warm calls validate token lists before replacing.
+  let loaded_validate:
+    | typeof import('./DefaultDialogLoader.js').validateSignIn
+    | undefined
   // Pre-opened popup handed synchronously into the loaded dialog action without mutating or cloning
   // the caller's parameters object.
   let pendingReserved: PopupWindow.Reserved | undefined
-  // Monotonic counter of cold sign-ins, so a later sign-in supersedes an earlier one even across
-  // the microtask gap after `chunk.loaded` enters `handed`.
+  // Monotonic counter of dialog authorizations (`signIn` and `signMessage`), so a later call
+  // supersedes an earlier one even across the microtask gap after `chunk.loaded` enters `handed`.
   let latest = 0
-  // Sign-in actors awaiting the dialog chunk, so a sign-out or another user's sign-in cancels them.
+  // Pre-load `signIn` and `signMessage` actors awaiting the dialog chunk, so a later call replaces
+  // them and a sign-out or another user's sign-in cancels session-scoped sign-ins.
   const waiting = new Set<Pending>()
 
   /** Consumes the popup reserved for the synchronously-invoked loaded dialog action. */
@@ -91,13 +118,16 @@ export function plugin(): Dialog {
   /** Cancels each pre-load sign-in that a sign-out overtook. */
   const cancelOvertaken = () => {
     for (const entry of waiting)
-      if (entry.overtaken()) entry.send({ type: 'session.signedOut' })
+      if (entry.overtaken?.()) entry.send({ type: 'session.signedOut' })
   }
 
   /** Loads the dialog plugin once. A failed load, such as offline, lets the next call try again. */
   function load() {
     loading ??= import('./DefaultDialogLoader.js')
-      .then((module) => (loaded_plugin = module.create(takeReserved)))
+      .then((module) => {
+        loaded_validate = module.validateSignIn
+        return (loaded_plugin = module.create(takeReserved))
+      })
       .catch((error: unknown) => {
         loading = undefined
         throw error
@@ -108,16 +138,161 @@ export function plugin(): Dialog {
   return Plugin.from({
     actions: (context) => {
       let actions: Promise<Actions> | undefined
+      // The loaded plugin's actions once created, so warm calls enter synchronously without a
+      // microtask gap before popup reservation.
+      let loaded_actions: Actions | undefined
 
       /** Returns the actions of the loaded plugin, created once for this instance. */
       function get() {
         actions ??= load()
-          .then((loaded) => loaded.actions!(context))
+          .then((loaded) => (loaded_actions = loaded.actions!(context)))
           .catch((error: unknown) => {
             actions = undefined
             throw error
           })
         return actions
+      }
+
+      /**
+       * Reserves any requested or fallback popup, waits for the dialog chunk through
+       * {@link machines.signIn}, and hands off to `invoke` while honoring abort, popup close,
+       * replacement by a later `signIn` or `signMessage`, and (with `change`) sign-out or another
+       * user's sign-in.
+       */
+      async function awaitChunk<value>(options: {
+        call: number
+        change?: ReturnType<typeof context.session.change> | undefined
+        invoke: (loaded: Actions) => Promise<value>
+        mode?: 'iframe' | 'popup' | undefined
+        resource?: string | readonly string[] | undefined
+        signal?: AbortSignal | undefined
+      }): Promise<value> {
+        const { call, change, invoke, mode, resource, signal } = options
+        const reserved = PopupWindow.reserve(context.config, {
+          fallback: fallbackPopup(context.config, { resource }),
+          mode,
+          signal,
+        })
+        if (signal?.aborted) {
+          reserved?.popup.close()
+          return PopupWindow.until(Promise.resolve(), signal) as never
+        }
+        const actor = createActor(
+          machines.signIn.provide({
+            actions: {
+              close: () => {
+                reserved?.popup.close()
+              },
+            },
+            actors: {
+              popup: fromCallback<machines.signIn.Event>((args) => {
+                if (!reserved) return
+                if (reserved.popup.closed) {
+                  args.sendBack({ type: 'popup.closed' })
+                  return
+                }
+                const timer = setInterval(() => {
+                  if (reserved.popup.closed)
+                    args.sendBack({ type: 'popup.closed' })
+                }, closeInterval)
+                return () => {
+                  clearInterval(timer)
+                }
+              }),
+            },
+          }),
+        ).start()
+        const send = (event: machines.signIn.Event) => {
+          if (actor.getSnapshot().status === 'active') actor.send(event)
+        }
+        const entry: Pending = { overtaken: change?.overtaken, send }
+        waiting.add(entry)
+        let abortError: unknown
+        const onAbort = () => {
+          abortError = abortReason(signal!)
+          send({ type: 'abort' })
+        }
+        signal?.addEventListener('abort', onAbort, { once: true })
+        const detach = () => {
+          waiting.delete(entry)
+          signal?.removeEventListener('abort', onAbort)
+          actor.stop()
+        }
+        if (change)
+          void (async () => {
+            await context.session.settled()
+            const session = await context.session
+              .load()
+              .catch(() => context.session.get())
+            const current = session ?? context.session.renewing()
+            send({
+              subject: current ? Session.subject(current) : undefined,
+              type: 'restore.settled',
+            })
+          })()
+        let loaded: Actions | undefined
+        let loadError: unknown
+        void get().then(
+          (resolved) => {
+            loaded = resolved
+            send({
+              closed: Boolean(reserved?.popup.closed),
+              overtaken: change?.overtaken() ?? false,
+              type: 'chunk.loaded',
+            })
+          },
+          (error: unknown) => {
+            try {
+              Api.unloaded(error)
+            } catch (unloaded) {
+              loadError = unloaded
+            }
+            send({ type: 'chunk.failed' })
+          },
+        )
+        let handed = false
+        try {
+          const final = await waitFor(actor, machines.done)
+          detach()
+          if (!machines.handed(final)) {
+            const reason = machines.failure(final)
+            if (reason === 'aborted') throw abortError
+            if (reason === 'closed')
+              throw new DOMException(
+                'The user closed the sign-in.',
+                'AbortError',
+              )
+            if (reason === 'failed') throw loadError
+            if (reason === 'replaced')
+              throw new DOMException(
+                'A later sign-in replaced this one.',
+                'AbortError',
+              )
+            throw new SupersededError()
+          }
+          if (call !== latest)
+            throw new DOMException(
+              'A later sign-in replaced this one.',
+              'AbortError',
+            )
+          if (signal?.aborted) throw abortReason(signal)
+          if (change?.overtaken()) throw new SupersededError()
+          if (change && final.context.settled) {
+            const current = context.session.get()
+            if (
+              current !== undefined &&
+              Session.subject(current) !== final.context.held
+            )
+              throw new SupersededError()
+          }
+          if (reserved?.popup.closed)
+            throw new DOMException('The user closed the sign-in.', 'AbortError')
+          handed = true
+          return await hand(reserved, () => invoke(loaded!))
+        } finally {
+          detach()
+          if (!handed) reserved?.popup.close()
+        }
       }
 
       return {
@@ -186,176 +361,91 @@ export function plugin(): Dialog {
           const signal = parameters?.signal
           if (signal?.aborted)
             return PopupWindow.until(Promise.resolve(), signal) as never
-          const call = ++latest
-          for (const earlier of waiting) earlier.send({ type: 'replace' })
-          const change = context.session.change()
-          const reserved = !loaded_plugin
-            ? PopupWindow.reserve(context.config, {
-                fallback: fallbackPopup(context.config, {
-                  resource: parameters?.resource,
-                }),
-                mode: parameters?.mode,
-                signal,
-              })
-            : undefined
-          if (signal?.aborted) {
-            reserved?.popup.close()
-            return PopupWindow.until(Promise.resolve(), signal) as never
-          }
-          const actor = createActor(
-            machines.signIn.provide({
-              actions: {
-                close: () => {
-                  reserved?.popup.close()
-                },
-              },
-              actors: {
-                popup: fromCallback<machines.signIn.Event>((args) => {
-                  if (!reserved) return
-                  if (reserved.popup.closed) {
-                    args.sendBack({ type: 'popup.closed' })
-                    return
-                  }
-                  const timer = setInterval(() => {
-                    if (reserved.popup.closed)
-                      args.sendBack({ type: 'popup.closed' })
-                  }, closeInterval)
-                  return () => {
-                    clearInterval(timer)
-                  }
-                }),
-              },
-            }),
-          ).start()
-          const send = (event: machines.signIn.Event) => {
-            if (actor.getSnapshot().status === 'active') actor.send(event)
-          }
-          const entry: Pending = { overtaken: change.overtaken, send }
-          waiting.add(entry)
-          let abortError: unknown
-          const onAbort = () => {
-            abortError = abortReason(signal!)
-            send({ type: 'abort' })
-          }
-          signal?.addEventListener('abort', onAbort, { once: true })
-          const detach = () => {
-            waiting.delete(entry)
-            signal?.removeEventListener('abort', onAbort)
-            actor.stop()
-          }
-          void (async () => {
-            await context.session.settled()
-            const session = await context.session
-              .load()
-              .catch(() => context.session.get())
-            const current = session ?? context.session.renewing()
-            send({
-              subject: current ? Session.subject(current) : undefined,
-              type: 'restore.settled',
-            })
-          })()
-          let loaded: Actions | undefined
-          let loadError: unknown
-          void get().then(
-            (resolved) => {
-              loaded = resolved
-              send({
-                closed: Boolean(reserved?.popup.closed),
-                overtaken: change.overtaken(),
-                type: 'chunk.loaded',
-              })
-            },
-            (error: unknown) => {
-              try {
-                Api.unloaded(error)
-              } catch (unloaded) {
-                loadError = unloaded
-              }
-              send({ type: 'chunk.failed' })
-            },
-          )
-          let handed = false
-          try {
-            const final = await waitFor(actor, machines.done)
-            detach()
-            if (!machines.handed(final)) {
-              const reason = machines.failure(final)
-              if (reason === 'aborted') throw abortError
-              if (reason === 'closed')
-                throw new DOMException(
-                  'The user closed the sign-in.',
-                  'AbortError',
-                )
-              if (reason === 'failed') throw loadError
-              if (reason === 'replaced')
-                throw new DOMException(
-                  'A later sign-in replaced this one.',
-                  'AbortError',
-                )
-              throw new SupersededError()
-            }
-            if (call !== latest)
-              throw new DOMException(
-                'A later sign-in replaced this one.',
-                'AbortError',
-              )
-            if (signal?.aborted) throw abortReason(signal)
-            if (change.overtaken()) throw new SupersededError()
-            if (final.context.settled) {
-              const current = context.session.get()
-              if (
-                current !== undefined &&
-                Session.subject(current) !== final.context.held
-              )
-                throw new SupersededError()
-            }
-            if (reserved?.popup.closed)
-              throw new DOMException(
-                'The user closed the sign-in.',
-                'AbortError',
-              )
-            handed = true
-            return await hand(reserved, () => loaded!.signIn(parameters))
-          } finally {
-            detach()
-            if (!handed) reserved?.popup.close()
-          }
-        }) as dialog.signIn.Fn,
-        signMessage: async (parameters: dialog.signMessage.Parameters) => {
-          const signal = browser ? parameters.signal : undefined
-          if (signal?.aborted)
-            return PopupWindow.until(Promise.resolve(), signal) as never
-          const reserved =
-            browser && !loaded_plugin
-              ? PopupWindow.reserve(context.config, {
-                  fallback: fallbackPopup(context.config, { resource: [] }),
-                  mode: parameters.mode,
-                  signal,
-                })
+          // Validate options before replacing any in-flight cold call or reserving a popup,
+          // matching the loaded plugin's order before `slot(auth).send({ type: 'replace' })`.
+          const source =
+            parameters?.challenge === undefined
+              ? context.challenge()
               : undefined
-          if (signal?.aborted) {
-            reserved?.popup.close()
-            return PopupWindow.until(Promise.resolve(), signal) as never
-          }
-          let handed = false
-          try {
+          const accessKey = SignIn.accessKey(context, parameters?.accessKey, {
+            challenge:
+              parameters?.challenge !== undefined || source !== undefined,
+          })
+          const handedParameters: dialog.signIn.Parameters | undefined =
+            parameters?.accessKey === undefined ||
+            typeof parameters.accessKey === 'function'
+              ? { ...parameters, accessKey: accessKey ?? false }
+              : parameters
+          if (loaded_actions)
+            if (!sameOrigin(context.config))
+              return await loaded_actions.signIn(handedParameters)
+            else {
+              loaded_validate?.(context.config, {
+                accessKey,
+                funding: parameters?.funding,
+              })
+              if (signal?.aborted)
+                return PopupWindow.until(Promise.resolve(), signal) as never
+              ++latest
+              for (const earlier of waiting) earlier.send({ type: 'replace' })
+              return await loaded_actions.signIn(handedParameters)
+            }
+          if (
+            !sameOrigin(context.config) ||
+            !validFunding(parameters?.funding) ||
+            (accessKey !== undefined && !validPermissions(accessKey))
+          ) {
             const loaded = await PopupWindow.until(
               get().catch((error: unknown) => Api.unloaded(error)),
               signal,
-              undefined,
-              reserved ? { noun: 'sign-in', popup: reserved.popup } : undefined,
             )
             if (signal?.aborted) throw abortReason(signal)
-            if (reserved?.popup.closed)
-              throw new DOMException(
-                'The user closed the sign-in.',
-                'AbortError',
-              )
-            handed = true
-            return await hand(reserved, () => loaded.signMessage(parameters))
-          } finally {
-            if (!handed) reserved?.popup.close()
+            return await loaded.signIn(handedParameters)
           }
+          if (signal?.aborted)
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          const call = ++latest
+          for (const earlier of waiting) earlier.send({ type: 'replace' })
+          return await awaitChunk({
+            call,
+            change: context.session.change(),
+            invoke: (loaded) => loaded.signIn(handedParameters),
+            mode: parameters?.mode,
+            resource: parameters?.resource,
+            signal,
+          })
+        }) as dialog.signIn.Fn,
+        signMessage: async (parameters: dialog.signMessage.Parameters) => {
+          if (!browser) {
+            const loaded = await get().catch((error: unknown) =>
+              Api.unloaded(error),
+            )
+            return await loaded.signMessage(parameters)
+          }
+          const signal = parameters.signal
+          if (signal?.aborted)
+            return PopupWindow.until(Promise.resolve(), signal) as never
+          if (!sameOrigin(context.config)) {
+            if (loaded_actions)
+              return await loaded_actions.signMessage(parameters)
+            const loaded = await PopupWindow.until(
+              get().catch((error: unknown) => Api.unloaded(error)),
+              signal,
+            )
+            if (signal?.aborted) throw abortReason(signal)
+            return await loaded.signMessage(parameters)
+          }
+          const call = ++latest
+          for (const earlier of waiting) earlier.send({ type: 'replace' })
+          if (loaded_actions)
+            return await loaded_actions.signMessage(parameters)
+          return await awaitChunk({
+            call,
+            invoke: (loaded) => loaded.signMessage(parameters),
+            mode: parameters.mode,
+            resource: [],
+            signal,
+          })
         },
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
@@ -479,7 +569,7 @@ export function plugin(): Dialog {
       afterSignIn(context, session) {
         const subject = Session.subject(session)
         for (const entry of waiting)
-          entry.send({ subject, type: 'session.signedIn' })
+          if (entry.overtaken) entry.send({ subject, type: 'session.signedIn' })
         return loaded_plugin?.hooks?.afterSignIn?.(context, session)
       },
       afterSignOut(context) {
@@ -487,7 +577,7 @@ export function plugin(): Dialog {
         return loaded_plugin?.hooks?.afterSignOut?.(context)
       },
       beforeSignOut(context) {
-        if (waiting.size > 0)
+        if ([...waiting].some((entry) => entry.overtaken !== undefined))
           void (async () => {
             await Promise.resolve()
             await context.session.ended()
@@ -510,11 +600,11 @@ export function plugin(): Dialog {
 /** The actions of the dialog plugin. */
 type Actions = ReturnType<NonNullable<Dialog['actions']>>
 
-/** A pre-load sign-in actor paired with its session change check. */
+/** A pre-load dialog authorization actor paired with its optional session change check. */
 type Pending = {
-  /** Returns whether a sign-out overtook this sign-in. */
-  overtaken: () => boolean
-  /** Sends an event to the pre-load sign-in actor while it is still active. */
+  /** Returns whether a sign-out overtook this sign-in. Absent for `signMessage`. */
+  overtaken?: (() => boolean) | undefined
+  /** Sends an event to the pre-load actor while it is still active. */
   send: (event: machines.signIn.Event) => void
 }
 
@@ -590,6 +680,62 @@ function hasTarget(
 }
 
 /**
+ * Returns whether the dialog's redirect URI shares the page's origin, matching the check that
+ * `Actions.dialog.authorize` runs before replacing an in-flight sign-in.
+ */
+function sameOrigin(config: Plugin.Context['config']) {
+  const redirectUri = config.redirectUri ?? `${window.location.origin}/`
+  try {
+    return new URL(redirectUri).origin === window.location.origin
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Returns whether every valid address in `values` is non-zero and unique, matching the recipient
+ * and spender checks of `Request.permissions`.
+ */
+function validAddresses(values: readonly string[]) {
+  const seen = new Set<string>()
+  for (const value of values) {
+    if (!Address.validate(value, { strict: false })) continue
+    const address = value.toLowerCase()
+    if (address === zeroAddress || seen.has(address)) return false
+    seen.add(address)
+  }
+  return true
+}
+
+/**
+ * Returns whether `funding` passes the checks of `Request.fundingParameters` without pulling
+ * `Request` and `viem` into the initial bundle.
+ */
+function validFunding(funding: Funding.Funding | undefined) {
+  if (!funding) return true
+  if (
+    typeof funding.amount !== 'string' ||
+    !fundingAmount.test(funding.amount) ||
+    /^0(?:\.0*)?$/.test(funding.amount)
+  )
+    return false
+  if (
+    funding.currency !== undefined &&
+    (typeof funding.currency !== 'string' ||
+      !/^[A-Z]{3}$/.test(funding.currency))
+  )
+    return false
+  if (
+    funding.token !== undefined &&
+    (typeof funding.token !== 'string' ||
+      funding.token.length === 0 ||
+      funding.token.length > 64)
+  )
+    return false
+  return true
+}
+
+/**
  * Returns whether `limits` pass the synchronous validation of `updateAccessKey` (non-negative
  * limits and no duplicate token addresses), so invalid limits do not flash a blank popup.
  */
@@ -606,6 +752,94 @@ function validLimits(limits: dialog.updateAccessKey.Parameters['limits'] = []) {
           ),
     )
   )
+}
+
+/**
+ * Returns whether `accessKey` passes the `viem`-free checks of `Permissions.resolve` and
+ * `Request.permissions`, so invalid cold sign-in options do not cancel an in-flight sign-in or
+ * flash a blank popup while the dialog chunk loads.
+ */
+function validPermissions(accessKey: Permissions) {
+  if (accessKey.expiry !== undefined && accessKey.expiry !== false) {
+    const resolved = (() => {
+      if (typeof accessKey.expiry === 'number') return accessKey.expiry
+      if (typeof accessKey.expiry !== 'string') return undefined
+      const match = /^(\d+)(d|h|m|s|w)$/.exec(accessKey.expiry)
+      if (!match) return undefined
+      return (
+        Math.floor(Date.now() / 1000) +
+        Number(match[1]) * durationUnits[match[2] as keyof typeof durationUnits]
+      )
+    })()
+    if (
+      resolved === undefined ||
+      !Number.isSafeInteger(resolved) ||
+      resolved >= millisecondExpiry ||
+      (resolved !== 0 && resolved <= Date.now() / 1000)
+    )
+      return false
+  }
+  if (accessKey.limits !== undefined) {
+    if (accessKey.limits.length === 0) return false
+    const seen = new Set<string>()
+    for (const entry of accessKey.limits) {
+      if (typeof entry.limit === 'bigint') {
+        if (entry.limit < 0n) return false
+      } else if (typeof entry.limit === 'string') {
+        if (!/^(\d+\.?\d*|\.\d+)$/.test(entry.limit)) return false
+      } else {
+        return false
+      }
+      if (entry.period !== undefined) {
+        const seconds = (() => {
+          if (typeof entry.period === 'number') return entry.period
+          if (typeof entry.period !== 'string') return undefined
+          const match = /^(\d+)(d|h|m|s|w)$/.exec(entry.period)
+          if (!match) return undefined
+          return (
+            Number(match[1]) *
+            durationUnits[match[2] as keyof typeof durationUnits]
+          )
+        })()
+        if (
+          seconds === undefined ||
+          !Number.isSafeInteger(seconds) ||
+          seconds < 0
+        )
+          return false
+      }
+      const token = entry.token.toLowerCase()
+      if (seen.has(token)) return false
+      seen.add(token)
+      if (
+        accessKey.scopes === undefined &&
+        entry.spenders &&
+        !validAddresses(entry.spenders)
+      )
+        return false
+    }
+  }
+  if (Array.isArray(accessKey.scopes)) {
+    if (accessKey.scopes.length === 0) return false
+    const rules = new Map<string, Set<string | undefined>>()
+    for (const scope of accessKey.scopes) {
+      if (scope.recipients && !validAddresses(scope.recipients)) return false
+      if (!Address.validate(scope.address, { strict: false })) continue
+      const key = scope.address.toLowerCase()
+      const call =
+        typeof scope.selector === 'string'
+          ? scope.selector.toLowerCase()
+          : undefined
+      const named = rules.get(key)
+      if (
+        named &&
+        (call === undefined || named.has(undefined) || named.has(call))
+      )
+        return false
+      rules.set(key, (named ?? new Set()).add(call))
+    }
+  }
+  return true
 }
 
 /**
