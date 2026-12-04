@@ -121,6 +121,26 @@ export declare namespace PageRequiredError {
   }
 }
 
+/** Each instance's preloaded payment frame, which only {@link pay_preload} and {@link pay} replace. */
+const payPreloads = new WeakMap<Config, PayPreload>()
+
+/** A payment frame that {@link pay_preload} loads for the next {@link pay} of the same payment. */
+type PayPreload = {
+  /** Resolves once the frame starts to load, or once the preload loads nothing. */
+  ready: Promise<void>
+  /** The hidden dialog, or `undefined` while the dialog's module loads. */
+  sheet: Sheet.load.ReturnType | undefined
+  /** The payment page's URL, which the next `pay` must name to take the frame. */
+  url: string
+}
+
+/** The dialog of the payment page: its accessible name, its skeleton, and the offer of a popup. */
+const payDialog = {
+  label: 'Pay with Tempo',
+  skeleton: 'payment',
+  text: 'Continue in a Tempo ID window to pay.',
+} as const
+
 /**
  * Returns the connection of the app and the user of `accessToken`, at `GET /v1/connection`: the app,
  * and the connection's live access keys, newest first, the app's own and those that APIs hold for
@@ -527,27 +547,24 @@ export async function pay<const options extends pay.Options>(
   issued?.catch(() => {})
 
   const url = await approve(auth, {
+    ...payDialog,
     challenge: issued,
     hold: attempt,
-    label: 'Pay with Tempo',
     mode: options.mode ?? 'iframe',
     noun: 'payment',
     path: '/pay',
-    query: {
-      ...(account !== undefined ? { account } : {}),
+    query: payQuery(auth, {
+      account,
       amount,
-      chain_id: String(chainId),
-      ...(typeof challenge === 'string' ? { challenge } : {}),
-      client_id: auth.clientId,
-      ...(memo !== undefined ? { memo } : {}),
-      ...(note !== undefined ? { note } : {}),
-      redirect_uri: redirectUri,
+      chainId,
+      challenge: typeof challenge === 'string' ? challenge : undefined,
+      memo,
+      note,
+      redirectUri,
       to,
       token,
-    },
+    }),
     signal: options.signal,
-    skeleton: 'payment',
-    text: 'Continue in a Tempo ID window to pay.',
   })
     .catch(async (error: unknown) => {
       // The attempt can still send the payment after the page ends, such as at a close of the dialog.
@@ -676,6 +693,195 @@ export declare namespace pay {
           /** The account's signature of `challenge`. Present only for a request with one. */
           challengeSignature?: `0x${string}` | undefined
         })
+}
+
+/**
+ * Loads the payment page of a later {@link pay} in a frame, in a hidden dialog, so `pay` shows the
+ * page at once, with its quote, and no skeleton. Call it once the app knows the payment, such as
+ * when its payment form opens, and again when the payment changes. Resolves once the frame starts
+ * to load, or at once when it loads nothing. It never rejects.
+ *
+ * The next `pay` of the same payment takes the frame: the same account, amount, chain, memo, note,
+ * recipient, token, and redirect URI, with no `challenge`. A `pay` with `attempt` shows the frame
+ * once the attempt sends nothing, and closes it once the attempt sends. Each frame serves one
+ * `pay`. A `pay` of another payment, a later `preload` of another payment, and
+ * {@link pay_discard} close the frame. A call while the instance holds a frame of the same payment
+ * loads nothing. Where `pay` opens no frame, it loads nothing: outside a browser page, offline, for
+ * invalid options, in `popup` mode, on a page that is not on the redirect URI's origin, and in
+ * Safari and Firefox unless the dialog's preloaded frame reported that Tempo ID trusts the app.
+ *
+ * The frame loads the page as `pay` does, so it reads the payment and its quote, under the
+ * account's rate limit.
+ *
+ * @example
+ * ```ts
+ * const payment = { account, amount: '5', to, token: 'ousd' }
+ * await Actions.account.pay_preload(auth, payment)
+ * button.onclick = () => Actions.account.pay(auth, payment)
+ * ```
+ */
+export async function pay_preload(
+  auth: Config,
+  options: pay_preload.Options,
+): Promise<void> {
+  if (typeof document === 'undefined' || navigator.onLine === false) return
+  if ((options.mode ?? 'iframe') !== 'iframe' || !FrameTrust.frames(auth))
+    return
+  // An invalid payment opens no page, so its preload loads none, and `pay` throws the refusal. Tempo
+  // ID posts the return only to the redirect URI's origin, so a URI of another origin loads none.
+  const query = (() => {
+    try {
+      const redirectUri = approvalRedirectUri(auth, options)
+      if (new URL(redirectUri).origin !== window.location.origin)
+        return undefined
+      return payQuery(auth, {
+        account: options.account,
+        amount: Payment.amount(options.amount),
+        chainId: options.chainId ?? auth.chainId,
+        challenge: undefined,
+        memo:
+          options.memo === undefined ? undefined : Payment.memo(options.memo),
+        note: options.note,
+        redirectUri,
+        to: Payment.to(options.to),
+        token: options.token,
+      })
+    } catch {
+      return undefined
+    }
+  })()
+  if (!query) return
+
+  // The URL equals the frame's URL of `pay`, which takes the frame only then.
+  const url = approvalUrl(auth, { path: '/embed/pay', query })
+  const held = payPreloads.get(auth)
+  // A call for the same payment while its frame loads waits for that load.
+  if (held && payReusable(held, { url })) return await held.ready
+  held?.sheet?.close()
+  // The dialog's module loads from a chunk of its own, so the entry holds no dialog until it loads. A
+  // later `preload` or `pay` that replaces the entry meanwhile closes nothing, and this one then
+  // loads nothing.
+  const entry: PayPreload = { ready: Promise.resolve(), sheet: undefined, url }
+  payPreloads.set(auth, entry)
+  entry.ready = (async () => {
+    // A chunk that fails to load leaves no frame, and `pay` loads its own.
+    const Sheet = await import('../internal/Sheet.js').catch(() => undefined)
+    // A script that runs before the body parses, such as one in the head, loads once it parses.
+    if (!document.body)
+      await new Promise((resolve) =>
+        document.addEventListener('DOMContentLoaded', resolve, {
+          once: true,
+        }),
+      )
+    if (payPreloads.get(auth) !== entry) return
+    if (!Sheet) {
+      payPreloads.delete(auth)
+      return
+    }
+    entry.sheet = Sheet.load(
+      approvalSheet(auth, {
+        ...payDialog,
+        covered: false,
+        deferred: false,
+        path: '/pay',
+        url,
+      }),
+    )
+  })()
+  return await entry.ready
+}
+
+export declare namespace pay_preload {
+  type Options = Pick<
+    pay.Options,
+    | 'account'
+    | 'amount'
+    | 'chainId'
+    | 'memo'
+    | 'mode'
+    | 'note'
+    | 'redirectUri'
+    | 'to'
+    | 'token'
+  >
+}
+
+/**
+ * Closes the payment frame that {@link pay_preload} loaded for the instance, if any, such as at a
+ * sign-out, so no later {@link pay} shows the page of the ended session. `Accounts.create` calls it
+ * after each sign-out.
+ *
+ * @example
+ * ```ts
+ * await Actions.signOut(auth)
+ * Actions.account.pay_discard(auth)
+ * ```
+ */
+export function pay_discard(auth: Config): void {
+  payPreloads.get(auth)?.sheet?.close()
+  payPreloads.delete(auth)
+}
+
+/**
+ * Returns whether a preloaded payment frame shows the page at `url` and stays usable. A frame whose
+ * dialog module still loads counts as usable, so a second preload waits for it, and `pay` loads its
+ * own frame.
+ */
+function payReusable(preload: PayPreload, options: { url: string }): boolean {
+  return preload.url === options.url && preload.sheet?.usable() !== false
+}
+
+/**
+ * Returns the query of the payment page, in the one order that {@link pay} and {@link pay_preload}
+ * share, so a preloaded frame's URL equals the URL of the payment that takes it.
+ */
+function payQuery(auth: Config, options: payQuery.Options) {
+  const {
+    account,
+    amount,
+    chainId,
+    challenge,
+    memo,
+    note,
+    redirectUri,
+    to,
+    token,
+  } = options
+  return {
+    ...(account !== undefined ? { account } : {}),
+    amount,
+    chain_id: String(chainId),
+    ...(challenge !== undefined ? { challenge } : {}),
+    client_id: auth.clientId,
+    ...(memo !== undefined ? { memo } : {}),
+    ...(note !== undefined ? { note } : {}),
+    redirect_uri: redirectUri,
+    to,
+    token,
+  }
+}
+
+declare namespace payQuery {
+  type Options = {
+    /** The account that pays, or `undefined` for the page's choice. */
+    account: `0x${string}` | undefined
+    /** The amount, as `Payment.amount` returns it. */
+    amount: string
+    /** The payment's chain. */
+    chainId: number
+    /** The sign-in message in the query, or `undefined` for none. */
+    challenge: string | undefined
+    /** The memo as hex, or `undefined` for none. */
+    memo: `0x${string}` | undefined
+    /** The page's note, or `undefined` for none. */
+    note: string | undefined
+    /** The registered redirect URI. */
+    redirectUri: string
+    /** The recipient. */
+    to: `0x${string}`
+    /** The token's symbol or address. */
+    token: string
+  }
 }
 
 /**
@@ -1627,6 +1833,67 @@ declare namespace approvalRedirectUri {
   }
 }
 
+/** Returns the URL of Tempo ID's page at `options.path`, with `options.query`. */
+function approvalUrl(auth: Config, options: approvalUrl.Options) {
+  const url = new URL(options.path, auth.url)
+  url.search = new URLSearchParams(options.query).toString()
+  return url.href
+}
+
+declare namespace approvalUrl {
+  type Options = {
+    /** The page's path, such as `/embed/pay`. */
+    path: string
+    /** The page's query, in its order. */
+    query: Record<string, string>
+  }
+}
+
+/** Returns the options of the dialog of an approval page's frame at `options.url`. */
+function approvalSheet(
+  auth: Config,
+  options: approvalSheet.Options,
+): Sheet.load.Options {
+  const origin = new URL(auth.url).origin
+  return {
+    // The page runs the passkey ceremony of the account's owner, for Tempo ID's origin. The payment
+    // page also signs a visitor without a session in, which creates a new user's passkey account.
+    allow:
+      options.path === '/pay'
+        ? `publickey-credentials-create ${origin}; publickey-credentials-get ${origin}`
+        : `publickey-credentials-get ${origin}`,
+    covered: options.covered,
+    deferred: options.deferred,
+    label: options.label,
+    origin,
+    // The payment page's sign-in opens its legal links in a new, unsandboxed tab.
+    sandbox:
+      'allow-forms allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts',
+    skeleton: options.skeleton,
+    text: options.text,
+    url: options.url,
+  }
+}
+
+declare namespace approvalSheet {
+  type Options = {
+    /** Whether the page waits for another send, and takes no input until it settles. */
+    covered: boolean
+    /** Whether the page waits for the app's sign-in message. */
+    deferred: boolean
+    /** The dialog's accessible name. */
+    label: string
+    /** The approval page's path, such as `/pay`. */
+    path: approve.Options['path']
+    /** The skeleton before the page shows, such as `payment`. Defaults to a list. */
+    skeleton: Sheet.load.Options['skeleton']
+    /** The offer of a popup in place of the frame. */
+    text: string
+    /** The frame's URL. */
+    url: string
+  }
+}
+
 /**
  * Opens Tempo ID's approval page at `options.path` on the app's page: in a frame in a dialog at
  * `/embed` and the path, or in a popup window with `display=popup`. Resolves with the return to the
@@ -1763,17 +2030,18 @@ async function approve<held = never>(
     method?: Sheet.load.Popup['method'],
   ) => {
     const values = machines.values(actor.getSnapshot())
-    const url = new URL(display === 'frame' ? `/embed${path}` : path, auth.url)
-    url.search = new URLSearchParams({
-      ...query,
-      ...(display === 'popup' && values.message !== undefined
-        ? { challenge: values.message }
-        : {}),
-      ...(values.guest !== undefined ? { guest: values.guest } : {}),
-      ...(display === 'popup' ? { display } : {}),
-      ...(method ? { method } : {}),
-    }).toString()
-    return url.href
+    return approvalUrl(auth, {
+      path: display === 'frame' ? `/embed${path}` : path,
+      query: {
+        ...query,
+        ...(display === 'popup' && values.message !== undefined
+          ? { challenge: values.message }
+          : {}),
+        ...(values.guest !== undefined ? { guest: values.guest } : {}),
+        ...(display === 'popup' ? { display } : {}),
+        ...(method ? { method } : {}),
+      },
+    })
   }
   // The windows of this payment's frame and popups, the only sources of its guest messages, so a
   // concurrent payment's page never reaches this one's listener.
@@ -1964,8 +2232,13 @@ async function approve<held = never>(
     const direct =
       mode === 'popup' || (Popup.activated() && !FrameTrust.frames(auth))
     if (direct) {
+      // A popup shows the payment, so a preloaded frame serves no later call.
+      if (path === '/pay') pay_discard(auth)
       const held = hold && (await hold)
       if (held) return held
+      // An abort while `hold` runs fired before the listener of `watch`, so it rejects here, and
+      // no popup opens.
+      signal?.throwIfAborted()
       if (mode === 'popup' || Popup.activated()) {
         const { popup, shown } = open()
         if (popup === null) throw new BlockedError()
@@ -1980,27 +2253,34 @@ async function approve<held = never>(
     if (requested) await requested
     // An abort while the dialog's module loads fired before the listener below, so it rejects here.
     signal?.throwIfAborted()
-    const sheet = Sheet.load({
-      // The page runs the passkey ceremony of the account's owner, for Tempo ID's origin. The payment
-      // page also signs a visitor without a session in, which creates a new user's passkey account.
-      allow:
-        options.path === '/pay'
-          ? `publickey-credentials-create ${origin}; publickey-credentials-get ${origin}`
-          : `publickey-credentials-get ${origin}`,
-      // A page that waits for `hold` takes no input until it settles. A page that waits for the
-      // challenge's message shows the payment meanwhile, and keeps Pay busy itself.
-      covered: covering !== undefined,
-      deferred: challenge !== undefined,
-      label: options.label,
-      origin,
-      // The payment page's sign-in opens its legal links in a new, unsandboxed tab.
-      sandbox:
-        'allow-forms allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-scripts',
-      skeleton: options.skeleton,
-      text: options.text,
-      // A covered page shows its own skeleton, measured from its screen, until the cover lifts.
-      url: `${toUrl('frame')}${covering ? '&covered=true' : ''}${challenge ? '&deferred=true' : ''}`,
-    })
+    // A payment takes the preloaded frame of its own page, and closes a frame of another one. It takes
+    // it only past the last abort above, so an aborted call leaves the frame for `pay_discard`.
+    const preloaded = path === '/pay' ? payPreloads.get(auth) : undefined
+    if (preloaded) payPreloads.delete(auth)
+    // A covered page shows its own skeleton, measured from its screen, until the cover lifts.
+    const url = `${toUrl('frame')}${covering ? '&covered=true' : ''}${challenge ? '&deferred=true' : ''}`
+    // A preloaded frame of the same page has loaded the payment and its quote, so it shows at once.
+    // It needs no cover, since its dialog shows only once `hold` sends nothing, as a covered one does.
+    const reused =
+      !challenge && preloaded && payReusable(preloaded, { url: toUrl('frame') })
+        ? preloaded.sheet
+        : undefined
+    if (!reused) preloaded?.sheet?.close()
+    const sheet =
+      reused ??
+      Sheet.load(
+        approvalSheet(auth, {
+          // A page that waits for `hold` takes no input until it settles. A page that waits for the
+          // challenge's message shows the payment meanwhile, and keeps Pay busy itself.
+          covered: covering !== undefined,
+          deferred: challenge !== undefined,
+          label: options.label,
+          path,
+          skeleton: options.skeleton,
+          text: options.text,
+          url,
+        }),
+      )
     const framed = sheet.window()
     if (framed) sources.add(framed)
     let abort: (() => void) | undefined

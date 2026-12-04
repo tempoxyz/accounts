@@ -231,6 +231,22 @@ export function guestSelected(
 }
 
 /**
+ * Returns whether `error` is a refusal of `prompt=none` that only a Tempo ID page could pass, such as
+ * `login_required` for a browser without a Tempo ID session.
+ */
+export function interactive(error: unknown): boolean {
+  return (
+    error instanceof RequestError &&
+    [
+      'account_selection_required',
+      'consent_required',
+      'interaction_required',
+      'login_required',
+    ].includes(error.code)
+  )
+}
+
+/**
  * Throws the reason of `signal` once it aborted. React Native's `AbortSignal` has no reason, so an
  * abort without one throws an `AbortError`.
  */

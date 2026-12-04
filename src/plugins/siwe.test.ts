@@ -190,6 +190,31 @@ describe('siwe.complete', () => {
     )
   })
 
+  test("throws at the creation of an instance for `accessTokens.clientIds` without the app's own client ID, also for a string that contains it", () => {
+    const error = (clientIds: readonly string[]) => {
+      try {
+        instance({ accessTokens: { clientIds } })
+        return undefined
+      } catch (error) {
+        return (error as Error).message
+      }
+    }
+
+    expect({
+      other: error(['https://other.example']),
+      own: error([origin]),
+      ownBesideOther: error(['https://other.example', origin]),
+      string: error(`${origin}/other` as never),
+    }).toMatchInlineSnapshot(`
+      {
+        "other": "Invalid \`accessTokens.clientIds\`: the client IDs do not name the app's own, https://app.example.com. Add it to \`clientIds\`.",
+        "own": undefined,
+        "ownBesideOther": undefined,
+        "string": "Invalid \`accessTokens.clientIds\`: the client IDs do not name the app's own, https://app.example.com. Add it to \`clientIds\`.",
+      }
+    `)
+  })
+
   test('stores the SIWE session of the account that signs a message of an unknown account', async () => {
     const { accounts } = instance()
     const account = privateKeyToAccount(generatePrivateKey())
@@ -670,7 +695,7 @@ describe('siwe.complete', () => {
     `)
   })
 
-  test("refuses an access key's keychain envelope in a form other than a hex string before any request", async () => {
+  test("refuses an access key's keychain envelope in a form other than a hex string of whole bytes before any request", async () => {
     // The chain answers each call with `true`, as an account's code that accepts any signature.
     const { sent, transport } = node({ answer: () => one })
     const { accounts } = instance({ transport })
@@ -696,6 +721,10 @@ describe('siwe.complete', () => {
     const results = {
       'byte array': await attempt((signature) => [...hexToBytes(signature)]),
       bytes: await attempt(hexToBytes),
+      // Viem pads the string to the envelope again, whose first digit is zero.
+      'odd number of digits': await attempt(
+        (signature) => `0x${signature.slice(3)}`,
+      ),
       'upper case prefix': await attempt(
         (signature) => `0X${signature.slice(2)}`,
       ),
@@ -706,6 +735,7 @@ describe('siwe.complete', () => {
         "results": {
           "byte array": "signer",
           "bytes": "signer",
+          "odd number of digits": "signer",
           "upper case prefix": "signer",
         },
         "sent": [],

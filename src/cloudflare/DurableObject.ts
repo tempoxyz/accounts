@@ -10,6 +10,7 @@ import * as Accounts from '../Accounts.js'
 import * as InternalConnections from '../internal/Connections.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Dpop from '../internal/Dpop.js'
+import type * as Pending from '../internal/Pending.js'
 import * as Rpc from './Rpc.js'
 import * as Store from './Store.js'
 
@@ -25,7 +26,8 @@ import * as Store from './Store.js'
  * An object's name holds the API's client ID and resource beside the app's client ID and the
  * user's ID, so one class serves several APIs. `config` returns the configuration of the API's
  * OAuth app `clientId` from the Worker's bindings, in each object and never at module scope, and
- * throws for an API that the Worker does not serve. The object passes `clientId` itself.
+ * throws for an API that the Worker does not serve. The object passes `clientId` itself. Without a
+ * `url` of `config`, the object uses the `url` of the Worker's instance.
  *
  * The Worker verifies each token before it calls an object. The object connects and revokes at
  * Tempo ID.
@@ -92,8 +94,8 @@ export function connections<env>(
       return this.#store.alarm()
     }
 
-    get(options: InternalConnections.create.get.Options) {
-      return Rpc.wrap(() => this.#connections().get(options))
+    get(options: connections.Call<InternalConnections.create.get.Options>) {
+      return Rpc.wrap(() => this.#connections(options).get(options))
     }
 
     prepare(options: InternalConnections.pending.prepare.Options) {
@@ -109,30 +111,37 @@ export function connections<env>(
     }
 
     // A stub's own `connect` opens a TCP socket, so the RPC method that connects has another name.
-    resolve(options: InternalConnections.create.connect.Options) {
-      return Rpc.wrap(() => this.#connections().connect(options))
+    resolve(
+      options: connections.Call<InternalConnections.create.connect.Options>,
+    ) {
+      return Rpc.wrap(() => this.#connections(options).connect(options))
     }
 
-    revoke(options: InternalConnections.create.get.Options) {
-      return Rpc.wrap(() => this.#connections().revoke(options))
+    revoke(options: connections.Call<InternalConnections.create.get.Options>) {
+      return Rpc.wrap(() => this.#connections(options).revoke(options))
     }
 
     revokeAccessKey(
-      options: InternalConnections.create.revokeAccessKey.Options,
+      options: connections.Call<InternalConnections.create.revokeAccessKey.Options>,
     ) {
-      return Rpc.wrap(() => this.#connections().revokeAccessKey(options))
+      return Rpc.wrap(() => this.#connections(options).revokeAccessKey(options))
     }
 
-    /** Returns the connections of the API that the object's name holds. */
-    #connections() {
+    /**
+     * Returns the connections of the API that the object's name holds. Without a `url` of
+     * `config`, the connections use `tempoIdUrl`, the Tempo ID of the Worker's instance.
+     */
+    #connections(call: connections.Call<object>) {
       if (this.#instance) return this.#instance
       const { apiClientId, resource } = Rpc.parseConnectionName(
         this.ctx.id.name,
       )
+      const configured = config(this.env, { clientId: apiClientId })
       this.#instance = InternalConnections.create(
         Accounts.create({
-          ...config(this.env, { clientId: apiClientId }),
+          ...configured,
           clientId: apiClientId,
+          url: configured.url ?? call.tempoIdUrl,
         }).config,
         { resource, store: this.#store },
       )
@@ -167,7 +176,7 @@ export declare namespace connections {
     alarm: () => Promise<void>
     /** Returns the stored connection, or `undefined` without a live access key. */
     get: (
-      options: InternalConnections.create.get.Options,
+      options: Call<InternalConnections.create.get.Options>,
     ) => Promise<Rpc.Result<InternalConnections.Connection | undefined>>
     /** Generates an access key for a verified access key request of the object's app. */
     prepare: (
@@ -183,7 +192,7 @@ export declare namespace connections {
     ) => Promise<Rpc.Result<void>>
     /** Returns the connection of a verified token. A stub's own `connect` opens a TCP socket. */
     resolve: (
-      options: InternalConnections.create.connect.Options,
+      options: Call<InternalConnections.create.connect.Options>,
     ) => Promise<
       Rpc.Result<
         | InternalConnections.create.connect.ReturnType
@@ -192,15 +201,30 @@ export declare namespace connections {
     >
     /** Revokes every access key of the connection, then deletes the connection. */
     revoke: (
-      options: InternalConnections.create.get.Options,
+      options: Call<InternalConnections.create.get.Options>,
     ) => Promise<Rpc.Result<readonly TransactionReceipt[]>>
     /** Revokes one access key of the connection. */
     revokeAccessKey: (
-      options: InternalConnections.create.revokeAccessKey.Options,
+      options: Call<InternalConnections.create.revokeAccessKey.Options>,
     ) => Promise<Rpc.Result<TransactionReceipt | null>>
   }
 
-  /** The API's configuration: the client authentication of its OAuth app, and its URLs. */
+  /**
+   * The options of a connection's RPC method, with the Tempo ID of the Worker's instance, which
+   * `Connections.durableObject` sends with each call.
+   */
+  type Call<options> = options & {
+    /**
+     * The `url` of the Worker's instance. The object's connections use it without a `url` of
+     * `config`. Absent from a Worker of an earlier release.
+     */
+    tempoIdUrl?: string | undefined
+  }
+
+  /**
+   * The API's configuration: the client authentication of its OAuth app, and its URLs. Without
+   * `url`, the object uses the `url` of the Worker's instance.
+   */
   type Config = Pick<
     Accounts.create.Options,
     'clientAssertion' | 'clientSecret' | 'fetch' | 'url'
@@ -313,6 +337,10 @@ export function sessions<env>(
           /** The thumbprint of the DPoP key of `config`. Absent without one. */
           jkt: string | undefined
           sessions: BackendSessions.create.ReturnType
+          /** The scope of the sessions: the `scope` of `config`, or the Worker's. */
+          scope: string
+          /** The Tempo ID of the sessions: the `url` of `config`, or the Worker's. */
+          url: string
         }>
       | undefined
 
@@ -339,9 +367,12 @@ export function sessions<env>(
       )
     }
 
-    end(options: sessions.Call<{ id: string }>) {
+    end(options: sessions.Call<{ id: string; issuedAt?: number | undefined }>) {
       return Rpc.wrap(async () =>
-        (await this.#unchecked(options)).end({ id: options.id }),
+        (await this.#unchecked(options)).end({
+          id: options.id,
+          issuedAt: options.issuedAt,
+        }),
       )
     }
 
@@ -432,6 +463,37 @@ export function sessions<env>(
       )
     }
 
+    /**
+     * Redeems the callback of a sealed sign-in, whose state the Worker opened from its cookie, and
+     * stores the session, in the same order with `end` as `complete`. The Worker built the sign-in
+     * with its own Tempo ID and scope, so a `url` or `scope` of `config` that names another refuses.
+     */
+    redeem(
+      options: sessions.Call<{
+        id: string
+        pending: Pending.WithoutAccessKey
+        url: string
+      }>,
+    ) {
+      return Rpc.wrap(async () => {
+        const { scope, url } = await this.#configure(options)
+        if (
+          (options.tempoIdUrl !== undefined &&
+            new URL(url).origin !== new URL(options.tempoIdUrl).origin) ||
+          (options.scope !== undefined && scope !== options.scope)
+        )
+          throw new Accounts.RequestError({
+            code: 'invalid_request',
+            message:
+              'Invalid configuration: a sealed sign-in started with another Tempo ID or scope than the configuration of the sessions. Set the same `url` and `scope` in both, or remove `secret`.',
+            status: 400,
+          })
+        return Rpc.toWire(
+          await (await this.#sessions(options)).complete(options),
+        )
+      })
+    }
+
     take(options: sessions.Call<BackendSessions.take.Options>) {
       return Rpc.wrap(async () => (await this.#sessions(options)).take(options))
     }
@@ -482,18 +544,21 @@ export function sessions<env>(
         const configured = await config(this.env, { clientId })
         // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
         // each falls back to the Worker's instance.
+        const auth = Accounts.create({
+          ...configured,
+          clientId,
+          scope: configured.scope ?? scope,
+          url: configured.url ?? tempoIdUrl,
+        }).config
         return {
           jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
-          sessions: BackendSessions.create(
-            Accounts.create({
-              ...configured,
-              clientId,
-              scope: configured.scope ?? scope,
-              url: configured.url ?? tempoIdUrl,
-            }).config,
-            // Each index lives in its own object, so `end` in a session object has none to update.
-            { indexes: false, store: this.#store },
-          ),
+          scope: auth.scope,
+          // Each index lives in its own object, so `end` in a session object has none to update.
+          sessions: BackendSessions.create(auth, {
+            indexes: false,
+            store: this.#store,
+          }),
+          url: auth.url,
         }
       })().catch((error: unknown) => {
         this.#instance = undefined
@@ -535,8 +600,13 @@ export declare namespace sessions {
     discard: (
       options: Call<{ id: string; issuedAt?: number | undefined }>,
     ) => Promise<Rpc.Result<void>>
-    /** Revokes the session's refresh token, then deletes the session. */
-    end: (options: Call<{ id: string }>) => Promise<Rpc.Result<void>>
+    /**
+     * Revokes the session's refresh token, then deletes the session. With `issuedAt`, in
+     * milliseconds, a session whose tokens Tempo ID issued later stays.
+     */
+    end: (
+      options: Call<{ id: string; issuedAt?: number | undefined }>,
+    ) => Promise<Rpc.Result<void>>
     /**
      * Ends the session as `end`, or as `discard` with `revoke: false`, only while it names `sid`,
      * so a session of another `sid` stays. An object of an earlier release lacks it, and reads only
@@ -612,6 +682,17 @@ export declare namespace sessions {
     start: (
       options: Call<BackendSessions.start.Options & { id: string }>,
     ) => Promise<Rpc.Result<{ id: string; url: string }>>
+    /**
+     * Redeems the callback of a sealed sign-in with its opened state, and stores the session. An
+     * object of an earlier release lacks it, so the call throws.
+     */
+    redeem: (
+      options: Call<{
+        id: string
+        pending: Pending.WithoutAccessKey
+        url: string
+      }>,
+    ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>
     /** Deletes a challenge of the session, and returns it, once. */
     take: (
       options: Call<BackendSessions.take.Options>,

@@ -558,6 +558,48 @@ export function jkt(token: string) {
 }
 
 /**
+ * Returns the sorted unique string `aud` entries of a JWT access token, or `undefined` when the
+ * token does not decode as a JWT or carries no string `aud` claim.
+ */
+export function audience(token: string): readonly string[] | undefined {
+  try {
+    const payload = token.split('.')[1] ?? ''
+    if (!segment.test(payload)) return undefined
+    const claims = JSON.parse(Base64.toString(payload)) as { aud?: unknown }
+    const entries = [claims.aud]
+      .flat()
+      .filter((entry): entry is string => typeof entry === 'string')
+    if (entries.length === 0) return undefined
+    return [...new Set(entries)].sort()
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Returns whether two access tokens name the same `aud` entries. Two tokens that neither decode
+ * with a string `aud` claim match.
+ */
+export function sameAudience(
+  token: string,
+  options: sameAudience.Options,
+): boolean {
+  const left = audience(token)
+  const right = audience(options.other)
+  if (left === undefined && right === undefined) return true
+  if (left === undefined || right === undefined) return false
+  if (left.length !== right.length) return false
+  return left.every((entry, index) => entry === right[index])
+}
+
+export declare namespace sameAudience {
+  type Options = {
+    /** The other access token to compare against. */
+    other: string
+  }
+}
+
+/**
  * Returns the audiences outside Tempo ID of an access token as `resource`, so a new grant requests
  * them again. Adds the token's `scope` if it holds scopes beyond the instance's, such as an API's
  * own. Returns `{}` for a token of Tempo ID alone, or one that does not decode.

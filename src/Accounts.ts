@@ -19,6 +19,7 @@
  */
 import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
+import type * as ServerHandler from './internal/handlers/Server.js'
 import * as BackendOperations from './internal/BackendOperations.js'
 import * as AccountActions from './actions/account.js'
 import type * as PasskeyActions from './actions/passkey.js'
@@ -1217,7 +1218,7 @@ export type Accounts<
      * app.all('/accounts/*', (c) => accounts.handler.fetch(c.req.raw))
      * ```
      */
-    handler: Handler.Handler
+    handler: AccountsHandler
     /**
      * Requests one payment from the user's Tempo Account on Tempo ID's payment page, in a frame in
      * a dialog or in a popup window, and resolves with the hash of the transaction once the chain
@@ -1324,12 +1325,53 @@ export type Accounts<
      *   })
      * ```
      */
-    pay: <
+    pay: (<
       const parameters extends AccountActions.pay.Parameters &
         Pick<Payment.Payment, 'session'>,
     >(
       parameters: parameters,
-    ) => Promise<AccountActions.pay.ReturnType<parameters> & PayAuth<plugins>>
+    ) => Promise<
+      AccountActions.pay.ReturnType<parameters> & PayAuth<plugins>
+    >) & {
+      /**
+       * Loads the payment page of a later `pay` in a hidden dialog's frame, so `pay` shows the
+       * payment at once, with its quote, and no skeleton. Call it once the app knows the payment,
+       * such as when its payment form opens, and again when the payment changes. It takes the
+       * parameters of `pay`, except `attempt`, `challenge`, `session`, and `signal`. It resolves
+       * once the frame starts to load, with the preloaded payment, whose `pay` sends it. It never
+       * rejects.
+       *
+       * The preloaded payment's `pay`, or the next `pay` of the same payment, takes the frame. Without `account`, the frame pays from
+       * the session's account on the payment's chain, and without either it loads nothing. A
+       * plugin's send, such as the `viem` plugin's, runs first, and the frame shows only if it sends
+       * nothing. It loads nothing where `Actions.account.pay_preload` loads nothing. A sign-out
+       * closes the frame.
+       *
+       * @example
+       * ```ts
+       * const payment = await accounts.pay.preload({
+       *   amount: '5',
+       *   to: '0x0000000000000000000000000000000000000001',
+       *   token: 'ousd',
+       * })
+       * button.onclick = () => payment.pay()
+       * ```
+       */
+      preload: <const parameters extends AccountActions.pay_preload.Options>(
+        parameters: parameters,
+      ) => Promise<{
+        /**
+         * Sends the preloaded payment, as `pay` with the parameters of `preload` sends it. It takes
+         * the `signal` of `pay`. A call shows the preloaded frame, or loads its own if another
+         * payment or a sign-out closed it.
+         */
+        pay: (
+          options?: Pick<AccountActions.pay.Parameters, 'signal'>,
+        ) => Promise<
+          AccountActions.pay.ReturnType<parameters> & PayAuth<plugins>
+        >
+      }>
+    }
     /** The session of the instance's user. */
     session: {
       /**
@@ -1349,8 +1391,9 @@ export type Accounts<
        * @throws {SignedOutError} Without a session, when the access token expires within 5 seconds
        *   and the session holds no refresh token, such as after a sign-in without `offline_access`,
        *   when Tempo ID refuses the refresh token of an expired access token, such as a revoked one,
-       *   with its `RequestError` as `cause`, when the refresh finds another user's session or
-       *   none, and when the renewal signs in another user.
+       *   with its `RequestError` as `cause`, when the refresh finds another user's or another
+       *   resource's session or none, and when the renewal signs in another user or for another
+       *   resource.
        *
        * @example
        * ```ts
@@ -1419,8 +1462,8 @@ export type Accounts<
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
-       * A session without a refresh token, a failed refresh, and a sign-in of another user return
-       * the first response. A refused refresh token ends the session.
+       * A session without a refresh token, a failed refresh, and a sign-in of another user or for
+       * another resource return the first response. A refused refresh token ends the session.
        *
        * A cross-origin API that answers with no such body must list `WWW-Authenticate` in
        * `Access-Control-Expose-Headers`. Without it, the page cannot read the challenge, and the
@@ -1435,7 +1478,8 @@ export type Accounts<
        *   and the session holds no refresh token, and when Tempo ID refuses the refresh token of an
        *   expired access token, such as a revoked one, with Tempo ID's `RequestError` as `cause`. The call sends
        *   no request to the API. The refresh reads the store first, so it also throws when another
-       *   context, such as another tab, signed out or signed in another user before that read.
+       *   context, such as another tab, signed out or signed in another user or for another
+       *   resource before that read.
        * @throws {RequestError} With `invalid_dpop_proof` and status 400, when the access token is a
        *   DPoP token, and the instance holds no `dpop` key or another one than the one that bound
        *   it. The call sends no request.
@@ -2029,11 +2073,23 @@ export function create<
       'Invalid `handler.relay`: `plugins` holds no `relay` plugin, so the handler answers each relay request with 404. Add `relay()` to `plugins`, or remove `handler.relay`.',
     )
 
-  // A session belongs to one deployment, app, and configured chain, so another one never restores
-  // it. The JSON tuple keeps the key unique, since an origin and a client ID can both hold a colon.
-  // Its `[` keeps the name apart from the `backend` plugin's sessions in a shared store, whose keys
-  // follow the same prefix with a session ID, which holds no bracket.
-  const name = `tempo-id:session:${JSON.stringify([new URL(config.url).origin, config.clientId, config.chainId])}`
+  // A session belongs to one deployment, app, configured chain, and configured resource set, so
+  // another instance never restores it. The JSON tuple keeps the key unique, since an origin, a
+  // client ID, and a resource can each hold a colon. Its `[` keeps the name apart from the
+  // `backend` plugin's sessions in a shared store, whose keys follow the same prefix with a session
+  // ID, which holds no bracket.
+  const resources = (() => {
+    const { resource } = config
+    if (resource === undefined) return []
+    const list = typeof resource === 'string' ? [resource] : resource
+    return [...new Set(list)].sort()
+  })()
+  const name = `tempo-id:session:${JSON.stringify([
+    new URL(config.url).origin,
+    config.clientId,
+    config.chainId,
+    ...(resources.length > 0 ? [resources] : []),
+  ])}`
   const store = DefaultStore.get(config.store)
   const chain = InstanceChain.create({
     chainId: config.chainId,
@@ -2069,6 +2125,8 @@ export function create<
         await plugin.hooks?.afterSignIn?.(context, session)
     },
     async onSignOut() {
+      // The preloaded payment frame shows the payment of the session that loaded it.
+      AccountActions.pay_discard(config)
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
     // The revocation ends the app's session, and keeps the user's Tempo ID session unless `logout`.
@@ -2327,6 +2385,23 @@ export function create<
   }
 
   /**
+   * Returns whether two sessions belong to the same user and, when both are Tempo ID sessions,
+   * carry access tokens for the same audience.
+   */
+  function sameSession(
+    session: Session.Any,
+    options: { other: Session.Any },
+  ): boolean {
+    if (Session.subject(session) !== Session.subject(options.other))
+      return false
+    if (!Session.tempoId(session) || !Session.tempoId(options.other))
+      return true
+    return Api.sameAudience(session.accessToken, {
+      other: options.other.accessToken,
+    })
+  }
+
+  /**
    * Returns whether `error`, a failure of a refresh, ended the session: Tempo ID refused the refresh
    * token, and the session is empty. Any other failure, such as a store that refuses the empty
    * session, keeps the session.
@@ -2356,9 +2431,9 @@ export function create<
       await context.session.load()
     const current = context.session.get()
     if (!current) throw new SignedOutError()
-    // A renewal that signs in another user sends none of that user's tokens to a call that started
-    // for the renewed user.
-    if (renewing && Session.subject(current) !== Session.subject(renewing))
+    // A renewal that signs in another user, or for another resource, sends none of that session's
+    // tokens to a call that started for the renewed session.
+    if (renewing && !sameSession(current, { other: renewing }))
       throw new SignedOutError()
     if (Session.guest(current)) throw new GuestSessionError()
     if (Session.local(current)) throw new LocalSessionError()
@@ -2384,12 +2459,14 @@ export function create<
           throw error
         })) ?? context.session.get()
       if (!latest) throw new SignedOutError()
-      // A call that started for one user never sends the token of another user that another
-      // context signed in.
+      // A call that started for one user and audience never sends the token of another user or
+      // another resource that another context signed in.
       if (Session.subject(latest) !== Session.subject(current))
         throw new SignedOutError()
       if (Session.guest(latest)) throw new GuestSessionError()
       if (Session.local(latest)) throw new LocalSessionError()
+      if (!Api.sameAudience(current.accessToken, { other: latest.accessToken }))
+        throw new SignedOutError()
       // A session without a refresh token keeps its access token until its expiry. A token that
       // expires within 5 seconds can expire before the request arrives, so the call sends none.
       // A refreshed session keeps the token that Tempo ID issued, whatever its lifetime.
@@ -2420,7 +2497,39 @@ export function create<
   let fallback: viem.Namespace | undefined
 
   // The router loads at the first request, so a page's bundle holds none of it.
-  let server: Promise<Handler.Handler> | undefined
+  let server: Promise<ServerHandler.create.ReturnType> | undefined
+
+  /** Returns the instance's server routes, which it loads at the first request. */
+  function serve() {
+    server ??= import('./internal/handlers/Server.js').then((module) =>
+      module.create({
+        accessKeys: connectionsOptions
+          ? async () => (await connections()).accessKeyEndpoint
+          : undefined,
+        // The `backend` plugin's actions sit on the instance under its `id`.
+        backend: (instance as { backend?: BackendHandler.create.Actions })
+          .backend,
+        basePath: handlerOptions.basePath,
+        metadata: metadata && {
+          ...metadata,
+          authorizationServer:
+            connectionsOptions?.issuer ?? new URL(config.url).origin,
+          chainId: config.chainId,
+          clientId: config.clientId,
+          resource: connectionsOptions.resource,
+        },
+        redirectUri: config.redirectUri,
+        // The relay spends the fee payer's balance, so it is served only on request. The `relay` plugin's
+        // `extend` adds its route to the instance after this object.
+        relay: handlerOptions.relay
+          ? () => (instance as { relay: Handler.Handler }).relay
+          : undefined,
+        // The `siwe` plugin's `extend` adds its actions to the instance after this object.
+        siwe: (instance as { siwe?: BackendHandler.create.Siwe }).siwe,
+      }),
+    )
+    return server
+  }
 
   /** Refreshes the session's tokens. Overlapping calls share one request. */
   const refresh = () =>
@@ -2541,35 +2650,20 @@ export function create<
       ) => (await connections()).revokeAccessKey(parameters),
     },
     handler: {
+      async authenticate(
+        request: Request,
+        options: BackendHandler.authenticate.Options = {},
+      ) {
+        const { authenticate } = await serve()
+        // Only the `backend` plugin's sessions and callback route serve it.
+        if (!authenticate)
+          throw new Error(
+            'Missing plugin: `handler.authenticate` needs the `backend` plugin. Add `backend()` to `plugins`.',
+          )
+        return authenticate(request, options)
+      },
       async fetch(request: Request) {
-        server ??= import('./internal/handlers/Server.js').then((module) =>
-          module.create({
-            accessKeys: connectionsOptions
-              ? async () => (await connections()).accessKeyEndpoint
-              : undefined,
-            // The `backend` plugin's actions sit on the instance under its `id`.
-            backend: (instance as { backend?: BackendHandler.create.Actions })
-              .backend,
-            basePath: handlerOptions.basePath,
-            metadata: metadata && {
-              ...metadata,
-              authorizationServer:
-                connectionsOptions?.issuer ?? new URL(config.url).origin,
-              chainId: config.chainId,
-              clientId: config.clientId,
-              resource: connectionsOptions.resource,
-            },
-            redirectUri: config.redirectUri,
-            // The relay spends the fee payer's balance, so it is served only on request. The `relay` plugin's
-            // `extend` adds its route to the instance after this object.
-            relay: handlerOptions.relay
-              ? () => (instance as { relay: Handler.Handler }).relay
-              : undefined,
-            // The `siwe` plugin's `extend` adds its actions to the instance after this object.
-            siwe: (instance as { siwe?: BackendHandler.create.Siwe }).siwe,
-          }),
-        )
-        return (await server).fetch(request)
+        return (await serve()).fetch(request)
       },
     },
     guest: {
@@ -2911,7 +3005,8 @@ export function create<
           })
         }
         const token = await until(accessToken())
-        // The call started for the user of this token, so its retry never sends another user's token.
+        // The call started for the user and audience of this token, so its retry never sends
+        // another user's or another resource's token.
         const started = context.session.get()
         const subject = started && Session.subject(started)
         const response = await Actions.fetch(config, {
@@ -2940,12 +3035,18 @@ export function create<
         // A stream body reads once, so the call returns the first response. The refresh still ran,
         // so the next call sends the new token, and a refused refresh token ends the session.
         if (!Api.resendable(parameters.init?.body)) return response
-        // The resend takes the token of the session that the subject check read, so a sign-in of
-        // another user during the cancel of the first body never authenticates the request.
+        // The resend takes the token of the session that the subject and audience checks read, so a
+        // sign-in of another user or for another resource during the call never authenticates the
+        // request.
         const latest = context.session.get()
         if (!latest || Session.subject(latest) !== subject) return response
         const renewed = latest.accessToken
-        if (!renewed || renewed === token) return response
+        if (
+          !renewed ||
+          renewed === token ||
+          !Api.sameAudience(token, { other: renewed })
+        )
+          return response
         await response.body?.cancel()
         return Actions.fetch(config, {
           ...parameters,
@@ -3255,6 +3356,7 @@ export function create<
     // call ends no session.
     if (options.everywhere && ClientId.thirdParty(config.clientId))
       throw new EverywhereNotAllowedError()
+    AccountActions.pay_discard(config)
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
     const before = (async () => {
@@ -3271,6 +3373,42 @@ export function create<
     await before
     for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
   }
+
+  // `pay.preload` loads the frame that the next `pay` of the payment takes.
+  Object.assign(instance.pay as object, {
+    async preload(parameters: AccountActions.pay_preload.Options) {
+      const preloaded = {
+        pay: (options: Pick<AccountActions.pay.Parameters, 'signal'> = {}) =>
+          (
+            instance.pay as (
+              parameters: AccountActions.pay.Parameters,
+            ) => Promise<unknown>
+          )({
+            ...parameters,
+            ...options,
+          }),
+      }
+      // The session's account, or its access key on the payment's chain, names the account without a
+      // read, as `pay` names it.
+      const chainId = parameters.chainId ?? chain.get()
+      const held = context.session.get()
+      const account =
+        parameters.account ??
+        (chainId === chain.get()
+          ? (held?.account?.address ??
+            [held?.accessKey, ...(held?.accessKeys ?? [])].find(
+              (entry) => entry && Number(entry.chainId) === chainId,
+            )?.account)
+          : undefined)
+      if (!account) return preloaded
+      await AccountActions.pay_preload(config, {
+        ...parameters,
+        account,
+        chainId,
+      })
+      return preloaded
+    },
+  })
 
   for (const plugin of plugins) {
     if (!plugin.extend) continue
@@ -3506,6 +3644,56 @@ export type SessionFetch<plugins extends readonly Plugin.Plugin[]> =
       ) => Promise<Response | undefined>
     : unknown) &
     ((parameters: Actions.fetch.Parameters) => Promise<Response>)
+
+/** `handler` of an instance: its server routes, and `authenticate` of the `backend` plugin. */
+export type AccountsHandler = Handler.Handler & {
+  /**
+   * Returns the session of a server request's cookie, or else signs the browser in through
+   * Tempo ID, before the page renders. Call it on each page request, as middleware does.
+   *
+   * With `mode: 'required'`, the default, a navigation without a session receives a 302 to
+   * Tempo ID's authorization endpoint. Its only I/O is the store write of the pending sign-in, with
+   * no pushed request.
+   * A browser that holds a Tempo ID session of a first-party app returns at once with a
+   * code, through `GET /auth/callback`, and shows no Tempo ID page. Any other browser signs
+   * in on Tempo ID's page. Any other request without a session receives a 401
+   * `login_required`, never a redirect. A page that a refused sign-in returned to, with
+   * `error`, receives a 401 page with a link to sign in again, for 5 minutes, so the browser
+   * never loops and the page never renders without a session. An `error` that no refused
+   * sign-in set, such as one in a typed URL, still receives the redirect, unless the browser
+   * sends no cookie and so cannot finish a sign-in. A request
+   * with an `Authorization` header, and a request to the handler's own routes, return
+   * `signedOut`, so the route itself reads the session.
+   *
+   * With `mode: 'silent'`, a navigation without a session goes to Tempo ID with
+   * `prompt=none` only if a hint cookie of Tempo ID shows a likely session. A browser without
+   * a Tempo ID session returns to the page signed out, with no `error`, and is checked again
+   * after an hour. Any other request returns `signedOut`.
+   *
+   * After `POST /auth/logout`, the browser keeps its Tempo ID session. Until the next
+   * sign-in, `required` sends `prompt=login`, and `silent` returns `signedOut`.
+   *
+   * The sign-in requests no access key by default, since an access key opens the approval
+   * page. Without an access key, the redirect is not pushed, which saves a round. With one,
+   * it follows the instance's `par`. An app that requires pushed requests passes `par: true`.
+   *
+   * @throws {Error} Without the `backend` plugin.
+   *
+   * @example
+   * ```ts
+   * app.use('*', async (c, next) => {
+   *   const result = await accounts.handler.authenticate(c.req.raw)
+   *   if (result.type === 'response') return result.response
+   *   if (result.type === 'session') c.set('session', result.session)
+   *   await next()
+   * })
+   * ```
+   */
+  authenticate: (
+    request: Request,
+    options?: BackendHandler.authenticate.Options,
+  ) => Promise<BackendHandler.authenticate.ReturnType>
+}
 
 /**
  * `session.get` of an instance of `plugins`: the page's, and, with the `backend` plugin, the read

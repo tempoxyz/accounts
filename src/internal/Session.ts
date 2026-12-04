@@ -332,8 +332,8 @@ export function create(options: create.Options): create.ReturnType {
   /** Runs the read of {`link replaceLapsed} that started at version `started`. */
   async function replace(started: number) {
     const stored = await read()
-    // Another user's session, valid or expired, is a sign-in, which overtakes a restore that started
-    // before it, as in another tab's message.
+    // Another user's session, or the same user's for another Tempo Account, valid or expired, is a
+    // sign-in, which overtakes a restore that started before it, as in another tab's message.
     const signIn = machines.switches({ current: context().renewing, stored })
     if (context().version !== started) return
     // The authorizations in progress read the store, so their later loads read it no more.
@@ -668,10 +668,10 @@ export function create(options: create.Options): create.ReturnType {
         stored,
       })
     })()
-    // Another context's sign-in of another user overtakes a restore, as a sign-in here does. A
-    // session where this instance holds none can be another tab's restore of the same user. The
-    // store holds the session already, so the instance writes nothing, which would overwrite a later
-    // refresh in another tab with its rotated token.
+    // Another context's sign-in of another user, or of another Tempo Account, overtakes a restore,
+    // as a sign-in here does. A session where this instance holds none can be another tab's restore
+    // of the same user. The store holds the session already, so the instance writes nothing, which
+    // would overwrite a later refresh in another tab with its rotated token.
     if (!adopt) return current
     const since = obtained
     actor.send({
@@ -977,9 +977,10 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Revokes the refresh token of `session`, whose access key expired, under the lock, unless another
-   * context revoked it or rotated it. It ends no Tempo ID session. A revocation without an answer
-   * enters the unanswered entry, or the instance's retained tokens when the store refuses the entry,
-   * so the next sign-out sends it again.
+   * context revoked it or rotated it. It saves no session, so another tab's sign-out applies at
+   * once beside it. It ends no Tempo ID session. A revocation without an answer enters the
+   * unanswered entry, or the instance's retained tokens when the store refuses the entry, so the
+   * next sign-out sends it again.
    */
   async function revokeExpired(
     session: Session.Any,
@@ -987,30 +988,34 @@ export function create(options: create.Options): create.ReturnType {
   ) {
     const { refreshToken } = session
     if (!refreshToken) return
-    await exclusive(async () => {
-      // A refresh that took the lock after the empty write rotated the token, and saved its
-      // successor. A revocation of a rotated token counts as a reuse, which revokes the app's tokens
-      // on the user's other devices, so a later `load` ends the successor instead. No store ever held
-      // an unsaved session, so no refresh rotated its token.
-      const [stored, digests] = await Promise.all([read(), revoked.read()])
-      if (
-        !options.unsaved &&
-        stored?.refreshToken &&
-        stored.refreshToken !== refreshToken
-      )
-        return
-      if (revoked.has(digests, session)) return
-      // The store no longer holds the session, so only the unanswered entry keeps a token whose
-      // revocation received no answer, such as on a device that is offline. The next sign-out sends it again.
-      const failed = await signOut(session, {
-        logout: false,
-        onRevoked: () => revoked.write(digests, [refreshToken]),
-      }).then(
-        () => false,
-        () => true,
-      )
-      if (failed) await retain(refreshToken, { logouts: obtainedLogouts })
-    }).catch(() => undefined)
+    await exclusive(
+      async () => {
+        // A refresh that took the lock after the empty write rotated the token, and saved its
+        // successor. A revocation of a rotated token counts as a reuse, which revokes the app's
+        // tokens on the user's other devices, so a later `load` ends the successor instead. No
+        // store ever held an unsaved session, so no refresh rotated its token.
+        const [stored, digests] = await Promise.all([read(), revoked.read()])
+        if (
+          !options.unsaved &&
+          stored?.refreshToken &&
+          stored.refreshToken !== refreshToken
+        )
+          return
+        if (revoked.has(digests, session)) return
+        // The store no longer holds the session, so only the unanswered entry keeps a token whose
+        // revocation received no answer, such as on a device that is offline. The next sign-out
+        // sends it again.
+        const failed = await signOut(session, {
+          logout: false,
+          onRevoked: () => revoked.write(digests, [refreshToken]),
+        }).then(
+          () => false,
+          () => true,
+        )
+        if (failed) await retain(refreshToken, { logouts: obtainedLogouts })
+      },
+      { counted: false },
+    ).catch(() => undefined)
   }
 
   /**
@@ -5030,15 +5035,26 @@ export namespace machines {
   }
 
   /**
-   * Returns whether the stored session is another user's than the instance's. Such a session counts
-   * as a sign-in, which overtakes a restore that started before it.
+   * Returns whether the stored session is another user's than the instance's, or the same user's
+   * for another Tempo Account. Such a session counts as a sign-in, which overtakes a restore that
+   * started before it. A session that names no account switches no account.
    */
   export function switches(
     options: machines.switches.Options,
   ): machines.switches.ReturnType {
     const { current, stored } = options
     if (!stored || !current) return false
-    return Session.subject(stored) !== Session.subject(current)
+    if (Session.subject(stored) !== Session.subject(current)) return true
+    const [from, to] = [current, stored].map((session) =>
+      Session.tempoId(session)
+        ? (
+            session.accessKey?.account ??
+            session.account?.address ??
+            session.address
+          )?.toLowerCase()
+        : undefined,
+    )
+    return !!from && !!to && from !== to
   }
 
   export declare namespace switches {

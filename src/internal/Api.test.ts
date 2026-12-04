@@ -414,6 +414,94 @@ describe('grant', () => {
   })
 })
 
+describe('audience', () => {
+  const token = (claims: unknown) =>
+    [
+      'header',
+      Base64.fromString(JSON.stringify(claims), { pad: false, url: true }),
+      'signature',
+    ].join('.')
+
+  test('returns sorted unique string aud entries, or undefined without them', () => {
+    expect([
+      Api.audience(token({ aud: 'https://mcp-a.example/mcp' })),
+      Api.audience(
+        token({
+          aud: [
+            'https://id.tempo.xyz/oauth2/userinfo',
+            'https://mcp-a.example/mcp',
+            'https://mcp-a.example/mcp',
+          ],
+        }),
+      ),
+      Api.audience(token({ sub: 'user_1' })),
+      Api.audience('not-a-token'),
+    ]).toMatchInlineSnapshot(`
+      [
+        [
+          "https://mcp-a.example/mcp",
+        ],
+        [
+          "https://id.tempo.xyz/oauth2/userinfo",
+          "https://mcp-a.example/mcp",
+        ],
+        undefined,
+        undefined,
+      ]
+    `)
+  })
+
+  test('compares two tokens by their normalized aud claim', () => {
+    const a1 = token({
+      aud: [
+        'https://mcp-a.example/mcp',
+        'https://id.tempo.xyz/oauth2/userinfo',
+      ],
+    })
+    const a2 = token({
+      aud: [
+        'https://id.tempo.xyz/oauth2/userinfo',
+        'https://mcp-a.example/mcp',
+      ],
+    })
+    const b = token({
+      aud: [
+        'https://mcp-b.example/mcp',
+        'https://id.tempo.xyz/oauth2/userinfo',
+      ],
+    })
+    const broadened = token({
+      aud: [
+        'https://mcp-a.example/mcp',
+        'https://mcp-b.example/mcp',
+        'https://id.tempo.xyz/oauth2/userinfo',
+      ],
+    })
+    const single = token({ aud: 'https://mcp-a.example/mcp' })
+    const array = token({ aud: ['https://mcp-a.example/mcp'] })
+
+    expect({
+      broadened: Api.sameAudience(a1, { other: broadened }),
+      different: Api.sameAudience(a1, { other: b }),
+      opaqueAndJwt: Api.sameAudience('access-token', { other: a1 }),
+      opaqueBoth: Api.sameAudience('access-token', {
+        other: 'access-token-new',
+      }),
+      reordered: Api.sameAudience(a1, { other: a2 }),
+      singleAndArray: Api.sameAudience(single, { other: array }),
+    }).toMatchInlineSnapshot(`
+      {
+        "broadened": false,
+        "different": false,
+        "opaqueAndJwt": false,
+        "opaqueBoth": true,
+        "reordered": true,
+        "singleAndArray": true,
+      }
+    `)
+  })
+})
+
 describe('refusesToken', () => {
   test('refuses for a 401 whose challenge names invalid_token', async () => {
     const response = Response.json(

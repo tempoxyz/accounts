@@ -207,7 +207,8 @@ const webAuthnLimit = 1 + 2048
  *   B-->>P: { session }, Set-Cookie: __Host-tempo-id.sid
  * ```
  * @throws {Error} When `plugins` lacks the `backend` plugin, at `Accounts.create`.
- * @throws {Error} When `accessTokens.clientIds` is `'any'`.
+ * @throws {Error} When `accessTokens.clientIds` is `'any'`, or does not name the instance's
+ *   `clientId`, at `Accounts.create`.
  * @throws {Error} When neither `origin`, `redirectUri`, nor `clientId` names an `http` or `https`
  *   origin, at `Accounts.create`.
  *
@@ -347,6 +348,19 @@ function server(options: siwe.Options) {
           "Missing `origin`: neither `redirectUri` nor `clientId` is an `http` or `https` URL that names the app's origin. Pass the app's public origin as `origin`.",
         )
       })()
+      // A sign-in with an access key proves this app only with a token of its own client ID, so the
+      // client IDs that the verifier accepts name it.
+      const clientIds = options.accessTokens?.clientIds ?? [
+        instance.config.clientId,
+      ]
+      // A string is no list, and its `includes` would match a part of a client ID.
+      if (
+        typeof clientIds === 'string' ||
+        !clientIds.includes(instance.config.clientId)
+      )
+        throw new Error(
+          `Invalid \`accessTokens.clientIds\`: the client IDs do not name the app's own, ${instance.config.clientId}. Add it to \`clientIds\`.`,
+        )
       const sessions = held[BackendOperations.key] as backend.Operations
       // The instance's `viem` plugin, or one of the plugin's own, resolves each chain and transport.
       const client =
@@ -380,7 +394,7 @@ function server(options: siwe.Options) {
        *
        * | Signature | Decided by | Requests |
        * | --- | --- | --- |
-       * | The zero address's, an access key's, one that is no hex string, or one in a wrapper that does not parse or in more than two wrappers | Refused | None |
+       * | The zero address's, an access key's, one that is no hex string of whole bytes, or one in a wrapper that does not parse or in more than two wrappers | Refused | None |
        * | A configurable account's, also in a wrapper | The chain's signature verifier, for the current configuration | 1 |
        * | Any other without a wrapper, such as a root key's | Viem's `verifyMessage` | 1, or 2 for a passkey of an upgraded account |
        * | Any other in a wrapper | Viem's `verifyMessage`, and the account's config commitment, which refuses each | 1 beside those of Viem, in the same round |
@@ -403,8 +417,9 @@ function server(options: siwe.Options) {
         // so the zero address signs nothing.
         if (Address.isEqual(address, unknownAddress)) return false
         // An app can pass a value of a request's body as it is. Viem turns bytes into a signature
-        // after the checks below, which read a hex string, so no other form signs.
-        if (!Hex.validate(signature, { strict: true })) return false
+        // after the checks below, which read a hex string, so no other form signs. Viem pads a
+        // string of an odd number of digits to whole bytes, which the checks below do not read.
+        if (!Hex.validate(signature, { even: true, strict: true })) return false
         // An access key signs for an app, not as the account. Viem sends its signature to the
         // account's code, so the refusal is local, also inside a wrapper.
         const unwrapped = unwrap(signature)
@@ -680,10 +695,10 @@ function server(options: siwe.Options) {
               import('../AccessToken.js'),
               import('../Challenge.js'),
             ])
-            accessTokens ??= AccessToken.create(
-              instance.config,
-              options.accessTokens,
-            )
+            accessTokens ??= AccessToken.create(instance.config, {
+              ...options.accessTokens,
+              clientIds,
+            })
             const token = await AccessToken.verifyRequest(accessTokens, {
               request,
             })
@@ -802,8 +817,8 @@ export declare namespace siwe {
      * The options of `AccessToken.create` for the access tokens that prove a sign-in with an access
      * key, which signs a key authorization in place of the message, such as `clientIds` for
      * several apps, or `issuer` for a `url` that reaches Tempo ID at an internal address. Defaults
-     * to the instance's client ID and URL. `clientIds: 'any'` throws, since another app's token
-     * proves no sign-in for this app.
+     * to the instance's client ID and URL. `clientIds: 'any'`, and `clientIds` without the
+     * instance's client ID, throw, since another app's token proves no sign-in for this app.
      */
     accessTokens?: AccessTokenModule.create.Options | undefined
     /**
