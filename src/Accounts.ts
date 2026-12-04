@@ -2643,7 +2643,9 @@ export function create<
           current.accessToken &&
           Api.grant(config, current.accessToken).resource
         ) {
-          const latest = await context.session.reload().catch(() => current)
+          const latest = await context.session
+            .reload({ hooks: true })
+            .catch(() => current)
           if (!latest) return { cause: error }
           if (Session.subject(latest) !== subject) throw new SignedOutError()
           if (!latest.accessToken || latest.accessToken === accessToken)
