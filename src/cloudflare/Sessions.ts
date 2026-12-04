@@ -197,7 +197,13 @@ export function durableObject(
       },
       async start(options) {
         return Rpc.unwrap(
-          await stub(options.id).start({ ...options, jkt, scope, tempoIdUrl }),
+          await stub(options.id).start({
+            ...options,
+            jkt,
+            permissionsErrors: true,
+            scope,
+            tempoIdUrl,
+          }),
         )
       },
       // Each entry, such as a mark of a registered access key, lives in the object that its key

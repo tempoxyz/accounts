@@ -450,11 +450,12 @@ export function sessions<env>(
       )
     }
 
-    start(
-      options: sessions.Call<BackendSessions.start.Options & { id: string }>,
-    ) {
-      return Rpc.wrap(async () =>
-        (await this.#sessions(options)).start(options),
+    start(options: sessions.Call<sessions.start.Options>) {
+      return Rpc.wrap(
+        async () => (await this.#sessions(options)).start(options),
+        {
+          permissionsErrors: options.permissionsErrors,
+        },
       )
     }
 
@@ -640,7 +641,7 @@ export declare namespace sessions {
     }) => Promise<Rpc.Result<void>>
     /** Starts the session's redirect sign-in. */
     start: (
-      options: Call<BackendSessions.start.Options & { id: string }>,
+      options: Call<start.Options>,
     ) => Promise<Rpc.Result<{ id: string; url: string }>>
     /** Deletes a challenge of the session, and returns it, once. */
     take: (
@@ -685,4 +686,18 @@ export declare namespace sessions {
     Accounts.create.Options,
     'clientAssertion' | 'clientSecret' | 'dpop' | 'fetch' | 'scope' | 'url'
   >
+
+  namespace start {
+    /** The options of `start`, with the session ID. */
+    type Options = BackendSessions.start.Options & {
+      /** The session ID. */
+      id: string
+      /**
+       * Whether the Worker reads an error of `Permissions` as a refusal, which keeps its class. A
+       * Worker of an earlier release reads an unknown refusal as `Accounts.PendingNotFoundError`,
+       * so without it, the object throws the error. Absent from a Worker of an earlier release.
+       */
+      permissionsErrors?: boolean | undefined
+    }
+  }
 }

@@ -53,9 +53,13 @@ export type Wire<session extends object> = session extends unknown
     }
   : never
 
-/** Runs `fn`, and returns its refusal as data. Rethrows any other error. */
+/**
+ * Runs `fn`, and returns its refusal as data. Rethrows any other error, and an error of
+ * `Permissions` without `options.permissionsErrors`.
+ */
 export async function wrap<value>(
   fn: () => Promise<value>,
+  options: wrap.Options = {},
 ): Promise<Result<value>> {
   try {
     return { ok: true, value: await fn() }
@@ -81,7 +85,11 @@ export async function wrap<value>(
         },
         ok: false,
       }
-    if (error instanceof Error && Object.hasOwn(permissions, error.name))
+    if (
+      options.permissionsErrors &&
+      error instanceof Error &&
+      Object.hasOwn(permissions, error.name)
+    )
       return {
         error: {
           message: error.message,
@@ -90,6 +98,17 @@ export async function wrap<value>(
         ok: false,
       }
     throw error
+  }
+}
+
+export declare namespace wrap {
+  type Options = {
+    /**
+     * Whether the caller's `unwrap` reads a refusal of `Permissions`. The `unwrap` of an earlier
+     * release reads each refusal that it does not list as `Accounts.PendingNotFoundError`, so
+     * without it, `wrap` rethrows the error, which then crosses RPC as an `Error` of its message.
+     */
+    permissionsErrors?: boolean | undefined
   }
 }
 
@@ -102,6 +121,11 @@ export function unwrap<value>(result: Result<value>): value {
     throw new RedirectUriRequiredError()
   if (result.error.name === 'Accounts.PendingNotFoundError')
     throw new PendingNotFoundError()
+  // An object of a later release can return a refusal that this release does not list.
+  if (!Object.hasOwn(permissions, result.error.name))
+    throw new Error(
+      `Unknown refusal "${result.error.name}" across RPC: the Durable Object runs another release than the Worker. Deploy one release to both.`,
+    )
   throw Object.assign(permissions[result.error.name](), {
     message: result.error.message,
   })
