@@ -724,7 +724,10 @@ export type Accounts<
        *
        * If Tempo ID refuses the session's live access token, such as after the user's Tempo ID
        * session ended in another app, the call refreshes the tokens once, and reads again. If Tempo
-       * ID refuses the refresh token too, the session ends, and the status is `signedOut`.
+       * ID refuses the refresh token too, the session ends, and the status is `signedOut`. If the
+       * refresh returned tokens that another context received after the call read its token, which
+       * Tempo ID did not issue since the refusal, and Tempo ID refuses them too, the call refreshes
+       * once more, and reads again.
        *
        * @throws {SignedOutError} Outside a page, without a session, such as after a sign-out. The
        *   call sends no account read, since no session cookie reaches Tempo ID there, and waits for
@@ -1475,8 +1478,12 @@ export type Accounts<
        * each API origin, so later requests send it in their first proof.
        *
        * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
-       * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
-       * body whose `error` is `invalid_token` refreshes them too. Examples are an access token
+       * refreshes the tokens once. If another refresh replaced the refused access token, such
+       * as one that started beside the request, the call sends its tokens, and rotates the refresh
+       * token no more. Tempo ID did not issue those tokens since the refusal, so if the API refuses
+       * them too, the call refreshes once more, and sends the request again. Without a readable
+       * challenge that holds an `error`, a JSON body whose
+       * `error` is `invalid_token` refreshes them too. Examples are an access token
        * that expired at the API first, or a Tempo ID session that ended elsewhere.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
@@ -2399,7 +2406,29 @@ export function create<
   let refreshing: Promise<Session.Any | undefined> | undefined
   // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
-  let rotating: Promise<Session.Any | undefined> | undefined
+  let exchanging: Promise<Session.Any | undefined> | undefined
+  // The result of a refresh after a refusal: the session, and whether Tempo ID issued tokens to a
+  // refresh after the refusal. Tokens that it adopted instead, which another context received, carry
+  // no answer of Tempo ID since the refusal.
+  type Recovery = { received: boolean; session: Session.Any | undefined }
+  // The refreshes in progress after a refusal, by the refused access token, in the order of when
+  // their requests read that access token. Each refusal of that access token awaits the first one
+  // whose request read it no earlier, so a refresh that fails is sent once, not once for each
+  // refusal.
+  const recovering = new Map<
+    string,
+    { promise: Promise<Recovery>; requestedAt: number }[]
+  >()
+  // The exchange after a refusal of adopted tokens in progress, by the refused access token.
+  const exchanging_last = new Map<string, Promise<Recovery>>()
+  // The access token that the latest refresh after a refusal adopted. A later refusal of the
+  // replaced access token reads it, so a refusal of the adopted tokens refreshes once more there too.
+  let adoption: string | undefined
+  // The refresh of the `session.refresh` call in progress, with the access token that the instance
+  // held when it started, so a refusal of that access token shares the tokens that it received.
+  let exchanging_recovery:
+    | { accessToken: string | undefined; promise: Promise<Recovery> }
+    | undefined
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
@@ -2594,11 +2623,238 @@ export function create<
     return server
   }
 
-  /** Refreshes the session's tokens. Overlapping calls share one request. */
-  const refresh = () =>
-    (rotating ??= Refresh.refresh(context).finally(() => {
-      rotating = undefined
-    }))
+  /**
+   * Refreshes the session's tokens. Overlapping calls share one request. A call during a refresh
+   * after a refusal of the session's access token keeps the tokens that Tempo ID issued to it.
+   */
+  const refresh = () => {
+    // The instance holds the refused access token until that refresh saves its tokens, which the
+    // refresh under the lock judges older than the call, so it would rotate the refresh token again.
+    // After a refresh that failed, or that adopted tokens of another context, the call sends its
+    // own request.
+    const accessToken = exchanging
+      ? undefined
+      : context.session.get()?.accessToken
+    // The exchange after a refusal of adopted tokens holds Tempo ID's newest tokens, so it comes
+    // first.
+    const pending =
+      accessToken === undefined
+        ? undefined
+        : (exchanging_last.get(accessToken) ??
+          recovering.get(accessToken)?.at(-1)?.promise)
+    // A sign-in of another user, or for another resource, during the joined refresh keeps its
+    // session, so the call never rotates its grant.
+    const held = context.session.get()
+    // A refresh after the joined one starts later than the call, so it judges tokens by the start
+    // of the call, and keeps those of a sign-in during the wait.
+    const started = { at: Date.now(), session: held }
+    const own = async (): Promise<Recovery> => {
+      let issued: string | undefined
+      const session = await Refresh.refresh(context, {
+        received(accessToken) {
+          issued = accessToken
+        },
+        started,
+      })
+      return {
+        received: issued !== undefined && session?.accessToken === issued,
+        session,
+      }
+    }
+    const next = (): Promise<Recovery> | Recovery => {
+      const current = context.session.get()
+      if (held && current && !sameSession(current, { other: held }))
+        return { received: false, session: current }
+      // The joined refresh can save other tokens, such as tokens that it adopted. A refusal of those
+      // shares the exchange that starts here.
+      if (exchanging_recovery)
+        exchanging_recovery.accessToken = current?.accessToken
+      return own()
+    }
+    const exchange = (): Promise<Recovery> =>
+      pending
+        ? pending.then(
+            (result) => (result.received && result.session ? result : next()),
+            // A refused refresh token ended the session, so the call throws that refusal too.
+            (error: unknown) => {
+              if (endedBy(error)) throw error
+              return next()
+            },
+          )
+        : own()
+    if (exchanging) return exchanging
+    const promise = exchange()
+    exchanging_recovery = {
+      accessToken: context.session.get()?.accessToken,
+      promise,
+    }
+    exchanging = promise
+      .then(({ session }) => session)
+      .finally(() => {
+        exchanging = undefined
+        exchanging_recovery = undefined
+      })
+    return exchanging
+  }
+
+  /**
+   * Refreshes the session's tokens after an API refused `refusedToken`, which its request read at
+   * `requestedAt`. The refresh sends no request if another refresh saved tokens received after
+   * `requestedAt`, such as one that started beside the refused request. Overlapping calls with one
+   * refused access token share one failure. Resolves with the session, and with `received` when
+   * Tempo ID issued its tokens to a refresh after the refusal. With `last`, the refresh adopts no
+   * tokens that another context received before it, so Tempo ID checks the grant of the session.
+   */
+  const recover = (options: {
+    last?: boolean | undefined
+    refusedToken: string
+    requestedAt: number
+  }): Promise<Recovery> => {
+    const { last, refusedToken, requestedAt } = options
+    // A refresh after a refusal decides at the lock from its own refused access token, so it joins
+    // no plain refresh: that refresh can return the very access token that it refused.
+    const exchange = async (): Promise<Recovery> => {
+      let issued: string | undefined
+      const session = await Refresh.refresh(context, {
+        received(accessToken) {
+          issued = accessToken
+        },
+        refusedToken,
+        requestedAt: last ? undefined : requestedAt,
+      })
+      // A sign-in that superseded the save returns its own tokens, which Tempo ID did not issue to
+      // this refresh.
+      return {
+        received: issued !== undefined && session?.accessToken === issued,
+        session,
+      }
+    }
+    // A refusal of tokens that a refresh adopted exchanges the refresh token, so a second adoption
+    // never spares the check of a Tempo ID session that ended. Overlapping refusals of the adopted
+    // access token share the exchange and its failure.
+    if (last) {
+      const shared = exchanging_last.get(refusedToken)
+      if (shared) return shared
+      // A `session.refresh` that started with the refused access token, or a refresh after a
+      // first refusal of it, holds the tokens that Tempo ID issued to it, which need no other check.
+      // Its adoption or failure exchanges once more.
+      const pending =
+        (exchanging_recovery?.accessToken === refusedToken
+          ? exchanging_recovery.promise
+          : undefined) ?? recovering.get(refusedToken)?.at(-1)?.promise
+      // The instance holds the refused access token here. A sign-in of another user, or for another
+      // resource, during the joined refresh ends the call, so the exchange never rotates its grant.
+      const held = context.session.get()
+      const force = (): Promise<Recovery> | Recovery => {
+        const current = context.session.get()
+        if (held && current && !sameSession(current, { other: held }))
+          return { received: false, session: current }
+        const followed = exchange()
+        // The joined refresh can adopt other tokens. A refusal of those shares this exchange, so
+        // its tokens refresh once.
+        const accessToken = current?.accessToken
+        if (
+          accessToken === undefined ||
+          accessToken === refusedToken ||
+          exchanging_last.has(accessToken)
+        )
+          return followed
+        exchanging_last.set(accessToken, followed)
+        const remove = () => {
+          if (exchanging_last.get(accessToken) === followed)
+            exchanging_last.delete(accessToken)
+        }
+        followed.then(remove, remove)
+        return followed
+      }
+      const promise = (
+        pending
+          ? pending.then(
+              (result) =>
+                result.received && result.session ? result : force(),
+              () => force(),
+            )
+          : exchange()
+      ).finally(() => {
+        exchanging_last.delete(refusedToken)
+      })
+      exchanging_last.set(refusedToken, promise)
+      return promise
+    }
+    // A refresh whose request read the access token no earlier adopts only tokens that this
+    // request's refresh would adopt too, so the refusal joins it.
+    const entries = recovering.get(refusedToken) ?? []
+    const joined = entries.find((entry) => requestedAt <= entry.requestedAt)
+    if (joined) return joined.promise
+    // The pending refresh can adopt tokens that another context received before this request read
+    // its access token. After it, this refresh keeps the tokens that Tempo ID issued after the
+    // refusal, and checks others against its own read time, as the refresh under the lock does.
+    // A failure is shared. The exchange after a refusal of adopted tokens holds Tempo ID's newest
+    // tokens, so it comes first, and then a `session.refresh` that started with the refused access
+    // token.
+    const pending =
+      exchanging_last.get(refusedToken) ??
+      (exchanging_recovery?.accessToken === refusedToken
+        ? exchanging_recovery.promise
+        : undefined) ??
+      entries.at(-1)?.promise
+    // The instance holds the refused access token here. A sign-in of another user, or for another
+    // resource, that the pending refresh returns ends the call, so the exchange never rotates its
+    // grant, also if Tempo ID issued its tokens before this request read its access token.
+    const held = context.session.get()
+    const promise: Promise<Recovery> = (
+      pending
+        ? pending.then((result) => {
+            const { received, session } = result
+            if (!session || received) return result
+            if (held && !sameSession(session, { other: held }))
+              return { received: false, session }
+            const replaced =
+              Session.tempoId(session) &&
+              InternalSession.machines.replaced({
+                current: session,
+                lifetime: Api.lifetime(session.accessToken),
+                now: Date.now(),
+                refusedToken,
+                requestedAt,
+              })
+            if (replaced) return result
+            // A refusal of the adopted access token shares this exchange, so its tokens refresh once.
+            const followed = exchange()
+            const { accessToken } = session
+            if (accessToken === undefined) return followed
+            const entry = { promise: followed, requestedAt: Date.now() }
+            const remove = () => {
+              const rest = (recovering.get(accessToken) ?? []).filter(
+                (other) => other !== entry,
+              )
+              if (rest.length > 0) recovering.set(accessToken, rest)
+              else recovering.delete(accessToken)
+            }
+            recovering.set(accessToken, [
+              ...(recovering.get(accessToken) ?? []),
+              entry,
+            ])
+            followed.then(remove, remove)
+            return followed
+          })
+        : exchange()
+    )
+      .then((result) => {
+        if (!result.received && result.session)
+          adoption = result.session.accessToken
+        return result
+      })
+      .finally(() => {
+        const rest = (recovering.get(refusedToken) ?? []).filter(
+          (entry) => entry.promise !== promise,
+        )
+        if (rest.length > 0) recovering.set(refusedToken, rest)
+        else recovering.delete(refusedToken)
+      })
+    recovering.set(refusedToken, [...entries, { promise, requestedAt }])
+    return promise
+  }
 
   /** Returns the user's Tempo Account, and saves one that the session's access token read. */
   const getAccount = async (parameters: Core.getAccount.Parameters = {}) => {
@@ -2619,34 +2875,62 @@ export function create<
     }
     if (parameters.accessToken) return await read(parameters.accessToken)
     const accessToken = await ownAccessToken()
+    // After the token selection, as in `session.fetch`.
+    const requestedAt = Date.now()
     if (!accessToken) return await read(undefined)
     // The call started for the user of this token, so its retry never returns another user's account.
     const started = context.session.get()
     const subject = started && Session.subject(started)
-    return await read(accessToken).catch(async (error: unknown) => {
+    /**
+     * Refreshes after Tempo ID refused `options.accessToken`, which the call read at
+     * `options.requestedAt`, and reads again with the new token. Tokens that the refresh adopted,
+     * which Tempo ID did not issue since the refusal, can belong to a Tempo ID session that ended
+     * since. Unless `options.last`, a refusal of them refreshes once more, so a refused refresh
+     * token ends the session, as the refresh that the adoption spared would have.
+     */
+    const retry = async (
+      error: unknown,
+      options: {
+        accessToken: string
+        last?: boolean | undefined
+        requestedAt: number
+      },
+    ): ReturnType<typeof read> => {
       // Tempo ID refuses a live access token of the session when the user's Tempo ID session ended
       // elsewhere, such as at a logout in another app. One refresh tells that from a stale token:
       // new tokens read again, and a refused refresh token ends the session.
       if (!(error instanceof RequestError) || error.reason !== 'invalid_token')
         throw error
       const current = context.session.get()
+      // Whether the refresh returned tokens that Tempo ID did not issue since the refusal.
+      let adopted = false
       const ended = await (async () => {
         // An overlapping call's refused refresh can have ended the session already.
         if (!current) return { cause: error }
         if (Session.subject(current) !== subject) throw new SignedOutError()
         // Another call can have replaced the refused token already, and then the read sends its token.
-        if (current.accessToken !== accessToken) return undefined
+        // Tokens that its refresh adopted refresh once more at a refusal, as after this call's own.
+        if (current.accessToken !== options.accessToken) {
+          adopted = current.accessToken === adoption
+          return undefined
+        }
         if (!current.refreshToken) throw error
-        const refusal = await refresh().then(
-          () => undefined,
-          (refusal: unknown) => refusal,
+        const result = await recover({
+          last: options.last,
+          refusedToken: options.accessToken,
+          requestedAt: options.requestedAt,
+        }).then(
+          (recovery) => ({ recovery }),
+          (refusal: unknown) => ({ refusal }),
         )
+        if ('refusal' in result) {
+          if (!endedBy(result.refusal)) throw result.refusal
+          return { cause: result.refusal }
+        }
+        adopted = !result.recovery.received
         // A refresh that finds no session, such as after a sign-out in another context, ends the
         // call as a refused one does.
-        if (refusal === undefined)
-          return context.session.get() ? undefined : { cause: error }
-        if (!endedBy(refusal)) throw refusal
-        return { cause: refusal }
+        return context.session.get() ? undefined : { cause: error }
       })()
       // A page still reads with any session cookie that reaches Tempo ID, as without a live access
       // token.
@@ -2655,8 +2939,27 @@ export function create<
       const latest = context.session.get()
       if (latest && Session.subject(latest) !== subject)
         throw new SignedOutError()
-      return await read(await ownAccessToken())
-    })
+      const renewed = await ownAccessToken()
+      // After the token selection, as for the first read.
+      const renewedAt = Date.now()
+      if (
+        options.last ||
+        !adopted ||
+        !renewed ||
+        renewed === options.accessToken
+      )
+        return await read(renewed)
+      return await read(renewed).catch((error: unknown) =>
+        retry(error, {
+          accessToken: renewed,
+          last: true,
+          requestedAt: renewedAt,
+        }),
+      )
+    }
+    return await read(accessToken).catch((error: unknown) =>
+      retry(error, { accessToken, requestedAt }),
+    )
   }
 
   const instance: Record<string, unknown> = {
@@ -3278,10 +3581,86 @@ export function create<
           ),
         )
         const token = await until(accessTokenFor(captured))
+        // After the token selection, so tokens saved while the instance loads the store never count
+        // as the refused token's successors.
+        const requestedAt = Date.now()
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
         const started = context.session.get()
         const subject = started && Session.subject(started)
+        /**
+         * Refreshes after the API refused `options.token`, which the request read at
+         * `options.requestedAt`, and sends the request again with the new token. Returns `response`
+         * where the call sends nothing again. Tokens that the refresh adopted, which Tempo ID did
+         * not issue since the refusal, can belong to a Tempo ID session that ended since. Unless
+         * `options.last`, a refusal of them refreshes once more, so a refused refresh token ends the
+         * session, as the refresh that the adoption spared would have.
+         */
+        const resend = async (
+          response: Response,
+          options: {
+            last?: boolean | undefined
+            requestedAt: number
+            token: typeof token
+          },
+        ): Promise<Response> => {
+          // The API refused a live access token. A slow device clock or a Tempo ID session that
+          // ended elsewhere causes this. One refresh separates the two cases, as `account.get`
+          // does. If another call replaced the refused token already, the request sends its token.
+          const current = context.session.get()
+          if (!current?.refreshToken) return response
+          // Whether the refresh returned tokens that Tempo ID did not issue since the refusal.
+          let adopted = false
+          if (current.accessToken === options.token) {
+            // A refused refresh token ends the session, and the call returns the response. A
+            // refresh that started beside the request, such as for an access token that expires
+            // within 30 seconds, can hold new tokens before the instance does. The refresh under
+            // the lock then reads them, and rotates the refresh token no more.
+            const recovery = await until(
+              recover({
+                last: options.last,
+                refusedToken: options.token,
+                requestedAt: options.requestedAt,
+              }).catch(() => undefined),
+            )
+            if (!recovery) return response
+            adopted = !recovery.received
+          }
+          // Another call replaced the refused token already. Tokens that its refresh adopted refresh
+          // once more at a refusal, as after this call's own.
+          else adopted = current.accessToken === adoption
+          // A stream body reads once, so the call returns the response. The refresh still ran, so
+          // the next call sends the new token, and a refused refresh token ends the session.
+          if (!Api.resendable(parameters.init?.body)) return response
+          // The resend takes the token of the session that the subject and audience checks read, so
+          // a sign-in of another user or for another resource during the call never authenticates
+          // the request.
+          const latest = context.session.get()
+          if (!latest || Session.subject(latest) !== subject) return response
+          const renewed = latest.accessToken
+          if (
+            !renewed ||
+            renewed === options.token ||
+            !Api.sameAudience(token, { other: renewed })
+          )
+            return response
+          // When the resend read its token, for the refresh after a refusal of it.
+          const renewedAt = Date.now()
+          await response.body?.cancel()
+          const resent = await Actions.fetch(config, {
+            ...parameters,
+            accessToken: renewed,
+            nonces,
+          })
+          if (options.last || !adopted) return resent
+          if (!(await until(Api.refusesToken(resent)))) return resent
+          return await resend(resent, {
+            last: true,
+            requestedAt: renewedAt,
+            token: renewed,
+          })
+        }
+
         const response = await Actions.fetch(config, {
           ...parameters,
           accessToken: token,
@@ -3289,43 +3668,7 @@ export function create<
         })
         // An abort during the read of a slow body rejects at once, as the waits above do.
         if (!(await until(Api.refusesToken(response)))) return response
-
-        // The API refused a live access token. A slow device clock or a Tempo ID session that ended
-        // elsewhere causes this. One refresh separates the two cases, as `account.get` does.
-        // If another call replaced the refused token already, the request sends its token.
-        const current = context.session.get()
-        if (!current?.refreshToken) return response
-        if (current.accessToken === token) {
-          // A refused refresh token ends the session, and the call returns the first response.
-          const failed = await until(
-            refresh().then(
-              () => false,
-              () => true,
-            ),
-          )
-          if (failed) return response
-        }
-        // A stream body reads once, so the call returns the first response. The refresh still ran,
-        // so the next call sends the new token, and a refused refresh token ends the session.
-        if (!Api.resendable(parameters.init?.body)) return response
-        // The resend takes the token of the session that the subject and audience checks read, so a
-        // sign-in of another user or for another resource during the call never authenticates the
-        // request.
-        const latest = context.session.get()
-        if (!latest || Session.subject(latest) !== subject) return response
-        const renewed = latest.accessToken
-        if (
-          !renewed ||
-          renewed === token ||
-          !Api.sameAudience(token, { other: renewed })
-        )
-          return response
-        await response.body?.cancel()
-        return Actions.fetch(config, {
-          ...parameters,
-          accessToken: renewed,
-          nonces,
-        })
+        return await resend(response, { requestedAt, token })
       },
       get: (parameters: Core.getSession.Parameters | Request = {}) => {
         if (parameters instanceof Request)
