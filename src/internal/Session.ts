@@ -35,6 +35,12 @@ export type ChangeOptions = {
    */
   chainId?: number | undefined
   /**
+   * The lock hold of an enclosing `exclusive` run. When present, `commit` defers `onSignIn` hooks
+   * until after the lock releases so hooks that call other instances sharing the lock do not
+   * deadlock waiting for it.
+   */
+  hold?: Hold | undefined
+  /**
    * The read of the stored chain selection that the request waits for. Once it settles, the change
    * starts on the instance's chain then, not at the call.
    */
@@ -324,6 +330,8 @@ export function create(options: create.Options): create.ReturnType {
   // The read of `replaceLapsed` in progress, and the version it started at, which a load at the same
   // version shares.
   let lapsed: { run: Promise<void>; version: number } | undefined
+  // Deferred `onSignIn` hooks collected per active `exclusive` hold, run once the lock releases.
+  const deferred = new WeakMap<Hold, Array<() => Promise<void>>>()
   // The read of `signedOut` in progress for a marked instance, which overlapping calls share.
   let marking: Promise<void> | undefined
   /**
@@ -553,14 +561,39 @@ export function create(options: create.Options): create.ReturnType {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
     const counts = options.counted !== false
+    let hooks: Array<() => Promise<void>> | undefined
+    let entered = false
     /** Returns the run of `fn` that holds `hold`. */
     const counted = (hold: Hold) => async () => {
-      if (!counts) return await fn(hold)
-      actor?.send({ type: 'exclusive.start' })
+      const collected: Array<() => Promise<void>> = []
+      deferred.set(hold, collected)
+      if (counts) {
+        entered = true
+        actor?.send({ type: 'exclusive.start' })
+      }
       try {
-        return await fn(hold)
+        const result = await fn(hold)
+        if (collected.length > 0) hooks = collected
+        return result
       } finally {
-        actor?.send({ type: 'exclusive.end' })
+        deferred.delete(hold)
+        if (entered && !hooks) {
+          entered = false
+          actor?.send({ type: 'exclusive.end' })
+        }
+      }
+    }
+    /** Runs deferred `onSignIn` hooks after the lock releases, keeping `exclusives` active on this instance. */
+    async function finish(pending: Promise<value>): Promise<value> {
+      try {
+        const result = await pending
+        if (hooks) for (const hook of hooks) await hook()
+        return result
+      } finally {
+        if (entered) {
+          entered = false
+          actor?.send({ type: 'exclusive.end' })
+        }
       }
     }
     const unheld = counted({ store: false })
@@ -596,7 +629,30 @@ export function create(options: create.Options): create.ReturnType {
     // rejects before the run, such as a folder that refuses the lock file, the run holds the lock
     // in memory alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
     if (!locks && fallback)
-      return fallback(key, async () => {
+      return finish(
+        fallback(key, async () => {
+          let started = false
+          const run = (check?: () => Promise<void>) => {
+            started = true
+            return held(check)
+          }
+          return await lock(key, run).catch((error: unknown) => {
+            if (started) throw error
+            return bypass()
+          })
+        }),
+      )
+    // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
+    if (!locks) return finish(lock(key, unheld))
+    if (!store?.lock || store.local || options.local)
+      return finish(locks.request(`${name}:exclusive`, unheld))
+    // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
+    // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
+    // token once. The Web Lock orders the runs within the process first, so they wait in order.
+    // If the store's lock rejects before the run, such as a Redis that refuses writes, the run
+    // holds the Web Lock alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
+    return finish(
+      locks.request(`${name}:exclusive`, async () => {
         let started = false
         const run = (check?: () => Promise<void>) => {
           started = true
@@ -606,27 +662,8 @@ export function create(options: create.Options): create.ReturnType {
           if (started) throw error
           return bypass()
         })
-      })
-    // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
-    if (!locks) return lock(key, unheld)
-    if (!store?.lock || store.local || options.local)
-      return locks.request(`${name}:exclusive`, unheld)
-    // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
-    // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
-    // token once. The Web Lock orders the runs within the process first, so they wait in order.
-    // If the store's lock rejects before the run, such as a Redis that refuses writes, the run
-    // holds the Web Lock alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
-    return locks.request(`${name}:exclusive`, async () => {
-      let started = false
-      const run = (check?: () => Promise<void>) => {
-        started = true
-        return held(check)
-      }
-      return await lock(key, run).catch((error: unknown) => {
-        if (started) throw error
-        return bypass()
-      })
-    })
+      }),
+    )
   }
 
   /**
@@ -1674,7 +1711,9 @@ export function create(options: create.Options): create.ReturnType {
             if (!session) return
             // A sign-in clears the signed-out mark, as `change.commit` clears the machine's.
             if (!options.update) markedLocal = false
-            await runSignIn(session)
+            const queue = options.hold ? deferred.get(options.hold) : undefined
+            if (queue) queue.push(() => runSignIn(session))
+            else await runSignIn(session)
           },
           fail: (error) => Promise.reject(error),
           overtaken: () => false,
@@ -1987,7 +2026,11 @@ export function create(options: create.Options): create.ReturnType {
                 await yieldTo(overwritten, { kept, replaced, since: readAt })
               else await revokeReplaced(overwritten, readAt)
             })
-          if (kept) await runSignIn(kept)
+          if (kept) {
+            const queue = options.hold ? deferred.get(options.hold) : undefined
+            if (queue) queue.push(() => runSignIn(kept))
+            else await runSignIn(kept)
+          }
           if (kept && unread) onMoved?.(kept)
         },
         fail: async (error, failure = {}) => {

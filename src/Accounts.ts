@@ -2618,7 +2618,21 @@ export function create<
     initial: { session: Session.Any; token: string },
     fn: (token: string, session: Session.Any) => Promise<value>,
   ): Promise<value> {
-    const { session: started, token } = initial
+    // Re-check the live session before dispatching so a sign-out or user switch while the lazy
+    // account actions chunk loaded never sends a superseded session's access token.
+    const active = context.session.get()
+    if (
+      !active ||
+      !Session.tempoId(active) ||
+      !sameSession(active, { other: initial.session })
+    )
+      throw new SignedOutError()
+    const refreshed =
+      active.accessToken !== initial.token &&
+      active.expiresAt - 5_000 > Date.now()
+    const started = refreshed ? active : initial.session
+    const token = refreshed ? active.accessToken : initial.token
+    if (refreshed) Api.checkBound(config, { accessToken: token })
     const subject = Session.subject(started)
     return await fn(token, started).catch(async (error: unknown) => {
       // Tempo ID refuses a live access token when the device clock lags or the user's Tempo ID
@@ -3611,7 +3625,7 @@ export function create<
       })
     if (!keeps(session.get())) return
     void session
-      .exclusive(async () => {
+      .exclusive(async (hold) => {
         const [latest, stored] = await Promise.all([
           session.reload(),
           chain.stored(),
@@ -3619,7 +3633,9 @@ export function create<
         // A guest session holds its own account, which no read replaces.
         if (!latest || Session.guest(latest) || !keeps(latest)) return
         if (stored !== chainId) return
-        await session.change({ update: true }).commit({ ...latest, account })
+        await session
+          .change({ hold, update: true })
+          .commit({ ...latest, account })
       })
       .catch(() => undefined)
   }
@@ -3657,7 +3673,7 @@ export function create<
         chainId,
       })
       if (!account) return
-      await session.exclusive(async () => {
+      await session.exclusive(async (hold) => {
         const latest = await session.reload()
         if (
           !latest ||
@@ -3668,7 +3684,9 @@ export function create<
           chain.get() !== chainId
         )
           return
-        await session.change({ update: true }).commit({ ...latest, account })
+        await session
+          .change({ hold, update: true })
+          .commit({ ...latest, account })
       })
     })().catch(() => undefined)
   }
@@ -3725,7 +3743,7 @@ export function create<
         // moved session restores the earlier selection, so the store never pairs the selected chain
         // with the earlier chain's session.
         await session
-          .exclusive(async () => {
+          .exclusive(async (hold) => {
             const latest = await session.reload()
             // A guest session's account is the same on every chain.
             if (!latest || Session.guest(latest)) return
@@ -3745,7 +3763,7 @@ export function create<
             })()
             if (next === latest) return
             await session
-              .change({ update: true })
+              .change({ hold, update: true })
               .commit(next)
               .catch(async (error: unknown) => {
                 // A session that replaced the moved one during the save, such as a sign-in, holds
@@ -3761,7 +3779,7 @@ export function create<
                 // The commit sets the moved session before its save, so the instance takes the
                 // earlier session back, beside the earlier selection.
                 await session
-                  .change({ update: true })
+                  .change({ hold, update: true })
                   .commit(latest)
                   .catch(() => undefined)
                 throw error

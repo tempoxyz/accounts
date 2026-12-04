@@ -66,7 +66,7 @@ export function refresh(
     const adopted = current !== loaded
     if (margin !== undefined && current.expiresAt - margin > Date.now()) {
       await context.session
-        .change({ stored: adopted, update: true })
+        .change({ hold, stored: adopted, update: true })
         .commit(current)
       return context.session.get()
     }
@@ -86,7 +86,7 @@ export function refresh(
       })
     ) {
       await context.session
-        .change({ stored: adopted, update: true })
+        .change({ hold, stored: adopted, update: true })
         .commit(current)
       return context.session.get()
     }
@@ -94,6 +94,7 @@ export function refresh(
     // after the read of the rotations. The change then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation.
     const change = context.session.change({
+      hold,
       rotations:
         refreshToken === loaded?.refreshToken
           ? Promise.resolve(rotations)

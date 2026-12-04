@@ -983,6 +983,154 @@ describe('connection.get', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   })
+
+  test('retries across instances sharing a session lock when an afterSignIn hook calls connection.get on a second instance', async () => {
+    const backing = Store.memory()
+    const queues = new Map<string, Promise<void>>()
+    const shared = Store.from({
+      getItem: (key) => backing.getItem(key),
+      lock: async (key, fn) => {
+        const previous = queues.get(key) ?? Promise.resolve()
+        let release!: () => void
+        const next = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        const tail = previous.then(() => next)
+        queues.set(key, tail)
+        await previous
+        try {
+          return await fn()
+        } finally {
+          release()
+          if (queues.get(key) === tail) queues.delete(key)
+        }
+      },
+      removeItem: (key) => backing.removeItem(key),
+      setItem: (key, value, options) => backing.setItem(key, value, options),
+    })
+    const requests: string[] = []
+    let origin = ''
+    let first = ''
+    let second = ''
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url!, origin)
+      const auth = request.headers.authorization ?? ''
+      const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+      requests.push(
+        `${request.method} ${url.pathname} ${token === second ? 'v2' : token === first ? 'v1' : 'none'}`,
+      )
+      response.setHeader('content-type', 'application/json')
+      if (url.pathname === '/oauth2/token') {
+        response.writeHead(200)
+        return response.end(
+          JSON.stringify({
+            access_token: second,
+            expires_in: 300,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      if (token === first) {
+        response.writeHead(401)
+        return response.end(
+          JSON.stringify({
+            error: 'invalid_token',
+            error_description: 'Invalid access token',
+            reason: 'invalid_token',
+          }),
+        )
+      }
+      response.writeHead(200)
+      response.end(
+        JSON.stringify({
+          accessKeys: [],
+          app: { clientId: 'https://app.example.com', name: 'Example' },
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud: [origin], iss: origin, sub: 'user_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    first = jwt(1)
+    second = jwt(2)
+    try {
+      const secondInstance = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store: shared,
+        url: origin,
+      })
+      let hookResult:
+        | Awaited<ReturnType<typeof secondInstance.connection.get>>
+        | undefined
+      const firstInstance = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          Plugin.from({
+            hooks: {
+              afterSignIn: async () => {
+                hookResult = await secondInstance.connection.get()
+              },
+            },
+            id: 'probe',
+          }),
+        ],
+        store: shared,
+        url: origin,
+      })
+      await shared.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: first,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await Promise.all([
+        firstInstance.session.get(),
+        secondInstance.session.get(),
+      ])
+
+      await firstInstance.session.refresh()
+
+      expect({
+        app: hookResult?.app,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "app": {
+            "clientId": "https://app.example.com",
+            "name": "Example",
+          },
+          "requests": [
+            "POST /oauth2/token none",
+            "GET /v1/connection v1",
+            "POST /oauth2/token none",
+            "GET /v1/connection v2",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
 })
 
 describe('connection.disconnect', () => {
