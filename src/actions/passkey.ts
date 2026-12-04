@@ -841,7 +841,7 @@ function excluded(error: unknown, options: excluded.Options): never {
   if (
     options.excludes &&
     cause?.name === 'InvalidStateError' &&
-    !/pending/i.test(cause.message ?? '')
+    !/\bpending\b/i.test(cause.message ?? '')
   )
     throw Object.assign(
       new Error(

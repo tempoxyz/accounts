@@ -395,7 +395,7 @@ export function closed(error: unknown): never {
   // pending prompt continues, so the app ignores the refusal as it ignores a closed prompt.
   if (
     (name === 'OperationError' || name === 'InvalidStateError') &&
-    /pending/i.test(String(cause?.message ?? ''))
+    /\bpending\b/i.test(String(cause?.message ?? ''))
   )
     throw Object.assign(
       new Error(

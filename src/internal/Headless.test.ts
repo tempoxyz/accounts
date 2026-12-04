@@ -64,6 +64,23 @@ describe('closed', () => {
     `)
   })
 
+  test('throws the error of a ceremony whose refusal names no pending request', () => {
+    const error = thrown(
+      new DOMException(
+        'The operation failed for a reason depending on the authenticator.',
+        'OperationError',
+      ),
+    )
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "message": "The ceremony failed.",
+        "name": "Error",
+        "rethrown": true,
+      }
+    `)
+  })
+
   test('throws the error of a ceremony that the authenticator refused for another reason', () => {
     const error = thrown(
       new DOMException(
