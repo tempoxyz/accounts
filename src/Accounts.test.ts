@@ -40,6 +40,135 @@ import { relay } from './plugins/relay.js'
 import { viem } from './plugins/viem.js'
 
 describe('account.get', () => {
+  test('throws SignedOutError outside a page without a session, and sends no account read, since no cookie reaches Tempo ID', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.account.get().catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('throws SignedOutError outside a page without a session, from the `fetch` of an authorization that waits for the read', async () => {
+    const reads: unknown[] = []
+    const requests: string[] = []
+    const accounts = create()
+    function create() {
+      return Accounts.create({
+        chain: 42431,
+        clientId: 'client_1',
+        // The transport reads the account before it forwards each request, so the authorization's
+        // request waits for the read.
+        fetch: async (input, init) => {
+          reads.push(await accounts.account.get().catch((error) => error))
+          requests.push(
+            `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+          )
+          return globalThis.fetch(input, init)
+        },
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      })
+    }
+
+    const error = await accounts.authorize().catch((error) => error)
+
+    expect({ error, reads, requests }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.RequestError: The authorization received no response. Check the connection, then authorize again.],
+        "reads": [
+          [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        ],
+        "requests": [
+          "GET /v1/auth/session",
+        ],
+      }
+    `)
+  })
+
+  test('throws SignedOutError outside a page for a session whose access key expired, after one read of the store, and sends no request', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      async getItem(key) {
+        reads.push(key.slice(name.length) || 'session')
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    // The access key expired a minute ago, so the load empties the session and keeps it to renew.
+    // The session holds no refresh token, so no revocation runs beside the read.
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    reads.length = 0
+
+    const error = await accounts.account.get().catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        "session",
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test('refreshes once when Tempo ID refuses the live access token, and signs out when it refuses the refresh token too', async () => {
     const memory = Store.memory()
     const name =
@@ -408,6 +537,89 @@ describe('authorize', () => {
       `"Headless authorization refused: the client ID names a third-party app, which signs in only on an approval page. Sign in with \`device.signIn\`."`,
     )
     expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+})
+
+describe('connection.get', () => {
+  test('throws SignedOutError, and sends no request, when a renewal commits another user while connection.get loads', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(`${init?.method ?? 'GET'} ${String(input)}`)
+        return globalThis.fetch(input, init)
+      },
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const other = Session.from({
+      accessToken: 'other-access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'other@example.com', id: 'user_2' },
+    })
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const renewing = accounts.session.get({
+      reauthorize: async () => {
+        entered.resolve()
+        await gate.promise
+        return other
+      },
+    })
+    await entered.promise
+
+    // Start connection.get during the renewal, then commit the other user's session synchronously
+    // before the lazy account actions import resolves.
+    const pending = accounts.connection.get().catch((error: unknown) => error)
+    const committed = accounts.test.commit(other)
+    gate.resolve()
+    await Promise.all([committed, renewing])
+    const error = await pending
+
+    expect({ error, requests }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "requests": [],
+      }
+    `)
   })
 })
 
@@ -2540,6 +2752,108 @@ describe('pay', () => {
     )
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
+
+  test("keeps the status `pending` at a `pay.preload` at the start of a page with a plugin that restores, such as at a redirect's callback, and sends no request", async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(String(input))
+        return fetch(input, init)
+      },
+      plugins: [
+        Plugin.from({
+          hooks: { restore: () => Promise.resolve() },
+          id: 'callback',
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts.pay.preload({
+      amount: '1',
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"pending"`,
+    )
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('resolves a `pay.preload` whose read of the stored session a sign-out overlaps, and keeps the session signed out', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const preloading = accounts.pay.preload({
+      amount: '1',
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+    await accounts.signOut().catch(() => undefined)
+    const payment = await preloading
+
+    expect(typeof payment.pay).toMatchInlineSnapshot(`"function"`)
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"signedOut"`,
+    )
+  })
+
+  test('resolves a `pay.preload` that waits for the stored session after a later `pay.preload` with `account`', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      fetch: (input, init) => {
+        requests.push(String(input))
+        return fetch(input, init)
+      },
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const payment = {
+      amount: '1',
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+
+    const [first, second] = await Promise.all([
+      accounts.pay.preload(payment),
+      accounts.pay.preload({
+        ...payment,
+        account: '0x0000000000000000000000000000000000000002',
+      }),
+    ])
+
+    expect([typeof first.pay, typeof second.pay]).toMatchInlineSnapshot(`
+      [
+        "function",
+        "function",
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
 })
 
 describe('RequestError', () => {
@@ -3138,6 +3452,89 @@ describe('session.fetch', () => {
     expect(error).toMatchInlineSnapshot(
       `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
     )
+  })
+
+  test('throws SignedOutError, and sends no request, when a renewal commits another user while session.fetch loads', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(`${init?.method ?? 'GET'} ${String(input)}`)
+        return globalThis.fetch(input, init)
+      },
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const other = Session.from({
+      accessToken: 'other-access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'other@example.com', id: 'user_2' },
+    })
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const renewing = accounts.session.get({
+      reauthorize: async () => {
+        entered.resolve()
+        await gate.promise
+        return other
+      },
+    })
+    await entered.promise
+
+    // Start session.fetch during the renewal, then commit the other user's session synchronously
+    // before the lazy Actions import resolves.
+    const pending = accounts.session
+      .fetch({ url: 'http://127.0.0.1:9/me' })
+      .catch((error: unknown) => error)
+    const committed = accounts.test.commit(other)
+    gate.resolve()
+    await Promise.all([committed, renewing])
+    const error = await pending
+
+    expect({ error, requests }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "requests": [],
+      }
+    `)
   })
 
   test('throws SignedOutError, and sends no request, when another context signs in another user while the access token expires', async () => {

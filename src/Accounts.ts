@@ -726,10 +726,15 @@ export type Accounts<
        * session ended in another app, the call refreshes the tokens once, and reads again. If Tempo
        * ID refuses the refresh token too, the session ends, and the status is `signedOut`.
        *
-       * @throws {SignedOutError} Outside a page, when Tempo ID refuses the session's access token and
-       *   its refresh token, with the refresh's `RequestError` as `cause`, and when the session
-       *   ends during the refresh, such as at a sign-out in another context, with the read's
-       *   refusal as `cause`. On a page, the read then sends the session cookie.
+       * @throws {SignedOutError} Outside a page, without a session, such as after a sign-out. The
+       *   call sends no account read, since no session cookie reaches Tempo ID there, and waits for
+       *   no authorization in progress, which can wait for the read. If the load finds an expired
+       *   session, it revokes the session's refresh token in the background.
+       * @throws {SignedOutError} Outside a page, when Tempo ID refuses the access token and the
+       *   refresh token. `cause` holds the refresh's `RequestError`. On a page, the read sends the
+       *   session cookie instead.
+       * @throws {SignedOutError} Outside a page, when the session ends during the refresh, such as
+       *   at a sign-out in another context. `cause` holds the read's refusal.
        * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
        *   after it fails without an end of the session, with the refresh's error, as
        *   `session.refresh` throws it, such as `server_error` with status 0 for a refresh without
@@ -1355,7 +1360,10 @@ export type Accounts<
        * rejects.
        *
        * The preloaded payment's `pay`, or the next `pay` of the same payment, takes the frame. Without `account`, the frame pays from
-       * the session's account on the payment's chain, and without either it loads nothing. A
+       * the session's account on the payment's chain, and without either it loads nothing. Before
+       * the stored session loads, such as at the page's start, it waits for that read, unless a
+       * plugin restores, such as the `redirect` plugin, whose restore only `session.get` runs. A
+       * sign-out, a `pay`, or a later `preload` during that read makes the call load nothing. A
        * plugin's send, such as the `viem` plugin's, runs first, and the frame shows only if it sends
        * nothing. It loads nothing where `Actions.account.pay_preload` loads nothing. A sign-out
        * closes the frame.
@@ -1586,10 +1594,10 @@ export type Accounts<
        *     earlier. Sign in again. This code carries no `reason`. In a browser, the lock
        *     serializes the refreshes of the store across every tab, so the first refusal throws.
        *     So does a lock in a process on a store of that process alone, such as `Store.memory`,
-       *     also without Web Locks, as in React Native. So does the lock file of `Store.file`. It
-       *     spans every process on the file, while the refresh still holds it. A rotation of the
-       *     token without an answer, or a recent refresh of another process without the lock file,
-       *     keeps the retry. Elsewhere, such as on `Store.redis`, whose lease passes no check,
+       *     also without Web Locks, as in React Native. So do the lock file of `Store.file` and
+       *     the lease of `Store.postgres`. Each spans every process on the store, while the refresh
+       *     still holds it. A rotation of the token without an answer, or a recent refresh of
+       *     another process without the lock, keeps the retry. Elsewhere, such as on `Store.redis`, whose lease passes no check,
        *     another process on the store can rotate the same refresh token at once. Tempo ID then
        *     refuses the token until that rotation returns. After the first
        *     `invalid_grant`, the refresh reads the store again. If the store holds other tokens,
@@ -2144,6 +2152,8 @@ export function create<
         throw error
       }))
 
+  // The latest `pay.preload` call, which a sign-out, a `pay`, or a later `pay.preload` replaces, so
+  // a call that waits meanwhile loads no frame.
   let payPreloadGeneration = 0
   /** Discards any preloaded payment frame without loading `actions/account` when none was loaded. */
   const discardPay = () => {
@@ -2403,13 +2413,20 @@ export function create<
    * browser knows whether the `Lax` cookie reaches Tempo ID from it. A cross-origin page then sends one
    * CORS preflight. A DPoP token that the instance's key does not bind, such as in a worker that
    * shares the page's session without its DPoP key, leaves the read to the cookie, as does a page whose
-   * session holds no live access token. Returns `undefined` then, and for an instance without a session.
+   * session holds no live access token. Returns `undefined` then, and on a page without a session.
+   * Outside a page, an instance without a session throws `SignedOutError` after one load of the
+   * session, and sends no account read. The load revokes an expired session's refresh token.
    */
   async function ownAccessToken() {
     const page = Api.page()
     if (page !== undefined && Api.sameHost(config, { page })) return undefined
     await context.session.load()
     const current = context.session.get()
+    // Outside a page, no session cookie reaches Tempo ID, so a read without a session's token can
+    // only be refused, and the call throws without an account read. It waits for no authorization in
+    // progress, which can itself wait for the read, such as from the instance's `fetch`, and the
+    // one load above is its only read of the store.
+    if (!current && page === undefined) throw new SignedOutError()
     if (!current) return undefined
     // Tempo ID holds no account of a local or guest session, so a read without its token never
     // reaches it.
@@ -2464,8 +2481,12 @@ export function create<
    * holds another user's session, and for an expired access token without a refresh token.
    */
   async function accessToken() {
+    return accessTokenFor()
+  }
+
+  async function accessTokenFor(captured?: Session.Any) {
     await context.session.load()
-    const renewing = context.session.renewing()
+    const renewing = captured ?? context.session.renewing()
     // An authorization in progress, such as the renewal of an expired access key, sets the session,
     // so a read without a session waits for it, as `session.get` does. A call from a callback
     // inside the authorization, such as a function `reauthorize`, waits for no authorization that
@@ -2708,14 +2729,17 @@ export function create<
           })
         return result
       },
-      get: async () =>
-        (
-          await loadAccountActions().catch((error: unknown) =>
-            Api.unloaded(error, { noun: 'connection read' }),
-          )
-        ).connection(config, {
-          accessToken: await accessToken(),
-        }),
+      get: async () => {
+        // Capture the active or renewing session before loading account actions so a concurrent
+        // session change during the chunk load cannot supply another session's access token.
+        const captured = context.session.renewing() ?? context.session.get()
+        const AccountActions = await loadAccountActions().catch(
+          (error: unknown) => Api.unloaded(error, { noun: 'connection read' }),
+        )
+        return AccountActions.connection(config, {
+          accessToken: await accessTokenFor(captured),
+        })
+      },
     },
     connections: {
       connect: async (parameters: Connections.attach.connect.Parameters) =>
@@ -2758,6 +2782,8 @@ export function create<
       options: AccountActions.pay.Parameters & Pick<Payment.Payment, 'session'>,
     ) => {
       const { session: fixed, ...parameters } = options
+      // The payment shows the preloaded frame, or loads its own, so a preload that waits loads none.
+      payPreloadGeneration += 1
       // A load of the stored session also loads the stored chain, so the default chain resolves
       // again after it.
       const chainOf = () => parameters.chainId ?? chain.get()
@@ -3240,6 +3266,10 @@ export function create<
               .finally(() => signal.removeEventListener('abort', abort))
           })
         }
+        // Capture the active or renewing session before loading the fetch action so a renewal or
+        // sign-in that commits during the chunk load cannot supply another user's or audience's
+        // token to this request.
+        const captured = context.session.renewing() ?? context.session.get()
         // Load the fetch action before selecting an access token so a slow first chunk load cannot
         // age a near-expiry token before the request leaves.
         const Actions = await until(
@@ -3247,7 +3277,7 @@ export function create<
             Api.unloaded(error, { noun: 'request' }),
           ),
         )
-        const token = await until(accessToken())
+        const token = await until(accessTokenFor(captured))
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
         const started = context.session.get()
@@ -3724,6 +3754,22 @@ export function create<
             ...options,
           }),
       }
+      payPreloadGeneration += 1
+      const generation = payPreloadGeneration
+      // A page reads the stored session with the instance, so a preload at the page's start waits
+      // for that read, and sends no request. The read loads the stored chain too. A session whose
+      // access key expired stays for the restore's renewal. The read runs no restore hook, such as a
+      // redirect's callback, which only `session.get` completes and reports, so an instance with one
+      // reads nothing here and keeps the status `pending`, as `session.status.subscribe` does.
+      if (
+        parameters.account === undefined &&
+        !restores &&
+        !context.session.get()
+      )
+        await session.load({ expired: 'keep' }).catch(() => undefined)
+      // A sign-out, a `pay`, or a later preload during the read ended this call's payment, or
+      // loaded the frame of its own.
+      if (payPreloadGeneration !== generation) return preloaded
       // The session's account, or its access key on the payment's chain, names the account without a
       // read, as `pay` names it.
       const chainId = parameters.chainId ?? chain.get()
@@ -3737,7 +3783,6 @@ export function create<
             )?.account)
           : undefined)
       if (!account) return preloaded
-      const generation = payPreloadGeneration
       const AccountActions = await loadAccountActions().catch(() => undefined)
       if (!AccountActions || payPreloadGeneration !== generation)
         return preloaded
