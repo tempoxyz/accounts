@@ -2511,6 +2511,77 @@ describe('pay', () => {
     )
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
+
+  test('resolves a `pay.preload` whose read of the stored session a sign-out overlaps, and keeps the session signed out', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const preloading = accounts.pay.preload({
+      amount: '1',
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+    await accounts.signOut().catch(() => undefined)
+    const payment = await preloading
+
+    expect(typeof payment.pay).toMatchInlineSnapshot(`"function"`)
+    expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+      `"signedOut"`,
+    )
+  })
+
+  test('resolves a `pay.preload` that waits for the stored session after a later `pay.preload` with `account`', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      fetch: (input, init) => {
+        requests.push(String(input))
+        return fetch(input, init)
+      },
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const payment = {
+      amount: '1',
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+
+    const [first, second] = await Promise.all([
+      accounts.pay.preload(payment),
+      accounts.pay.preload({
+        ...payment,
+        account: '0x0000000000000000000000000000000000000002',
+      }),
+    ])
+
+    expect([typeof first.pay, typeof second.pay]).toMatchInlineSnapshot(`
+      [
+        "function",
+        "function",
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
 })
 
 describe('RequestError', () => {

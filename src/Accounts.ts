@@ -1344,6 +1344,7 @@ export type Accounts<
        * the session's account on the payment's chain, and without either it loads nothing. Before
        * the stored session loads, such as at the page's start, it waits for that read, unless a
        * plugin restores, such as the `redirect` plugin, whose restore only `session.get` runs. A
+       * sign-out, a `pay`, or a later `preload` during that read makes the call load nothing. A
        * plugin's send, such as the `viem` plugin's, runs first, and the frame shows only if it sends
        * nothing. It loads nothing where `Actions.account.pay_preload` loads nothing. A sign-out
        * closes the frame.
@@ -2113,6 +2114,7 @@ export function create<
     },
     async onSignOut() {
       // The preloaded payment frame shows the payment of the session that loaded it.
+      preloading = undefined
       AccountActions.pay_discard(config)
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
@@ -2340,6 +2342,9 @@ export function create<
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
+  // The latest `pay.preload` call, which a sign-out, a `pay`, or a later `pay.preload` replaces, so
+  // a call that waits for the stored session meanwhile loads no frame.
+  let preloading: object | undefined
   /**
    * Returns the access token that authenticates a read of the user's own data, such as
    * `account.get`, in place of the session cookie. Tempo ID's own pages send its session cookie, with
@@ -2630,6 +2635,8 @@ export function create<
       options: AccountActions.pay.Parameters & Pick<Payment.Payment, 'session'>,
     ) => {
       const { session: fixed, ...parameters } = options
+      // The payment shows the preloaded frame, or loads its own, so a preload that waits loads none.
+      preloading = undefined
       // A load of the stored session also loads the stored chain, so the default chain resolves
       // again after it.
       const chainOf = () => parameters.chainId ?? chain.get()
@@ -3300,6 +3307,7 @@ export function create<
     // call ends no session.
     if (options.everywhere && ClientId.thirdParty(config.clientId))
       throw new EverywhereNotAllowedError()
+    preloading = undefined
     AccountActions.pay_discard(config)
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
@@ -3332,6 +3340,8 @@ export function create<
             ...options,
           }),
       }
+      const call = {}
+      preloading = call
       // A page reads the stored session with the instance, so a preload at the page's start waits
       // for that read, and sends no request. The read loads the stored chain too. A session whose
       // access key expired stays for the restore's renewal. The read runs no restore hook, such as a
@@ -3343,6 +3353,9 @@ export function create<
         !context.session.get()
       )
         await session.load({ expired: 'keep' }).catch(() => undefined)
+      // A sign-out, a `pay`, or a later preload during the read ended this call's payment, or
+      // loaded the frame of its own.
+      if (preloading !== call) return preloaded
       // The session's account, or its access key on the payment's chain, names the account without a
       // read, as `pay` names it.
       const chainId = parameters.chainId ?? chain.get()
