@@ -1658,6 +1658,21 @@ describe('mpp', () => {
     `)
   })
 
+  test('names no limit in mpp.LimitError for a token that the signed limits do not name, and states that no limit of the access key spends the token', () => {
+    const error = new LimitError({
+      amount: '1',
+      token: '0x20c0000000000000000000000000000000000001',
+    })
+
+    expect({ limit: error.limit, message: error.message })
+      .toMatchInlineSnapshot(`
+      {
+        "limit": undefined,
+        "message": "The charge is in token 0x20c0000000000000000000000000000000000001, of which the access key holds no limit that a charge spends. Sign in with an access key whose limits name the token.",
+      }
+    `)
+  })
+
   test('refuses a payment of a named account outside a page with mpp.SubscriptionOnlyError, before any request', async () => {
     const endpoint = server()
     const accounts = instance({ fetch: endpoint.fetch })
