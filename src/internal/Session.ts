@@ -2564,7 +2564,7 @@ export function create(options: create.Options): create.ReturnType {
             !!revoking?.refreshToken &&
             !!earlier &&
             !earlier.includes(revoking.refreshToken) &&
-            !(ending.empty ? saved : failed),
+            !erased,
         }),
       )
       // Only a sign-out that rejects leaves its token live, since a page's logout ends it.
