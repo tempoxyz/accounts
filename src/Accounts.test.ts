@@ -3604,7 +3604,7 @@ describe('session.fetch', () => {
     release()
     const [response, session] = await Promise.all([pending, refreshed])
 
-    // The other context records no rotation of \`refresh-token\`, so the instance revokes it at the
+    // The other context records no rotation of `refresh-token`, so the instance revokes it at the
     // adoption, as at another context's sign-in.
 
     expect({
