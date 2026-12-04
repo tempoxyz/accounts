@@ -2634,11 +2634,20 @@ export function create<
         session,
       }
     }
+    // A sign-in of another user, or for another resource, during the joined refresh keeps its
+    // session, so the call never rotates its grant.
+    const held = context.session.get()
+    const next = (): Promise<Recovery> | Recovery => {
+      const current = context.session.get()
+      if (held && current && !sameSession(current, { other: held }))
+        return { received: false, session: current }
+      return own()
+    }
     const exchange = (): Promise<Recovery> =>
       pending
         ? pending.then(
-            (result) => (result.received && result.session ? result : own()),
-            () => own(),
+            (result) => (result.received && result.session ? result : next()),
+            () => next(),
           )
         : own()
     if (exchanging) return exchanging
