@@ -970,6 +970,17 @@ export type Accounts<
        * nothing, since Tempo ID revoked the app's tokens. A failed erasure of the stored session
        * rejects.
        *
+       * If Tempo ID refuses the session's live access token with `invalid_token`, and the token
+       * targets Tempo ID alone, the call refreshes the tokens once and disconnects again. If Tempo
+       * ID refuses the refresh token too, the session ends, and the status is `signedOut`.
+       *
+       * @throws {SignedOutError} Without a session, when Tempo ID refuses both the access token and
+       *   its refresh token (with the refresh's `RequestError` as `cause`), when the session ends
+       *   during the refresh (with the disconnection's refusal as `cause`), or when another user
+       *   signs in during the refresh.
+       * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
+       *   after it fails without an end of the session, with the refresh's error, as
+       *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the disconnection receives
        *   no response, such as offline. `cause` holds the platform's error. The session stays.
        *   Disconnect again.
@@ -988,6 +999,17 @@ export type Accounts<
        * first, with each one's `holder`, `{ kind: 'app' }`, or `{ kind: 'api', identifier, name }`
        * for an API that holds it for the connection.
        *
+       * If Tempo ID refuses the session's live access token with `invalid_token`, and the token
+       * targets Tempo ID alone, the call refreshes the tokens once and reads again. If Tempo ID
+       * refuses the refresh token too, the session ends, and the status is `signedOut`.
+       *
+       * @throws {SignedOutError} Without a session, when Tempo ID refuses both the access token and
+       *   its refresh token (with the refresh's `RequestError` as `cause`), when the session ends
+       *   during the refresh (with the read's refusal as `cause`), or when another user signs in
+       *   during the refresh.
+       * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
+       *   after it fails without an end of the session, with the refresh's error, as
+       *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the connection again.
        *
@@ -2154,6 +2176,8 @@ export function create<
       () => undefined,
     )
   }
+  // Tracks active `afterSignIn` hooks so a refresh commit does not deadlock on a nested refresh.
+  let signingIn = 0
 
   const session = InternalSession.create({
     chainId: chain.get,
@@ -2164,8 +2188,13 @@ export function create<
     name,
     onMoved: readMoved,
     async onSignIn(session) {
-      for (const plugin of plugins)
-        await plugin.hooks?.afterSignIn?.(context, session)
+      signingIn += 1
+      try {
+        for (const plugin of plugins)
+          await plugin.hooks?.afterSignIn?.(context, session)
+      } finally {
+        signingIn -= 1
+      }
     },
     async onSignOut() {
       // The preloaded payment frame shows the payment of the session that loaded it.
@@ -2468,6 +2497,10 @@ export function create<
   }
 
   async function accessTokenFor(captured?: Session.Any) {
+    return (await accessTokenSessionFor(captured)).token
+  }
+
+  async function accessTokenSessionFor(captured?: Session.Any) {
     await context.session.load()
     const renewing = captured ?? context.session.renewing()
     // An authorization in progress, such as the renewal of an expired access key, sets the session,
@@ -2484,8 +2517,9 @@ export function create<
       throw new SignedOutError()
     if (Session.guest(current)) throw new GuestSessionError()
     if (Session.local(current)) throw new LocalSessionError()
-    const token = await (async () => {
-      if (current.expiresAt - 30_000 > Date.now()) return current.accessToken
+    const resolved = await (async () => {
+      if (current.expiresAt - 30_000 > Date.now())
+        return { session: current, token: current.accessToken }
       refreshing ??= Refresh.refresh(context, { margin: 30_000 }).finally(
         () => {
           refreshing = undefined
@@ -2495,7 +2529,7 @@ export function create<
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
         refreshing.catch(() => undefined)
-        return current.accessToken
+        return { session: current, token: current.accessToken }
       }
       // The refresh reloads the store, so without new tokens the instance holds the session that
       // another context saved there, or none after its sign-out.
@@ -2522,13 +2556,13 @@ export function create<
       const margin = latest.refreshToken ? 0 : 5_000
       if (latest.expiresAt - margin <= Date.now())
         throw new SignedOutError({ expired: !latest.refreshToken })
-      return latest.accessToken
+      return { session: latest, token: latest.accessToken }
     })()
 
     // Every API refuses a token that another DPoP key binds, so the call sends no request. A session
     // without a refresh token returns its own token near expiry, so the check covers it too.
-    Api.checkBound(config, { accessToken: token })
-    return token
+    Api.checkBound(config, { accessToken: resolved.token })
+    return resolved
   }
 
   // The connections load at their first call, so a page's bundle holds no token verifier.
@@ -2584,27 +2618,39 @@ export function create<
     }))
 
   /**
-   * Runs `fn` with a live access token for `captured`. If Tempo ID refuses the access token with
-   * `invalid_token`, refreshes once and retries for the same user and audience, or throws
-   * `SignedOutError` when Tempo ID refuses the refresh token too.
+   * Runs `fn` with `initial`'s live access token. If Tempo ID refuses a Tempo ID-audience access
+   * token with `invalid_token`, refreshes once and retries for the same user and audience, or
+   * throws `SignedOutError` when Tempo ID refuses the refresh token too.
    */
   async function withFreshToken<value>(
-    captured: Session.Any | undefined,
-    fn: (token: string) => Promise<value>,
+    initial: { session: Session.Any; token: string },
+    fn: (token: string, session: Session.Any) => Promise<value>,
   ): Promise<value> {
-    const token = await accessTokenFor(captured)
-    const started = context.session.get()
-    const subject = started && Session.subject(started)
-    return await fn(token).catch(async (error: unknown) => {
+    const { session: started, token } = initial
+    const subject = Session.subject(started)
+    return await fn(token, started).catch(async (error: unknown) => {
       // Tempo ID refuses a live access token when the device clock lags or the user's Tempo ID
       // session ended elsewhere. One refresh separates the two cases, as `account.get` does.
-      if (!(error instanceof RequestError) || error.reason !== 'invalid_token')
+      // Tokens issued for an external resource are always refused on Tempo ID's own routes, and
+      // a refreshed token keeps the same audience, so skip refreshing them.
+      if (
+        !(error instanceof RequestError) ||
+        error.reason !== 'invalid_token' ||
+        Api.grant(config, token).resource
+      )
         throw error
       const current = context.session.get()
       if (!current) throw new SignedOutError({ cause: error })
       if (Session.subject(current) !== subject) throw new SignedOutError()
-      if (current.accessToken === token) {
-        if (!current.refreshToken) throw error
+      const replaced = current.accessToken !== token
+      if (
+        !replaced ||
+        (current.expiresAt !== undefined &&
+          current.expiresAt - 5_000 <= Date.now())
+      ) {
+        if (!current.refreshToken)
+          throw replaced ? new SignedOutError({ expired: true }) : error
+        if (signingIn > 0 && (rotating || refreshing)) throw error
         const refusal = await refresh().then(
           () => undefined,
           (refusal: unknown) => refusal,
@@ -2627,7 +2673,7 @@ export function create<
         !Api.sameAudience(token, { other: renewed })
       )
         throw error
-      return await fn(renewed)
+      return await fn(renewed, latest)
     })
   }
 
@@ -2732,19 +2778,22 @@ export function create<
         // Capture the active or renewing session before loading account actions so a concurrent
         // session change during the chunk load cannot disconnect another session.
         const captured = context.session.renewing() ?? context.session.get()
-        const AccountActions = await loadAccountActions().catch(
-          (error: unknown) => Api.unloaded(error, { noun: 'disconnection' }),
-        )
+        if (!captured && context.session.status.get().status === 'signedOut')
+          throw new SignedOutError()
+        const [AccountActions, initial] = await Promise.all([
+          loadAccountActions().catch((error: unknown) =>
+            Api.unloaded(error, { noun: 'disconnection' }),
+          ),
+          accessTokenSessionFor(captured),
+        ])
         let started: Session.Any | undefined
         let revoked: string | undefined
-        const result = await withFreshToken(captured, (token) => {
-          started = context.session.get()
+        const result = await withFreshToken(initial, (token, current) => {
+          started = current
           // Only the session that holds the sent access token lost its tokens at the disconnection.
           // Another user's sign-in that commits before the read keeps its refresh token live.
           revoked =
-            started && started.accessToken === token
-              ? started.refreshToken
-              : undefined
+            current.accessToken === token ? current.refreshToken : undefined
           return AccountActions.disconnect(config, { accessToken: token })
         })
         // Tempo ID revoked every token of the app for the user, so a session of the user ends here
@@ -2767,10 +2816,15 @@ export function create<
         // Capture the active or renewing session before loading account actions so a concurrent
         // session change during the chunk load cannot supply another session's access token.
         const captured = context.session.renewing() ?? context.session.get()
-        const AccountActions = await loadAccountActions().catch(
-          (error: unknown) => Api.unloaded(error, { noun: 'connection read' }),
-        )
-        return await withFreshToken(captured, (token) =>
+        if (!captured && context.session.status.get().status === 'signedOut')
+          throw new SignedOutError()
+        const [AccountActions, initial] = await Promise.all([
+          loadAccountActions().catch((error: unknown) =>
+            Api.unloaded(error, { noun: 'connection read' }),
+          ),
+          accessTokenSessionFor(captured),
+        ])
+        return await withFreshToken(initial, (token) =>
           AccountActions.connection(config, { accessToken: token }),
         )
       },
