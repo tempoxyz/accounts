@@ -1728,6 +1728,61 @@ describe('backend', () => {
     `)
   })
 
+  test('refuses a relative callback URL and a non-session ID before calling sessions.complete', async () => {
+    const calls: string[] = []
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          sessions: (app) => {
+            const real = BackendSessions.create(Accounts.from(app), {
+              shared: true,
+              store,
+            })
+            return {
+              ...real,
+              complete: (options) => {
+                calls.push(options.id)
+                return real.complete(options)
+              },
+            }
+          },
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const badUrl = await accounts.backend
+      .complete({ id: 'unknown-session', url: '/callback?code=1&state=s' })
+      .catch((error: Accounts.RequestError) => ({
+        code: error.code,
+        field: error.field,
+        name: error.name,
+        status: error.status,
+      }))
+    const badId = await accounts.backend
+      .complete({
+        id: 'bad id',
+        url: 'https://app.example.com/callback?code=1&state=s',
+      })
+      .catch((error: Error) => error.name)
+
+    expect({ badId, badUrl, calls }).toMatchInlineSnapshot(`
+      {
+        "badId": "Accounts.PendingNotFoundError",
+        "badUrl": {
+          "code": "invalid_request",
+          "field": "url",
+          "name": "Accounts.RequestError",
+          "status": 400,
+        },
+        "calls": [],
+      }
+    `)
+  })
+
   test.for([
     [{ amount: '-1' }, 'funding.amount'],
     [{ amount: '0' }, 'funding.amount'],
