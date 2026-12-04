@@ -113,6 +113,13 @@ export function backend(options: backend.Options) {
     throw new TypeError(
       `Invalid \`secret\`: it holds ${secret.length} characters, below ${Seal.minLength}. Use at least ${Seal.minLength} random characters, such as from \`openssl rand -base64 32\`.`,
     )
+  const cookie = {
+    prefix: options.cookie?.prefix ?? BackendCookie.defaultScope.prefix,
+  }
+  if (!/^[\w-]+$/.test(cookie.prefix))
+    throw new TypeError(
+      `Invalid \`cookie.prefix\`: "${cookie.prefix}" holds a character other than letters, digits, \`-\`, and \`_\`. Use a name such as \`tempo-console\`.`,
+    )
   return Plugin.from({
     actions: (context) => {
       const { config } = context
@@ -730,13 +737,17 @@ export function backend(options: backend.Options) {
 
       /** Returns the session ID that the request's session cookie names. */
       function idOf(request: Request) {
-        return BackendCookie.get(request, { name: BackendCookie.names.session })
+        return BackendCookie.get(request, {
+          name: BackendCookie.names.session,
+          scope: cookie,
+        })
       }
 
       // The operations stay off the namespace's enumerable members, so the instance's type omits them.
       Object.defineProperty(namespace, BackendOperations.key, {
         value: {
           complete: redeem,
+          cookie,
           async fetch(request, options) {
             const id = idOf(request)
             if (!id) return undefined
@@ -828,6 +839,8 @@ export declare namespace backend {
         replace?: (() => Promise<void>) | undefined
       },
     ) => Promise<Session.TempoId>
+    /** The prefix of the cookies of the routes and of `session.get(request)`. */
+    cookie: BackendCookie.Scope
     /**
      * Sends a request with the access token of the session that the request's
      * `__Host-tempo-id.sid` cookie names, as `fetch` does. Returns `undefined` without the cookie's
@@ -937,6 +950,24 @@ export declare namespace backend {
            */
           url?: string | ((request: Request) => string) | undefined
         })
+      | undefined
+    /**
+     * The prefix of the cookies of the routes and of `session.get(request)`, for an app that
+     * shares its origin with other apps, such as `{ prefix: 'tempo-console' }` at
+     * `https://tempo.com/console`. Each name starts with `__Host-` and `prefix`, at the path `/`, so
+     * a sibling host cannot set one. A change ends the sessions and sign-ins in progress of the old
+     * cookies. Without a valid `returnTo`, the callback returns to `/`, so an app under a path passes
+     * `returnTo` on each sign-in. A callback in a tab that no script opened always returns to
+     * `/?error=invalid_request`. Defaults to `{ prefix: 'tempo-id' }`.
+     */
+    cookie?:
+      | {
+          /**
+           * The name of the cookies after `__Host-`, of letters, digits, `-`, and `_`. Defaults to
+           * `tempo-id`.
+           */
+          prefix?: string | undefined
+        }
       | undefined
     /**
      * The options of the verifier of `logout`, as `LogoutToken.create` takes them, such as

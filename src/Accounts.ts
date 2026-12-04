@@ -2606,10 +2606,12 @@ export function create<
         Core.upgradeAccount(context, parameters),
     },
     authorize: (parameters?: Core.authorize.Parameters) =>
-      Core.authorize(context, {
-        ...parameters,
-        renew: accessKey_option === undefined && merged.account !== false,
-      }),
+      session.read(() =>
+        Core.authorize(context, {
+          ...parameters,
+          renew: accessKey_option === undefined && merged.account !== false,
+        }),
+      ),
     chain: { get: chain.get, subscribe: chain.subscribe },
     config,
     connection: {
@@ -3067,32 +3069,34 @@ export function create<
               )?.token === true,
           })
         const read = (reauthorize: Core.getSession.Parameters['reauthorize']) =>
-          Core.getSession(context, {
-            ...parameters,
-            declined: () =>
-              session.actor !== undefined &&
-              InternalSession.machines.declined(session.actor.getSnapshot()),
-            delegate: session.delegate,
-            reauthorize,
-            renew: accessKey_option === undefined && merged.account !== false,
-            async restore() {
-              // A restore, such as a redirect's callback, completes on the selected chain, so the
-              // stored selection loads first. A failed read runs no hook, so a later read restores.
-              // The stored session reads beside it, so a restore waits for one round trip of the
-              // store. A hook's change keeps its session over the read's.
-              const [loaded] = await Promise.all([
-                chain.load().then(
-                  () => true,
-                  () => false,
-                ),
-                session.preload(),
-              ])
-              if (!loaded) return
-              for (const plugin of plugins)
-                await plugin.hooks?.restore?.(context)
-            },
-            signedOut: session.signedOut,
-          })
+          session.read(() =>
+            Core.getSession(context, {
+              ...parameters,
+              declined: () =>
+                session.actor !== undefined &&
+                InternalSession.machines.declined(session.actor.getSnapshot()),
+              delegate: session.delegate,
+              reauthorize,
+              renew: accessKey_option === undefined && merged.account !== false,
+              async restore() {
+                // A restore, such as a redirect's callback, completes on the selected chain, so the
+                // stored selection loads first. A failed read runs no hook, so a later read restores.
+                // The stored session reads beside it, so a restore waits for one round trip of the
+                // store. A hook's change keeps its session over the read's.
+                const [loaded] = await Promise.all([
+                  chain.load().then(
+                    () => true,
+                    () => false,
+                  ),
+                  session.preload(),
+                ])
+                if (!loaded) return
+                for (const plugin of plugins)
+                  await plugin.hooks?.restore?.(context)
+              },
+              signedOut: session.signedOut,
+            }),
+          )
         // Only calls with `reauthorize: true` share, since another call's own parameters or
         // function decide its authorization. An instance without a session, such as a backend's,
         // serves many users, so each of its calls authorizes on its own.
@@ -3126,11 +3130,7 @@ export function create<
           // The page's `session.get` then renews it inside an authorization, with no `signedOut`.
           if (!restores)
             queueMicrotask(() => {
-              if (
-                session.actor &&
-                !InternalSession.machines.loaded(session.actor.getSnapshot())
-              )
-                void session.load({ expired: 'keep' }).catch(() => undefined)
+              session.hydrate()
             })
           return unsubscribe
         },
