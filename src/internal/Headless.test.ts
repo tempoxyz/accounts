@@ -1,6 +1,7 @@
 /**
- * Tests the lifetime of a headless sign-in's access key: its read from the authorization request,
- * and its record on the authorization that the response returns.
+ * Tests the error of a refused passkey ceremony, and the lifetime of a headless sign-in's access
+ * key: its read from the authorization request, and its record on the authorization that the
+ * response returns.
  * @module
  */
 import { Secp256k1 } from 'ox'
@@ -19,6 +20,67 @@ const accessKey = Account.fromSecp256k1(
 
 /** The expiry that each request names, in Unix seconds. */
 const expiry = 2_000_000_000
+
+describe('closed', () => {
+  test('throws an `AbortError` for a prompt that the user closed', () => {
+    const error = thrown(
+      new DOMException('The operation was not allowed.', 'NotAllowedError'),
+    )
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "message": "The user closed the passkey prompt.",
+        "name": "AbortError",
+        "rethrown": false,
+      }
+    `)
+  })
+
+  test('throws an `AbortError` for a ceremony that Chromium refuses while another prompt of the page is pending', () => {
+    const error = thrown(
+      new DOMException('A request is already pending.', 'OperationError'),
+    )
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "message": "Another passkey prompt is pending on the page. Complete or close it, then try again.",
+        "name": "AbortError",
+        "rethrown": false,
+      }
+    `)
+  })
+
+  test('throws an `AbortError` for a ceremony that an earlier Chromium refuses while another prompt of the page is pending', () => {
+    const error = thrown(
+      new DOMException('A request is already pending.', 'InvalidStateError'),
+    )
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "message": "Another passkey prompt is pending on the page. Complete or close it, then try again.",
+        "name": "AbortError",
+        "rethrown": false,
+      }
+    `)
+  })
+
+  test('throws the error of a ceremony that the authenticator refused for another reason', () => {
+    const error = thrown(
+      new DOMException(
+        'The authenticator was previously registered.',
+        'InvalidStateError',
+      ),
+    )
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "message": "The ceremony failed.",
+        "name": "Error",
+        "rethrown": true,
+      }
+    `)
+  })
+})
 
 describe('lifetime', () => {
   test('returns none without an access key', () => {
@@ -103,4 +165,21 @@ function authorized(options: { expiry: number }): Authorization {
       keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
     },
   } as unknown as Authorization
+}
+
+/**
+ * Returns the name and message that `Headless.closed` throws for a ceremony error, which ox wraps,
+ * and whether it throws that error itself.
+ */
+function thrown(cause: DOMException) {
+  const ceremonyError = new Error('The ceremony failed.', { cause })
+  try {
+    Headless.closed(ceremonyError)
+  } catch (error) {
+    return {
+      message: (error as Error).message,
+      name: (error as Error).name,
+      rethrown: error === ceremonyError,
+    }
+  }
 }
