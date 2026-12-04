@@ -723,8 +723,9 @@ export type Accounts<
        * an access key takes only the account of that access key.
        *
        * If Tempo ID refuses the session's live access token, such as after the user's Tempo ID
-       * session ended in another app, the call refreshes the tokens once, and reads again. If Tempo
-       * ID refuses the refresh token too, the session ends, and the status is `signedOut`.
+       * session ended in another app, and the token targets Tempo ID alone, the call refreshes the
+       * tokens once, and reads again. If Tempo ID refuses the refresh token too, the session ends,
+       * and the status is `signedOut`.
        *
        * @throws {SignedOutError} Outside a page, without a session, such as after a sign-out. The
        *   call sends no account read, since no session cookie reaches Tempo ID there, and waits for
@@ -2626,8 +2627,14 @@ export function create<
     return await read(accessToken).catch(async (error: unknown) => {
       // Tempo ID refuses a live access token of the session when the user's Tempo ID session ended
       // elsewhere, such as at a logout in another app. One refresh tells that from a stale token:
-      // new tokens read again, and a refused refresh token ends the session.
-      if (!(error instanceof RequestError) || error.reason !== 'invalid_token')
+      // new tokens read again, and a refused refresh token ends the session. Tokens issued for an
+      // external resource are always refused on Tempo ID's own routes, and a refreshed token keeps
+      // the same audience, so skip refreshing them.
+      if (
+        !(error instanceof RequestError) ||
+        error.reason !== 'invalid_token' ||
+        Api.grant(config, accessToken).resource
+      )
         throw error
       const current = context.session.get()
       const ended = await (async () => {

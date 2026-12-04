@@ -466,6 +466,135 @@ describe('account.get', () => {
       }
     `)
   })
+
+  test('does not refresh or rotate the refresh token when Tempo ID refuses a resource-scoped DPoP access token', async () => {
+    const dpop = await Dpop.create()
+    const jkt = Dpop.thumbprint(dpop)
+    const requests: string[] = []
+    let origin = ''
+    let firstToken = ''
+    let secondToken = ''
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      const url = `${parsed.origin}${parsed.pathname}`
+      const auth = String(request.headers.authorization ?? '')
+      const proof = String(request.headers.dpop ?? '')
+      const token = auth.startsWith('DPoP ') ? auth.slice(5) : undefined
+      jwtVerify(proof, EmbeddedJWK, { typ: 'dpop+jwt' })
+        .then(async ({ payload, protectedHeader }) => {
+          const expectedAth = token
+            ? Base64.fromBytes(Hash.sha256(Bytes.fromString(token)), {
+                pad: false,
+                url: true,
+              })
+            : undefined
+          const bound =
+            (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+            payload.htm === request.method &&
+            payload.htu === url &&
+            payload.ath === expectedAth
+          requests.push(
+            `${request.method} ${parsed.pathname} chain=${parsed.searchParams.get('chain') ?? 'none'} bound=${bound}`,
+          )
+          response.setHeader('content-type', 'application/json')
+          if (parsed.pathname === '/oauth2/token') {
+            response.writeHead(200)
+            return response.end(
+              JSON.stringify({
+                access_token: secondToken,
+                expires_in: 300,
+                refresh_token: 'refresh-token-2',
+                token_type: 'DPoP',
+              }),
+            )
+          }
+          response.writeHead(401)
+          response.end(
+            JSON.stringify({
+              error: 'invalid_token',
+              error_description:
+                'Invalid access token: it names another audience. Request a token without resource for this route.',
+              reason: 'invalid_token',
+            }),
+          )
+        })
+        .catch(() => {
+          requests.push(`${request.method} ${parsed.pathname} invalid-proof`)
+          response.writeHead(401).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      origin = `http://127.0.0.1:${port}`
+      const jwt = (jti: string) =>
+        [
+          { alg: 'RS256', typ: 'at+jwt' },
+          {
+            aud: ['https://api.example', `${origin}/oauth2/userinfo`],
+            cnf: { jkt },
+            iss: origin,
+            jti,
+            sub: 'user_1',
+          },
+        ]
+          .map((part) =>
+            Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+          )
+          .join('.') + '.sig'
+      firstToken = jwt('tok-1')
+      secondToken = jwt('tok-2')
+
+      const memory = Store.memory()
+      const name = `tempo-id:session:${JSON.stringify([origin, 'https://app.example.com', 1337, ['https://api.example']])}`
+      const accounts = Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        dpop,
+        resource: 'https://api.example',
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: firstToken,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      const error = await accounts.account
+        .get({ chainId: 1337 })
+        .catch((error: unknown) => error)
+
+      expect({
+        reason:
+          error instanceof Accounts.RequestError ? error.reason : undefined,
+        refreshToken: (await accounts.session.get())?.refreshToken,
+        requests,
+        status: accounts.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "reason": "invalid_token",
+          "refreshToken": "refresh-token-1",
+          "requests": [
+            "GET /v1/account chain=1337 bound=true",
+          ],
+          "status": "signedIn",
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
 })
 
 describe('authorize', () => {
