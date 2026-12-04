@@ -2630,13 +2630,15 @@ export function create<
    * `requestedAt`. The refresh sends no request if another refresh saved tokens received after
    * `requestedAt`, such as one that started beside the refused request. Overlapping calls with one
    * refused access token share one failure. Resolves with the session, and with `received` when
-   * Tempo ID issued its tokens to a refresh after the refusal.
+   * Tempo ID issued its tokens to a refresh after the refusal. With `last`, the refresh adopts no
+   * tokens that another context received before it, so Tempo ID checks the grant of the session.
    */
   const recover = (options: {
+    last?: boolean | undefined
     refusedToken: string
     requestedAt: number
   }): Promise<Recovery> => {
-    const { refusedToken, requestedAt } = options
+    const { last, refusedToken, requestedAt } = options
     // A refresh after a refusal decides at the lock from its own refused access token, so it joins
     // no plain refresh: that refresh can return the very access token that it refused.
     const exchange = async (): Promise<Recovery> => {
@@ -2646,7 +2648,7 @@ export function create<
           issued = accessToken
         },
         refusedToken,
-        requestedAt,
+        requestedAt: last ? undefined : requestedAt,
       })
       // A sign-in that superseded the save returns its own tokens, which Tempo ID did not issue to
       // this refresh.
@@ -2655,6 +2657,9 @@ export function create<
         session,
       }
     }
+    // A refusal of tokens that a refresh adopted exchanges the refresh token, so a second adoption
+    // never spares the check of a Tempo ID session that ended.
+    if (last) return exchange()
     // A refresh whose request read the access token no earlier adopts only tokens that this
     // request's refresh would adopt too, so the refusal joins it.
     const entries = recovering.get(refusedToken) ?? []
@@ -2749,6 +2754,7 @@ export function create<
         if (current.accessToken !== options.accessToken) return undefined
         if (!current.refreshToken) throw error
         const result = await recover({
+          last: options.last,
           refusedToken: options.accessToken,
           requestedAt: options.requestedAt,
         }).then(
@@ -3445,6 +3451,7 @@ export function create<
             // the lock then reads them, and rotates the refresh token no more.
             const recovery = await until(
               recover({
+                last: options.last,
                 refusedToken: options.token,
                 requestedAt: options.requestedAt,
               }).catch(() => undefined),
