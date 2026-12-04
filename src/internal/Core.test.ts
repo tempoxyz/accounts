@@ -5,7 +5,7 @@
 import * as Fs from 'node:fs/promises'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Base64, WebCryptoP256 } from 'ox'
+import { Base64, Bytes, Hash, WebCryptoP256 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
@@ -1462,26 +1462,13 @@ describe('refresh', () => {
     },
   )
   test(
-    'sends one attempt from each instance that waited for the lock, while another instance retried the same token without an answer',
+    'ends the retries of an instance that waited for the lock 15 seconds after its call started, and keeps the session after server errors with `invalid_grant`',
     { timeout: 30_000 },
     async () => {
       const memory = Store.memory()
       const name =
         'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
       const requests: string[] = []
-      // Each instance creates its own store, as the instances of one app on a shared store do.
-      const create = (label: string) =>
-        Accounts.create({
-          chain: 42431,
-          clientId: 'https://app.example.com',
-          // Nothing listens on the discard port, so no attempt receives an answer.
-          fetch: (input, init) => {
-            requests.push(`${label} ${new URL(String(input)).pathname}`)
-            return globalThis.fetch(input, init)
-          },
-          store: memory,
-          url: 'http://127.0.0.1:9',
-        })
       await memory.setItem(name, {
         state: {
           session: await expired({
@@ -1492,8 +1479,30 @@ describe('refresh', () => {
         },
         version: 0,
       })
-      const first = create('first')
-      const second = create('second')
+      // Nothing listens on the discard port, so the first instance's attempts receive no answer.
+      const first = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          requests.push(`first ${new URL(String(input)).pathname}`)
+          return globalThis.fetch(input, init)
+        },
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      })
+      // Tempo ID fails each attempt of the second instance with a server error.
+      const second = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input) => {
+          requests.push(`second ${new URL(String(input)).pathname}`)
+          return Promise.resolve(
+            Response.json({ error: 'invalid_grant' }, { status: 503 }),
+          )
+        },
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      })
       await Promise.all([first.session.get(), second.session.get()])
 
       const errors = await Promise.all(
@@ -1504,12 +1513,20 @@ describe('refresh', () => {
           ),
         ),
       )
+      const stored = (await memory.getItem(name)) as {
+        state: { session?: { refreshToken?: string | undefined } | undefined }
+      }
 
-      expect({ errors, requests }).toMatchInlineSnapshot(`
+      expect({
+        errors,
+        requests,
+        status: second.session.status.get().status,
+        stored: stored.state.session?.refreshToken,
+      }).toMatchInlineSnapshot(`
         {
           "errors": [
             "server_error 0",
-            "server_error 0",
+            "invalid_grant 503",
           ],
           "requests": [
             "first /oauth2/token",
@@ -1517,7 +1534,11 @@ describe('refresh', () => {
             "first /oauth2/token",
             "first /oauth2/token",
             "second /oauth2/token",
+            "second /oauth2/token",
+            "second /oauth2/token",
           ],
+          "status": "signedIn",
+          "stored": "refresh-old",
         }
       `)
     },
@@ -1600,6 +1621,244 @@ describe('refresh', () => {
             "server_error 0",
             "refreshed",
           ],
+          "status": "signedIn",
+        }
+      `)
+    },
+  )
+  test(
+    'retries an unanswered attempt of an instance that waited for the lock, while another instance retried the same token without an answer',
+    { timeout: 30_000 },
+    async () => {
+      const memory = Store.memory()
+      const name =
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+      const requests: string[] = []
+      await memory.setItem(name, {
+        state: {
+          session: await expired({
+            accessToken: 'old',
+            expiresIn: 60_000,
+            valid: true,
+          }),
+        },
+        version: 0,
+      })
+      // Nothing listens on the discard port, so the first instance's attempts receive no answer.
+      const first = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          requests.push(`first ${new URL(String(input)).pathname}`)
+          return globalThis.fetch(input, init)
+        },
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      })
+      // Tempo ID rotates the token at the second instance's first attempt, whose answer is lost, and
+      // returns the same tokens to the retry.
+      const second = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const attempt = requests.filter((request) =>
+            request.startsWith('second'),
+          ).length
+          requests.push(`second ${new URL(String(input)).pathname}`)
+          if (attempt < 1) return globalThis.fetch(input, init)
+          return Response.json({
+            access_token: 'new',
+            expires_in: 300,
+            refresh_token: 'refresh-new',
+            token_type: 'Bearer',
+          })
+        }) as typeof globalThis.fetch,
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      })
+      await Promise.all([first.session.get(), second.session.get()])
+
+      const results = await Promise.all(
+        [first, second].map((accounts) =>
+          accounts.session.refresh().then(
+            () => 'refreshed',
+            (error: Accounts.RequestError) => `${error.code} ${error.status}`,
+          ),
+        ),
+      )
+
+      expect({
+        requests,
+        results,
+        status: second.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "first /oauth2/token",
+            "first /oauth2/token",
+            "first /oauth2/token",
+            "first /oauth2/token",
+            "second /oauth2/token",
+            "second /oauth2/token",
+          ],
+          "results": [
+            "server_error 0",
+            "refreshed",
+          ],
+          "status": "signedIn",
+        }
+      `)
+    },
+  )
+  test(
+    'retries an unanswered attempt of an instance that waited for the lock, after Tempo ID answered the attempt of another instance without tokens',
+    { timeout: 30_000 },
+    async () => {
+      const memory = Store.memory()
+      const name =
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+      const requests: string[] = []
+      await memory.setItem(name, {
+        state: {
+          session: await expired({
+            accessToken: 'old',
+            expiresIn: 60_000,
+            valid: true,
+          }),
+        },
+        version: 0,
+      })
+      // Tempo ID answers the first instance's attempt, so the attempt rotated nothing.
+      const first = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input) => {
+          requests.push(`first ${new URL(String(input)).pathname}`)
+          return Promise.resolve(
+            Response.json(
+              { error: 'temporarily_unavailable' },
+              { status: 429 },
+            ),
+          )
+        },
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      })
+      // The second instance's first attempt receives no answer, and the retry receives the tokens.
+      const second = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const attempt = requests.filter((request) =>
+            request.startsWith('second'),
+          ).length
+          requests.push(`second ${new URL(String(input)).pathname}`)
+          if (attempt < 1) return globalThis.fetch(input, init)
+          return Response.json({
+            access_token: 'new',
+            expires_in: 300,
+            refresh_token: 'refresh-new',
+            token_type: 'Bearer',
+          })
+        }) as typeof globalThis.fetch,
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      })
+      await Promise.all([first.session.get(), second.session.get()])
+
+      const results = await Promise.all(
+        [first, second].map((accounts) =>
+          accounts.session.refresh().then(
+            () => 'refreshed',
+            (error: Accounts.RequestError) => `${error.code} ${error.status}`,
+          ),
+        ),
+      )
+
+      expect({
+        requests,
+        results,
+        status: second.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "first /oauth2/token",
+            "second /oauth2/token",
+            "second /oauth2/token",
+          ],
+          "results": [
+            "temporarily_unavailable 429",
+            "refreshed",
+          ],
+          "status": "signedIn",
+        }
+      `)
+    },
+  )
+  test(
+    'keeps the retry schedule of a call that did not wait for the lock, while the store holds a pending rotation of the same token from a clock ahead of its own',
+    { timeout: 30_000 },
+    async () => {
+      const memory = Store.memory()
+      const name =
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+      const requests: string[] = []
+      await memory.setItem(name, {
+        state: {
+          session: await expired({
+            accessToken: 'old',
+            expiresIn: 60_000,
+            valid: true,
+          }),
+        },
+        version: 0,
+      })
+      // Another process records its rotation by a clock that runs a minute ahead, and still waits
+      // for its answer.
+      await memory.setItem(`${name}:rotated`, [
+        {
+          at: Date.now() + 60_000,
+          from: Hash.sha256(Bytes.fromString('refresh-old'), { as: 'Hex' }),
+        },
+      ])
+      // The first three attempts receive no answer, and the last one receives the tokens.
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const attempt = requests.length
+          requests.push(new URL(String(input)).pathname)
+          if (attempt < 3) return globalThis.fetch(input, init)
+          return Response.json({
+            access_token: 'new',
+            expires_in: 300,
+            refresh_token: 'refresh-new',
+            token_type: 'Bearer',
+          })
+        }) as typeof globalThis.fetch,
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      })
+      await accounts.session.get()
+
+      const result = await accounts.session.refresh().then(
+        (session) => session?.refreshToken,
+        (error: Accounts.RequestError) => `${error.code} ${error.status}`,
+      )
+
+      expect({
+        requests,
+        result,
+        status: accounts.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "/oauth2/token",
+            "/oauth2/token",
+            "/oauth2/token",
+            "/oauth2/token",
+          ],
+          "result": "refresh-new",
           "status": "signedIn",
         }
       `)
