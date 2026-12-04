@@ -2791,6 +2791,7 @@ export function create<
       // Only the account's owner signs a challenge, on the page, so no plugin sends the payment. The
       // page picks the account, with no read, so a popup still opens within the gesture.
       if (parameters.challenge !== undefined) {
+        const chainId = chainOf()
         const reserved = PopupWindow.reserve(config, parameters)
         let handed = false
         try {
@@ -2801,7 +2802,7 @@ export function create<
             PopupWindow.attach(
               {
                 ...parameters,
-                chainId: chainOf(),
+                chainId,
                 memo,
               },
               reserved,
@@ -2822,6 +2823,7 @@ export function create<
           // Outside a page, the payment calls the routes of Tempo ID's payment page itself. The
           // `device` plugin shows the funding code of a shortfall without a faucet.
           if (typeof document === 'undefined') {
+            const chainId = chainOf()
             const device = (
               instance as {
                 device?: { fundGuest?: GuestActions.pay.Options['fund'] }
@@ -2841,7 +2843,7 @@ export function create<
             ] as unknown as viem.Settings | undefined
             return await Guest.pay(config, {
               amount: parameters.amount,
-              chainId: chainOf(),
+              chainId,
               current: () => context.session.get(),
               fund: device?.fundGuest,
               getClient: (options) => {
@@ -2861,6 +2863,7 @@ export function create<
               token: parameters.token,
             })
           }
+          const chainId = chainOf()
           const reserved = PopupWindow.reserve(config, parameters)
           let handed = false
           try {
@@ -2871,7 +2874,7 @@ export function create<
               PopupWindow.attach(
                 {
                   ...rest,
-                  chainId: chainOf(),
+                  chainId,
                   current: () => context.session.get(),
                   memo,
                   session: held,
@@ -2888,6 +2891,7 @@ export function create<
         // sign-out during the payment overtakes it.
         if (offered && !held && typeof document !== 'undefined') {
           const { attempt: _attempt, ...rest } = parameters
+          const chainId = chainOf()
           const reserved = PopupWindow.reserve(config, parameters)
           let handed = false
           try {
@@ -2898,7 +2902,7 @@ export function create<
               PopupWindow.attach(
                 {
                   ...rest,
-                  chainId: chainOf(),
+                  chainId,
                   current: () => context.session.get(),
                   memo,
                   // A close of the page aborts the start, so no guest session commits after the payment.
@@ -3065,6 +3069,7 @@ export function create<
             }
           })()
       if (!resolved) {
+        const chainId = chainOf()
         const reserved = PopupWindow.reserve(config, parameters)
         let handed = false
         try {
@@ -3075,7 +3080,7 @@ export function create<
             PopupWindow.attach(
               {
                 ...parameters,
-                chainId: chainOf(),
+                chainId,
                 memo,
               },
               reserved,
@@ -3162,7 +3167,32 @@ export function create<
       try {
         let AccountActions: typeof import('./actions/account.js')
         try {
-          AccountActions = await loadActions()
+          if (settled) {
+            // Return a plugin transfer as soon as it completes or rejects without waiting on the
+            // fallback UI chunk.
+            const result = await new Promise<
+              | {
+                  kind: 'actions'
+                  actions: typeof import('./actions/account.js')
+                }
+              | {
+                  kind: 'sent'
+                  value: NonNullable<Awaited<typeof settled>>
+                }
+            >((resolve, reject) => {
+              settled.then((sent) => {
+                if (sent) resolve({ kind: 'sent', value: sent })
+              }, reject)
+              loadActions().then(
+                (actions) => resolve({ kind: 'actions', actions }),
+                reject,
+              )
+            })
+            if (result.kind === 'sent') return result.value
+            AccountActions = result.actions
+          } else {
+            AccountActions = await loadActions()
+          }
         } catch (error) {
           // A plugin transfer can still complete or reject while the action chunk is loading,
           // so propagate its outcome before falling back to the load or abort error.
@@ -3210,16 +3240,18 @@ export function create<
               .finally(() => signal.removeEventListener('abort', abort))
           })
         }
-        const token = await until(accessToken())
-        // The call started for the user and audience of this token, so its retry never sends
-        // another user's or another resource's token.
-        const started = context.session.get()
-        const subject = started && Session.subject(started)
+        // Load the fetch action before selecting an access token so a slow first chunk load cannot
+        // age a near-expiry token before the request leaves.
         const Actions = await until(
           import('./internal/Actions.js').catch((error: unknown) =>
             Api.unloaded(error, { noun: 'request' }),
           ),
         )
+        const token = await until(accessToken())
+        // The call started for the user and audience of this token, so its retry never sends
+        // another user's or another resource's token.
+        const started = context.session.get()
+        const subject = started && Session.subject(started)
         const response = await Actions.fetch(config, {
           ...parameters,
           accessToken: token,
