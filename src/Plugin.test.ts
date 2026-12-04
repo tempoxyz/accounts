@@ -85,7 +85,7 @@ describe('Plugin', () => {
     expect(lazy).toContain('mpp/index.ts')
   })
 
-  test("bundles the default funding plugin with the instance, without the dialog's modules", async () => {
+  test("bundles the default funding plugin without the dialog's modules", async () => {
     const {
       loaded: { files: instance },
     } = await bundle(
@@ -127,8 +127,7 @@ describe('Plugin', () => {
       loaded.imports.filter(
         (name) =>
           name === 'viem' ||
-          (name.startsWith('viem/') && name !== 'viem/tokens') ||
-          name.startsWith('ox/tempo') ||
+          name.startsWith('viem/') ||
           name.startsWith('ox/webauthn'),
       ),
     ).toMatchInlineSnapshot(`[]`)

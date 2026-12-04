@@ -646,17 +646,46 @@ export function passkey(options: passkey.Options = {}) {
           if (signal?.aborted) throw reason()
           // The request names the instance's chain, so the stored selection loads first. A failed
           // read keeps the chain. The change starts first, so a sign-out that starts during a read
-          // supersedes the sign-in. The read of the mark runs beside the chain's, and the options
-          // request awaits it beside the access key.
+          // supersedes the sign-in.
+          //
+          // The action module loads beside the chain read, while the sign-out mark read runs beside
+          // access-key creation. An abort before the options request throws its reason and sends no
+          // request.
           const loading = context.chain.load().catch(() => undefined)
           const change = context.session.change({ loading })
           const selecting = select(parameters)
+          // An abort before `PasskeyActions.signIn` leaves `selecting` unawaited, so swallow its rejection.
+          void selecting.catch(() => undefined)
+          const importing = import('../actions/passkey.js')
+          // An abort during the chain read leaves `importing` unawaited, so swallow its rejection.
+          void importing.catch(() => undefined)
           await loading
-          // An abort during the read of the chain sends no options request.
+          // An abort during the chain read rejects once the read settles, before the module loads.
+          if (signal?.aborted) throw reason()
+          // A failed module load after an abort keeps the abort's reason.
+          const PasskeyActions = await importing.catch((error: unknown) => {
+            throw signal?.aborted ? reason() : error
+          })
+          // An abort during the module load sends no options request.
           if (signal?.aborted) throw reason()
           const account = SignIn.withAccount(context, parameters)
-          const PasskeyActions = await import('../actions/passkey.js')
-          const result = await PasskeyActions.signIn(config, {
+          const requestConfig = signal
+            ? {
+                ...config,
+                fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+                  const path = new URL(
+                    input instanceof Request ? input.url : input,
+                  ).pathname
+                  if (
+                    signal.aborted &&
+                    path.endsWith('/v1/auth/passkey/options')
+                  )
+                    throw reason()
+                  return (config.fetch ?? fetch)(input, init)
+                },
+              }
+            : config
+          const result = await PasskeyActions.signIn(requestConfig, {
             accessKey: SignIn.accessKey(context, parameters.accessKey, {
               account: parameters.account,
               challenge: parameters.challenge !== undefined,
