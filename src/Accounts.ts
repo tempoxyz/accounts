@@ -2750,11 +2750,17 @@ export function create<
         ? exchanging_recovery.promise
         : undefined) ??
       entries.at(-1)?.promise
+    // The instance holds the refused access token here. A sign-in of another user, or for another
+    // resource, that the pending refresh returns ends the call, so the exchange never rotates its
+    // grant, also if Tempo ID issued its tokens before this request read its access token.
+    const held = context.session.get()
     const promise: Promise<Recovery> = (
       pending
         ? pending.then((result) => {
             const { received, session } = result
             if (!session || received) return result
+            if (held && !sameSession(session, { other: held }))
+              return { received: false, session }
             const replaced =
               Session.tempoId(session) &&
               InternalSession.machines.replaced({
