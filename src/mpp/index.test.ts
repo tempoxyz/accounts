@@ -2285,7 +2285,7 @@ describe('mpp', () => {
     `)
   })
 
-  test('retries a low-balance charge with the device plugin when the viem plugin is absent', async () => {
+  test('retries a low-balance charge with the device plugin when the viem plugin is absent', async (context) => {
     const token = '0x20c0000000000000000000000000000000000000' as const
     // Tempo localnet's default RPC URL is http://localhost:8545. The node refuses each fill for
     // the balance of the token and reports zero balance on reads.
@@ -2293,9 +2293,24 @@ describe('mpp', () => {
       const chunks: Buffer[] = []
       request.on('data', (chunk: Buffer) => chunks.push(chunk))
       request.on('end', () => {
-        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as
+        let payload:
           | { id: unknown; method: string }
           | { id: unknown; method: string }[]
+        try {
+          payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as
+            | { id: unknown; method: string }
+            | { id: unknown; method: string }[]
+        } catch {
+          response.writeHead(400, { 'Content-Type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              error: { code: -32700, message: 'Parse error' },
+              id: null,
+              jsonrpc: '2.0',
+            }),
+          )
+          return
+        }
         const handle = (call: { id: unknown; method: string }) => {
           if (call.method === 'eth_chainId')
             return { id: call.id, jsonrpc: '2.0', result: '0x539' }
@@ -2332,7 +2347,17 @@ describe('mpp', () => {
         response.end(JSON.stringify(body))
       })
     })
-    await new Promise<void>((resolve) => rpcServer.listen(8545, resolve))
+    const listening = await new Promise<boolean>((resolve, reject) => {
+      rpcServer.once('error', (error: NodeJS.ErrnoException) => {
+        if (error.code === 'EADDRINUSE') resolve(false)
+        else reject(error)
+      })
+      rpcServer.listen(8545, '127.0.0.1', () => resolve(true))
+    })
+    if (!listening) {
+      context.skip()
+      return
+    }
     onTestFinished(
       () => new Promise<void>((resolve) => rpcServer.close(() => resolve())),
     )

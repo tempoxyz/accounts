@@ -3291,12 +3291,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         apply: (_, __, args: [viem.Overrides?]) => get(args[0]),
         // The settings key returns the plugin's chains and transports, which the wagmi plugin reads.
         // No client holds the key, so it shadows no member.
-        get: (_, key) =>
-          key === settings
-            ? own
-            : key === attach
-              ? attachInstance
-              : Reflect.get(get(), key),
+        get(_, key) {
+          if (key === settings) return own
+          if (key === attach) return attachInstance
+          return Reflect.get(get(), key)
+        },
         getOwnPropertyDescriptor(_, key) {
           const descriptor = Reflect.getOwnPropertyDescriptor(get(), key)
           return descriptor && { ...descriptor, configurable: true }

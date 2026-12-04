@@ -451,12 +451,14 @@ export function mpp(options: mpp.Options = {}) {
       const context = contexts.get(instance.config)!
       const held = (instance as unknown as { viem?: viem.Namespace }).viem
       const namespace = held ?? (viem().actions!(context) as viem.Namespace)
-      if (!held)
-        (
-          namespace as unknown as {
-            [attach]: (instance: Accounts.Accounts) => void
-          }
-        )[attach](instance)
+      // Attach the instance's session and device hooks whether mpp built the namespace or another
+      // plugin (wagmi, relay) added a partial one without extending with the full instance.
+      const wire = (
+        namespace as unknown as {
+          [attach]?: (instance: Accounts.Accounts) => void
+        }
+      )[attach]
+      wire?.(instance)
       // The registrations of the viem plugin, which its store keeps, so a charge after an earlier
       // run's charge or transfer attaches no key authorization, which the chain refuses.
       const {
