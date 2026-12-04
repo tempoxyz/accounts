@@ -2004,6 +2004,104 @@ describe('tempoId', () => {
       }
     `)
   })
+  test('throws the second refusal when Tempo ID refuses a refreshed access token of the Tempo Account read that expires earlier, on a local chain', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","client_1",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // Tempo ID refuses each access token of the read, also the refreshed one, which expires before
+    // the refused one.
+    const address = '0x000000000000000000000000000000000000dEaD'
+    const requests: string[] = []
+    const config = createConfig({
+      chains: [tempoLocalnet],
+      connectors: [
+        tempoId({
+          clientId: 'client_1',
+          fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+            const request = new Request(input, init)
+            const { pathname } = new URL(request.url)
+            // A refresh at each refusal never ends, so a bound ends the read.
+            if (requests.length > 8)
+              return Promise.reject(new TypeError('Failed to fetch'))
+            requests.push(
+              `${request.method} ${pathname} ${request.headers.get('authorization') ?? ''}`.trim(),
+            )
+            if (pathname === '/oauth2/token')
+              return Promise.resolve(
+                Response.json({
+                  access_token: 'access-token-new',
+                  expires_in: 1800,
+                  refresh_token: 'refresh-token-new',
+                  token_type: 'Bearer',
+                }),
+              )
+            if (pathname === '/v1/account')
+              return Promise.resolve(
+                Response.json(
+                  { error: 'invalid_token', reason: 'invalid_token' },
+                  {
+                    headers: {
+                      'www-authenticate': 'Bearer error="invalid_token"',
+                    },
+                    status: 401,
+                  },
+                ),
+              )
+            return Promise.resolve(
+              Response.json({
+                id: 'user_1',
+                tempo: [
+                  {
+                    address,
+                    config: {
+                      owners: [{ owner: address, type: 'privy', weight: 1 }],
+                      salt: '0x00',
+                      threshold: 1,
+                      version: '0x0',
+                    },
+                    realm: { id: 'default', name: 'Tempo' },
+                  },
+                ],
+              }),
+            )
+          }) as typeof globalThis.fetch,
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempoLocalnet.id]: http() },
+    })
+
+    const result = await config.connectors[0]!.connect().catch(
+      (error: unknown) => error,
+    )
+
+    expect({
+      requests,
+      result: result instanceof Accounts.RequestError ? result.reason : result,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /v1/account Bearer access-token",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-new",
+        ],
+        "result": "invalid_token",
+      }
+    `)
+  })
   test('throws the failure of the refresh after a refused Tempo Account read that keeps the session, on a local chain', async () => {
     const store = Store.memory()
     await store.setItem(
