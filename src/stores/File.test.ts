@@ -570,6 +570,40 @@ describe('Store.file', () => {
     ).toMatchInlineSnapshot(`[]`)
   })
 
+  test('behavior: a relative path under a working directory whose name is not UTF-8 names the file of that directory', async () => {
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    // The working directory is the byte 0xff, which decodes as U+FFFD, beside a folder that U+FFFD names.
+    const bad = Buffer.concat([
+      Buffer.from(`${directory}/`),
+      Buffer.from([0xff]),
+    ])
+    await Fs.mkdir(bad)
+    await Fs.mkdir(Path.join(directory, '\uFFFD'))
+    await Fs.symlink(bad, Path.join(directory, 'link'))
+    const cwd = process.cwd()
+    process.chdir(Path.join(directory, 'link'))
+    try {
+      const store = File.create('store.json')
+      await store.setItem('session', 'session-1')
+    } finally {
+      process.chdir(cwd)
+    }
+    const files = {
+      bad: (await Fs.readdir(bad)).length,
+      other: await Fs.readdir(Path.join(directory, '\uFFFD')),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "bad": 1,
+        "other": [],
+      }
+    `)
+  })
+
   test('behavior: a relative path names the file of the working directory at creation, also after the program changes it', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))

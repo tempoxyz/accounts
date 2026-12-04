@@ -66,7 +66,8 @@ export function modules() {
  * as `Store.file` reads and writes it. The working directory goes in front of another path, which
  * keeps its `..` and its separators, so the OS follows a symlink before a `..` as for the path
  * itself. A `~/` path joins the home directory and folds its `..` there, as it always has, so an
- * existing file keeps its path. Throws when the home directory cannot be read, such as for a user
+ * existing file keeps its path. A path stays relative under a working directory whose name is not
+ * UTF-8, since its decoded name may name another folder. Throws when the home directory cannot be read, such as for a user
  * without a passwd entry and without `HOME`.
  */
 export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
@@ -78,7 +79,24 @@ export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   // A Windows path with a drive and no separator, such as `C:store.json`, names a file of the
   // working directory of its drive, which only `Path.resolve` reads.
   if (Path.parse(full).root) return Path.resolve(full)
-  return `${process.cwd()}${Path.sep}${full}`
+  const cwd = process.cwd()
+  // A working directory whose name is not UTF-8 decodes with U+FFFD, which may name another
+  // folder, so the path stays relative there, for the OS to read against the real one.
+  if (cwd.includes('\uFFFD') && !same(cwd, '.')) return full
+  return `${cwd}${Path.sep}${full}`
+}
+
+/** Whether `a` and `b` name one existing file. */
+function same(a: string, b: string) {
+  const process = Reflect.get(globalThis, 'process') as Process | undefined
+  const Fs = process?.getBuiltinModule?.('node:fs')
+  if (!Fs) return false
+  try {
+    const [x, y] = [Fs.statSync(a), Fs.statSync(b)]
+    return x.dev === y.dev && x.ino === y.ino
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -109,7 +127,10 @@ export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const name = segments.pop()!
   // `folder` is a real path, or one under it that does not exist yet, so a `..` after it names its
   // parent.
-  let folder = bytes(root)
+  // A relative path is one whose working directory has no UTF-8 name, which `realpath` reads.
+  let folder = root
+    ? bytes(root)
+    : realpath(Buffer.from('.'), { encoding: 'buffer' }).toString('latin1')
   for (const segment of segments) {
     if (segment === '' || segment === '.') continue
     if (segment === '..') {
