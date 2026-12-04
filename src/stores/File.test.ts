@@ -919,6 +919,70 @@ describe('Store.file', () => {
     `)
   })
 
+  test('behavior: a `~/` path folds its `..` in the home directory, as before, also after a symlink', async () => {
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    await Fs.mkdir(Path.join(directory, 'home'))
+    await Fs.mkdir(Path.join(directory, 'q', 'sub'), { recursive: true })
+    await Fs.symlink(
+      Path.join(directory, 'q', 'sub'),
+      Path.join(directory, 'home', 'link'),
+    )
+    const before = process.env.HOME
+    process.env.HOME = Path.join(directory, 'home')
+    try {
+      await File.create('~/link/../store.json').setItem('session', 'session-1')
+    } finally {
+      if (before === undefined) delete process.env.HOME
+      else process.env.HOME = before
+    }
+    const files = {
+      home: (await Fs.readdir(Path.join(directory, 'home'))).sort(),
+      q: (await Fs.readdir(Path.join(directory, 'q'))).sort(),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "home": [
+          "link",
+          "store.json",
+        ],
+        "q": [
+          "sub",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: the connection key of a path through a folder whose name is not UTF-8 names no other folder', async () => {
+    const node = { Os, Path }
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    // A folder whose name is the byte 0xff, which decodes as U+FFFD, beside a folder that U+FFFD names.
+    await Fs.mkdir(
+      Buffer.concat([Buffer.from(`${directory}/`), Buffer.from([0xff])]),
+    )
+    await Fs.mkdir(Path.join(directory, '\uFFFD'))
+    await Fs.mkdir(Path.join(directory, 'other'))
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.symlink(
+      Buffer.concat([Buffer.from(`${directory}/`), Buffer.from([0xff])]),
+      Path.join(directory, 'p', 'bad'),
+    )
+    await Fs.symlink(
+      Path.join(directory, 'other'),
+      Path.join(directory, '\uFFFD', 'x'),
+    )
+    const key = (path: string) => Node.resolve(`${directory}/${path}`, node)
+    const other = key('p/bad/x/store.json') === key('other/store.json')
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(other).toBe(false)
+  })
+
   test('behavior: a `~/` path with a second separator stays in the home directory', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const before = process.env.HOME

@@ -63,15 +63,16 @@ export function modules() {
 
 /**
  * Returns the absolute form of `path`, with the user's home directory in place of a leading `~/`,
- * as `Store.file` reads and writes it. The working directory or the home directory goes in front
- * of the path, which keeps its `..` and its separators, so the OS follows a symlink before a `..`
- * as for the path itself. Throws when the home directory cannot be read, such as for a user without
- * a passwd entry and without `HOME`.
+ * as `Store.file` reads and writes it. The working directory goes in front of another path, which
+ * keeps its `..` and its separators, so the OS follows a symlink before a `..` as for the path
+ * itself. A `~/` path joins the home directory and folds its `..` there, as it always has, so an
+ * existing file keeps its path. Throws when the home directory cannot be read, such as for a user
+ * without a passwd entry and without `HOME`.
  */
 export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const { Os, Path } = node
   const full = path.startsWith('~/')
-    ? `${Os.homedir()}${Path.sep}${path.slice(2)}`
+    ? Path.join(Os.homedir(), path.slice(2))
     : path
   if (Path.isAbsolute(full)) return full
   // A Windows path with a drive and no separator, such as `C:store.json`, names a file of the
@@ -100,8 +101,9 @@ export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
   const { root } = Path.parse(full)
   const segments = full.slice(root.length).split('/')
   const name = segments.pop()!
-  // `folder` is always a real path, or one under it that does not exist yet, so a `..` after it
-  // names its parent.
+  // `folder` is a real path, or one under it that does not exist yet, so a `..` after it names its
+  // parent. A real path whose folder name is not UTF-8 decodes with U+FFFD and names another folder,
+  // so the path keeps its own spelling there.
   let folder = root
   for (const segment of segments) {
     if (segment === '' || segment === '.') continue
@@ -111,7 +113,8 @@ export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
     }
     const next = Path.join(folder, segment)
     try {
-      folder = realpath(next)
+      const real = realpath(next)
+      folder = real.includes('\uFFFD') ? next : real
     } catch {
       folder = next
     }
