@@ -868,6 +868,18 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // earlier chain again.
     const connects = createActor(machines.connect).start()
 
+    /** Rethrows `error`, wrapped as `UserRejectedRequestError` for a user close or denial. */
+    function rethrowRejection(error: unknown): never {
+      // wagmi and EIP-1193 read a refused request as code 4001, which a closed dialog or popup
+      // is, and so is the user's denial.
+      if (
+        (error as { name?: unknown } | undefined)?.name === 'AbortError' ||
+        Callback.denied(error)
+      )
+        throw new UserRejectedRequestError(error as Error)
+      throw error
+    }
+
     /**
      * Returns the address of the instance's session, and signs the user in first when the instance
      * holds no session, the call names `accessKey`, or {@link foreign} names the session.
@@ -934,16 +946,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         )
           throw new Accounts.SupersededError()
         return undefined
-      })().catch((error: unknown) => {
-        // wagmi and EIP-1193 read a refused request as code 4001, which a closed dialog or popup
-        // is, and so is the user's denial.
-        if (
-          (error as { name?: unknown } | undefined)?.name === 'AbortError' ||
-          Callback.denied(error)
-        )
-          throw new UserRejectedRequestError(error as Error)
-        throw error
-      })
+      })().catch(rethrowRejection)
       if (!session) throw new SignInIncompleteError()
 
       const address = addressOf(await withAccount(session))
@@ -982,8 +985,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /** Returns the instance's chain ID, once its stored selection loads. */
     async function getChainId() {
-      await restored()
+      await loadChain()
       return getInstance().chain.get()
+    }
+
+    /** Loads the instance's stored chain selection without restoring the session. */
+    async function loadChain() {
+      getInstance()
+      await context!.chain.load().catch(() => undefined)
     }
 
     /**
@@ -1336,9 +1345,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             case 'eth_accounts':
               return accountsOf()
             case 'eth_chainId':
-              // The stored chain loads with the session, so the provider never reports the
-              // configured chain before it.
-              if (chainId === undefined) await restored().catch(() => undefined)
+              // The stored chain loads before the provider reports it, without restoring the
+              // session.
+              if (chainId === undefined) await loadChain()
               return Hex.fromNumber(chainOf())
             case 'eth_requestAccounts':
               await connectInstance({})
@@ -1370,7 +1379,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             }
             default:
               // The following provider reads the chain once the stored selection loads.
-              if (chainId === undefined) await restored().catch(() => undefined)
+              if (chainId === undefined) await loadChain()
               return getInstance()
                 .viem({ chainId: chainOf() })
                 .request(parameters as never)
@@ -1631,15 +1640,20 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     return {
       async connect(parameters = {}) {
         const { chainId, withCapabilities } = parameters
-        // `getChainId` can create the instance, so the call records it first.
-        const created = instance === undefined
-        const previous = chainId === undefined ? undefined : await getChainId()
-        const target = chainId === previous ? undefined : chainId
         if (
-          target !== undefined &&
-          !config.chains.some((entry) => entry.id === target)
+          chainId !== undefined &&
+          !config.chains.some((entry) => entry.id === chainId)
         )
-          throw new ChainNotConfiguredError({ chainId: target })
+          throw new ChainNotConfiguredError({ chainId })
+        // `restored` can create the instance, so the call records it first.
+        const created = instance === undefined
+        const previous =
+          chainId === undefined
+            ? undefined
+            : await restored()
+                .catch(rethrowRejection)
+                .then(() => getInstance().chain.get())
+        const target = chainId === previous ? undefined : chainId
         // Each call starts an attempt, so a failed earlier call never selects its chain again under
         // a later call. The attempt starts before the switch, so the switch ends no earlier call.
         connects.send({
