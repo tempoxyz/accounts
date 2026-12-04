@@ -673,15 +673,16 @@ export async function refusesToken(response: Response) {
 async function readBody(response: Response): Promise<unknown> {
   // A fetch without streams, such as the polyfill of React Native, holds the whole body already.
   if (!response.body) {
-    const signal = AbortSignal.timeout(refusalBodyTimeout)
-    const text = await Promise.race([
-      response.clone().text(),
-      new Promise<undefined>((resolve) =>
-        signal.addEventListener('abort', () => resolve(undefined), {
-          once: true,
-        }),
-      ),
-    ]).catch(() => undefined)
+    // React Native's AbortSignal has no `timeout`, so a timer bounds the wait.
+    const text = await new Promise<string | undefined>((resolve) => {
+      const timer = setTimeout(() => resolve(undefined), refusalBodyTimeout)
+      // The executor settles the outer promise, so it awaits none.
+      void response
+        .clone()
+        .text()
+        .then(resolve, () => resolve(undefined))
+        .finally(() => clearTimeout(timer))
+    })
     if (text === undefined) return undefined
     if (new TextEncoder().encode(text).byteLength > refusalBodyLimit)
       return undefined
