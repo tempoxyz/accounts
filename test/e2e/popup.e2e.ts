@@ -663,6 +663,8 @@ test.describe('popup', () => {
             name: 'AbortError',
           }),
         })
+        await Playwright.start(page, { name: 'Sign in with signed zero limit' })
+        expect(window.isClosed()).toBe(false)
         await Promise.all([
           window.waitForEvent('close'),
           Playwright.start(page, { name: 'Sign out' }),
@@ -670,6 +672,14 @@ test.describe('popup', () => {
 
         expect(
           await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({ name: 'Accounts.SupersededError' }),
+        })
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in with signed zero limit',
+          }),
         ).toEqual({
           state: 'rejected',
           value: expect.objectContaining({ name: 'Accounts.SupersededError' }),

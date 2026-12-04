@@ -156,6 +156,12 @@ export async function start() {
         }) as Parameters<typeof accounts.dialog.signIn>[0]
         return App.describe(await accounts.dialog.signIn(parameters))
       },
+      'Sign in with signed zero limit': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            accessKey: { limits: [{ limit: '-0', token: 'MACH' }] },
+          }),
+        ),
       'Sign in without an access key': async () =>
         App.describe(await accounts.dialog.signIn({ accessKey: false })),
       'Update the access key to a limit of 50': () =>

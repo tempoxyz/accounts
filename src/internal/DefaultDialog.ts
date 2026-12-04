@@ -148,7 +148,7 @@ export function plugin(): Dialog {
       function get() {
         actions ??= load()
           .then((loaded) => {
-            loaded_actions = loaded.actions!(context)
+            loaded_actions ??= loaded.actions!(context)
             const entries = [...waiting]
             for (const entry of entries) {
               if (!entry.validate) continue
@@ -174,6 +174,15 @@ export function plugin(): Dialog {
         return actions
       }
 
+      /** Returns the loaded plugin's actions synchronously when the chunk has already loaded. */
+      function ready() {
+        if (loaded_actions) return loaded_actions
+        if (!loaded_plugin) return undefined
+        loaded_actions = loaded_plugin.actions!(context)
+        actions ??= Promise.resolve(loaded_actions)
+        return loaded_actions
+      }
+
       /**
        * Reserves any requested or fallback popup, waits for the dialog chunk through
        * {@link machines.signIn}, and hands off to `invoke` while honoring abort, popup close,
@@ -186,6 +195,7 @@ export function plugin(): Dialog {
         change?: ReturnType<typeof context.session.change> | undefined
         invoke: (loaded: Actions) => Promise<value>
         mode?: 'iframe' | 'popup' | undefined
+        reserve?: boolean | undefined
         resource?: string | readonly string[] | undefined
         signal?: AbortSignal | undefined
         validate?: (() => void) | undefined
@@ -196,15 +206,18 @@ export function plugin(): Dialog {
           change,
           invoke,
           mode,
+          reserve = true,
           resource,
           signal,
           validate,
         } = options
-        const reserved = PopupWindow.reserve(context.config, {
-          fallback: fallbackPopup(context.config, { resource }),
-          mode,
-          signal,
-        })
+        const reserved = reserve
+          ? PopupWindow.reserve(context.config, {
+              fallback: fallbackPopup(context.config, { resource }),
+              mode,
+              signal,
+            })
+          : undefined
         if (signal?.aborted) {
           reserved?.popup.close()
           return PopupWindow.until(Promise.resolve(), signal) as never
@@ -349,9 +362,10 @@ export function plugin(): Dialog {
           const signal = browser ? parameters?.signal : undefined
           if (signal?.aborted)
             return PopupWindow.until(Promise.resolve(), signal) as never
+          const loaded = ready()
+          if (loaded) return await loaded.revokeAccessKey(parameters)
           const canReserve =
             browser &&
-            !loaded_plugin &&
             hasTarget(context.config, context.session.get(), parameters)
           const reserved = canReserve
             ? PopupWindow.reserve(context.config, {
@@ -419,11 +433,10 @@ export function plugin(): Dialog {
           })
           const funding = parameters?.funding
           const handoff: Handoff = { accessKey: { value: accessKey } }
-          if (loaded_actions)
+          const loaded = ready()
+          if (loaded)
             if (!sameOrigin(context.config))
-              return await hand(handoff, () =>
-                loaded_actions!.signIn(parameters),
-              )
+              return await hand(handoff, () => loaded.signIn(parameters))
             else {
               loaded_validate?.(context.config, {
                 accessKey,
@@ -433,29 +446,27 @@ export function plugin(): Dialog {
                 return PopupWindow.until(Promise.resolve(), signal) as never
               latest = ++nextCall
               for (const earlier of waiting) earlier.send({ type: 'replace' })
-              return await hand(handoff, () =>
-                loaded_actions!.signIn(parameters),
-              )
+              return await hand(handoff, () => loaded.signIn(parameters))
             }
-          if (
-            !sameOrigin(context.config) ||
-            !validFunding(funding) ||
-            (accessKey !== undefined && !validPermissions(accessKey))
-          ) {
-            const loaded = await PopupWindow.until(
+          if (!sameOrigin(context.config)) {
+            const resolved = await PopupWindow.until(
               get().catch((error: unknown) => Api.unloaded(error)),
               signal,
             )
             if (signal?.aborted) throw abortReason(signal)
-            return await hand(handoff, () => loaded.signIn(parameters))
+            return await hand(handoff, () => resolved.signIn(parameters))
           }
           if (signal?.aborted)
             return PopupWindow.until(Promise.resolve(), signal) as never
           const call = ++nextCall
+          const invalid =
+            !validFunding(funding) ||
+            (accessKey !== undefined && !validPermissions(accessKey))
           const defer =
-            waiting.size > 0 &&
-            accessKey !== undefined &&
-            needsFullValidation(accessKey)
+            invalid ||
+            (waiting.size > 0 &&
+              accessKey !== undefined &&
+              needsFullValidation(accessKey))
           if (!defer) {
             latest = call
             for (const earlier of waiting) earlier.send({ type: 'replace' })
@@ -464,8 +475,9 @@ export function plugin(): Dialog {
             accessKey: handoff.accessKey,
             call,
             change: context.session.change(),
-            invoke: (loaded) => loaded.signIn(parameters),
+            invoke: (resolved) => resolved.signIn(parameters),
             mode: parameters?.mode,
+            reserve: !invalid,
             resource: parameters?.resource,
             signal,
             validate: defer
@@ -483,24 +495,23 @@ export function plugin(): Dialog {
           const signal = parameters.signal
           if (signal?.aborted)
             return PopupWindow.until(Promise.resolve(), signal) as never
+          const loaded = ready()
           if (!sameOrigin(context.config)) {
-            if (loaded_actions)
-              return await loaded_actions.signMessage(parameters)
-            const loaded = await PopupWindow.until(
+            if (loaded) return await loaded.signMessage(parameters)
+            const resolved = await PopupWindow.until(
               get().catch((error: unknown) => Api.unloaded(error)),
               signal,
             )
             if (signal?.aborted) throw abortReason(signal)
-            return await loaded.signMessage(parameters)
+            return await resolved.signMessage(parameters)
           }
           const call = ++nextCall
           latest = call
           for (const earlier of waiting) earlier.send({ type: 'replace' })
-          if (loaded_actions)
-            return await loaded_actions.signMessage(parameters)
+          if (loaded) return await loaded.signMessage(parameters)
           return await awaitChunk({
             call,
-            invoke: (loaded) => loaded.signMessage(parameters),
+            invoke: (resolved) => resolved.signMessage(parameters),
             mode: parameters.mode,
             resource: [],
             signal,
@@ -512,9 +523,10 @@ export function plugin(): Dialog {
           const signal = browser ? parameters.signal : undefined
           if (signal?.aborted)
             return PopupWindow.until(Promise.resolve(), signal) as never
+          const loaded = ready()
+          if (loaded) return await loaded.updateAccessKey(parameters)
           const canReserve =
             browser &&
-            !loaded_plugin &&
             hasTarget(context.config, context.session.get(), parameters) &&
             validLimits(parameters.limits)
           const reserved = canReserve
