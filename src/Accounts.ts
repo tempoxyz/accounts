@@ -3164,10 +3164,10 @@ export function create<
         try {
           AccountActions = await loadActions()
         } catch (error) {
-          // If a plugin transfer already completed before the chunk failed to load, return it
-          // instead of throwing the load error and hiding a paid transfer.
+          // A plugin transfer can still complete or reject while the action chunk is loading,
+          // so propagate its outcome before falling back to the load or abort error.
           if (settled) {
-            const sent = await settled.catch(() => undefined)
+            const sent = await settled
             if (sent) return sent
           }
           throw error
