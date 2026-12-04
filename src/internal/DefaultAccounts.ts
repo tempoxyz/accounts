@@ -6,8 +6,8 @@
  */
 import * as Accounts_core from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
+import { funding } from '../plugins/funding.js'
 import * as DefaultDialog from './DefaultDialog.js'
-import * as DefaultFunding from './DefaultFunding.js'
 import * as DefaultMpp from './DefaultMpp.js'
 
 export * from '../Accounts.js'
@@ -51,9 +51,8 @@ export type Accounts<
  *
  * Every instance holds the `funding` plugin, which opens Tempo ID's deposit page, and the `mpp`
  * plugin of `accounts/mpp`, which adds `accounts.fetch` and `accounts.mpp`. An instance without one
- * of them receives it with its default options. The `funding` plugin's code loads from a chunk of
- * its own on the first call of `open` or `preload`, and the `mpp` plugin's code loads at the first
- * payment. An app passes `funding()` or `mpp()` only to set its options.
+ * of them receives it with its default options. The `mpp` plugin's code loads from a chunk of its
+ * own at the first payment. An app passes `funding()` or `mpp()` only to set its options.
  *
  * Without `accessKey`, each sign-in without a challenge requests an access key that may transfer up
  * to 5 OUSD, and expires a day after the sign-in. `accessKey: false` requests none.
@@ -100,7 +99,7 @@ export function create<
     ...options,
     plugins: [
       ...named,
-      ...(ids.has('funding') ? [] : [DefaultFunding.plugin()]),
+      ...(ids.has('funding') ? [] : [funding()]),
       ...(signIn ? [] : [DefaultDialog.plugin()]),
       ...(ids.has('mpp') ? [] : [DefaultMpp.plugin()]),
     ],
@@ -159,4 +158,4 @@ export type WithFunding<plugins extends readonly Plugin.Plugin[]> =
     ? plugins
     : 'funding' extends plugins[number]['id']
       ? plugins
-      : readonly [...plugins, DefaultFunding.Funding]
+      : readonly [...plugins, ReturnType<typeof funding>]
