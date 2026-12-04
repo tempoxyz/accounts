@@ -9,7 +9,7 @@ import * as Store from '../Store.js'
 import * as Fs from 'node:fs/promises'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Address, Secp256k1 } from 'ox'
+import { Address, Bytes, Hash, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { createActor } from 'xstate'
 import {
@@ -3291,6 +3291,186 @@ describe('create', () => {
         "refresh-2",
       ]
     `)
+  })
+
+  test('skips revoking an expired update token after an intervening everywhere sign-out', async () => {
+    const backing = Store.memory()
+    let holdEmpty: Promise<void> | undefined
+    let releaseEmpty!: () => void
+    let emptyReached!: () => void
+    const emptyStarted = new Promise<void>((resolve) => {
+      emptyReached = resolve
+    })
+    const store = Store.from({
+      getItem: (key) => backing.getItem(key),
+      removeItem: (key) => backing.removeItem(key),
+      async setItem(key, value) {
+        const state = (value as { state?: { session?: unknown } } | undefined)
+          ?.state
+        if (
+          key === 'tempo-id:session' &&
+          state &&
+          !state.session &&
+          holdEmpty
+        ) {
+          emptyReached()
+          await holdEmpty
+        }
+        await backing.setItem(key, value)
+      },
+    })
+    const calls: { logout: boolean | undefined; token: string | undefined }[] =
+      []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const expiry = Math.floor(Date.now() / 1_000) + 1
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const accessKey = {
+      account: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: owner }),
+      ),
+      chainId: 1337,
+      keyAuthorization: KeyAuthorization.toRpc(
+        KeyAuthorization.from(authorization, { signature }),
+      ),
+      privateKey: accessKeyPrivateKey,
+    } as const
+    const initial = Session.from({
+      accessKey,
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: async (session, options) => {
+        const logout =
+          typeof options?.logout === 'function'
+            ? options.logout()
+            : options?.logout
+        calls.push({ logout, token: session?.refreshToken })
+        if (logout) options?.onLoggedOut?.()
+        await options?.onRevoked?.()
+      },
+      store,
+    })
+    await instance.change().commit(initial)
+
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    holdEmpty = new Promise<void>((resolve) => {
+      releaseEmpty = resolve
+    })
+    const committed = update.commit({
+      ...initial,
+      accessToken: 'access-2',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-2',
+    })
+    await emptyStarted
+    const signedOut = instance.signOut({ everywhere: true })
+    releaseEmpty()
+    await Promise.all([committed, signedOut])
+    // Drain the exclusive queue so any scheduled revocation has settled.
+    await instance.exclusive(() => Promise.resolve())
+
+    expect(calls).toMatchInlineSnapshot(`
+      [
+        {
+          "logout": true,
+          "token": undefined,
+        },
+      ]
+    `)
+  })
+
+  test('skips revoking an expired update successor shared in the rotation ledger', async () => {
+    const store = Store.memory()
+    const revoked: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const expiry = Math.floor(Date.now() / 1_000) + 1
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const accessKey = {
+      account: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: owner }),
+      ),
+      chainId: 1337,
+      keyAuthorization: KeyAuthorization.toRpc(
+        KeyAuthorization.from(authorization, { signature }),
+      ),
+      privateKey: accessKeyPrivateKey,
+    } as const
+    const initial = Session.from({
+      accessKey,
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: async (session, options) => {
+        if (session?.refreshToken) {
+          revoked.push(session.refreshToken)
+          await options?.onRevoked?.()
+        }
+      },
+      store,
+    })
+    await instance.change().commit(initial)
+
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    // Another process on the shared store received the same successor and recorded the rotation.
+    await store.setItem('tempo-id:session:rotated', [
+      {
+        at: Date.now(),
+        from: Hash.sha256(Bytes.fromString('refresh-1'), { as: 'Hex' }),
+        to: 'refresh-2',
+      },
+    ])
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    await update.commit({
+      ...initial,
+      accessToken: 'access-2',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-2',
+    })
+    // Drain the exclusive queue so any scheduled revocation has settled.
+    await instance.exclusive(() => Promise.resolve())
+
+    expect(revoked).toMatchInlineSnapshot(`[]`)
   })
 })
 

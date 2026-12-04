@@ -1479,6 +1479,85 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
+   * Revokes the refresh token of `session`, an expired update's that `commit` dropped, under the
+   * lock, unless a logout since `started` can have revoked it, another context saved or shares it,
+   * or a context revoked it. It ends no Tempo ID session. A revocation without an answer enters the
+   * unanswered entry, or the instance's retained tokens when the store refuses the entry, so the
+   * next sign-out sends it again.
+   */
+  async function revokeExpiredUpdate(
+    session: Session.Any,
+    started: machines.session.Context,
+    options: { rotated: boolean },
+  ) {
+    const { refreshToken } = session
+    if (!actor || !refreshToken) return
+    while (true) {
+      // A revocation beside a logout in progress can arrive after it, and count as a reuse, so the
+      // revocation waits for the outcome. The sign-out counts as in progress before it takes the
+      // lock, so the wait runs outside the lock.
+      await waitFor(
+        actor,
+        (snapshot) =>
+          machines.restored({ current: snapshot.context, started }) !==
+          undefined,
+      )
+      const settled = await exclusive(
+        async () => {
+          const current = context()
+          const restored = machines.restored({ current, started })
+          // A sign-out with `everywhere` that started since waits for the lock, so the revocation
+          // frees it, and waits for that logout's outcome.
+          if (restored === undefined) return false
+          // A logout ended the Tempo ID session that issued the token, and a second revocation of
+          // the token counts as a reuse.
+          if (restored) return true
+          const [stored, digests, entries] = await Promise.all([
+            read(),
+            revoked.read(),
+            rotations.read(),
+          ])
+          if (revoked.has(digests, session)) return true
+          if (options.rotated) {
+            if (stored?.refreshToken === refreshToken) return true
+            const spansContexts =
+              typeof indexedDB !== 'undefined' &&
+              !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+            // Another context on a shared store can receive the same successor through the
+            // rotation grace period, or rotate it, so a shared or unread ledger leaves it live.
+            if (
+              machines.shares({
+                digest: digest(refreshToken),
+                digests,
+                entries,
+                received: refreshToken,
+                spansContexts,
+              })
+            )
+              return true
+          } else {
+            if (stored?.refreshToken && stored.refreshToken !== refreshToken)
+              return true
+            if (entries?.some((entry) => entry.from === digest(refreshToken)))
+              return true
+          }
+          // No store holds the token, so a revocation without an answer keeps it for the next
+          // sign-out.
+          await signOut(session, {
+            logout: false,
+            onRevoked: () => revoked.write(digests, [refreshToken]),
+          }).catch(() =>
+            retain(refreshToken, { logouts: current.logouts.remote }),
+          )
+          return true
+        },
+        { counted: false },
+      ).catch(() => true)
+      if (settled) return
+    }
+  }
+
+  /**
    * Revokes the refresh token of `session`, a restore's that a sign-out overtook, under the lock,
    * unless a logout since `started` can have revoked it, a later change followed the sign-out, or a
    * context revoked it. It ends no Tempo ID session. A revocation without an answer rejects, and
@@ -2053,7 +2132,7 @@ export function create(options: create.Options): create.ReturnType {
             ])
             // The revocation runs beside the commit, so the update waits for no round trip, and it
             // rejects nothing.
-            void revokeExpired(kept, { unsaved: !options.stored })
+            void revokeExpiredUpdate(kept, started, { rotated: !!sent })
             if (saved) throw saved.error
             return
           }
