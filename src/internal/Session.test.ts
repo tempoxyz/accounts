@@ -1378,6 +1378,24 @@ describe('machines.session', () => {
         { entries: undefined, spansContexts: true },
         'revoke',
       ],
+      [
+        'for a rotated update when rotations lack history without Web Locks',
+        {
+          entries: [{ at: 10, from: '0xother', truncated: true }],
+          since: 5,
+          spansContexts: false,
+        },
+        'drop',
+      ],
+      [
+        'for a rotated update when rotations lack history under Web Locks',
+        {
+          entries: [{ at: 10, from: '0xother', truncated: true }],
+          since: 5,
+          spansContexts: true,
+        },
+        'revoke',
+      ],
       ['for a rotated update when no record names the token', {}, 'revoke'],
       [
         'for an unrotated update when this instance rotated the token locally',
@@ -4197,6 +4215,11 @@ describe('create', () => {
     await expect
       .poll(() => Session.expired(initial), { timeout: 5_000 })
       .toBe(true)
+    // Another process recorded a rotation to `refresh-2` before this commit ran while rotations
+    // were unreadable here; this commit must not overwrite it with a truncated marker.
+    await backing.setItem('tempo-id:session:rotated', [
+      { at: Date.now(), from: '0xother', to: 'refresh-2' },
+    ])
     await update.commit({
       ...initial,
       accessToken: 'access-2',
@@ -4205,20 +4228,150 @@ describe('create', () => {
     })
     await instance.exclusive(() => Promise.resolve())
     const beforeRecovery = [...revoked]
+    const storedRotations = (await backing.getItem(
+      'tempo-id:session:rotated',
+    )) as
+      | readonly { from: string; to?: string; truncated?: boolean }[]
+      | null
+      | undefined
 
-    // Another process recorded a rotation to `refresh-2` while rotations were unreadable here.
-    await backing.setItem('tempo-id:session:rotated', [
-      { at: Date.now(), from: '0xother', to: 'refresh-2' },
-    ])
     failRotations = false
     await instance.signOut()
 
-    expect({ beforeRecovery, revoked }).toMatchInlineSnapshot(`
+    expect({
+      beforeRecovery,
+      preservedPeerEntry: storedRotations?.some(
+        (entry) => entry.to === 'refresh-2' && !entry.truncated,
+      ),
+      revoked,
+    }).toMatchInlineSnapshot(`
       {
         "beforeRecovery": [],
+        "preservedPeerEntry": true,
         "revoked": [],
       }
     `)
+  })
+
+  test('calls onUnanswered for post-erasure deferred verification errors and not for failed store erasure', async () => {
+    const backing = Store.memory()
+    let failErase = false
+    const store = Store.from({
+      async getItem(name) {
+        if (name === 'tempo-id:session:rotated')
+          throw new Error('rotations unavailable')
+        return backing.getItem(name)
+      },
+      removeItem: (name) => backing.removeItem(name),
+      async setItem(name, value) {
+        if (failErase && name === 'tempo-id:session')
+          throw new Error('erase failed')
+        return backing.setItem(name, value)
+      },
+    })
+    const unansweredErrors: unknown[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry: Math.floor(Date.now() / 1_000) + 1,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const initial = Session.from({
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, { signature }),
+        ),
+        privateKey: accessKeyPrivateKey,
+      },
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      onUnanswered(error) {
+        unansweredErrors.push(error)
+      },
+      signOut: async () => {},
+      store,
+    })
+    await instance.change().commit(initial)
+
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    await update.commit({
+      ...initial,
+      accessToken: 'access-2',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-2',
+    })
+    await instance.exclusive(() => Promise.resolve())
+
+    let deferredError: unknown
+    try {
+      await instance.signOut()
+    } catch (error) {
+      deferredError = error
+    }
+    expect(deferredError).toBeInstanceOf(Error)
+    expect((deferredError as Error).message).toBe('rotations unavailable')
+    expect(unansweredErrors).toContain(deferredError)
+
+    unansweredErrors.length = 0
+    const freshAuthorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry: Math.floor(Date.now() / 1_000) + 3_600,
+      type: 'secp256k1',
+    })
+    const freshSignature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(freshAuthorization),
+      privateKey: owner,
+    })
+    await instance.change().commit(
+      Session.from({
+        ...initial,
+        accessKey: {
+          ...initial.accessKey!,
+          keyAuthorization: KeyAuthorization.toRpc(
+            KeyAuthorization.from(freshAuthorization, {
+              signature: freshSignature,
+            }),
+          ),
+        },
+        accessToken: 'access-3',
+        refreshToken: 'refresh-3',
+      }),
+    )
+    failErase = true
+    let eraseError: unknown
+    try {
+      await instance.signOut()
+    } catch (error) {
+      eraseError = error
+    }
+    expect(eraseError).toBeInstanceOf(Error)
+    expect((eraseError as Error).message).toBe('erase failed')
+    expect(unansweredErrors).toEqual([])
   })
 
   test('rejects a cross-instance sign-out when the queued expired-update successor revocation receives no answer', async () => {

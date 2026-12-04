@@ -219,6 +219,7 @@ export function create(options: create.Options): create.ReturnType {
     onMoved,
     onSignIn,
     onSignOut,
+    onUnanswered,
     signOut,
     store,
   } = options
@@ -2263,7 +2264,9 @@ export function create(options: create.Options): create.ReturnType {
                           decision === 'revoke' ? kept.refreshToken : undefined
                         const [, , persisted] = await Promise.all([
                           sent ? revoked.write(digests, [sent]) : undefined,
-                          sent && !known?.to
+                          // Skip writing a truncated marker after a failed read so a peer's
+                          // recorded rotation for `sent` stays intact for recovery checks.
+                          sent && entries && !known?.to
                             ? rotations
                                 .write(entries, { from: sent })
                                 .catch(() => undefined)
@@ -3049,16 +3052,23 @@ export function create(options: create.Options): create.ReturnType {
         (token) => pending.includes(token) && !answered.has(token),
       )
       // The revocation's own error carries Tempo ID's status and reason, such as a rate limit.
-      if (failing && errors.has(failing)) throw errors.get(failing)
-      if (failing)
-        throw new RequestError({
+      if (failing && errors.has(failing)) {
+        const error = errors.get(failing)
+        onUnanswered?.(error)
+        throw error
+      }
+      if (failing) {
+        const error = new RequestError({
           code: 'server_error',
           message:
             'Revocation failed: no response for the refresh token of the unsaved session. Sign out again once online.',
           status: 0,
         })
-      if (deferredKept.some((token) => deferred.has(token)))
-        throw (
+        onUnanswered?.(error)
+        throw error
+      }
+      if (deferredKept.some((token) => deferred.has(token))) {
+        const error =
           deferredReadError ??
           new RequestError({
             code: 'server_error',
@@ -3066,7 +3076,9 @@ export function create(options: create.Options): create.ReturnType {
               'Revocation failed: could not read session store to verify expired refresh token. Sign out again once storage recovers.',
             status: 0,
           })
-        )
+        onUnanswered?.(error)
+        throw error
+      }
     })
     // An ordinary sign-out resolves only after any expired-update successor revocation settles,
     // unless an `everywhere` logout starts meanwhile (which waits for this sign-out first).
@@ -3092,7 +3104,10 @@ export function create(options: create.Options): create.ReturnType {
         })
       })
       const failed = results.find((result) => result !== undefined)
-      if (failed) throw failed.error
+      if (failed) {
+        onUnanswered?.(failed.error)
+        throw failed.error
+      }
     }
   }
 }
@@ -3132,6 +3147,12 @@ export declare namespace create {
     onSignIn?: ((session: Session.Any) => Promise<void> | void) | undefined
     /** Runs after another tab's sign-out empties the session. */
     onSignOut?: (() => Promise<void> | void) | undefined
+    /**
+     * Runs before a sign-out rejects with a revocation or verification error after local store
+     * erasure succeeded, so callers that already revoked the app's tokens can distinguish it from a
+     * failed store erasure.
+     */
+    onUnanswered?: ((error: unknown) => void) | undefined
     /** Ends the server session, and revokes the tokens of the session that ended, when one did. */
     signOut: (
       session: Session.Any | undefined,
@@ -4994,6 +5015,7 @@ export namespace machines {
    * | Rotated update, and the store holds the token                                          | `drop`   |
    * | Rotated update, rotations are unreadable, and Web Locks do not span contexts           | `keep`   |
    * | Rotated update, and `shares` marks the token shared                                    | `drop`   |
+   * | Rotated update, rotations lack history, and Web Locks do not span contexts             | `drop`   |
    * | Unrotated update, and this instance rotated the token                                  | `drop`   |
    * | Unrotated update, and the store holds another refresh token                            | `drop`   |
    * | Unrotated update, and rotations are unreadable                                         | `keep`   |
@@ -5031,6 +5053,7 @@ export namespace machines {
       if (!entries && !spansContexts) return 'keep'
       if (shares({ digest, digests, entries, received, spansContexts }))
         return 'drop'
+      if (!spansContexts && entries && lacks({ entries, since })) return 'drop'
       return 'revoke'
     }
     if (rotatedLocally) return 'drop'

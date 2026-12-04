@@ -2184,6 +2184,9 @@ export function create<
       discardPay()
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
+    onUnanswered(error) {
+      if (typeof error === 'object' && error) unanswered.add(error)
+    },
     // The revocation ends the app's session, and keeps the user's Tempo ID session unless `logout`.
     // It runs before the logout, since a revocation of a token that the logout already revoked
     // counts as a reuse, which revokes the app's tokens of the user's other sessions. A refused
