@@ -342,6 +342,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
   // `session`, where it can.
   const senders = new WeakMap<Accounts.Config, Sender>()
 
+  /** Wires `instance`'s session and device hooks for relay auth and off-page retries. */
+  function attachInstance(instance: Accounts.Accounts) {
+    // The `relay` plugin extends a partial instance without a session, whose route sends no fill.
+    if (instance.session)
+      sessions.set(instance.config, {
+        accessToken: instance.session.accessToken,
+        // The page's form of `session.fetch`, which every instance with a session holds.
+        fetch: instance.session.fetch as (
+          parameters: Actions_accounts.fetch.Parameters,
+        ) => Promise<Response>,
+      })
+    const devices = instance as unknown as Devices
+    if (devices.device)
+      deviceRequests.set(instance.config, devices.device.request)
+  }
+
   const plugin = Plugin.from({
     actions: (context) => {
       const { config } = context
@@ -3275,7 +3291,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         apply: (_, __, args: [viem.Overrides?]) => get(args[0]),
         // The settings key returns the plugin's chains and transports, which the wagmi plugin reads.
         // No client holds the key, so it shadows no member.
-        get: (_, key) => (key === settings ? own : Reflect.get(get(), key)),
+        get: (_, key) =>
+          key === settings
+            ? own
+            : key === attach
+              ? attachInstance
+              : Reflect.get(get(), key),
         getOwnPropertyDescriptor(_, key) {
           const descriptor = Reflect.getOwnPropertyDescriptor(get(), key)
           return descriptor && { ...descriptor, configurable: true }
@@ -3289,18 +3310,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     // `accounts.viem.token.transferSync()` does.
     extend: (instance: Accounts.Accounts) => {
       // A restored or new session reads its access key's mark before its first transaction.
-      // The `relay` plugin extends a partial instance without a session, whose route sends no fill.
-      if (instance.session)
-        sessions.set(instance.config, {
-          accessToken: instance.session.accessToken,
-          // The page's form of `session.fetch`, which every instance with a session holds.
-          fetch: instance.session.fetch as (
-            parameters: Actions_accounts.fetch.Parameters,
-          ) => Promise<Response>,
-        })
-      const devices = instance as unknown as Devices
-      if (devices.device)
-        deviceRequests.set(instance.config, devices.device.request)
+      attachInstance(instance)
       const namespace = (
         instance as unknown as {
           viem: viem.Namespace & { [settings]: viem.Settings }
@@ -3845,6 +3855,12 @@ export declare namespace viem {
    */
   type Namespace = Client & ((overrides?: Overrides) => Client)
 }
+
+/**
+ * The key of `accounts.viem` that wires an instance's session and device hooks when another plugin
+ * creates a fallback `viem` namespace without running `extend`.
+ */
+export const attach: typeof ViemSettings.attach = ViemSettings.attach
 
 /**
  * The key of `accounts.viem` that returns the plugin's {@link viem.Settings}. The entries of the
