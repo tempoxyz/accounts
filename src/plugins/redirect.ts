@@ -352,21 +352,24 @@ export function redirect(options: redirect.Options = {}) {
                 return undefined
               }
               const startConfig = silent
-                ? Object.assign(
-                    Object.defineProperties(
-                      {},
-                      Object.getOwnPropertyDescriptors(config),
-                    ) as typeof config,
+                ? (Object.defineProperties(
+                    {},
                     {
-                      fetch: ((...args: Parameters<typeof fetch>) => {
-                        const response = config.fetch
-                          ? config.fetch(...args)
-                          : globalThis.fetch(...args)
-                        pushed = true
-                        return response
-                      }) as typeof fetch,
+                      ...Object.getOwnPropertyDescriptors(config),
+                      fetch: {
+                        configurable: true,
+                        enumerable: true,
+                        value: ((...args: Parameters<typeof fetch>) => {
+                          const response = (config.fetch ?? globalThis.fetch)(
+                            ...args,
+                          )
+                          pushed = true
+                          return response
+                        }) as typeof fetch,
+                        writable: true,
+                      },
                     },
-                  )
+                  ) as typeof config)
                 : config
               const RedirectActions = await import('../actions/redirect.js')
               await RedirectActions.start(startConfig, {
