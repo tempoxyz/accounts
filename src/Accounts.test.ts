@@ -7937,6 +7937,217 @@ describe('switchChain', () => {
   })
 })
 
+describe('Plugin.Context.session.refresh', () => {
+  test('sends no request, runs no `before`, and returns the session, when the session holds another refresh token', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token-b',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token-b',
+            user: { email: 'other@example.com', id: 'user_2' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const events: string[] = []
+    const contexts: Plugin.Context[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL) => {
+        events.push(new URL(String(input)).pathname)
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      }) as typeof globalThis.fetch,
+      plugins: [
+        Plugin.from({
+          id: 'record',
+          setup(context) {
+            contexts.push(context)
+          },
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    // The refresh names the refresh token of an earlier session, which another user's sign-in
+    // replaced.
+    const session = await contexts[0]!.session.refresh({
+      before: () => {
+        events.push('before')
+        return Promise.resolve()
+      },
+      refreshToken: 'refresh-token-a',
+    })
+
+    expect({ accessToken: session?.accessToken, events })
+      .toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-b",
+        "events": [],
+      }
+    `)
+  })
+
+  test('runs `before` before the request, and sends no request when it rejects', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token-0',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token-0',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const events: string[] = []
+    const contexts: Plugin.Context[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const body = new URLSearchParams(String(init?.body))
+        events.push(
+          `${new URL(String(input)).pathname} ${body.get('refresh_token')}`,
+        )
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      }) as typeof globalThis.fetch,
+      plugins: [
+        Plugin.from({
+          id: 'record',
+          setup(context) {
+            contexts.push(context)
+          },
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    const [context] = contexts
+
+    const failed = await context!.session
+      .refresh({
+        before: () => Promise.reject(new Error('The record failed.')),
+        refreshToken: 'refresh-token-0',
+      })
+      .catch((error: Error) => error.message)
+    const kept = context!.session.get()?.accessToken
+    const refreshed = await context!.session.refresh({
+      before: () => {
+        events.push('before')
+        return Promise.resolve()
+      },
+      refreshToken: 'refresh-token-0',
+    })
+
+    expect({
+      events,
+      failed,
+      kept,
+      refreshed: refreshed?.accessToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "events": [
+          "before",
+          "/oauth2/token refresh-token-0",
+        ],
+        "failed": "The record failed.",
+        "kept": "access-token-0",
+        "refreshed": "access-token-1",
+      }
+    `)
+  })
+
+  test('joins `session.refresh` in progress, which sends one request', async () => {
+    const store = Store.memory()
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token-0',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token-0',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requests: string[] = []
+    const contexts: Plugin.Context[] = []
+    // Tempo ID refuses the client at the refresh, which keeps the session and the refresh token.
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL) => {
+        requests.push(new URL(String(input)).pathname)
+        return Promise.resolve(
+          Response.json({ error: 'invalid_client' }, { status: 401 }),
+        )
+      }) as typeof globalThis.fetch,
+      plugins: [
+        Plugin.from({
+          id: 'record',
+          setup(context) {
+            contexts.push(context)
+          },
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const results = await Promise.all([
+      accounts.session
+        .refresh()
+        .catch((error: Accounts.RequestError) => error.code),
+      contexts[0]!.session
+        .refresh({ refreshToken: 'refresh-token-0' })
+        .catch((error: Accounts.RequestError) => error.code),
+    ])
+
+    expect({ requests, results }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/oauth2/token",
+        ],
+        "results": [
+          "invalid_client",
+          "invalid_client",
+        ],
+      }
+    `)
+  })
+})
+
 describe('Plugin.Context.session.reload', () => {
   test('adopts no session that a refusal ended, while its end waits for the lock, and runs no hook', async () => {
     const name =

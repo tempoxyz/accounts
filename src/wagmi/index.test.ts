@@ -2400,6 +2400,242 @@ describe('tempoId', () => {
       }
     `)
   })
+
+  test('reads the Tempo Account with a refreshed access token that expires within 5 seconds after a refused read, and refreshes once, on a local chain', async () => {
+    const store = Store.memory()
+    await saveSession(store)
+    // Tempo ID refuses the first access token, and issues tokens that expire within 3 seconds.
+    const requests: string[] = []
+    const config = createConfig({
+      chains: [tempoLocalnet],
+      connectors: [
+        tempoId({
+          clientId: 'client_1',
+          fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+            const request = record(requests, new Request(input, init))
+            if (new URL(request.url).pathname === '/oauth2/token')
+              return Promise.resolve(tokens(requests, { expiresIn: 3 }))
+            if (
+              request.headers.get('authorization') === 'Bearer access-token-0'
+            )
+              return Promise.resolve(refusal())
+            return Promise.resolve(tempoAccount())
+          }) as typeof globalThis.fetch,
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempoLocalnet.id]: http() },
+    })
+
+    const result = await config.connectors[0]!.connect().catch(
+      (error: unknown) => error,
+    )
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /v1/account Bearer access-token-0",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-1",
+        ],
+        "result": {
+          "accounts": [
+            "0x000000000000000000000000000000000000dEaD",
+          ],
+          "chainId": 1337,
+        },
+      }
+    `)
+  })
+
+  test('throws the refusal of a session that another instance on the store saved after a refresh after a refused read, also with the expiry of the refused session, on a local chain', async () => {
+    const store = Store.memory()
+    const expiresAt = Date.now() + 30 * 60 * 1000
+    await saveSession(store, { expiresAt })
+    // Tempo ID refuses each access token of the read, and each refresh issues new tokens.
+    const requests: string[] = []
+    const fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+      const request = record(requests, new Request(input, init))
+      if (new URL(request.url).pathname === '/oauth2/token')
+        return Promise.resolve(tokens(requests))
+      return Promise.resolve(refusal())
+    }) as typeof globalThis.fetch
+    // Each config holds its own instance on the store, as each tab does.
+    const configs = [0, 1].map(() =>
+      createConfig({
+        chains: [tempoLocalnet],
+        connectors: [
+          tempoId({
+            clientId: 'client_1',
+            fetch,
+            store,
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: { [tempoLocalnet.id]: http() },
+      }),
+    )
+
+    const first = await configs[0]!.connectors[0]!.connect().catch(
+      (error: Accounts.RequestError) => error.reason,
+    )
+    // Another context's refresh saves tokens whose expiry equals that of the refused session.
+    await saveSession(store, { expiresAt, index: 9 })
+    const second = await configs[1]!.connectors[0]!.connect().catch(
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({ requests, results: [first, second] }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /v1/account Bearer access-token-0",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-1",
+          "GET /v1/account Bearer access-token-9",
+          "GET /v1/account Bearer access-token-9",
+        ],
+        "results": [
+          "invalid_token",
+          "invalid_token",
+        ],
+      }
+    `)
+  })
+
+  test('refreshes once after a refused Tempo Account read when the record of a recovery on the store is dated after the read, on a local chain', async () => {
+    const store = Store.memory()
+    await saveSession(store)
+    // A context whose clock runs ahead, or a clock that stepped backward, dated the record later
+    // than the read.
+    await store.setItem(`${sessionKey}:recovery`, {
+      at: Date.now() + 10 * 60 * 1000,
+      refused: '0x00',
+    })
+    const requests: string[] = []
+    const config = createConfig({
+      chains: [tempoLocalnet],
+      connectors: [
+        tempoId({
+          clientId: 'client_1',
+          fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+            const request = record(requests, new Request(input, init))
+            if (new URL(request.url).pathname === '/oauth2/token')
+              return Promise.resolve(tokens(requests))
+            if (
+              request.headers.get('authorization') === 'Bearer access-token-0'
+            )
+              return Promise.resolve(refusal())
+            return Promise.resolve(tempoAccount())
+          }) as typeof globalThis.fetch,
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempoLocalnet.id]: http() },
+    })
+
+    const result = await config.connectors[0]!.connect().catch(
+      (error: unknown) => error,
+    )
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /v1/account Bearer access-token-0",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-1",
+        ],
+        "result": {
+          "accounts": [
+            "0x000000000000000000000000000000000000dEaD",
+          ],
+          "chainId": 1337,
+        },
+      }
+    `)
+  })
+
+  test('sends no refresh after a refused Tempo Account read when the store fails the record of the recovery, and refreshes once when the record is lost, on a local chain', async () => {
+    const cases = {
+      lost: { getItem: false, setItem: 'lost' },
+      'read fails': { getItem: true, setItem: 'kept' },
+      'write fails': { getItem: false, setItem: 'fails' },
+    } as const
+
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, failures]) => {
+        const memory = Store.memory()
+        await saveSession(memory)
+        // The store fails, or drops, each operation on the record of the recovery, as after its
+        // expiry.
+        const store = Store.from({
+          async getItem(key) {
+            if (failures.getItem && key.endsWith(':recovery'))
+              throw new Error('The read failed.')
+            return memory.getItem(key)
+          },
+          removeItem: (key) => memory.removeItem(key),
+          async setItem(key, value, options) {
+            if (!key.endsWith(':recovery') || failures.setItem === 'kept')
+              return memory.setItem(key, value, options)
+            if (failures.setItem === 'fails')
+              throw new Error('The write failed.')
+          },
+        })
+        // Tempo ID refuses each access token of the read, and each refresh issues new tokens.
+        const requests: string[] = []
+        const config = createConfig({
+          chains: [tempoLocalnet],
+          connectors: [
+            tempoId({
+              clientId: 'client_1',
+              fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+                const request = record(requests, new Request(input, init))
+                if (new URL(request.url).pathname === '/oauth2/token')
+                  return Promise.resolve(tokens(requests))
+                return Promise.resolve(refusal())
+              }) as typeof globalThis.fetch,
+              store,
+              url: 'http://127.0.0.1:9',
+            }),
+          ],
+          transports: { [tempoLocalnet.id]: http() },
+        })
+
+        const result = await config.connectors[0]!.connect().catch(
+          (error: Accounts.RequestError) => error.reason,
+        )
+        return [name, { requests, result }] as const
+      }),
+    )
+
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "lost": {
+          "requests": [
+            "GET /v1/account Bearer access-token-0",
+            "POST /oauth2/token",
+            "GET /v1/account Bearer access-token-1",
+          ],
+          "result": "invalid_token",
+        },
+        "read fails": {
+          "requests": [
+            "GET /v1/account Bearer access-token-0",
+            "GET /v1/account Bearer access-token-0",
+          ],
+          "result": "invalid_token",
+        },
+        "write fails": {
+          "requests": [
+            "GET /v1/account Bearer access-token-0",
+          ],
+          "result": "invalid_token",
+        },
+      }
+    `)
+  })
 })
 
 describe('wagmi', () => {
@@ -2712,6 +2948,158 @@ describe('wagmi', () => {
           "reconnecting",
           "connected",
         ],
+      }
+    `)
+  })
+  test('sends the refreshed access token once when the connector of a config of overrides recovers from a refused Tempo Account read, on a local chain', async () => {
+    const store = Store.memory()
+    await saveSession(store)
+    // Tempo ID fails the default config's first read, refuses the access token at the next read, and
+    // refuses the read of the refreshed access token for another reason, so that read settles at once.
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = record(requests, new Request(input, init))
+        if (new URL(request.url).pathname === '/oauth2/token')
+          return Promise.resolve(tokens(requests))
+        if (requests.length === 2) return Promise.resolve(refusal())
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_request', reason: 'invalid_field' },
+            { status: 400 },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      plugins: [wagmi()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    await expect.poll(() => requests.length).toBe(1)
+    // The default config's connector reads each new session first.
+    const config = accounts.wagmi({ syncConnectedChain: false })
+
+    const result = await config.connectors[0]!.connect().catch(
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /v1/account Bearer access-token-0",
+          "GET /v1/account Bearer access-token-0",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-1",
+        ],
+        "result": "invalid_field",
+      }
+    `)
+  })
+
+  test("joins the settled read of a session that a refresh committed during a refused Tempo Account read, and sends that session's access token once, on a local chain", async () => {
+    const store = Store.memory()
+    await saveSession(store)
+    // The first read waits until the test releases it, and Tempo ID then refuses its access token.
+    // Tempo ID refuses the read of the refreshed session for another reason.
+    const requests: string[] = []
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = record(requests, new Request(input, init))
+        if (new URL(request.url).pathname === '/oauth2/token')
+          return tokens(requests)
+        if (request.headers.get('authorization') !== 'Bearer access-token-0')
+          return Response.json(
+            { error: 'invalid_request', reason: 'invalid_field' },
+            { status: 400 },
+          )
+        await held
+        return refusal()
+      }) as typeof globalThis.fetch,
+      plugins: [wagmi()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const connecting = accounts.wagmi.connectors[0]!.connect().catch(
+      (error: Accounts.RequestError) => error.reason,
+    )
+    await expect.poll(() => requests.length).toBe(1)
+    await accounts.session.refresh()
+    await expect.poll(() => requests.length).toBe(3)
+    release()
+    const result = await connecting
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /v1/account Bearer access-token-0",
+          "POST /oauth2/token",
+          "GET /v1/account Bearer access-token-1",
+        ],
+        "result": "invalid_field",
+      }
+    `)
+  })
+
+  test('refreshes after a refused Tempo Account read when another read saved the account with the refused access token, on a local chain', async () => {
+    const store = Store.memory()
+    await saveSession(store)
+    // The connector's read waits until the test releases it, and Tempo ID then refuses its access
+    // token. Tempo ID answers the other read of the same access token with the account.
+    const requests: string[] = []
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = record(requests, new Request(input, init))
+        if (new URL(request.url).pathname === '/oauth2/token')
+          return tokens(requests)
+        if (requests.length > 1) return tempoAccount()
+        await held
+        return refusal()
+      }) as typeof globalThis.fetch,
+      plugins: [wagmi()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const connecting = accounts.wagmi.connectors[0]!.connect().catch(
+      (error: unknown) => error,
+    )
+    await expect.poll(() => requests.length).toBe(1)
+    await accounts.account.get({ accessToken: 'access-token-0', chainId: 1337 })
+    await expect
+      .poll(() => accounts.session.status.get().session?.account?.address)
+      .toBeDefined()
+    release()
+    const result = await connecting
+
+    expect({
+      accessToken: accounts.session.status.get().session?.accessToken,
+      requests,
+      result,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-1",
+        "requests": [
+          "GET /v1/account Bearer access-token-0",
+          "GET /v1/account Bearer access-token-0",
+          "POST /oauth2/token",
+        ],
+        "result": {
+          "accounts": [
+            "0x000000000000000000000000000000000000dEaD",
+          ],
+          "chainId": 1337,
+        },
       }
     `)
   })
@@ -3195,4 +3583,89 @@ function createAccessKey(options: { chainId: number; owner: `0x${string}` }) {
     ),
     privateKey,
   }
+}
+
+/** The key of the session that {@link saveSession} saves. */
+const sessionKey = 'tempo-id:session:["http://127.0.0.1:9","client_1",1337]'
+
+/**
+ * Saves a session of `user_1` without an access key on the local chain to `store`, with
+ * `access-token-<index>` and `refresh-token-<index>` as its tokens. `index` defaults to 0, and
+ * the access token expires in 30 minutes by default.
+ */
+async function saveSession(
+  store: Store.Store,
+  options: { expiresAt?: number | undefined; index?: number | undefined } = {},
+) {
+  const { expiresAt = Date.now() + 30 * 60 * 1000, index = 0 } = options
+  await store.setItem(sessionKey, {
+    state: {
+      session: Session.from({
+        accessToken: `access-token-${index}`,
+        expiresAt,
+        refreshToken: `refresh-token-${index}`,
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    },
+    version: 0,
+  })
+}
+
+/** Records the method, path, and authorization of `request` in `requests`, and returns it. */
+function record(requests: string[], request: Request) {
+  requests.push(
+    `${request.method} ${new URL(request.url).pathname} ${request.headers.get('authorization') ?? ''}`.trim(),
+  )
+  return request
+}
+
+/** Returns Tempo ID's refusal of the access token of an account read. */
+function refusal() {
+  return Response.json(
+    { error: 'invalid_token', reason: 'invalid_token' },
+    {
+      headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+      status: 401,
+    },
+  )
+}
+
+/**
+ * Returns Tempo ID's answer to a refresh, with `access-token-<n>` and `refresh-token-<n>` for the
+ * `n`th refresh in `requests`. `expiresIn` is in seconds, and defaults to an hour.
+ */
+function tokens(
+  requests: readonly string[],
+  options: { expiresIn?: number | undefined } = {},
+) {
+  const { expiresIn = 3600 } = options
+  const index = requests.filter((entry) =>
+    entry.startsWith('POST /oauth2/token'),
+  ).length
+  return Response.json({
+    access_token: `access-token-${index}`,
+    expires_in: expiresIn,
+    refresh_token: `refresh-token-${index}`,
+    token_type: 'Bearer',
+  })
+}
+
+/** Returns Tempo ID's answer to an account read, with the user's Tempo Account. */
+function tempoAccount() {
+  const address = '0x000000000000000000000000000000000000dEaD'
+  return Response.json({
+    id: 'user_1',
+    tempo: [
+      {
+        address,
+        config: {
+          owners: [{ owner: address, type: 'privy', weight: 1 }],
+          salt: '0x00',
+          threshold: 1,
+          version: '0x0',
+        },
+        realm: { id: 'default', name: 'Tempo' },
+      },
+    ],
+  })
 }

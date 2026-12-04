@@ -2313,6 +2313,13 @@ export function create<
     })
   }
 
+  // The refresh in progress for an access token that expires, which every caller in the meantime
+  // awaits, so concurrent requests rotate the refresh token once.
+  let refreshing: Promise<Session.Any | undefined> | undefined
+  // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
+  // request, also before the instance first reads the store, or while that refresh saves its tokens.
+  let rotating: Promise<Session.Any | undefined> | undefined
+
   const context: Plugin.Context = {
     accessKey,
     defaultAccessKey: () =>
@@ -2349,6 +2356,14 @@ export function create<
         return loaded
       },
       name,
+      // A refresh after a refusal joins the refresh in progress, and `session.accessToken` joins it,
+      // so the tokens rotate once.
+      refresh: (options) =>
+        (refreshing ??= (
+          rotating ?? loadCore().then((Core) => Core.refresh(context, options))
+        ).finally(() => {
+          refreshing = undefined
+        })),
       reload: session.reload,
       renewing: session.renewing,
       rotations: session.rotations,
@@ -2371,12 +2386,6 @@ export function create<
     plugin.setup?.(context)
   }
 
-  // The refresh in progress for an access token that expires, which every caller in the meantime
-  // awaits, so concurrent requests rotate the refresh token once.
-  let refreshing: Promise<Session.Any | undefined> | undefined
-  // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
-  // request, also before the instance first reads the store, or while that refresh saves its tokens.
-  let rotating: Promise<Session.Any | undefined> | undefined
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()

@@ -272,6 +272,23 @@ export type Context = {
      */
     name: string
     /**
+     * Refreshes the session's tokens after Tempo ID refused its live access token, and returns the
+     * session. The call joins a refresh in progress in the instance, which then sends no second
+     * request, and `session.accessToken` joins this one. Rejects as `session.refresh` does.
+     */
+    refresh: (options: {
+      /**
+       * Runs under the lock once the refresh sends a request, before the request. A rejection sends
+       * no request, and the call rejects with it. A joined refresh runs none.
+       */
+      before?: (() => Promise<void>) | undefined
+      /**
+       * The refresh token that the refresh sends. If the session holds another one at the lock, such
+       * as another user's, the call sends no request, and returns the session.
+       */
+      refreshToken: string
+    }) => Promise<Session.Any | undefined>
+    /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
      * adoption in place of no session, or another user's, runs the plugins' `afterSignIn` hooks,
