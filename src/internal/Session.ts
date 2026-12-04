@@ -1479,6 +1479,18 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
+   * Removes `refreshToken` from the instance's retained tokens and the store's unanswered entry.
+   * Runs under the lock. Rejects nothing.
+   */
+  async function dropUnanswered(refreshToken: string) {
+    retained.delete(refreshToken)
+    if (!store) return
+    const current = await unanswered.read()
+    if (!current?.includes(refreshToken)) return
+    await unanswered.write(current.filter((token) => token !== refreshToken))
+  }
+
+  /**
    * Revokes the refresh token of `session`, an expired update's that `commit` dropped, under the
    * lock, unless a logout since `started` can have revoked it, another context saved or shares it,
    * or a context revoked it. It ends no Tempo ID session. A revocation without an answer enters the
@@ -1512,51 +1524,51 @@ export function create(options: create.Options): create.ReturnType {
             return { failed: undefined, settled: false }
           // A logout ended the Tempo ID session that issued the token, and a second revocation of
           // the token counts as a reuse.
-          if (restored) return { failed: undefined, settled: true }
+          if (restored) {
+            await dropUnanswered(refreshToken)
+            return { failed: undefined, settled: true }
+          }
           const [stored, digests, entries] = await Promise.all([
             read(),
             revoked.read(),
             rotations.read(),
           ])
-          if (revoked.has(digests, session))
+          const spansContexts =
+            typeof indexedDB !== 'undefined' &&
+            !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+          if (
+            !machines.revokesExpired({
+              digest: digest(refreshToken),
+              digests,
+              entries,
+              received: refreshToken,
+              rotated: options.rotated,
+              rotatedLocally: rotated.has(refreshToken),
+              since: options.since,
+              spansContexts,
+              stored: stored?.refreshToken,
+            })
+          ) {
+            await dropUnanswered(refreshToken)
             return { failed: undefined, settled: true }
-          if (options.rotated) {
-            if (stored?.refreshToken === refreshToken)
-              return { failed: undefined, settled: true }
-            const spansContexts =
-              typeof indexedDB !== 'undefined' &&
-              !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
-            // Another context on a shared store can receive the same successor through the
-            // rotation grace period, or rotate it, so a shared or unread ledger leaves it live.
-            if (
-              machines.shares({
-                digest: digest(refreshToken),
-                digests,
-                entries,
-                received: refreshToken,
-                spansContexts,
-              })
-            )
-              return { failed: undefined, settled: true }
-          } else {
-            if (rotated.has(refreshToken))
-              return { failed: undefined, settled: true }
-            if (stored?.refreshToken && stored.refreshToken !== refreshToken)
-              return { failed: undefined, settled: true }
-            if (
-              !entries ||
-              machines.lacks({ entries, since: options.since }) ||
-              entries.some((entry) => entry.from === digest(refreshToken))
-            )
-              return { failed: undefined, settled: true }
           }
           // No store holds the token, so a revocation without an answer keeps it for the next
           // sign-out.
+          let dropped = false
           const failed = await signOut(session, {
             logout: false,
-            onRevoked: () => revoked.write(digests, [refreshToken]),
+            onRevoked: async () => {
+              dropped = true
+              await Promise.all([
+                revoked.write(digests, [refreshToken]),
+                dropUnanswered(refreshToken),
+              ])
+            },
           }).then(
-            () => undefined,
+            async () => {
+              if (!dropped) await dropUnanswered(refreshToken)
+              return undefined
+            },
             async (error: unknown) => {
               await retain(refreshToken, { logouts: current.logouts.remote })
               return { error }
@@ -2112,7 +2124,8 @@ export function create(options: create.Options): create.ReturnType {
           // An update whose access keys expired while its request ran, such as a refresh, never
           // commits an expired session back to `signedIn` or writes it to the store. It empties
           // the session for renewal, marks the rotated token ended so a waiting sign-out skips it,
-          // and revokes the unused refresh token.
+          // records the live token in `unanswered` under the lock so another instance's sign-out
+          // revokes it before resolving, and revokes the unused refresh token.
           if (options.update && kept && Session.expired(kept)) {
             let finishRevoke:
               | ((result: { error: unknown } | undefined) => void)
@@ -2123,37 +2136,83 @@ export function create(options: create.Options): create.ReturnType {
                 })
               : undefined
             if (revoking) expiredRevocations.add(revoking)
-            set(undefined, { renewing: kept })
             const sent =
               options.sent && options.sent !== kept.refreshToken
                 ? options.sent
                 : undefined
+            const beforeEmpty = kept.refreshToken ? read() : undefined
+            set(undefined, { renewing: kept })
             if (sent) rotated.set(sent, undefined)
-            const markSent = sent
-              ? (async () => {
-                  const [digests, entries] = await Promise.all([
-                    revoked.read(),
-                    rotations.read(),
-                  ])
-                  const known = entries?.find(
-                    (entry) => entry.from === digest(sent),
-                  )
-                  await Promise.all([
-                    revoked.write(digests, [sent]),
-                    known?.to
-                      ? undefined
-                      : rotations
-                          .write(entries, { from: sent })
-                          .catch(() => undefined),
-                  ])
-                })()
-              : undefined
+            const recordExpired =
+              sent || kept.refreshToken
+                ? (async () => {
+                    const [digests, entries, earlier, stored] =
+                      await Promise.all([
+                        revoked.read(),
+                        rotations.read(),
+                        kept.refreshToken && store
+                          ? unanswered.read()
+                          : undefined,
+                        beforeEmpty,
+                      ])
+                    const known = sent
+                      ? entries?.find((entry) => entry.from === digest(sent))
+                      : undefined
+                    const spansContexts =
+                      typeof indexedDB !== 'undefined' &&
+                      !!(
+                        globalThis.navigator as { locks?: unknown } | undefined
+                      )?.locks
+                    const queue =
+                      kept.refreshToken &&
+                      machines.restored({ current: context(), started }) !==
+                        true &&
+                      machines.revokesExpired({
+                        digest: digest(kept.refreshToken),
+                        digests,
+                        entries,
+                        received: kept.refreshToken,
+                        rotated: !!sent,
+                        rotatedLocally: rotated.has(kept.refreshToken),
+                        since,
+                        spansContexts,
+                        stored: stored?.refreshToken,
+                      })
+                        ? kept.refreshToken
+                        : undefined
+                    const [, , persisted] = await Promise.all([
+                      sent ? revoked.write(digests, [sent]) : undefined,
+                      sent && !known?.to
+                        ? rotations
+                            .write(entries, { from: sent })
+                            .catch(() => undefined)
+                        : undefined,
+                      queue && earlier
+                        ? unanswered.write([
+                            ...earlier.filter((token) => token !== queue),
+                            queue,
+                          ])
+                        : undefined,
+                    ])
+                    if (queue && !persisted) {
+                      const keptRetained = machines.retains({
+                        live: [queue],
+                        logouts: context().logouts.remote,
+                        persisted: undefined,
+                        retained,
+                        unsaved: [queue],
+                      })
+                      for (const [token, remote] of keptRetained)
+                        retained.set(token, remote)
+                    }
+                  })()
+                : undefined
             const [saved] = await Promise.all([
               writes?.flush().then(
                 () => undefined,
                 (error: unknown) => ({ error }),
               ),
-              markSent,
+              recordExpired,
             ])
             // The revocation runs beside the commit, so the update waits for no round trip, and it
             // rejects nothing.
@@ -4710,6 +4769,78 @@ export namespace machines {
        * them, so no other context received the new token.
        */
       spansContexts: boolean
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether the refresh token of an expired session that an update commit emptied is safe
+   * to revoke, without counting as a reuse of a token that another context holds or rotated.
+   *
+   * | Case                                                                        | Result |
+   * | --------------------------------------------------------------------------- | ------ |
+   * | The revoked digests hold the token                                          | false  |
+   * | Rotated update, and the store holds the token                               | false  |
+   * | Rotated update, and `shares` marks the token shared or unreadable           | false  |
+   * | Unrotated update, and this instance rotated the token                       | false  |
+   * | Unrotated update, and the store holds another refresh token                 | false  |
+   * | Unrotated update, and rotations are unreadable, lack history, or rotated it | false  |
+   * | Otherwise                                                                   | true   |
+   */
+  export function revokesExpired(
+    options: machines.revokesExpired.Options,
+  ): machines.revokesExpired.ReturnType {
+    const {
+      digest,
+      digests,
+      entries,
+      received,
+      rotated,
+      rotatedLocally,
+      since,
+      spansContexts,
+      stored,
+    } = options
+    if (digests.includes(digest)) return false
+    if (rotated) {
+      if (stored === received) return false
+      return !shares({ digest, digests, entries, received, spansContexts })
+    }
+    if (rotatedLocally) return false
+    if (stored && stored !== received) return false
+    if (
+      !entries ||
+      lacks({ entries, since }) ||
+      entries.some((entry) => entry.from === digest)
+    )
+      return false
+    return true
+  }
+
+  export declare namespace revokesExpired {
+    type Options = {
+      /** The SHA-256 digest of the refresh token. */
+      digest: string
+      /** The digests of the refresh tokens that a context revoked. */
+      digests: readonly string[]
+      /** The store's rotations, or `undefined` after a failed read. */
+      entries: readonly Rotation[] | undefined
+      /** The refresh token of the expired update session. */
+      received: string
+      /** Whether the update rotated an earlier refresh token into `received`. */
+      rotated: boolean
+      /** Whether this instance already rotated `received`. */
+      rotatedLocally: boolean
+      /** Epoch time, in milliseconds, when this instance obtained its session. */
+      since: number
+      /**
+       * Whether Web Locks span every context on the store, as in a browser, where the update holds
+       * them, so no other context received `received`.
+       */
+      spansContexts: boolean
+      /** The refresh token that the store holds, or `undefined` when empty. */
+      stored: string | undefined
     }
 
     type ReturnType = boolean
