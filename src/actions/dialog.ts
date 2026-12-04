@@ -695,6 +695,11 @@ async function authorize<
   // adds no round trip.
   const redirectModule = backend ? undefined : import('./redirect.js')
   redirectModule?.catch(() => {})
+  // Retry with a fresh dynamic import if the preload rejected while offline.
+  const loadRedirect = () =>
+    (redirectModule ?? import('./redirect.js')).catch(
+      () => import('./redirect.js'),
+    )
   try {
     // Tempo ID's pages in a popup window show their compact screens, as OpenID Connect's
     // `display=popup` asks. Better Auth signs it into the query of each page, and a pushed request
@@ -865,7 +870,7 @@ async function authorize<
             aborted,
             closed,
             replaced,
-            redirectModule!,
+            loadRedirect(),
           ])
           return redirect.handleResult({
             accessKey: rest.accessKey,
@@ -903,7 +908,7 @@ async function authorize<
     // nothing. No caller then holds the tokens that the redemption returns, so they are revoked.
     const redemption = backend
       ? undefined
-      : redirectModule!.then((redirect) =>
+      : loadRedirect().then((redirect) =>
           redirect.handleCallback(auth, {
             accessKey: rest.accessKey,
             pending: pending!,

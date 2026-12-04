@@ -1098,4 +1098,75 @@ describe('passkey', () => {
       ]
     `)
   })
+
+  test('signIn and prepare offer every passkey in an instance that holds the session once another process on the store signs out', async () => {
+    const allows: unknown[] = []
+    const store = Store.memory()
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input)
+          if (url.pathname === '/v1/auth/passkey/options')
+            allows.push(
+              (JSON.parse(String(init?.body)) as { allow?: unknown }).allow ??
+                null,
+            )
+          return fetch(input, init)
+        },
+        plugins: [
+          passkey(),
+          // Commits a session, as a sign-in does.
+          Plugin.from({
+            actions: (context) => ({
+              commit: () =>
+                context.session.change().commit(
+                  Session.from({
+                    accessToken: 'access-token',
+                    expiresAt: Date.now() + 60 * 60 * 1000,
+                    refreshToken: 'refresh-token',
+                    user: { email: 'user@example.com', id: 'user_1' },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create(store)
+    // Another process on the same entries, such as a replica on one `Store.postgres` table, whose
+    // messages never reach this one.
+    const other = create(
+      Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    )
+    await other.test.commit()
+    // This process reads the stored session, then the other process signs it out.
+    const held = (await accounts.session.get())?.user?.id
+    await other.signOut().catch(() => undefined)
+
+    await accounts.passkey.signIn({ accessKey: false }).catch(() => undefined)
+    accounts.passkey.prepare({ accessKey: false, available: true })
+    await expect.poll(() => allows.length).toBe(2)
+
+    expect({ allows, held }).toMatchInlineSnapshot(`
+      {
+        "allows": [
+          {
+            "type": "all",
+          },
+          {
+            "type": "all",
+          },
+        ],
+        "held": "user_1",
+      }
+    `)
+  })
 })

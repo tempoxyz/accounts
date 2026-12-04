@@ -5,6 +5,7 @@
  */
 import * as FundingActions from '../actions/funding.js'
 import { GuestSessionError, LocalSessionError } from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as ClientId from '../internal/ClientId.js'
 import * as Popup from '../internal/Popup.js'
 import * as Refresh from '../internal/Refresh.js'
@@ -124,7 +125,9 @@ export function funding(options: funding.Options = {}) {
             throw new AddressRequiredError()
           }
 
-          const AccountActions = await import('../actions/account.js')
+          const AccountActions = await import('../actions/account.js').catch(
+            (error: unknown) => Api.unloaded(error, { noun: 'funding' }),
+          )
           const account = await AccountActions.get(context.config, {
             accessToken: await accessToken(context, { session }),
             chain: chainId,

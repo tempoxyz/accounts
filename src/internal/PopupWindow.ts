@@ -1,0 +1,87 @@
+/**
+ * Synchronous popup window helpers shared between initial entrypoints and lazy approval actions, so
+ * a popup can open within the user gesture before a lazy action chunk loads.
+ * @module
+ */
+/* istanbul ignore file -- The popup window exists only in a browser. */
+import type { Config } from '../Accounts.js'
+import * as FrameTrust from './FrameTrust.js'
+
+/** Internal property key attaching a reserved popup window to an action's options. */
+export const reserved = Symbol('tempo.popup.reserved')
+
+/** A popup window reserved synchronously within a user gesture. */
+export type Reserved = {
+  /** The pre-opened popup window, or `null` if the browser blocked `window.open`. */
+  popup: Window | null
+}
+
+/**
+ * Returns whether the page holds a user gesture, within which a popup blocker accepts `window.open`.
+ * A browser without `navigator.userActivation` counts as holding one, so its call opens the popup.
+ */
+export function activated() {
+  return navigator.userActivation?.isActive ?? true
+}
+
+/**
+ * Opens `url` in a popup centered on the window, or returns `null` when the browser blocks it. Each
+ * of Tempo ID's pages in the popup then fits the window's height to its content.
+ */
+export function openPopup(url: string) {
+  // The content column of Tempo ID's pages, 384 pixels, and 24 pixels of padding at each side.
+  const width = 432
+  // About the height of the sign-in, the first page, so its fit moves the window little.
+  const height = 420
+  const left = window.screenX + (window.outerWidth - width) / 2
+  const top = window.screenY + (window.outerHeight - height) / 2
+  return window.open(
+    url,
+    '_blank',
+    `popup,width=${width},height=${height},left=${left},top=${top}`,
+  )
+}
+
+/**
+ * Opens a blank popup within the user gesture before a lazy action chunk loads, when the call will
+ * present directly in a popup. Returns `undefined` when no popup should open now (outside a browser,
+ * already aborted, offline, origin mismatch, or iframe mode on a frame-capable browser).
+ */
+export function reserve(
+  auth: Config,
+  options: {
+    mode?: 'iframe' | 'popup' | undefined
+    redirectUri?: string | undefined
+    signal?: AbortSignal | undefined
+  },
+): Reserved | undefined {
+  if (typeof document === 'undefined') return undefined
+  if (options.signal?.aborted) return undefined
+  if (navigator.onLine === false) return undefined
+  const redirectUri =
+    options.redirectUri ??
+    auth.redirectUri ??
+    new URL('/', window.location.href).href
+  try {
+    if (new URL(redirectUri).origin !== window.location.origin) return undefined
+  } catch {
+    return undefined
+  }
+  if (options.mode !== 'popup' && !(activated() && !FrameTrust.frames(auth)))
+    return undefined
+  return { popup: openPopup('about:blank') }
+}
+
+/** Attaches a reserved popup to `options` under a non-enumerable symbol key. */
+export function attach<options extends object>(
+  options: options,
+  value: Reserved | undefined,
+): options {
+  if (value === undefined) return options
+  return Object.assign({}, options, { [reserved]: value })
+}
+
+/** Reads a reserved popup attached to `options`, if any. */
+export function read(options: object): Reserved | undefined {
+  return (options as { [reserved]?: Reserved })[reserved]
+}

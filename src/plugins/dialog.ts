@@ -7,6 +7,7 @@ import * as Accounts from '../Accounts.js'
 import type * as AccountActions from '../actions/account.js'
 import * as DialogActions from '../actions/dialog.js'
 import * as Api from '../internal/Api.js'
+import * as PopupWindow from '../internal/PopupWindow.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Handler from '../internal/Handler.js'
@@ -531,18 +532,37 @@ export function dialog<const options extends dialog.Options = {}>(
             context.session.get() ?? (await sessionOf(parameters)),
             parameters,
           )
-
-          const AccountActions = await import('../actions/account.js').catch(
-            (error: unknown) => Api.unloaded(error, { noun: 'revocation' }),
-          )
-          const result = await AccountActions.revokeAccessKey(config, {
-            ...revoked,
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
+          const mode = modeOf(parameters.mode)
+          const redirectUri =
+            parameters.redirectUri ?? backendRedirectUri(config)
+          const reserved = PopupWindow.reserve(config, {
+            mode,
+            redirectUri,
             signal: parameters.signal,
           })
-          await drop(revoked)
-          return result
+          let handed = false
+          try {
+            const AccountActions = await import('../actions/account.js').catch(
+              (error: unknown) => Api.unloaded(error, { noun: 'revocation' }),
+            )
+            handed = true
+            const result = await AccountActions.revokeAccessKey(
+              config,
+              PopupWindow.attach(
+                {
+                  ...revoked,
+                  mode,
+                  redirectUri,
+                  signal: parameters.signal,
+                },
+                reserved,
+              ),
+            )
+            await drop(revoked)
+            return result
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
         },
         /**
          * Returns the session that the page shows, for a page that restores a returning user's
@@ -789,17 +809,51 @@ export function dialog<const options extends dialog.Options = {}>(
             context.session.get() ?? (await sessionOf(parameters)),
             parameters,
           )
-          const AccountActions = await import('../actions/account.js').catch(
-            (error: unknown) => Api.unloaded(error, { noun: 'change' }),
-          )
-          return AccountActions.updateAccessKey(config, {
-            ...updated,
-            limits: parameters.limits,
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
-            scopes: parameters.scopes,
-            signal: parameters.signal,
-          })
+          const mode = modeOf(parameters.mode)
+          const redirectUri =
+            parameters.redirectUri ?? backendRedirectUri(config)
+          const limits = parameters.limits ?? []
+          const validLimits =
+            limits.every((entry) => entry.limit >= 0n) &&
+            limits.every(
+              (entry, index) =>
+                !limits
+                  .slice(0, index)
+                  .some(
+                    (earlier) =>
+                      earlier.token.toLowerCase() === entry.token.toLowerCase(),
+                  ),
+            )
+          const reserved = validLimits
+            ? PopupWindow.reserve(config, {
+                mode,
+                redirectUri,
+                signal: parameters.signal,
+              })
+            : undefined
+          let handed = false
+          try {
+            const AccountActions = await import('../actions/account.js').catch(
+              (error: unknown) => Api.unloaded(error, { noun: 'change' }),
+            )
+            handed = true
+            return await AccountActions.updateAccessKey(
+              config,
+              PopupWindow.attach(
+                {
+                  ...updated,
+                  limits: parameters.limits,
+                  mode,
+                  redirectUri,
+                  scopes: parameters.scopes,
+                  signal: parameters.signal,
+                },
+                reserved,
+              ),
+            )
+          } finally {
+            if (!handed) reserved?.popup?.close()
+          }
         },
       }
     },

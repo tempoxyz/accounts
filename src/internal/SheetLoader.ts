@@ -1,5 +1,7 @@
 /**
- * Loads Sheet helpers from a module of its own so static imports of Sheet
- * do not share a dynamic namespace object with lazy callers.
+ * Bundle-boundary loader for dialog sheet helpers so static and dynamic callers stay in separate
+ * chunks.
+ * @module
  */
+// Named re-exports keep the dynamic import boundary small without pulling the whole module graph.
 export { load, prompt, waiting } from './Sheet.js'

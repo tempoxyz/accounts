@@ -595,6 +595,12 @@ export declare namespace grant {
  */
 const expirySkew = 60_000
 
+/** The most bytes of a refused response's body that `refusesToken` reads. */
+const refusalBodyLimit = 64 * 1_024
+
+/** The most milliseconds that `refusesToken` waits for a refused response's body. */
+const refusalBodyTimeout = 2_000
+
 /**
  * Returns whether the JWT `token` names an `exp` that passed more than `expirySkew` ago. A token
  * without one that decodes returns `false`, so the caller still sends it, and the issuer or API
@@ -616,7 +622,8 @@ export function expired(token: string) {
  * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1). Without a readable
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
  * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`. The read takes a clone, so
- * the caller still reads the body.
+ * the caller still reads the body. A body larger than 64 KiB, or one that does not end in 2 seconds,
+ * does not refuse the access token, so a slow body never holds the caller.
  */
 export async function refusesToken(response: Response) {
   if (response.status !== 401) return false
@@ -628,15 +635,76 @@ export async function refusesToken(response: Response) {
     return /\berror="?invalid_token"?/i.test(challenge)
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
-  const body: unknown = await response
-    .clone()
-    .json()
-    .catch(() => undefined)
+  const body = await readBody(response)
   return (
     typeof body === 'object' &&
     body !== null &&
     (body as { error?: unknown }).error === 'invalid_token'
   )
+}
+
+/**
+ * Reads the JSON body of a clone of `response`, up to `refusalBodyLimit` bytes and for `refusalBodyTimeout`
+ * milliseconds. Returns `undefined` for a body that is larger, slower, or not JSON. The cancel of
+ * the reader is not awaited, since the cancel of a clone settles only with its other branch.
+ */
+async function readBody(response: Response): Promise<unknown> {
+  // A fetch without streams, such as the polyfill of React Native, holds the whole body already.
+  if (!response.body) {
+    // React Native's AbortSignal has no `timeout`, so a timer bounds the wait.
+    const text = await new Promise<string | undefined>((resolve) => {
+      const timer = setTimeout(() => resolve(undefined), refusalBodyTimeout)
+      // The executor settles the outer promise, so it awaits none.
+      void response
+        .clone()
+        .text()
+        .then(resolve, () => resolve(undefined))
+        .finally(() => clearTimeout(timer))
+    })
+    if (text === undefined) return undefined
+    if (new TextEncoder().encode(text).byteLength > refusalBodyLimit)
+      return undefined
+    try {
+      return JSON.parse(text) as unknown
+    } catch {
+      return undefined
+    }
+  }
+
+  // Reading a clone pulls the shared source, so the caller still reads the body.
+  const reader = response.clone().body?.getReader()
+  if (!reader) return undefined
+
+  let cut = false
+  const cancel = () => {
+    cut = true
+    // The cancel settles only with the other branch of the clone. Its result does not matter.
+    void reader.cancel().catch(() => {})
+  }
+  const timer = setTimeout(cancel, refusalBodyTimeout)
+  const decoder = new TextDecoder()
+  let size = 0
+  let text = ''
+  try {
+    while (!cut) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > refusalBodyLimit) cancel()
+      else text += decoder.decode(value, { stream: true })
+    }
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+  if (cut) return undefined
+
+  try {
+    return JSON.parse(text + decoder.decode())
+  } catch {
+    return undefined
+  }
 }
 
 /**
