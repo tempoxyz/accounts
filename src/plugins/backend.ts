@@ -956,9 +956,9 @@ export declare namespace backend {
      * shares its origin with other apps, such as `{ prefix: 'tempo-console' }` at
      * `https://tempo.com/console`. Each name starts with `__Host-` and `prefix`, at the path `/`, so
      * a sibling host cannot set one. A change ends the sessions and sign-ins in progress of the old
-     * cookies. The routes still return to `/` without a valid `returnTo`, such as from a relay
-     * without an opener, so an app under a path passes `returnTo` on each sign-in. Defaults to
-     * `{ prefix: 'tempo-id' }`.
+     * cookies. Without a valid `returnTo`, the callback returns to `/`, so an app under a path passes
+     * `returnTo` on each sign-in. A callback in a tab that no script opened always returns to
+     * `/?error=invalid_request`. Defaults to `{ prefix: 'tempo-id' }`.
      */
     cookie?:
       | {

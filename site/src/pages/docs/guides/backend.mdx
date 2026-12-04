@@ -483,7 +483,7 @@ export const accounts = Accounts.create({
 
 Each cookie keeps `__Host-` and the path `/`, so a sibling host cannot set one. The browser sends the cookies to each path of the origin, so each app there reads only its own prefix.
 
-The routes return to `/` after a sign-in without a valid `returnTo`, such as a callback in a tab that no script opened. An app under a path passes `returnTo` on each sign-in, such as `/console/api/auth/login?returnTo=/console`.
+Without a valid `returnTo`, the callback returns to `/`. An app under a path passes `returnTo` on each sign-in, such as `/console/api/auth/login?returnTo=/console`. A callback in a tab that no script opened always returns to `/?error=invalid_request`, at the origin's root.
 
 ### Write sign-in routes
 
