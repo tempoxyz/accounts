@@ -6,14 +6,17 @@
  */
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { Base64, Bytes, Hash, Secp256k1 } from 'ox'
-import { SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
+import { KeyAuthorization, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
 import { custom } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
-import { Relay } from 'viem/tempo'
+import { Account, Relay } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as AccessToken from '../AccessToken.js'
 import * as Accounts from '../Accounts.js'
+import * as Session from '../Session.js'
+import * as Store from '../Store.js'
 import * as Dpop from '../internal/Dpop.js'
+import { device } from './device.js'
 import { relay } from './relay.js'
 import { viem } from './viem.js'
 
@@ -125,6 +128,97 @@ describe('relay', () => {
         "message": "Sponsor unavailable: the request to the Tempo API failed. Retry later.",
         "reason": "temporarily_unavailable",
         "status": 503,
+      }
+    `)
+  })
+
+  test('wires the instance session and device plugin into the default viem plugin added without viem()', async () => {
+    const store = Store.memory()
+    const root = Account.fromSecp256k1(generatePrivateKey())
+    const privateKey = generatePrivateKey()
+    const key = Account.fromSecp256k1(privateKey, { access: root })
+    const token = '0x20c0000000000000000000000000000000000000' as const
+    const signed = await root.signKeyAuthorization(
+      { accessKeyAddress: key.accessKeyAddress, keyType: key.keyType },
+      {
+        chainId: 4217n,
+        expiry: Math.floor(Date.now() / 1000) + 3_600,
+        limits: [{ limit: 10_000_000n, token }],
+      },
+    )
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: root.address,
+              chainId: 4217,
+              keyAuthorization: KeyAuthorization.toRpc(signed),
+              privateKey,
+              type: 'secp256k1',
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requested: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'cli:acme-example',
+      fetch: ((input: string | URL | Request) => {
+        const target = input instanceof Request ? input.url : String(input)
+        requested.push(new URL(target).pathname)
+        return Promise.resolve(
+          Response.json({ error: 'temporarily_unavailable' }, { status: 503 }),
+        )
+      }) as typeof globalThis.fetch,
+      plugins: [
+        device({ onCode: () => {} }),
+        relay({ apiKey: 'test', verify: false }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const client = accounts.viem({
+      transport: custom({
+        request(args) {
+          if (args.method === 'eth_chainId') return Promise.resolve('0x1079')
+          return Promise.reject(
+            Object.assign(
+              new Error(
+                'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+              ),
+              { code: 3, data: '0x8a9e71ea' },
+            ),
+          )
+        },
+      }),
+    })
+
+    const error = await client.token
+      .transferSync({
+        amount: 1n,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token,
+      })
+      .catch((caught: unknown) => caught)
+
+    expect({
+      isRequestError: error instanceof Accounts.RequestError,
+      requested,
+    }).toMatchInlineSnapshot(`
+      {
+        "isRequestError": true,
+        "requested": [
+          "/device/code",
+        ],
       }
     `)
   })
