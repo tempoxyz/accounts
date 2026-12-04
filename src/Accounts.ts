@@ -2361,7 +2361,8 @@ export function create<
   // The refreshes in progress after a refusal, by the refused access token, in the order of when
   // their requests read that access token. Each refusal of that access token awaits the first one
   // whose request read it no earlier, so a refresh that fails is sent once, not once for each
-  // refusal. `startedAt` is when the refresh started, after the refusal.
+  // refusal. `startedAt` is when the first refresh of the access token started, after its refusal,
+  // so each tokens received since replace the refused access token.
   const recovering = new Map<
     string,
     {
@@ -2592,7 +2593,7 @@ export function create<
       })
       recovering.set(refusedToken, [
         ...entries,
-        { promise, requestedAt, startedAt: Date.now() },
+        { promise, requestedAt, startedAt: pending?.startedAt ?? Date.now() },
       ])
       return promise
     }
