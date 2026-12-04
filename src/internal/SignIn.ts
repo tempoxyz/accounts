@@ -246,6 +246,24 @@ export function interactive(error: unknown): boolean {
   )
 }
 
+/** Private property marking an interactive OIDC refusal of a `prompt=none` redirect. */
+const silentRefusalKey = Symbol('tempo-id:silent-refusal')
+
+/** Marks `error` as an interactive refusal of a `prompt=none` redirect. */
+export function markSilent(error: Error): void {
+  if (Reflect.get(error, silentRefusalKey) === true) return
+  Object.defineProperty(error, silentRefusalKey, { value: true })
+}
+
+/** Returns whether `error` is an interactive refusal of a `prompt=none` redirect. */
+export function silentRefusal(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    Reflect.get(error, silentRefusalKey) === true &&
+    interactive(error)
+  )
+}
+
 /**
  * Throws the reason of `signal` once it aborted. React Native's `AbortSignal` has no reason, so an
  * abort without one throws an `AbortError`.

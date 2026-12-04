@@ -629,7 +629,7 @@ export function redirect(options: redirect.Options = {}) {
               // The user selected "Continue as guest", which issues no tokens.
               if (SignIn.guestSelected(context, error)) return 'guest' as const
               // A silent sign-in that found no Tempo ID session restores no session, and no error.
-              if (SignIn.interactive(error)) return undefined
+              if (SignIn.silentRefusal(error)) return undefined
               return change.fail(error)
             },
           )
