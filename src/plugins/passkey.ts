@@ -393,9 +393,11 @@ export function passkey(options: passkey.Options = {}) {
          * `signOut` completes here or in another tab, after the options request, the handle's next
          * `signIn` requests options of its own before the ceremony. Their `select` defaults as
          * `passkey.signIn` defaults it, so after a `signOut` without `everywhere` they offer
-         * every passkey. Prepare a new handle after a `signOut` to keep that request out of the
-         * gesture. A `signIn` during the passkey prompt of the handle's sign-in, such as at a double
-         * click, returns that sign-in's promise, with no request or prompt of its own.
+         * every passkey. If `switchChain` selects another chain after the options request, the
+         * handle's next `signIn` also requests options on that chain. Prepare a new handle after a
+         * `signOut` or `switchChain` to keep that request out of the gesture. A `signIn` during
+         * the passkey prompt of the handle's sign-in, such as at a double click, returns that
+         * sign-in's promise, with no request or prompt of its own.
          *
          * @example
          * ```ts
@@ -411,12 +413,15 @@ export function passkey(options: passkey.Options = {}) {
         ): passkey.prepare.ReturnType {
           // The handle's requests name the instance's chain once the stored selection loads, so a
           // handle that a page prepares at its mount names the chain that another tab selected. A
-          // failed read keeps the chain. The first load sets the chain of every later request.
-          let chainId: number | undefined
+          // failed read keeps the chain.
+          let chain: number | undefined
           const loaded = context.chain
             .load()
             .catch(() => undefined)
-            .then(() => (chainId ??= config.chainId))
+            .then(() => {
+              chain = config.chainId
+              return chain
+            })
           // A refused access key, such as for a store with `json` on a page, prepares no options, and
           // the handle's `signIn` throws it, so the call itself never throws.
           const resolved = (() => {
@@ -449,7 +454,10 @@ export function passkey(options: passkey.Options = {}) {
             const session = context.session.get()
             return session ? Session.subject(session) : undefined
           }
-          const request = (available: boolean | Promise<boolean>) => {
+          const request = (
+            available: boolean | Promise<boolean>,
+            chainId?: number,
+          ) => {
             const requested = subject()
             // The change commits nothing. It reports a sign-out since the request, here or in
             // another tab, also one between a sign-in and now, whose user before and after is none.
@@ -457,20 +465,25 @@ export function passkey(options: passkey.Options = {}) {
             // The read of the mark runs beside the realms read and the chain's, and only the options
             // request awaits it.
             const selecting = select(parameters)
+            const target =
+              chainId === undefined ? loaded : Promise.resolve(chainId)
             const handle = Promise.all([
-              loaded,
+              target,
               import('../actions/passkey.js'),
-            ]).then(([chainId, PasskeyActions]) =>
-              PasskeyActions.prepare(config, {
-                accessKey: resolved.accessKey,
-                account: resolved.account,
-                available,
-                chainId,
-                challenge: parameters.challenge,
-                credentialId: parameters.credentialId,
-                mediation: parameters.mediation,
-                select: selecting,
-              }),
+            ]).then(([named, PasskeyActions]) =>
+              PasskeyActions.prepare(
+                { ...config, chainId: named },
+                {
+                  accessKey: resolved.accessKey,
+                  account: resolved.account,
+                  available,
+                  chainId: named,
+                  challenge: parameters.challenge,
+                  credentialId: parameters.credentialId,
+                  mediation: parameters.mediation,
+                  select: selecting,
+                },
+              ),
             )
             return {
               // Whether passkeys run on the page needs no chain, so only the options request waits
@@ -478,8 +491,13 @@ export function passkey(options: passkey.Options = {}) {
               available: Promise.resolve(available).catch(() => false),
               handle,
               // The handle's own later requests, such as after its options expire, keep this
-              // request's `select`, so a change since then needs a new handle.
-              stale: () => subject() !== requested || overtaken(),
+              // request's chain and `select`, so a change since then needs a new handle.
+              stale: (next: number | undefined) => {
+                if (next !== undefined && (chainId ?? chain) !== next)
+                  return true
+                if (fixed) return false
+                return subject() !== requested || overtaken()
+              },
             }
           }
           // Without `available`, the handle shares the read of `available` that runs, such as the
@@ -495,14 +513,15 @@ export function passkey(options: passkey.Options = {}) {
             signIn() {
               if (running) return running
               const current = (async (): Promise<passkey.signIn.ReturnType> => {
-                // The prepared request names its chain, which a switch since can leave. Until the
-                // stored selection loads, the change starts on the chain that it loads.
+                // The prepared request and the session change bind to the same chain at the start
+                // of sign-in. Until the stored selection loads, both wait on it.
+                const next = chain === undefined ? undefined : config.chainId
                 const change = context.session.change(
-                  chainId === undefined ? { loading: loaded } : { chainId },
+                  next === undefined ? { loading: loaded } : { chainId: next },
                 )
-                if (!fixed && prepared.stale())
+                if (prepared.stale(next))
                   // The realms read of the handle answered already, so the new options need none.
-                  prepared = request(await prepared.available)
+                  prepared = request(prepared.available, next)
                 const handle = await prepared.handle
                 const getFn = ceremony(change)
                 let call: 'account' | 'assertion' = 'assertion'
