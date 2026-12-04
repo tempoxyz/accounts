@@ -159,6 +159,7 @@ export function plugin(): Dialog {
                 entry.fail?.(error)
                 continue
               }
+              if (!entry.ready?.()) continue
               latest = entry.call
               for (const earlier of entries) {
                 if (earlier === entry) break
