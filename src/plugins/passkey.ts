@@ -626,16 +626,19 @@ export function passkey(options: passkey.Options = {}) {
           if (signal?.aborted) throw reason()
           // The request names the instance's chain, so the stored selection loads first. A failed
           // read keeps the chain. The change starts first, so a sign-out that starts during a read
-          // supersedes the sign-in. The read of the mark runs beside the chain's, and the options
-          // request awaits it beside the access key.
+          // supersedes the sign-in. The read of the mark and the action module load beside the
+          // chain read, so an abort during any of them sends no options request.
           const loading = context.chain.load().catch(() => undefined)
           const change = context.session.change({ loading })
           const selecting = select(parameters)
-          await loading
-          // An abort during the read of the chain sends no options request.
+          const [, selected, PasskeyActions] = await Promise.all([
+            loading,
+            selecting,
+            import('../actions/passkey.js'),
+          ])
+          // An abort during the reads or module load sends no options request.
           if (signal?.aborted) throw reason()
           const account = SignIn.withAccount(context, parameters)
-          const PasskeyActions = await import('../actions/passkey.js')
           const result = await PasskeyActions.signIn(config, {
             accessKey: SignIn.accessKey(context, parameters.accessKey, {
               account: parameters.account,
@@ -647,7 +650,7 @@ export function passkey(options: passkey.Options = {}) {
             credentialId: parameters.credentialId,
             getFn: ceremony(change, signal),
             mediation: parameters.mediation,
-            select: selecting,
+            select: selected,
           }).catch((error: unknown) =>
             // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
             // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.

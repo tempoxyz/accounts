@@ -90,6 +90,69 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn rejects with the reason of a signal that aborts after the chain read while the sign-out mark and passkey module load, and sends no options request', async () => {
+    const requests: string[] = []
+    const memory = Store.memory()
+    const controller = new AbortController()
+    const reason = new Error('The user left the sign-in form.')
+    let releaseMark: (() => void) | undefined
+    const readingMark = new Promise<void>((resolve) => {
+      releaseMark = resolve
+    })
+    let holdMark = false
+    let markReached: (() => void) | undefined
+    const reachedMark = new Promise<void>((resolve) => {
+      markReached = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.from({
+        getItem: async (key) => {
+          if (holdMark && key.endsWith(':signed-out')) {
+            markReached!()
+            await readingMark
+          }
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    // Load the stored chain first so `await loading` finishes before the sign-out mark read settles.
+    await accounts.session.get()
+    holdMark = true
+
+    const pending = accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+    await reachedMark
+    // Let `await loading` resume past its pre-import abort check while the mark read is still open.
+    await Promise.resolve()
+    await Promise.resolve()
+    controller.abort(reason)
+    releaseMark!()
+    const error = await pending
+
+    expect({
+      aborted: error === reason,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": true,
+        "requests": [],
+      }
+    `)
+  })
+
   test('signIn rejects with the reason of a signal that aborts during the read of the chain, and sends no options request', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
