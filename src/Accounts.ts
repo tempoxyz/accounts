@@ -3672,7 +3672,7 @@ export function create<
                       Api.grant(config, current.accessToken).resource
                     ) {
                       const latest = await context.session
-                        .reload()
+                        .reload({ hooks: true })
                         .catch(() => current)
                       if (!latest) return { cause: error }
                       if (Session.subject(latest) !== subject)
