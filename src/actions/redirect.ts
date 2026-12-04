@@ -662,10 +662,13 @@ async function redeem(auth: Config, options: redeem.Options) {
       throw new RequestError({
         cause: error,
         code: error.code,
+        field: error.field,
         message:
           "Refused client authentication: the issuer does not accept the app's `clientSecret` or `clientAssertion` for its `clientId`. Check them, then sign in again.",
+        meta: error.meta,
         signedIn: true,
         status: error.status,
+        uri: error.uri,
       })
     if (error instanceof RequestError) throw signedIn(error)
     // The user signed in on Tempo ID's pages, so the error is `signedIn` too, which ends the app's

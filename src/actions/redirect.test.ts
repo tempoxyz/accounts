@@ -294,7 +294,11 @@ describe('handleCallback', () => {
   test('names the fix of a refused client authentication, and keeps the description of a refusal with a reason', async () => {
     const secret = 'client-secret'
     const refusals = [
-      { error: 'invalid_client', error_description: 'invalid client_secret' },
+      {
+        error: 'invalid_client',
+        error_description: 'invalid client_secret',
+        error_uri: 'https://id.example.com/errors/invalid_client',
+      },
       {
         error: 'invalid_client',
         error_description: 'The app is not registered.',
@@ -338,6 +342,7 @@ describe('handleCallback', () => {
                 reason: error.reason,
                 signedIn: error.signedIn,
                 status: error.status,
+                uri: error.uri,
               }
             : String(error),
         )
@@ -362,6 +367,7 @@ describe('handleCallback', () => {
           "reason": undefined,
           "signedIn": true,
           "status": 401,
+          "uri": "https://id.example.com/errors/invalid_client",
         },
         {
           "cause": false,
@@ -371,6 +377,7 @@ describe('handleCallback', () => {
           "reason": "invalid_client",
           "signedIn": true,
           "status": 401,
+          "uri": undefined,
         },
       ]
     `)
