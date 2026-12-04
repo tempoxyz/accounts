@@ -199,9 +199,13 @@ describe('machines.sheet', () => {
     loaded.send({ resources: false, trusted: true, type: 'embed.loaded' })
     loaded.send({ activated: false, type: 'embed.popup' })
 
-    expect(before).toBeUndefined()
-    expect(machines.failure(loading.getSnapshot())).toBe('unavailable')
-    expect(machines.failure(loaded.getSnapshot())).toBe('popup')
+    expect(before).toMatchInlineSnapshot(`undefined`)
+    expect(machines.failure(loading.getSnapshot())).toMatchInlineSnapshot(
+      `"unavailable"`,
+    )
+    expect(machines.failure(loaded.getSnapshot())).toMatchInlineSnapshot(
+      `"popup"`,
+    )
   })
 
   test("opens a method's offered popup with the method at Continue", () => {

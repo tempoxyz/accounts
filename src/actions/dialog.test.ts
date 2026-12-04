@@ -220,9 +220,20 @@ describe('machines.dialog', () => {
       actor.send({ entry: entry('c'), type: 'preload' })
       actor.send({ failed: true, fits: false, type: 'take' })
 
-      expect(reloaded).toBe(true)
-      expect(closed).toEqual(['a', 'c'])
-      expect(taken).toEqual([false, true, false])
+      expect(reloaded).toMatchInlineSnapshot(`true`)
+      expect(closed).toMatchInlineSnapshot(`
+        [
+          "a",
+          "c",
+        ]
+      `)
+      expect(taken).toMatchInlineSnapshot(`
+        [
+          false,
+          true,
+          false,
+        ]
+      `)
     })
     test('keeps the replacement of a failed frame for a sign-in that would show it', () => {
       const closed: (string | undefined)[] = []
@@ -242,10 +253,22 @@ describe('machines.dialog', () => {
       actor.send({ entry: entry('b'), type: 'preload' })
       actor.send({ failed: true, fits: true, type: 'take' })
 
-      expect(after).toBe(false)
-      expect(machines.reloaded(actor.getSnapshot())).toBe(true)
-      expect(closed).toEqual(['a', 'b'])
-      expect(taken).toEqual([false, false])
+      expect(after).toMatchInlineSnapshot(`false`)
+      expect(machines.reloaded(actor.getSnapshot())).toMatchInlineSnapshot(
+        `true`,
+      )
+      expect(closed).toMatchInlineSnapshot(`
+        [
+          "a",
+          "b",
+        ]
+      `)
+      expect(taken).toMatchInlineSnapshot(`
+        [
+          false,
+          false,
+        ]
+      `)
     })
   })
 
