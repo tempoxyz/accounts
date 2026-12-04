@@ -629,6 +629,118 @@ describe('backend', () => {
     `)
   })
 
+  test.each([
+    {
+      name: 'an ended marker',
+      value: () => ({ expiresAt: 0 }),
+    },
+    {
+      name: 'a session that an earlier release stored with its access key as key',
+      value: (accessToken: string) => {
+        const { accessKey, ...rest } = session({ expiry: 60 })
+        return { ...rest, accessToken, key: accessKey, sid: 'sid_2' }
+      },
+    },
+  ])(
+    'keeps the expiry of $name that another instance writes under the ID after the end reads the replacement that a logout token ends',
+    async ({ value }) => {
+      const database = new PGlite()
+      await database.exec(
+        'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
+      )
+      const base = Store.postgres({
+        query: (text, values) => database.query(text, [...values]),
+      })
+      const config = Accounts.from({ clientId: 'https://app.example.com' })
+      const other = BackendSessions.create(config, { store: base })
+      const third = BackendSessions.create(config, { store: base })
+      const part = (value: unknown) =>
+        Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+      const idToken = [
+        part({ alg: 'RS256' }),
+        part({ sid: 'sid_1' }),
+        'signature',
+      ].join('.')
+      // Both sessions hold tokens that Tempo ID issued in the same second.
+      const accessToken = [
+        part({ alg: 'RS256' }),
+        part({ iat: Math.floor(Date.now() / 1000) }),
+        'signature',
+      ].join('.')
+      const id = 'session_1'
+      const closes: (readonly BackendSessions.Entry[])[] = []
+      let replaced = false
+      let later: string | undefined
+      // Another instance saves and links a session under the ID once the end deletes the ended one.
+      // A third instance closes the index at a logout token once the end drops the entry.
+      const store = Store.from({
+        ...base,
+        async removeItem(key) {
+          await base.removeItem(key)
+          if (key !== `tempo-id:session:${id}` || replaced) return
+          replaced = true
+          const replacement = {
+            ...session({ expiry: 60 }),
+            accessToken,
+            idToken,
+          }
+          await other.save({ id, session: replacement })
+          await other.link({
+            expiresAt: BackendSessions.expiresAt(replacement),
+            id,
+            issuedAt: BackendSessions.issuedAt(accessToken),
+            sid: 'sid_1',
+          })
+        },
+        // Once the end reads the replacement and restores its entry, another instance writes the value
+        // under the ID.
+        async update(key, fn) {
+          const result = await base.update!(key, fn)
+          if (key !== 'tempo-id:sid:sid_1' || !replaced) return result
+          if (closes.length === 0)
+            closes.push(await third.close({ sid: 'sid_1' }))
+          else if (!later) {
+            later = [
+              part({ alg: 'RS256' }),
+              part({ iat: Math.floor(Date.now() / 1000) + 10 }),
+              'signature',
+            ].join('.')
+            await base.setItem(`tempo-id:session:${id}`, value(later), {
+              expiresAt: Date.now() + 60_000,
+            })
+          }
+          return result
+        },
+      })
+      const sessions = BackendSessions.create(config, { store })
+      await sessions.save({
+        id,
+        session: { ...session({ expiry: 60 }), accessToken, idToken },
+      })
+      await sessions.link({
+        id,
+        issuedAt: BackendSessions.issuedAt(accessToken),
+        sid: 'sid_1',
+      })
+
+      await sessions.end({ id, revoke: false })
+      const { rows } = await database.query<{ expires_at: number | null }>(
+        'select expires_at from tempo_id_store where key = $1',
+        [`tempo-id:session:${id}`],
+      )
+
+      expect({
+        expires: typeof rows[0]?.expires_at,
+        written: later !== undefined,
+      }).toMatchInlineSnapshot(`
+      {
+        "expires": "number",
+        "written": true,
+      }
+    `)
+    },
+  )
+
   test('ends the replacement that a logout token ends, also after a refresh of another instance rotates its tokens past the read of the end', async () => {
     const database = new PGlite()
     await database.exec(

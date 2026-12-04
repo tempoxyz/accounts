@@ -262,12 +262,32 @@ export function create(
         'accessToken' in value &&
         typeof value.accessToken === 'string' &&
         !issuedAfter(issuedAt(value.accessToken), cutoff)
+      // The update writes a value that stays again, so it sets the value's own expiry: a session's,
+      // also of one that an earlier release stored with `key`, or an ended marker's.
+      const kept = (value: unknown) => {
+        if (holdsSession(value)) {
+          const legacy = value as Stored & { key?: StoredTempoId['accessKey'] }
+          return lifetime(
+            legacy.method === 'siwe' || legacy.accessKey || !legacy.key
+              ? legacy
+              : { ...legacy, accessKey: legacy.key },
+          )
+        }
+        if (
+          value &&
+          typeof value === 'object' &&
+          'expiresAt' in value &&
+          value.expiresAt === 0
+        )
+          return { expiresAt: Date.now() + pendingLifetime }
+        return {}
+      }
       if (store.update)
         await store.update(sessionKey(id), (value) =>
           ends(value)
             ? { result: undefined, value: undefined }
             : {
-                ...(value ? lifetime(value as Stored) : {}),
+                ...kept(value),
                 result: undefined,
                 value,
               },
