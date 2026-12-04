@@ -2377,7 +2377,10 @@ export function create<
   let refreshing: Promise<Session.Any | undefined> | undefined
   // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
-  let rotating: Promise<Session.Any | undefined> | undefined
+  // A refresh after a refusal adopts, so it can return stored tokens and send no request.
+  let rotating:
+    | { adopts: boolean; promise: Promise<Session.Any | undefined> }
+    | undefined
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
@@ -2565,12 +2568,25 @@ export function create<
    * token, and when its request read it, the refresh sends no request if another refresh saved
    * newer tokens since, such as one that started beside the refused request.
    */
-  const refresh = (options: Core.refresh.Options = {}) =>
-    (rotating ??= loadCore()
+  const refresh = (
+    options: Core.refresh.Options = {},
+  ): Promise<Session.Any | undefined> => {
+    const adopts = options.requestedAt !== undefined
+    // A refresh without a refusal asks for an exchange. It waits for a refresh that can skip one,
+    // and then sends its own.
+    if (rotating?.adopts && !adopts) {
+      const next = () => refresh(options)
+      return rotating.promise.then(next, next)
+    }
+    if (rotating) return rotating.promise
+    const promise = loadCore()
       .then((Core) => Core.refresh(context, options))
       .finally(() => {
-        rotating = undefined
-      }))
+        if (rotating?.promise === promise) rotating = undefined
+      })
+    rotating = { adopts, promise }
+    return promise
+  }
 
   /** Returns the user's Tempo Account, and saves one that the session's access token read. */
   const getAccount = async (parameters: Core.getAccount.Parameters = {}) => {
@@ -3165,7 +3181,7 @@ export function create<
           restoring = undefined
         }))
       },
-      refresh,
+      refresh: () => refresh(),
       status: {
         get: session.status.get,
         subscribe(listener: Parameters<typeof session.status.subscribe>[0]) {

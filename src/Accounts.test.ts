@@ -3512,6 +3512,119 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('sends its own refresh at a session.refresh beside a refusal whose refresh adopts the tokens that another context received', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    const requests: string[] = []
+    const user = { email: 'user@example.com', id: 'user_1' }
+    let refused = false
+    // The refresh after the refusal waits at its read of the stored session, until the test calls
+    // session.refresh.
+    let reading: () => void = () => {}
+    const read = new Promise<void>((resolve) => (reading = resolve))
+    let release: () => void = () => {}
+    const released = new Promise<void>((resolve) => (release = resolve))
+    const store = Store.from({
+      async getItem(key) {
+        if (key === name && refused) {
+          refused = false
+          reading()
+          await released
+        }
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          requests.push(`${request.method} ${pathname}`)
+          return Response.json({
+            access_token: 'access-token-new',
+            expires_in: 300,
+            refresh_token: 'refresh-token-new',
+            token_type: 'Bearer',
+          })
+        }
+        const authorization = request.headers.get('authorization')
+        requests.push(`${request.method} ${pathname} ${authorization}`)
+        if (authorization !== 'Bearer access-token')
+          return Response.json({ ok: true })
+        // Another context, such as another tab, refreshed during the request and saved its tokens.
+        await memory.setItem(name, {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token-other',
+              expiresAt: Date.now() + 300_000,
+              receivedAt: Date.now(),
+              refreshToken: 'refresh-token-other',
+              user,
+            }),
+          },
+          version: 0,
+        })
+        refused = true
+        return Response.json(
+          { error: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 290_000,
+          receivedAt: Date.now() - 10_000,
+          refreshToken: 'refresh-token',
+          user,
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const pending = accounts.session.fetch({
+      init: { body: 'note', method: 'POST' },
+      url: 'https://api.example.com/notes',
+    })
+    await read
+    const refreshed = accounts.session.refresh()
+    release()
+    const [response, session] = await Promise.all([pending, refreshed])
+
+    // The other context records no rotation of \`refresh-token\`, so the instance revokes it at the
+    // adoption, as at another context's sign-in.
+
+    expect({
+      accessToken: session?.accessToken,
+      requests: requests.toSorted(),
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token-new",
+        "requests": [
+          "POST /notes Bearer access-token",
+          "POST /notes Bearer access-token-other",
+          "POST /oauth2/revoke null",
+          "POST /oauth2/token",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
   test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.
