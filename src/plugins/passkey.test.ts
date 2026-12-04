@@ -132,7 +132,7 @@ describe('passkey', () => {
     holdMark = true
 
     const pending = accounts.passkey
-      .signIn({ accessKey: false, signal: controller.signal })
+      .signIn({ accessKey: { expiry: '1h' }, signal: controller.signal })
       .catch((error: unknown) => error)
     await reachedMark
     // Let `await loading` resume past its pre-import abort check while the mark read is still open.

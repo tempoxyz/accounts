@@ -626,20 +626,43 @@ export function passkey(options: passkey.Options = {}) {
           if (signal?.aborted) throw reason()
           // The request names the instance's chain, so the stored selection loads first. A failed
           // read keeps the chain. The change starts first, so a sign-out that starts during a read
-          // supersedes the sign-in. The read of the mark and the action module load beside the
-          // chain read, so an abort during any of them sends no options request.
+          // supersedes the sign-in.
+          //
+          // The action module loads beside the chain read, while the sign-out mark read runs beside
+          // access-key creation. An abort before the options request throws its reason and sends no
+          // request.
           const loading = context.chain.load().catch(() => undefined)
           const change = context.session.change({ loading })
           const selecting = select(parameters)
-          const [, selected, PasskeyActions] = await Promise.all([
+          // An abort before `PasskeyActions.signIn` leaves `selecting` unawaited, so swallow its rejection.
+          void selecting.catch(() => undefined)
+          const [, PasskeyActions] = await Promise.all([
             loading,
-            selecting,
             import('../actions/passkey.js'),
-          ])
-          // An abort during the reads or module load sends no options request.
-          if (signal?.aborted) throw reason()
+          ]).catch((error: unknown) => {
+            if (signal?.aborted) return change.fail(reason())
+            throw error
+          })
+          // An abort during the chain read or module load sends no options request.
+          if (signal?.aborted) return change.fail(reason())
           const account = SignIn.withAccount(context, parameters)
-          const result = await PasskeyActions.signIn(config, {
+          const requestConfig = signal
+            ? {
+                ...config,
+                fetch: (input: RequestInfo | URL, init?: RequestInit) => {
+                  const path = new URL(
+                    input instanceof Request ? input.url : input,
+                  ).pathname
+                  if (
+                    signal.aborted &&
+                    path.endsWith('/v1/auth/passkey/options')
+                  )
+                    throw reason()
+                  return (config.fetch ?? fetch)(input, init)
+                },
+              }
+            : config
+          const result = await PasskeyActions.signIn(requestConfig, {
             accessKey: SignIn.accessKey(context, parameters.accessKey, {
               account: parameters.account,
               challenge: parameters.challenge !== undefined,
@@ -650,7 +673,7 @@ export function passkey(options: passkey.Options = {}) {
             credentialId: parameters.credentialId,
             getFn: ceremony(change, signal),
             mediation: parameters.mediation,
-            select: selected,
+            select: selecting,
           }).catch((error: unknown) =>
             // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
             // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.
