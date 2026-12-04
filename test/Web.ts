@@ -42,6 +42,14 @@ export type Key = {
   id: `0x${string}`
 }
 
+/** The options that the dialog page passes to `pay.preload` at its start. */
+export type Payment = {
+  /** The Tempo Account that the payment pays from. Defaults to the session's. */
+  account?: `0x${string}` | undefined
+  /** The chain of the payment. Defaults to the instance's. */
+  chainId?: number | undefined
+}
+
 /** The console error that the browser logs for a response with each failure status. */
 export const consoleErrors = {
   400: 'Failed to load resource: the server responded with a status of 400 (Bad Request)',
@@ -188,6 +196,7 @@ export function url(options: url.Options = {}) {
     funding,
     origin = Apps.web.url,
     path = Apps.web.paths.custom,
+    payment,
     typedData,
     ...query
   } = options
@@ -196,6 +205,11 @@ export function url(options: url.Options = {}) {
     params.set('accessKey', accessKey ? Json.stringify(accessKey) : 'false')
   if (deposit) params.set('deposit', JSON.stringify(deposit))
   if (funding) params.set('funding', JSON.stringify(funding))
+  if (payment)
+    params.set(
+      'payment',
+      typeof payment === 'string' ? payment : JSON.stringify(payment),
+    )
   if (typedData) params.set('typedData', Json.stringify(typedData))
   return `${origin}${path}?${params}`
 }
@@ -231,8 +245,11 @@ export declare namespace url {
     origin?: string
     /** The dialog page's plugin option `par`: `1` pushes each request, and `0` sets `par: false`. */
     par?: '0' | '1'
-    /** `preload` for the dialog page's `pay.preload` of 150 OUSD right after `Accounts.create`. */
-    payment?: 'preload'
+    /**
+     * `preload` for the dialog page's `pay.preload` of 150 OUSD right after `Accounts.create`, or
+     * options added to that call.
+     */
+    payment?: 'preload' | Payment
     /** The page's path. Defaults to the custom page. */
     path?: string
     /** `1` for the wagmi page's config of the `wagmi` plugin, in place of the connector's. */
