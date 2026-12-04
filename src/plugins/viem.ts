@@ -1767,16 +1767,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
-       * Returns whether `token` pays network fees on the chain of `options.chainId`: a TIP-20 token
-       * of the `USD` currency, read through `options.transport` in one round.
+       * Returns whether `token` pays the network fees of `options.account` on the chain of
+       * `options.chainId`, for a transaction that names no fee token: the account's fee token of the
+       * fee manager, if it sets one, else whether `token` is a TIP-20 token of the `USD` currency.
+       * Both reads run through `options.transport` in one round.
        */
       async function pays(
         token: `0x${string}`,
-        options: { chainId: number; transport: Transport },
+        options: {
+          account: `0x${string}`
+          chainId: number
+          transport: Transport
+        },
       ) {
-        const { chainId, transport } = options
+        const { account, chainId, transport } = options
         const client = createClient({ chain: chainOf(chainId), transport })
-        const { currency } = await Actions.token.getMetadata(client, { token })
+        const [preferred, { currency }] = await Promise.all([
+          Actions.fee.getUserToken(client, { account }),
+          Actions.token.getMetadata(client, { token }),
+        ])
+        if (preferred) return Address.isEqual(preferred.address, token)
         return currency === 'USD'
       }
 
@@ -1799,19 +1809,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /**
        * Returns the fee allowance that a deposit of `token` holds besides a call, in base units:
        * {@link Retry.fees} if `options.feeToken` is `token`, or without `options.feeToken`, if
-       * `token` pays network fees, else `0n`. A failed read returns `0n`.
+       * `token` pays the network fees of `options.account`, else `0n`. A failed read returns `0n`.
        */
       async function fee(
         token: `0x${string}`,
         options: {
+          account: `0x${string}`
           chainId: number
           feeToken: `0x${string}` | undefined
           transport: Transport
         },
       ) {
-        const { chainId, feeToken, transport } = options
+        const { account, chainId, feeToken, transport } = options
         if (feeToken) return Address.isEqual(feeToken, token) ? Retry.fees : 0n
-        const paying = await pays(token, { chainId, transport }).catch(
+        const paying = await pays(token, { account, chainId, transport }).catch(
           () => false,
         )
         return paying ? Retry.fees : 0n
@@ -2414,9 +2425,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         })
         // Whether `limits` hold a named spend within a fee allowance of its whole limit, which the
         // fee takes. The limit of a token that pays the transaction's fee pays the fee too: the
-        // call's `feeToken`, its `chain.feeToken`, or the client's, else the token of the spend if
-        // it is a `USD` stablecoin. A relay or distinct `feePayer` pays no fee from the account.
-        // Only that band reads the token.
+        // call's `feeToken`, its `chain.feeToken`, or the client's, else the account's fee token of
+        // the fee manager, else the token of the spend if it is a `USD` stablecoin. A relay or
+        // distinct `feePayer` pays no fee from the account. Only that band reads the token.
         let paying = options.paying
         const band = async (limits: Parameters<typeof Retry.within>[0]) =>
           !!named &&
@@ -2424,9 +2435,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           !Retry.within(limits, { fees: Retry.fees, parameters: named }) &&
           (feeToken
             ? Address.isEqual(feeToken, named.token)
-            : await (paying ??= pays(named.token, { chainId, transport }).catch(
-                () => false,
-              )))
+            : await (paying ??= pays(named.token, {
+                account: address,
+                chainId,
+                transport,
+              }).catch(() => false)))
         // Returns the session, once it holds the user and account that failed. The retry sends only
         // from the account that failed, and the session can change to another user or account
         // during the read of `band`.
@@ -2547,7 +2560,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // screen, so it adds no round trip to a deposit page.
         // The fee that the deposit holds besides the balance that the node names, which names the
         // call alone. The fee token pays the fee: the call's `feeToken`, its `chain.feeToken`, or
-        // the client's, else the token of the refusal if it is a `USD` stablecoin. A relay or
+        // the client's, else the account's fee token of the fee manager, else the token of the
+        // refusal if it is a `USD` stablecoin. A relay or
         // distinct `feePayer` pays no fee from the account. A shortfall that a shared deposit left
         // holds the fee already. The read runs beside the balance read and the screen's chunk.
         const allowance =
@@ -2556,6 +2570,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           !sponsored &&
           !options.inclusive
             ? fee(failure.token, {
+                account: address,
                 chainId,
                 feeToken,
                 transport: options.transport,
