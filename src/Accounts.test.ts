@@ -6423,6 +6423,149 @@ describe('session.refresh', () => {
     `)
   }, 60_000)
 
+  test('joins the replay window of a send that a process beside the holder of the own lock of the store starts during the client assertion', async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, whose own lock another process runs beside, as after its
+    // lock rejected or the lease of this holder lapsed.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      lock: (_key, fn) => fn(),
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })
+    // The other process sends the token 19 seconds before, and records it during the first client
+    // assertion. Its host's clock can run 1 second behind, so the window ends 21 seconds after.
+    const sentAt = Date.now() - 19_000
+    let recorded = false
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        if (recorded) return 'client-assertion'
+        recorded = true
+        await store.setItem(`${name}:rotated`, [{ at: sentAt, from, sentAt }])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    const rotations = (await store.getItem(`${name}:rotated`)) as
+      | readonly { sentAt?: number | undefined }[]
+      | undefined
+    expect({
+      sentAt: rotations?.[0]?.sentAt === sentAt,
+      withinWindow: sends.every((at) => at - sentAt <= 21_000),
+    }).toMatchInlineSnapshot(`
+      {
+        "sentAt": true,
+        "withinWindow": true,
+      }
+    `)
+  }, 60_000)
+
+  test('keeps the record of a newer pending send that the rotations read again at the first fetch hold, on a store without a lock', async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, such as a database, without a lock.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })
+    // Another process sent the token 19 seconds ago. During the first client assertion, a third
+    // process sends it again and records its newer send.
+    const sentAt = Date.now() - 19_000
+    await store.setItem(`${name}:rotated`, [{ at: sentAt, from, sentAt }])
+    let newer: number | undefined
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        if (newer !== undefined) return 'client-assertion'
+        newer = Date.now()
+        await store.setItem(`${name}:rotated`, [
+          { at: newer, from, sentAt: newer },
+        ])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    const rotations = (await store.getItem(`${name}:rotated`)) as
+      | readonly { sentAt?: number | undefined }[]
+      | undefined
+    expect({
+      sentAt: rotations?.[0]?.sentAt === newer,
+      withinWindow: sends.every((at) => at - sentAt <= 21_000),
+    }).toMatchInlineSnapshot(`
+      {
+        "sentAt": true,
+        "withinWindow": true,
+      }
+    `)
+  }, 60_000)
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
