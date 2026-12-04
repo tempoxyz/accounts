@@ -23,22 +23,23 @@ export function get(clientId: string | undefined): Store | undefined {
   // An instance connects when it is created, before the file store's module loads, so the store
   // connects through the registry that `Store.file` shares, by the file's absolute path. A home
   // directory that cannot be read connects nothing, and the first read of the file store fails.
-  const path = (() => {
+  const file = (() => {
     try {
-      return Node.resolve(Node.file(node), node)
+      return Node.absolute(Node.file(node), node)
     } catch {
       return undefined
     }
   })()
+  const path = file && Node.resolve(file, node)
 
   let loading: Promise<Store> | undefined
 
   /** Loads the file store once. A failed load lets the next call try again. */
   function load() {
-    // The file store takes the path that `connect` uses, so a CLI that changes its working
+    // The file store takes the file that `connect` names, so a CLI that changes its working
     // directory before the first read keeps one file under a relative `TEMPO_HOME`.
     loading ??= import('../stores/File.js')
-      .then((module) => module.create(path))
+      .then((module) => module.create(file))
       .catch((error: unknown) => {
         loading = undefined
         throw error

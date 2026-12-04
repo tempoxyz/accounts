@@ -63,11 +63,24 @@ export function modules() {
 
 /**
  * Returns the absolute form of `path`, with the user's home directory in place of a leading `~/`,
- * as `Store.file` reads and writes it. Throws when the home directory cannot be read, such as for a
- * user without a passwd entry and without `HOME`.
+ * as `Store.file` reads and writes it. The working directory or the home directory goes in front
+ * of the path, which keeps its `..` and its separators, so the OS follows a symlink before a `..`
+ * as for the path itself. Throws when the home directory cannot be read, such as for a user without
+ * a passwd entry and without `HOME`.
+ */
+export function absolute(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
+  const { Os, Path } = node
+  const full = path.startsWith('~/')
+    ? `${Os.homedir()}${Path.sep}${path.slice(2)}`
+    : path
+  if (Path.isAbsolute(full)) return full
+  return `${process.cwd()}${Path.sep}${full}`
+}
+
+/**
+ * Returns the normalized absolute form of `path`, which names the file of `absolute` in the
+ * registry that connects the stores of one file.
  */
 export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
-  const { Os, Path } = node
-  if (!path.startsWith('~/')) return Path.resolve(path)
-  return Path.resolve(Os.homedir(), path.slice(2))
+  return node.Path.resolve(absolute(path, node))
 }

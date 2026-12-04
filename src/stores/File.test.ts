@@ -888,4 +888,55 @@ describe('Store.file', () => {
       }
     `)
   })
+
+  test('behavior: a path keeps its `..` after a symlink, so the OS follows the symlink first', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.mkdir(Path.join(directory, 'q', 'sub'), { recursive: true })
+    await Fs.symlink(
+      Path.join(directory, 'q', 'sub'),
+      Path.join(directory, 'p', 'link'),
+    )
+    const store = File.create(`${directory}/p/link/../store.json`)
+    await store.setItem('session', 'session-1')
+    const files = {
+      p: (await Fs.readdir(Path.join(directory, 'p'))).sort(),
+      q: (await Fs.readdir(Path.join(directory, 'q'))).sort(),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "p": [
+          "link",
+        ],
+        "q": [
+          "store.json",
+          "sub",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: a `~/` path with a second separator stays in the home directory', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const before = process.env.HOME
+    process.env.HOME = directory
+    try {
+      const store = File.create('~//store.json')
+      await store.setItem('session', 'session-1')
+      expect(await store.getItem('session')).toBe('session-1')
+    } finally {
+      if (before === undefined) delete process.env.HOME
+      else process.env.HOME = before
+    }
+    const names = await Fs.readdir(directory)
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(names).toMatchInlineSnapshot(`
+      [
+        "store.json",
+      ]
+    `)
+  })
 })

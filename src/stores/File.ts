@@ -133,7 +133,7 @@ export function create(path?: string): Store.Store {
   const file = (() => {
     const file = path ?? Node.file(modules)
     if (file.startsWith('~/')) return file
-    return modules.Path.resolve(file)
+    return Node.absolute(file, modules)
   })()
 
   // Writes run in order, so a later write never lands before an earlier one.
@@ -169,8 +169,7 @@ export function create(path?: string): Store.Store {
   /** Returns the absolute path, with `~/` in place of the user's home directory. */
   function resolve() {
     if (!file.startsWith('~/')) return file
-    const { Os, Path } = node()
-    return Path.resolve(Os.homedir(), file.slice(2))
+    return Node.absolute(file, node())
   }
 
   /**
