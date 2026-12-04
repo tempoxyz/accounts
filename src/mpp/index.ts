@@ -765,13 +765,18 @@ export function mpp(options: mpp.Options = {}) {
        * before each signature, and the payer is not cached. With `signing.balance` off, a
        * subscription reads no balance before its dialog. With `signing.page`, Tempo ID's payment page
        * pays a charge of the instance's session that no access key pays, in a page, and an abort of
-       * `signing.signal` closes it. A payer with a signal is not cached.
+       * `signing.signal` closes it. A payer with a signal is not cached. With `signing.resend` off, the
+       * identity never resends a refused request, as for a streamed body.
        */
       /**
        * Returns the prover of the instance's session for `options.identity`, or `undefined` without
        * it. Each request reads the session's current tokens, and none once `ended` returns true.
+       * With `options.resend` off, the prover never resends a refused request.
        */
-      function prover(ended: () => boolean) {
+      function prover(
+        ended: () => boolean,
+        options: { resend?: boolean | undefined } = {},
+      ) {
         if (!scope) return undefined
         const read = async () => {
           if (ended()) throw new Accounts.SignedOutError()
@@ -796,7 +801,7 @@ export function mpp(options: mpp.Options = {}) {
             },
             scope,
           })
-        return {
+        const identity = {
           ...from(''),
           async prove(request, attempt) {
             // An endpoint without mppx's `requiresAuth` takes the credential in `Authorization`,
@@ -855,6 +860,12 @@ export function mpp(options: mpp.Options = {}) {
             return {}
           },
         } satisfies ReturnType<typeof TempoId.Client.prover>
+        // mppx copies each request of a prover with `retry` before it sends it, so it can resend
+        // it. A copy of a streamed body holds the whole upload in memory, so a request that cannot
+        // go again takes the prover without `retry`.
+        return options.resend === false
+          ? { ...identity, retry: undefined }
+          : identity
       }
 
       function payer(
@@ -863,6 +874,7 @@ export function mpp(options: mpp.Options = {}) {
           balance?: boolean | undefined
           check?: (() => void) | undefined
           page?: boolean | undefined
+          resend?: boolean | undefined
           signal?: AbortSignal | undefined
         } = {},
       ) {
@@ -978,6 +990,7 @@ export function mpp(options: mpp.Options = {}) {
               ends !== started ||
               !held ||
               !Session.same(context.session.get(), held),
+            { resend: signing.resend },
           )
           return create({
             ...settings,
@@ -1039,7 +1052,9 @@ export function mpp(options: mpp.Options = {}) {
         // sends its identity, and each request reads its current tokens. They go only with this
         // payer's user: once the session ends or holds another user, the request carries none of
         // that user's tokens beside this payer's payment.
-        const identity = held ? prover(ended) : undefined
+        const identity = held
+          ? prover(ended, { resend: signing.resend })
+          : undefined
         // The access key can expire, and the session can end, while the request waits for its 402,
         // so the charge checks both again before the access key signs. The payer signs nothing
         // that the chain refuses, and nothing for a session that ended.
@@ -1173,6 +1188,7 @@ export function mpp(options: mpp.Options = {}) {
           held ? started : null,
           marks,
           paged,
+          signing.resend !== false,
         ])
         const existing = byAccessKey.get(name)
         if (existing) return existing
@@ -1255,7 +1271,7 @@ export function mpp(options: mpp.Options = {}) {
               await context.session.load()
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
-              return payer(overrides)
+              return payer(overrides, { resend: resendable(input, init) })
                 .fetch(input, init)
                 .catch((error: unknown) => {
                   throw revoked(error)
@@ -1280,6 +1296,7 @@ export function mpp(options: mpp.Options = {}) {
                 return await payer(overrides, {
                   balance,
                   page: true,
+                  resend: resendable(input, init),
                   signal: signalOf(input, init),
                 }).fetch(input, tracked)
               } catch (error) {
