@@ -9,6 +9,7 @@
 import { decodeJwt } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
+import * as Polyfill from 'whatwg-fetch'
 import * as Accounts from '../Accounts.js'
 import type { RequestError } from '../Accounts.js'
 import * as Api from './Api.js'
@@ -470,9 +471,14 @@ describe('refusesToken', () => {
   })
 
   test('refuses for a 401 whose JSON body names invalid_token, without a body stream', async () => {
-    const response = Response.json({ error: 'invalid_token' }, { status: 401 })
-    // The polyfill of React Native gives a response without a body stream.
-    Object.defineProperty(response, 'body', { value: null })
+    // React Native's fetch gives the `Response` of whatwg-fetch, which has no body stream.
+    const response = new Polyfill.Response(
+      JSON.stringify({ error: 'invalid_token' }),
+      {
+        headers: { 'content-type': 'application/json' },
+        status: 401,
+      },
+    )
 
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
   })
