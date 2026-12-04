@@ -4199,6 +4199,142 @@ describe('session.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('flashes no `reauthorizing` or `pending` status and skips signed-out store reads when `reauthorize` cannot run on a native redirect URI or third-party client ID', async () => {
+    const now = Date.now()
+    const ousd = '0x20c0000000000000000000006a37DA5C996874BE'
+    const expiredSession = Session.from({
+      accessKey: {
+        account: '0x1111111111111111111111111111111111111111',
+        chainId: 42431,
+        keyAuthorization: {
+          address: '0x2222222222222222222222222222222222222222',
+          chainId: '0xa5bf',
+          expiry: `0x${(Math.floor(now / 1000) - 60).toString(16)}`,
+          keyId: '0x2222222222222222222222222222222222222222',
+          keyType: 'secp256k1',
+          limits: [{ limit: '0x5f5e100', token: ousd }],
+          signature: {
+            r: '0x1',
+            s: '0x2',
+            type: 'secp256k1',
+            yParity: '0x0',
+          },
+        },
+        lifetime: 86_400,
+        privateKey:
+          '0x0000000000000000000000000000000000000000000000000000000000000001',
+      },
+      accessToken: 'access-token',
+      expiresAt: now + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const run = async (options: {
+      clientId: string
+      empty?: boolean
+      redirectUri?: string
+    }) => {
+      const memory = Store.memory()
+      const name = `tempo-id:session:${JSON.stringify(['http://127.0.0.1:9', options.clientId, 42431])}`
+      if (!options.empty)
+        await memory.setItem(name, {
+          state: { session: expiredSession },
+          version: 0,
+        })
+      const reads: string[] = []
+      const store = Store.from({
+        getItem(key) {
+          reads.push(key.replace(name, 'session'))
+          return memory.getItem(key)
+        },
+        local: true,
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      })
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: options.clientId,
+        redirectUri: options.redirectUri,
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      const statuses: string[] = []
+      accounts.session.status.subscribe((status, previous) =>
+        statuses.push(`${previous.status} > ${status.status}`),
+      )
+
+      await accounts.session.get({ reauthorize: true })
+      const firstReads = [...reads]
+      const firstStatuses = [...statuses]
+      reads.length = 0
+      statuses.length = 0
+
+      await accounts.session.get({ reauthorize: true })
+      return {
+        firstReads,
+        firstStatuses,
+        secondReads: reads,
+        secondStatuses: statuses,
+      }
+    }
+
+    const native = await run({
+      clientId: 'tempo-example-mobile',
+      redirectUri: 'xyz.tempo.example.mobile:/callback',
+    })
+    const nativeEmpty = await run({
+      clientId: 'tempo-example-mobile',
+      empty: true,
+      redirectUri: 'xyz.tempo.example.mobile:/callback',
+    })
+    const thirdParty = await run({
+      clientId: 'https://app.example',
+    })
+
+    expect({ native, nativeEmpty, thirdParty }).toMatchInlineSnapshot(`
+      {
+        "native": {
+          "firstReads": [
+            "session:chain",
+            "session",
+            "session",
+          ],
+          "firstStatuses": [
+            "pending > signedOut",
+          ],
+          "secondReads": [
+            "session",
+          ],
+          "secondStatuses": [],
+        },
+        "nativeEmpty": {
+          "firstReads": [
+            "session:chain",
+            "session",
+          ],
+          "firstStatuses": [
+            "pending > signedOut",
+          ],
+          "secondReads": [],
+          "secondStatuses": [],
+        },
+        "thirdParty": {
+          "firstReads": [
+            "session:chain",
+            "session",
+            "session",
+          ],
+          "firstStatuses": [
+            "pending > signedOut",
+          ],
+          "secondReads": [
+            "session",
+          ],
+          "secondStatuses": [],
+        },
+      }
+    `)
+  })
+
   test('authorizes once for two instances on one store that restore together, and the later one returns the earlier one’s session', async () => {
     const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
     const store = Store.memory()

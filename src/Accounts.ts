@@ -3369,7 +3369,23 @@ export function create<
             // An authorization that runs now, such as `accounts.authorize` beside a sign-in, sets
             // the session that the read returns, so a read without a session waits for it, in place
             // of a second authorization.
-            if (!reauthorize) {
+            // A third-party app signs in only on an approval page, so the visitor stays signed out,
+            // and the page shows its sign-in. Outside a browser without `redirectUri`, such as a
+            // CLI or a server, no page origin can serve as the redirect URI, so Tempo ID would
+            // refuse the authorization. `Api.page` counts a `location` getter that throws, as in
+            // Deno without `--location`, as no page. A redirect URI without a web origin, such as
+            // `myapp://callback`, names a native app, whose headless authorization Tempo ID refuses
+            // without a client attestation, which the instance never sends. Skipping the
+            // authorization before it starts avoids flashing `reauthorizing` or `pending` and
+            // avoids reading the signed-out mark from the store.
+            const ineligible =
+              reauthorize &&
+              typeof reauthorize !== 'function' &&
+              (ClientId.thirdParty(context.config.clientId) ||
+                (Api.page() === undefined &&
+                  (context.config.redirectUri === undefined ||
+                    Callback.native(context.config.redirectUri))))
+            if (!reauthorize || ineligible) {
               await restore()
               const loaded = await context.session.load()
               if (loaded || !(await context.session.settled())) return loaded
@@ -3382,23 +3398,6 @@ export function create<
               const authorizeParameters =
                 reauthorize === true ? {} : reauthorize
               return async () => {
-                // A third-party app signs in only on an approval page, so the visitor stays signed
-                // out, and the page shows its sign-in.
-                if (ClientId.thirdParty(context.config.clientId))
-                  return undefined
-                // Outside a browser without `redirectUri`, such as a CLI or a server, no page origin
-                // can serve as the redirect URI, so Tempo ID would refuse the authorization. The
-                // program signs in again, such as with the device grant. `Api.page` counts a
-                // `location` getter that throws, as in Deno without `--location`, as no page. A
-                // redirect URI without a web origin, such as `myapp://callback`, names a native app,
-                // whose headless authorization Tempo ID refuses without a client attestation, which
-                // the instance never sends. The app signs in again in an authentication sheet.
-                if (
-                  Api.page() === undefined &&
-                  (context.config.redirectUri === undefined ||
-                    Callback.native(context.config.redirectUri))
-                )
-                  return undefined
                 const change = context.session.change({ restore: true })
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'authorization' }),
