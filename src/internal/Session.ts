@@ -181,11 +181,13 @@ export type Change = {
      * holds it, which the record keeps. Absent, the record starts its own window now.
      */
     /**
-     * Whether another context can rotate the token without the lock, such as another process on a
-     * store without one. The record then reads the rotations again, since that rotation can end
-     * during the client assertion. Defaults to `false`.
+     * Returns the start of the replay window that the record keeps, from the pending rotation of the
+     * token that the store holds, or `undefined` to start its own window. Present where another
+     * context can send or rotate the token without the lock, such as another process on a store
+     * without one. The record then reads the rotations again, since that context can record its
+     * send or rotation during the client assertion. Takes the place of `sentAt`.
      */
-    reread?: boolean | undefined
+    join?: ((entry: Rotation | undefined) => number | undefined) | undefined
     sentAt?: number | undefined
   }) => Promise<void>
   /**
@@ -2038,17 +2040,25 @@ export function create(options: create.Options): create.ReturnType {
         },
         overtaken,
         refused: () => machines.refused({ current: context(), started }),
-        async prepare({ reread, sentAt } = {}) {
+        async prepare({ join, sentAt: given } = {}) {
           if (!options.sent || !store || !history) return
           const sent = options.sent
           // A write from the earlier read would drop a successor that another context recorded since.
           // After a failed read, the record starts from the earlier read.
           const known =
-            (reread ? await rotations.read() : undefined) ?? (await history)
+            (join ? await rotations.read() : undefined) ?? (await history)
           // A context without a shared lock, such as another process, can have rotated the token
           // already. Its record of the successor stays, and the refresh writes none.
           if (known?.some((entry) => entry.from === digest(sent) && entry.to))
             return
+          // The window of a send that another context recorded since the earlier read bounds this one.
+          const sentAt = join
+            ? join(
+                known?.find(
+                  (entry) => entry.from === digest(sent) && !entry.to,
+                ),
+              )
+            : given
           // The fetch follows the record at once, so a window that the record opens starts at the send.
           const entries = await rotations
             .write(known, { from: sent, sentAt: sentAt ?? Date.now() })

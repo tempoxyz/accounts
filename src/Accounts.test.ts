@@ -6280,6 +6280,80 @@ describe('session.refresh', () => {
     `)
   }, 60_000)
 
+  test('joins the replay window of a send that another process starts during the client assertion, on a store without a lock', async () => {
+    // Tempo ID answers no send, as during an outage.
+    let sends = 0
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends++
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, such as a database, without a lock.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Another process sent the token 19 seconds ago, and records it while the first client
+    // assertion runs. Its host's clock can run 1 second behind, so the window ends 21 seconds after.
+    const sentAt = Date.now() - 19_000
+    let recorded = false
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        if (recorded) return 'client-assertion'
+        recorded = true
+        await store.setItem(`${name}:rotated`, [
+          {
+            at: sentAt,
+            from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+            sentAt,
+          },
+        ])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    const rotations = (await store.getItem(`${name}:rotated`)) as
+      | readonly { sentAt?: number | undefined }[]
+      | undefined
+    expect({
+      sends,
+      sentAt: rotations?.[0]?.sentAt === sentAt,
+    }).toMatchInlineSnapshot(`
+      {
+        "sends": 2,
+        "sentAt": true,
+      }
+    `)
+  }, 60_000)
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')

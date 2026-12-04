@@ -160,10 +160,11 @@ export function refresh(
     // When the replay window of its sends started on this context's clock, while it runs. Its sends
     // started the window, so the retries here stay within it too. A store that only this device or
     // process holds reads one clock, and another host's clock can run behind this one.
-    const earlier = InternalSession.machines.replayStart({
+    const shared = spansContexts || context.config.store?.local === true
+    let earlier = InternalSession.machines.replayStart({
       entry: joined,
       now: Date.now(),
-      shared: spansContexts || context.config.store?.local === true,
+      shared,
     })
     /**
      * Returns when the replay window of the sent token started, or `undefined` before any send. The
@@ -187,10 +188,22 @@ export function refresh(
           // the DPoP proof, so its replay window starts at the send. A refresh whose record fails
           // sends no request.
           if (firstSentAt === undefined)
-            await change.prepare({
-              reread: !serialized,
-              sentAt: earlier === undefined ? undefined : joined?.sentAt,
-            })
+            await change.prepare(
+              serialized
+                ? { sentAt: earlier === undefined ? undefined : joined?.sentAt }
+                : {
+                    // Another context can record its send of the token during the client
+                    // assertion, so its window, as the record reads it again, bounds this send.
+                    join(entry) {
+                      earlier = InternalSession.machines.replayStart({
+                        entry,
+                        now: Date.now(),
+                        shared,
+                      })
+                      return earlier === undefined ? undefined : entry?.sentAt
+                    },
+                  },
+            )
           const start = windowStart()
           if (
             start !== undefined &&
