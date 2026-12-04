@@ -5488,41 +5488,40 @@ describe('session.refresh', () => {
     const server = Http.createServer((request, response) => {
       request.resume()
       sends.push(Date.now())
-      setTimeout(() => {
-        response.writeHead(503, { 'content-type': 'application/json' })
-        response.end('{"error":"temporarily_unavailable"}')
-      }, 100)
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const { port } = server.address() as AddressInfo
     const url = `http://127.0.0.1:${port}`
     const store = Store.memory()
-    await store.setItem(
-      `tempo-id:session:["${url}","https://tabs.example.com",1337]`,
-      {
-        state: {
-          session: Session.from({
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 3_600_000,
-            refreshToken: 'refresh-token',
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
       },
-    )
-    const first = Accounts.create({
-      chain: 1337,
-      clientId: 'https://tabs.example.com',
-      store,
-      url,
+      version: 0,
     })
-    // The second instance's client assertion ends 20.5 seconds after the first instance's first send.
-    const second = Accounts.create({
+    // Another instance sent the refresh token 19.5 seconds ago, and has no answer yet.
+    const sentAt = Date.now() - 19_500
+    await store.setItem(`${name}:rotated`, [
+      {
+        at: sentAt,
+        from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+        sentAt,
+      },
+    ])
+    // The client assertion ends after the replay window of the other instance's send.
+    const accounts = Accounts.create({
       async clientAssertion() {
-        await new Promise((resolve) =>
-          setTimeout(resolve, sends[0]! + 20_500 - Date.now()),
-        )
+        await expect
+          .poll(() => Date.now() - sentAt, { interval: 50, timeout: 5_000 })
+          .toBeGreaterThan(20_000)
         return 'client-assertion'
       },
       chain: 1337,
@@ -5530,10 +5529,9 @@ describe('session.refresh', () => {
       store,
       url,
     })
-    await Promise.all([first.session.get(), second.session.get()])
-    await first.session.refresh().catch(() => undefined)
+    await accounts.session.get()
 
-    const error = await second.session
+    const error = await accounts.session
       .refresh()
       .catch((error: Accounts.RequestError) => error.code)
       .finally(() => server.close())
@@ -5541,15 +5539,15 @@ describe('session.refresh', () => {
     expect({
       error,
       sends: sends.length,
-      status: second.session.status.get().status,
+      status: accounts.session.status.get().status,
     }).toMatchInlineSnapshot(`
       {
         "error": "temporarily_unavailable",
-        "sends": 4,
+        "sends": 0,
         "status": "signedIn",
       }
     `)
-  }, 60_000)
+  })
 
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
