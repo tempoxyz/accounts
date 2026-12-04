@@ -954,6 +954,67 @@ test.describe('dialog', () => {
     errors.splice(0)
   })
 
+  test('loads no default dialog chunk while mount reauthorization restores a session, and preloads after sign-out', async ({
+    capture,
+    code,
+    context,
+    email,
+    errors,
+    page,
+  }) => {
+    await page.goto(Web.url({ default: '1', path: Apps.web.paths.dialog }))
+
+    await test.step('signs in on the default dialog', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      expect(
+        (await Playwright.outcome(page, { name: 'Sign in' })).value,
+      ).toMatchObject({ email })
+      await capture('signed in')
+    })
+
+    await test.step('restores the session at mount on an empty memory store without loading the default dialog chunk', async () => {
+      await page.goto(`${url}?default=1&reauthorize=1&store=memory`)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            if (typeof requestIdleCallback === 'function')
+              requestIdleCallback(() => resolve(), { timeout: 1_500 })
+            else setTimeout(resolve, 0)
+          }),
+      )
+      await expect(Playwright.frame(page)).toHaveCount(0)
+
+      // Going offline verifies that the lazy dialog chunk was never fetched during restore.
+      await context.setOffline(true)
+      await Playwright.start(page, { name: 'Sign in' })
+      expect(
+        await Playwright.outcome(page, { name: 'Sign in', timeout: 2_000 }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: {
+          code: 'server_error',
+          name: 'Accounts.RequestError',
+          status: 0,
+        },
+      })
+      await expect(Playwright.frame(page)).toHaveCount(0)
+      await capture('restored without default dialog')
+    })
+
+    await test.step('loads the default dialog and preloads the frame after sign-out', async () => {
+      await context.setOffline(false)
+      await Playwright.start(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(Playwright.frame(page)).toHaveCount(1)
+      await capture('preloaded after sign-out')
+    })
+
+    // The browser logs the load of the dialog's code that failed offline.
+    errors.splice(0)
+  })
+
   test('pushes the request of a sign-in with `par`, and signs in in a popup', async ({
     capture,
     code,

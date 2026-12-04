@@ -34,28 +34,23 @@ export type Dialog = ReturnType<typeof dialog<{}>>
 
 /**
  * Returns the dialog plugin, whose module loads on the first call of an action. In a browser, the
- * module loads as the instance is created without a saved session or with an expired one, and once
- * the session ends. It then preloads the dialog's frame as `dialog()` does. A page that restores a
+ * module loads after the page renders and any mount authorization settles without a saved session
+ * or with an expired one, and once the session ends. It then preloads the dialog's frame as
+ * `dialog()` does. A page that restores a
  * live session, or renews an expired one through an authorization in progress, loads no code of
  * the dialog before the session ends or an action runs. A sign-in whose load of the module fails in
  * a browser without a connection throws as the loaded sign-in does offline. A revocation or a change
  * of an access key throws the same way.
  */
-export function plugin(options: plugin.Options = {}): Dialog {
-  const {
-    browser = typeof document !== 'undefined',
-    load: loadPlugin = () =>
-      import('./DefaultDialogLoader.js').then((module) => module.create()),
-    rendered: waitRendered = rendered,
-    visibility: hasVisibility = visibility,
-  } = options
+export function plugin(): Dialog {
   let loading: Promise<Dialog> | undefined
   // The loaded plugin, whose hooks run without a wait. A sign-in registers only once it loads.
   let loaded_plugin: Dialog | undefined
 
   /** Loads the dialog plugin once. A failed load, such as offline, lets the next call try again. */
   function load() {
-    loading ??= loadPlugin()
+    loading ??= import('./DefaultDialogLoader.js')
+      .then((module) => module.create())
       .then((loaded) => (loaded_plugin = loaded))
       .catch((error: unknown) => {
         loading = undefined
@@ -118,7 +113,7 @@ export function plugin(options: plugin.Options = {}): Dialog {
     // adds none either.
     extend(instance, context) {
       // The instance can be created outside a browser, such as on a server that renders the page.
-      if (!browser) return {}
+      if (typeof document === 'undefined') return {}
 
       // The run of the loaded plugin's `extend`, which preloads the frame, once for this instance.
       let extending: Promise<void> | undefined
@@ -153,7 +148,7 @@ export function plugin(options: plugin.Options = {}): Dialog {
       }
 
       // A browser without IntersectionObserver v2 loads the frame on every page, also with a session.
-      if (!hasVisibility()) {
+      if (!visibility()) {
         extend()
         return {}
       }
@@ -167,11 +162,13 @@ export function plugin(options: plugin.Options = {}): Dialog {
       }
       // The first load's `signedOut` ends no session: the page's authorization at mount can still
       // restore one, so the read below decides. Only the ends after the first load load the chunk.
-      const stop = context.session.status.subscribe((status) => {
-        if (status.status === 'pending') return
-        stop()
-        follow()
-      })
+      if (context.session.status.get().status === 'pending') {
+        const stop = context.session.status.subscribe((status) => {
+          if (status.status === 'pending') return
+          stop()
+          follow()
+        })
+      } else follow()
       // A page that restores a live session shows no sign-in, so it loads no code of the dialog until
       // the session ends. A failed read loads it, since the page then shows a sign-in. An
       // authorization that runs, such as the one of `react` at mount, can restore a session or renew
@@ -181,7 +178,7 @@ export function plugin(options: plugin.Options = {}): Dialog {
           if (session && !Session.expired(session)) return
           // The page starts its mount authorization as it renders, after this read, so the chunk
           // waits for the page first, as the loaded `dialog` plugin does.
-          await waitRendered()
+          await rendered()
           await context.session.settled()
           // Without an authorization, the instance can keep the expired session, which shows a
           // sign-in.
@@ -213,25 +210,12 @@ export function plugin(options: plugin.Options = {}): Dialog {
   }) as Dialog
 }
 
-export declare namespace plugin {
-  type Options = {
-    /** Whether the instance runs in a browser page. Defaults to `typeof document !== 'undefined'`. */
-    browser?: boolean | undefined
-    /** Loads the dialog plugin chunk. Defaults to importing `DefaultDialogLoader`. */
-    load?: (() => Promise<Dialog>) | undefined
-    /** Waits for the page to render before checking for an authorization in progress. */
-    rendered?: (() => Promise<void>) | undefined
-    /** Returns whether IntersectionObserver v2 visibility is available. */
-    visibility?: (() => boolean) | undefined
-  }
-}
-
 /** The actions of the dialog plugin. */
 type Actions = ReturnType<NonNullable<Dialog['actions']>>
 
 /**
- * Waits until the page finishes its load and a turn after it, so an authorization that runs at
- * mount starts before the default dialog loads its chunk.
+ * Resolves once the page finishes its load and its main thread is idle (within 1 second), so an
+ * authorization that runs at mount starts before the default dialog loads its chunk.
  */
 async function rendered() {
   if (document.readyState !== 'complete')
