@@ -3,12 +3,11 @@
  * after the sign-in. Every instance holds it, so an app passes it only to set its options.
  * @module
  */
-import * as AccountActions from '../actions/account.js'
 import * as FundingActions from '../actions/funding.js'
 import { GuestSessionError, LocalSessionError } from '../Accounts.js'
 import * as ClientId from '../internal/ClientId.js'
-import * as Core from '../internal/Core.js'
 import * as Popup from '../internal/Popup.js'
+import * as Refresh from '../internal/Refresh.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 
@@ -125,6 +124,7 @@ export function funding(options: funding.Options = {}) {
             throw new AddressRequiredError()
           }
 
+          const AccountActions = await import('../actions/account.js')
           const account = await AccountActions.get(context.config, {
             accessToken: await accessToken(context, { session }),
             chain: chainId,
@@ -325,7 +325,7 @@ async function accessToken(
     throw new SignedOutError()
   }
 
-  const refreshed = await Core.refresh(context, { margin: refreshMargin })
+  const refreshed = await Refresh.refresh(context, { margin: refreshMargin })
   if (!Session.same(refreshed, session)) throw new SignedOutError()
   return refreshed.accessToken
 }

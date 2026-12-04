@@ -7,11 +7,12 @@
  */
 import { Address, Base64, Bytes, Hex } from 'ox'
 import type { Authentication, Types } from 'ox/webauthn'
-import type {
-  RpcTransactionReceipt,
-  TransactionReceipt,
-  TypedData,
-  TypedDataDefinition,
+import {
+  formatTransactionReceipt,
+  type RpcTransactionReceipt,
+  type TransactionReceipt,
+  type TypedData,
+  type TypedDataDefinition,
 } from 'viem'
 import {
   type ActorRefFrom,
@@ -30,8 +31,8 @@ import {
   SupersededError,
 } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
-import type * as AccessKey from '../internal/AccessKey.js'
-import type * as ApiAccount from '../internal/ApiAccount.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
+import * as AccessKey from '../internal/AccessKey.js'
 import * as Callback from '../internal/Callback.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Payment from '../internal/Payment.js'
@@ -427,7 +428,6 @@ export async function get(
   })()
   const [account] = tempo
   if (!account) return undefined
-  const ApiAccount = await import('../internal/ApiAccount.js')
   return ApiAccount.tempoAccount(account, { getFn: options.getFn })
 }
 
@@ -766,7 +766,9 @@ export async function pay_preload(
   payPreloads.set(auth, entry)
   entry.ready = (async () => {
     // A chunk that fails to load leaves no frame, and `pay` loads its own.
-    const Sheet = await import('../internal/Sheet.js').catch(() => undefined)
+    const Sheet = await import('../internal/SheetLoader.js').catch(
+      () => undefined,
+    )
     // A script that runs before the body parses, such as one in the head, loads once it parses.
     if (!document.body)
       await new Promise((resolve) =>
@@ -1204,10 +1206,8 @@ export async function revokeAccessKey<
   const body = await Api.json<{ receipt?: RpcTransactionReceipt | undefined }>(
     response,
   )
-  if (!body.receipt) return null as revokeAccessKey.ReturnType<mode>
-  const { formatTransactionReceipt } = await import('viem')
-  return formatTransactionReceipt(
-    body.receipt,
+  return (
+    body.receipt ? formatTransactionReceipt(body.receipt) : null
   ) as revokeAccessKey.ReturnType<mode>
 }
 
@@ -1370,11 +1370,8 @@ export async function revokeAccessKeys(
       await Api.post(auth, path, { json: { ...json, passkey: { assertion } } }),
     )
   })()
-  const receipt = body.receipt
-    ? (await import('viem')).formatTransactionReceipt(body.receipt)
-    : null
   return {
-    receipt,
+    receipt: body.receipt ? formatTransactionReceipt(body.receipt) : null,
     revoked: body.revoked,
   }
 }
@@ -1739,7 +1736,6 @@ export async function updateAccessKey<
       },
     }),
   )
-  const { formatTransactionReceipt } = await import('viem')
   return formatTransactionReceipt(
     body.receipt,
   ) as updateAccessKey.ReturnType<mode>
@@ -2102,7 +2098,7 @@ async function approve<held = never>(
     try {
       return await new Promise<URL>((resolve, reject) => {
         // The dialog's module loads from a chunk of its own, as `funding.open` loads it.
-        void import('../internal/Sheet.js').then(
+        void import('../internal/SheetLoader.js').then(
           (Sheet) => {
             if (settled) return
             unblock = Sheet.waiting({
@@ -2256,7 +2252,7 @@ async function approve<held = never>(
     // A send that settled before the frame leaves its page without a cover.
     const covering = direct ? undefined : hold
 
-    const Sheet = await import('../internal/Sheet.js')
+    const Sheet = await import('../internal/SheetLoader.js')
     // The guest request is local work, so the frame's URL waits for it with no request.
     if (requested) await requested
     // An abort while the dialog's module loads fired before the listener below, so it rejects here.
@@ -2456,9 +2452,7 @@ export async function upgrade(
   const account = options.account ?? accessKey?.account
   // An access key without material and without `signer` throws here, before any request.
   const signer = accessKey
-    ? (await import('../internal/AccessKey.js')).toAccount(accessKey, {
-        signer: options.signer,
-      })
+    ? AccessKey.toAccount(accessKey, { signer: options.signer })
     : undefined
   // Tempo ID reads a chain ID in `chain` as it reads a name.
   const { chain } = options
@@ -2481,10 +2475,7 @@ export async function upgrade(
   // An upgrade that the chain holds already, or that Tempo ID signs, returns the account without a
   // step.
   if ('account' in first)
-    return (await import('../internal/ApiAccount.js')).tempoAccount(
-      first.account,
-      { getFn },
-    )
+    return ApiAccount.tempoAccount(first.account, { getFn })
 
   const { next } = first
   const { Authentication } = await import('../internal/WebAuthn.js')
@@ -2509,10 +2500,7 @@ export async function upgrade(
       },
     }),
   )
-  return (await import('../internal/ApiAccount.js')).tempoAccount(
-    upgraded.account,
-    { getFn },
-  )
+  return ApiAccount.tempoAccount(upgraded.account, { getFn })
 }
 
 export declare namespace upgrade {

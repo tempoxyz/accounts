@@ -1029,6 +1029,35 @@ export function withoutAccessKey(
 /** An authorization without an access key: the tokens and the user. */
 export type WithoutAccessKey = Omit<Authorization, 'accessKey' | 'signer'>
 
+/**
+ * Throws `Accounts.RequestError` with `server_error` and status 0 for a lazy chunk load that fails
+ * in a browser without a connection, as the loaded action throws offline, with the failure as its
+ * `cause`. Rethrows any other failure.
+ */
+export function unloaded(
+  error: unknown,
+  options: unloaded.Options = {},
+): never {
+  const { noun } = options
+  if (globalThis.navigator?.onLine !== false) throw error
+  throw new RequestError({
+    cause: error,
+    code: 'server_error',
+    message:
+      noun === undefined
+        ? 'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.'
+        : `The browser is offline, so the ${noun} receives no response. Check the connection, then try again.`,
+    status: 0,
+  })
+}
+
+export declare namespace unloaded {
+  type Options = {
+    /** The action that failed to load, such as `revocation`, `change`, or `payment`. Absent for a sign-in. */
+    noun?: string | undefined
+  }
+}
+
 /** One owner of a Tempo Account, as the API returns it. */
 type Owner = {
   /** The passkey that holds a `webAuthn` owner key of the user's. */

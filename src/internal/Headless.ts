@@ -7,8 +7,9 @@ import type { Authentication, Types } from 'ox/webauthn'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import type { WithAccount } from '../Permissions.js'
-import type * as AccessKey from './AccessKey.js'
+import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
 import { request } from './Request.js'
 import type { Tokens } from './Tokens.js'
 
@@ -37,9 +38,7 @@ export async function authorize(
   const { accessKey, challenge, getFn } = options
   // The user is signed in already, so every failure from here on, access key generation included, is marked.
   try {
-    const resolved = accessKey
-      ? await (await import('./AccessKey.js')).resolve(accessKey)
-      : undefined
+    const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
     if (resolved)
       await Api.json(
         await Api.post(auth, '/v1/account', {
@@ -57,12 +56,11 @@ export async function authorize(
     // from its start.
     const { response, sentAt } = await post(auth, { getFn, json })
     const body = await Api.json<Api.Headless>(response)
-    const ApiAccount = resolved ? await import('./ApiAccount.js') : undefined
     const authorization = await revoking(auth, {
       body,
       fn: () => {
         const authorization = resolved
-          ? ApiAccount!.authorization(body, {
+          ? ApiAccount.authorization(body, {
               ...resolved,
               challenged: challenge !== undefined,
               sentAt,
@@ -132,12 +130,11 @@ export async function complete(
       })
       return { sentAt, signed: await Api.json<Api.Headless>(response) }
     })()
-    const ApiAccount = resolved ? await import('./ApiAccount.js') : undefined
     const authorization = await revoking(auth, {
       body: signed,
       fn: () => {
         const authorization = resolved
-          ? ApiAccount!.authorization(signed, {
+          ? ApiAccount.authorization(signed, {
               ...resolved,
               challenged: options.request.challenge !== undefined,
               sentAt,
@@ -213,9 +210,7 @@ export type Completion =
  */
 export async function prepare(auth: Config, options: prepare.Options) {
   const { accessKey } = options
-  const resolved = accessKey
-    ? await (await import('./AccessKey.js')).resolve(accessKey)
-    : undefined
+  const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
   const authorize = request(auth, {
     accessKey: resolved &&
       accessKey && { ...accessKey, account: resolved.signer },

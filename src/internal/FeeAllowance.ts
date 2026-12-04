@@ -7,6 +7,7 @@
  */
 import { Address, Value } from 'ox'
 import type { KeyAuthorization } from 'ox/tempo'
+import { Addresses } from 'viem/tempo'
 
 /**
  * The amount of each token of {@link symbols} that a fee allowance holds, in the token's units. It
@@ -20,12 +21,9 @@ export const amount = '0.1'
  * spend a fee allowance on more than fees.
  */
 const spenders = [
-  // Fee manager
-  '0xfeec000000000000000000000000000000000000',
-  // Stablecoin DEX
-  '0xdec0000000000000000000000000000000000000',
-  // TIP-20 channel reserve
-  '0x4d50500000000000000000000000000000000000',
+  Addresses.feeManager,
+  Addresses.stablecoinDex,
+  Addresses.tip20ChannelReserve,
 ] as const
 
 /**
