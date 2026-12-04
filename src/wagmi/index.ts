@@ -1950,8 +1950,8 @@ export namespace machines {
    * `reconnect`, or a sign-in of the instance. The session's subscriber ends wagmi's connection at an
    * empty session only outside `signingOut`. In `signingOut`, `disconnect` ends it once its sign-out
    * settles. A sign-out that rejects without a session leaves wagmi connected in `held`, so wagmi's
-   * next `disconnect` revokes the refresh token. The next sign-out or sign-in of the instance ends
-   * `held`. At the expiry of the session's access keys, `expired` ends wagmi's connection once. The
+   * next `disconnect` revokes the refresh token. An addressed session moves `held` back to `connected`, and a
+   * sign-out or an unaddressed session moves it to `idle`. At the expiry of the session's access keys, `expired` ends wagmi's connection once. The
    * read that empties the expired session, a failed renewal, or another end of the session outside
    * `disconnect`, such as another tab's sign-out, moves it to `lapsed`. In both states, the next
    * session connects wagmi again, also one that another tab saved, since this connector held wagmi's
@@ -2016,7 +2016,10 @@ export namespace machines {
       held: {
         on: {
           'connection.start': { target: 'connected' },
-          'session.change': { target: 'idle' },
+          'session.change': [
+            { guard: 'addressed', target: 'connected' },
+            { target: 'idle' },
+          ],
           'signOut.start': { actions: 'start', target: 'signingOut' },
         },
         tags: ['stale'],
