@@ -671,9 +671,10 @@ export function create(options: create.Options): create.ReturnType {
       : undefined
     // Only the newest `prompt=none` sign-in observed the saved mark.
     const newest = entry.silent && check.id === entry.id
-    // A later `prompt=none` sign-in, or an interactive one, supersedes an earlier silent one, whose
-    // callback then replaces no session.
-    if (entry.silent && (previous || entry.check || !newest)) {
+    // A later `prompt=none` sign-in, or an interactive one, supersedes an earlier silent one over a
+    // session, whose callback then replaces no session. Without a session, the earlier one signs in,
+    // but extends no mark.
+    if (entry.silent && (previous || entry.check)) {
       const outcome = (() => {
         if (!newest) return 'superseded'
         if (entry.check && held === 'unknown') return 'unknown'
@@ -2027,7 +2028,8 @@ const presenceValue = /^[\w-]{1,64}$/
  * Returns the `Set-Cookie` values that delete the marks of a sign-out, of a refused sign-in, and of a
  * silent check, which a sign-in ends. An interactive sign-in also deletes the saved presence mark and
  * the switch cookie. A pending check then counts as superseded, so its delayed callback replaces no
- * later sign-in. A request without them receives none.
+ * later sign-in. A request without a mark receives no deletion of it, but an interactive sign-in
+ * always deletes the switch cookie, since a check can start after the request left.
  *
  * Only the start of a `prompt=none` sign-in saves the presence mark, since that sign-in reads the
  * current Tempo ID session. An interactive sign-in can end under another session than the mark on its
@@ -2041,12 +2043,16 @@ function signedInCookies(
     BackendCookie.names.checked,
     BackendCookie.names.failed,
     BackendCookie.names.signedOut,
-    ...(options.silent
-      ? []
-      : [BackendCookie.names.presence, BackendCookie.names.switch]),
+    ...(options.silent ? [] : [BackendCookie.names.presence]),
   ]
     .filter((name) => BackendCookie.get(request, { name }) !== undefined)
     .map((name) => BackendCookie.serialize({ name }))
+    .concat(
+      // A check can start after the request left, so an interactive sign-in deletes its cookie anyway.
+      options.silent
+        ? []
+        : [BackendCookie.serialize({ name: BackendCookie.names.switch })],
+    )
 }
 
 /** Returns whether the browser signed out of the app since its last sign-in. */

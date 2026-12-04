@@ -1942,6 +1942,7 @@ describe('fetch with siwe', () => {
       [
         "__Host-tempo-id.siwe=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
         "__Host-tempo-id.sid=<id>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400",
+        "__Host-tempo-id.switch=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
       ]
     `)
     expect(body).toEqual({
