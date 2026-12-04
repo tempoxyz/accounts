@@ -3,8 +3,8 @@
  * @module
  */
 import * as Accounts from '../Accounts.js'
-import * as PasskeyActions from '../actions/passkey.js'
-import type * as Api from '../internal/Api.js'
+import type * as PasskeyActions from '../actions/passkey.js'
+import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -58,7 +58,9 @@ export function passkey(options: passkey.Options = {}) {
           return reading.promise
 
         const entry = {
-          promise: PasskeyActions.available(config),
+          promise: import('../actions/passkey.js').then((PasskeyActions) =>
+            PasskeyActions.available(config),
+          ),
           startedAt,
         }
         reading = entry
@@ -337,14 +339,17 @@ export function passkey(options: passkey.Options = {}) {
             if (change.overtaken()) throw new Accounts.SupersededError()
             throw error
           }
-          if (input.accessKey === undefined)
+          if (input.accessKey === undefined) {
+            const PasskeyActions = await import('../actions/passkey.js')
             return (await PasskeyActions.register(config, {
               ...input,
               ...ceremonies,
             }).catch(superseded)) as passkey.register.ReturnType<parameters>
+          }
 
           const { accessKey: requested, ...rest } = input
           const accessKey = SignIn.accessKey(context, requested)
+          const PasskeyActions = await import('../actions/passkey.js')
           // A function that returns no access key registers without one, as the action checks.
           if (!accessKey)
             return (await PasskeyActions.register(config, {
@@ -451,7 +456,10 @@ export function passkey(options: passkey.Options = {}) {
             // The read of the mark runs beside the realms read and the chain's, and only the options
             // request awaits it.
             const selecting = select(parameters)
-            const handle = loaded.then((chainId) =>
+            const handle = Promise.all([
+              loaded,
+              import('../actions/passkey.js'),
+            ]).then(([chainId, PasskeyActions]) =>
               PasskeyActions.prepare(config, {
                 accessKey: resolved.accessKey,
                 account: resolved.account,
@@ -627,6 +635,7 @@ export function passkey(options: passkey.Options = {}) {
           // An abort during the read of the chain sends no options request.
           if (signal?.aborted) throw reason()
           const account = SignIn.withAccount(context, parameters)
+          const PasskeyActions = await import('../actions/passkey.js')
           const result = await PasskeyActions.signIn(config, {
             accessKey: SignIn.accessKey(context, parameters.accessKey, {
               account: parameters.account,
@@ -675,7 +684,7 @@ export declare namespace passkey {
      * assertion must report the page's origin. It is also the instance's default `getFn`, which a
      * restored session's account uses.
      */
-    getFn?: Api.tempoAccount.Options['getFn'] | undefined
+    getFn?: ApiAccount.tempoAccount.Options['getFn'] | undefined
   }
 
   namespace prepare {

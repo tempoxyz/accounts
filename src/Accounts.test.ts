@@ -3445,36 +3445,30 @@ describe('session.fetch', () => {
         )
         .concat('signature')
         .join('.')
-    const tokenA = jwt(
-      ['https://mcp-a.example/mcp', 'http://127.0.0.1:9/oauth2/userinfo'],
-      'a-1',
-    )
-    const tokenB = jwt(
-      ['https://mcp-b.example/mcp', 'http://127.0.0.1:9/oauth2/userinfo'],
-      'b-1',
-    )
     const store = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","cli:mcp-example",42431]'
     const sent: string[] = []
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'cli:mcp-example',
-      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-        const request = new Request(input, init)
-        const { pathname } = new URL(request.url)
-        if (pathname === '/oauth2/token')
-          return Response.json({
+    let name = ''
+    let tokenB = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/oauth2/token') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
             access_token: tokenB,
             expires_in: 300,
             refresh_token: 'refresh-b-2',
             token_type: 'Bearer',
-          })
-        const auth = request.headers.get('authorization') ?? ''
-        sent.push(`${request.method} ${request.url} ${auth}`)
-        // While the endpoint holds the first request, another process signs the same user in for
-        // another resource in the shared store.
-        await store.setItem(name, {
+          }),
+        )
+        return
+      }
+      const auth = String(request.headers.authorization ?? '')
+      sent.push(`${request.method} ${request.url} ${auth}`)
+      // While the endpoint holds the first request, another process signs the same user in for
+      // another resource in the shared store.
+      Promise.resolve(
+        store.setItem(name, {
           state: {
             session: Session.from({
               accessToken: tokenB,
@@ -3485,17 +3479,36 @@ describe('session.fetch', () => {
             }),
           },
           version: 0,
+        }),
+      )
+        .then(() => {
+          response.writeHead(401, {
+            'content-type': 'application/json',
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end('{"error":"invalid_token"}')
         })
-        return Response.json(
-          { error: 'invalid_token' },
-          {
-            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
-            status: 401,
-          },
-        )
-      }) as typeof globalThis.fetch,
+        .catch(() => {
+          response.writeHead(500).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    const tokenA = jwt(
+      ['https://mcp-a.example/mcp', `${origin}/oauth2/userinfo`],
+      'a-1',
+    )
+    tokenB = jwt(
+      ['https://mcp-b.example/mcp', `${origin}/oauth2/userinfo`],
+      'b-1',
+    )
+    name = `tempo-id:session:${JSON.stringify([origin, 'cli:mcp-example', 42431])}`
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:mcp-example',
       store,
-      url: 'http://127.0.0.1:9',
+      url: origin,
     })
     await store.setItem(name, {
       state: {
@@ -3510,22 +3523,26 @@ describe('session.fetch', () => {
     })
     await accounts.session.get()
 
-    const response = await accounts.session.fetch({
-      init: { body: '{}', method: 'POST' },
-      url: 'https://mcp-a.example/mcp',
-    })
+    try {
+      const response = await accounts.session.fetch({
+        init: { body: '{}', method: 'POST' },
+        url: `${origin}/mcp`,
+      })
 
-    expect({
-      requests: sent.length,
-      sentTokenB: sent.some((line) => line.includes(tokenB)),
-      status: response.status,
-    }).toMatchInlineSnapshot(`
-      {
-        "requests": 1,
-        "sentTokenB": false,
-        "status": 401,
-      }
-    `)
+      expect({
+        requests: sent.length,
+        sentTokenB: sent.some((line) => line.includes(tokenB)),
+        status: response.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": 1,
+          "sentTokenB": false,
+          "status": 401,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 
   test('resends after a refusal when the refreshed token keeps the same audience in a different order', async () => {
@@ -3539,52 +3556,56 @@ describe('session.fetch', () => {
         )
         .concat('signature')
         .join('.')
-    const firstToken = jwt(
-      ['https://mcp.example/mcp', 'http://127.0.0.1:9/oauth2/userinfo'],
+    const calls: string[] = []
+    let firstToken = ''
+    let refreshedToken = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/oauth2/token') {
+        calls.push('refresh')
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: refreshedToken,
+            expires_in: 300,
+            refresh_token: 'refresh-new',
+            token_type: 'Bearer',
+          }),
+        )
+        return
+      }
+      const auth = String(request.headers.authorization ?? '')
+      calls.push(auth === `Bearer ${firstToken}` ? 'first' : 'refreshed')
+      if (auth === `Bearer ${firstToken}`) {
+        response.writeHead(401, {
+          'content-type': 'application/json',
+          'www-authenticate': 'Bearer error="invalid_token"',
+        })
+        response.end('{"error":"invalid_token"}')
+        return
+      }
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end('{"ok":true}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    firstToken = jwt(
+      ['https://mcp.example/mcp', `${origin}/oauth2/userinfo`],
       'tok-1',
     )
-    const refreshedToken = jwt(
-      ['http://127.0.0.1:9/oauth2/userinfo', 'https://mcp.example/mcp'],
+    refreshedToken = jwt(
+      [`${origin}/oauth2/userinfo`, 'https://mcp.example/mcp'],
       'tok-2',
     )
     const store = Store.memory()
-    const name =
-      'tempo-id:session:["http://127.0.0.1:9","cli:mcp-example",42431,["https://mcp.example/mcp"]]'
-    const calls: string[] = []
+    const name = `tempo-id:session:${JSON.stringify([origin, 'cli:mcp-example', 42431, ['https://mcp.example/mcp']])}`
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'cli:mcp-example',
-      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
-        const request = new Request(input, init)
-        const { pathname } = new URL(request.url)
-        if (pathname === '/oauth2/token') {
-          calls.push('refresh')
-          return Promise.resolve(
-            Response.json({
-              access_token: refreshedToken,
-              expires_in: 300,
-              refresh_token: 'refresh-new',
-              token_type: 'Bearer',
-            }),
-          )
-        }
-        const auth = request.headers.get('authorization')
-        calls.push(auth === `Bearer ${firstToken}` ? 'first' : 'refreshed')
-        if (auth === `Bearer ${firstToken}`)
-          return Promise.resolve(
-            Response.json(
-              { error: 'invalid_token' },
-              {
-                headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
-                status: 401,
-              },
-            ),
-          )
-        return Promise.resolve(Response.json({ ok: true }))
-      }) as typeof globalThis.fetch,
       resource: 'https://mcp.example/mcp',
       store,
-      url: 'http://127.0.0.1:9',
+      url: origin,
     })
     await store.setItem(name, {
       state: {
@@ -3599,21 +3620,25 @@ describe('session.fetch', () => {
     })
     await accounts.session.get()
 
-    const response = await accounts.session.fetch({
-      init: { body: '{}', method: 'POST' },
-      url: 'https://mcp.example/mcp',
-    })
+    try {
+      const response = await accounts.session.fetch({
+        init: { body: '{}', method: 'POST' },
+        url: `${origin}/mcp`,
+      })
 
-    expect({ calls, status: response.status }).toMatchInlineSnapshot(`
-      {
-        "calls": [
-          "first",
-          "refresh",
-          "refreshed",
-        ],
-        "status": 200,
-      }
-    `)
+      expect({ calls, status: response.status }).toMatchInlineSnapshot(`
+        {
+          "calls": [
+            "first",
+            "refresh",
+            "refreshed",
+          ],
+          "status": 200,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 
   test('throws SignedOutError, and sends no request, when another context replaces the shared session with another resource for the same user while the access token expires', async () => {

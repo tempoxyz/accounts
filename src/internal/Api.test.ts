@@ -12,6 +12,7 @@ import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import type { RequestError } from '../Accounts.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
 import * as Dpop from './Dpop.js'
 
 const base64url = { pad: false, url: true } as const
@@ -76,11 +77,11 @@ describe('authorization', () => {
         expires_in: 3600,
         refresh_token: 'refresh-token',
       },
-    } as unknown as Parameters<typeof Api.authorization>[0]
+    } as unknown as Parameters<typeof ApiAccount.authorization>[0]
 
     const error = (() => {
       try {
-        return Api.authorization(body, { material: {} })
+        return ApiAccount.authorization(body, { material: {} })
       } catch (error) {
         return error
       }
@@ -120,11 +121,11 @@ describe('authorization', () => {
         expires_in: 3600,
         refresh_token: 'refresh-token',
       },
-    } as unknown as Parameters<typeof Api.authorization>[0]
+    } as unknown as Parameters<typeof ApiAccount.authorization>[0]
 
     const error = (() => {
       try {
-        return Api.authorization(body, { material: { privateKey } })
+        return ApiAccount.authorization(body, { material: { privateKey } })
       } catch (error) {
         return error
       }
@@ -481,12 +482,14 @@ describe('audience', () => {
     const array = token({ aud: ['https://mcp-a.example/mcp'] })
 
     expect({
-      broadened: Api.sameAudience(a1, broadened),
-      different: Api.sameAudience(a1, b),
-      opaqueAndJwt: Api.sameAudience('access-token', a1),
-      opaqueBoth: Api.sameAudience('access-token', 'access-token-new'),
-      reordered: Api.sameAudience(a1, a2),
-      singleAndArray: Api.sameAudience(single, array),
+      broadened: Api.sameAudience(a1, { other: broadened }),
+      different: Api.sameAudience(a1, { other: b }),
+      opaqueAndJwt: Api.sameAudience('access-token', { other: a1 }),
+      opaqueBoth: Api.sameAudience('access-token', {
+        other: 'access-token-new',
+      }),
+      reordered: Api.sameAudience(a1, { other: a2 }),
+      singleAndArray: Api.sameAudience(single, { other: array }),
     }).toMatchInlineSnapshot(`
       {
         "broadened": false,

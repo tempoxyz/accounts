@@ -369,7 +369,7 @@ export function backend(options: backend.Options) {
               nonceOf(proved.dpop) !== nonce ||
               (firstToken &&
                 provedToken &&
-                !Api.sameAudience(firstToken, provedToken))
+                !Api.sameAudience(firstToken, { other: provedToken }))
             )
               return first
             await response.body?.cancel()
@@ -397,7 +397,9 @@ export function backend(options: backend.Options) {
           if (
             !renewed ||
             nextToken === refused ||
-            (refused && nextToken && !Api.sameAudience(refused, nextToken)) ||
+            (refused &&
+              nextToken &&
+              !Api.sameAudience(refused, { other: nextToken })) ||
             !Api.resendable(init.body)
           )
             return response
