@@ -2464,8 +2464,12 @@ export function create<
    * holds another user's session, and for an expired access token without a refresh token.
    */
   async function accessToken() {
+    return accessTokenFor()
+  }
+
+  async function accessTokenFor(captured?: Session.Any) {
     await context.session.load()
-    const renewing = context.session.renewing()
+    const renewing = captured ?? context.session.renewing()
     // An authorization in progress, such as the renewal of an expired access key, sets the session,
     // so a read without a session waits for it, as `session.get` does. A call from a callback
     // inside the authorization, such as a function `reauthorize`, waits for no authorization that
@@ -3240,6 +3244,10 @@ export function create<
               .finally(() => signal.removeEventListener('abort', abort))
           })
         }
+        // Capture the active or renewing session before loading the fetch action so a renewal or
+        // sign-in that commits during the chunk load cannot supply another user's or audience's
+        // token to this request.
+        const captured = context.session.renewing() ?? context.session.get()
         // Load the fetch action before selecting an access token so a slow first chunk load cannot
         // age a near-expiry token before the request leaves.
         const Actions = await until(
@@ -3247,7 +3255,7 @@ export function create<
             Api.unloaded(error, { noun: 'request' }),
           ),
         )
-        const token = await until(accessToken())
+        const token = await until(accessTokenFor(captured))
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
         const started = context.session.get()
