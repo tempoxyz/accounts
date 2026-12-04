@@ -270,6 +270,55 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: rejects a sign-in of an access key that the object refuses with the class of its error, as without Durable Objects', async () => {
+    const result = await run([
+      "const permissions = await import('../Permissions.ts')",
+      'const refusal = await accounts.backend',
+      "  .start({ accessKey: { expiry: '1d', limits: [{ limit: '100', token: 'nope' }] }, par: false })",
+      '  .catch((e) => e)',
+      'return Response.json({',
+      '  instance: refusal instanceof permissions.TokenUnknownError,',
+      '  message: refusal.message,',
+      '  name: refusal.name,',
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "instance": true,
+        "message": "Unknown token "nope" on chain 42431. Name a token that the chain lists, such as "ousd", or pass its address.",
+        "name": "Permissions.TokenUnknownError",
+      }
+    `)
+  })
+
+  test('behavior: an object throws the error of an access key that it refuses to a Worker of an earlier release, which sends no `permissionsErrors`', async () => {
+    const result = await run([
+      "const stub = env.SESSIONS.getByName(JSON.stringify(['app', 'older']))",
+      'const refusal = await stub',
+      '  .start({',
+      "    accessKey: { expiry: '1d', limits: [{ limit: '100', token: 'nope' }] },",
+      "    id: 'older',",
+      '    par: false,',
+      "    redirectUri: 'https://app.example.com/callback',",
+      "    tempoIdUrl: 'http://127.0.0.1:9',",
+      '  })',
+      '  .catch((e) => e)',
+      'return Response.json({',
+      '  message: refusal.message,',
+      '  name: refusal.name,',
+      '  ok: refusal.ok,',
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "message": "Permissions.TokenUnknownError: Unknown token "nope" on chain 4217. Name a token that the chain lists, such as "ousd", or pass its address.",
+        "name": "Error",
+      }
+    `)
+  })
+
   test("behavior: a sign-in requests the scope of the Worker's instance", async () => {
     const result = await run([
       'const scoped = Accounts.create({',

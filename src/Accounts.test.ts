@@ -3977,6 +3977,89 @@ describe('session.fetch', () => {
     )
   })
 
+  test('throws SignedOutError, and sends no request, when a renewal commits another user while session.fetch loads', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(`${init?.method ?? 'GET'} ${String(input)}`)
+        return globalThis.fetch(input, init)
+      },
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const other = Session.from({
+      accessToken: 'other-access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'other@example.com', id: 'user_2' },
+    })
+    const entered = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const renewing = accounts.session.get({
+      reauthorize: async () => {
+        entered.resolve()
+        await gate.promise
+        return other
+      },
+    })
+    await entered.promise
+
+    // Start session.fetch during the renewal, then commit the other user's session synchronously
+    // before the lazy Actions import resolves.
+    const pending = accounts.session
+      .fetch({ url: 'http://127.0.0.1:9/me' })
+      .catch((error: unknown) => error)
+    const committed = accounts.test.commit(other)
+    gate.resolve()
+    await Promise.all([committed, renewing])
+    const error = await pending
+
+    expect({ error, requests }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "requests": [],
+      }
+    `)
+  })
+
   test('throws SignedOutError, and sends no request, when another context signs in another user while the access token expires', async () => {
     const store = Store.memory()
     const accounts = Accounts.create({
