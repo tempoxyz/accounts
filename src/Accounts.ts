@@ -2610,13 +2610,16 @@ export function create<
     const accessToken = exchanging
       ? undefined
       : context.session.get()?.accessToken
+    // The exchange after a refusal of adopted tokens holds Tempo ID's newest tokens, so it comes
+    // first.
     const pending =
       accessToken === undefined
         ? undefined
-        : recovering.get(accessToken)?.at(-1)
+        : (exchanging_last.get(accessToken) ??
+          recovering.get(accessToken)?.at(-1)?.promise)
     const exchange = () =>
       pending
-        ? pending.promise.then(
+        ? pending.then(
             ({ received, session }) =>
               received && session ? session : Refresh.refresh(context),
             () => Refresh.refresh(context),
