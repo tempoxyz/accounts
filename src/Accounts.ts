@@ -2694,7 +2694,21 @@ export function create<
     if (last) {
       const shared = exchanging_last.get(refusedToken)
       if (shared) return shared
-      const promise = exchange().finally(() => {
+      // A `session.refresh` that started with the refused access token holds the tokens that Tempo
+      // ID issued to it, which need no other check. Its adoption or failure exchanges once more.
+      const explicit =
+        exchanging_recovery?.accessToken === refusedToken
+          ? exchanging_recovery.promise
+          : undefined
+      const promise = (
+        explicit
+          ? explicit.then(
+              (result) =>
+                result.received && result.session ? result : exchange(),
+              () => exchange(),
+            )
+          : exchange()
+      ).finally(() => {
         exchanging_last.delete(refusedToken)
       })
       exchanging_last.set(refusedToken, promise)
