@@ -2558,11 +2558,13 @@ export function create(options: create.Options): create.ReturnType {
           })),
           unrevoked: skipped,
           // A token that the store's unanswered entry can hold, or one whose entry the sign-out could
-          // not read, is sent again by a later sign-out, so its revocation ends at a page's unload.
+          // not read, is sent again by a later sign-out, as is one of a session that the store still
+          // holds after a failed erase, so its revocation ends at a page's unload.
           keepalive:
             !!revoking?.refreshToken &&
             !!earlier &&
-            !earlier.includes(revoking.refreshToken),
+            !earlier.includes(revoking.refreshToken) &&
+            !(ending.empty ? saved : failed),
         }),
       )
       // Only a sign-out that rejects leaves its token live, since a page's logout ends it.

@@ -310,34 +310,41 @@ export async function revoke(
   try {
     // Only a fetch that rejects is a revocation without a response. A fault before it, such as in
     // the client assertion, keeps its own error.
-    const response = await (auth.fetch ?? fetch)(
-      new URL('/oauth2/revoke', auth.url),
-      {
+    const send = (keepalive: boolean) =>
+      (auth.fetch ?? fetch)(new URL('/oauth2/revoke', auth.url), {
         body,
         // A session cookie fails the issuer's origin check, and the revocation needs none.
         credentials: 'omit',
-        // A page that unloads, such as at a redirect sign-in after the sign-out, cancels its other
-        // requests. The browser still sends this one, so Tempo ID revokes the refresh token that the
-        // store no longer holds.
-        ...(options.keepalive !== false && page() ? { keepalive: true } : {}),
+        ...(keepalive ? { keepalive: true } : {}),
         method: 'POST',
         // A redirect would send the refresh token and the client authentication to another origin.
         redirect: 'manual',
         signal: controller.signal,
-      },
-    ).catch((error: unknown) => {
-      // A revocation that the timer aborts can have reached Tempo ID, and a second revocation counts
-      // as a reuse, which revokes the app's tokens on the user's other devices. It counts as
-      // answered, as one that a page's unload aborts does.
-      if (controller.signal.aborted) return undefined
-      throw new RequestError({
-        cause: error,
-        code: 'server_error',
-        message:
-          'The revocation received no response. Check the connection, and sign out again.',
-        status: 0,
       })
-    })
+    // A page that unloads, such as at a redirect sign-in after the sign-out, cancels its other
+    // requests. The browser still sends this one, so Tempo ID revokes the refresh token that the
+    // store no longer holds.
+    const keepalive = options.keepalive !== false && !!page()
+    const response = await send(keepalive)
+      .catch((error: unknown) => {
+        // The page's keepalive quota, which other uploads can fill, rejects the request before it
+        // is sent, so it is sent again as an ordinary request.
+        if (!keepalive || controller.signal.aborted) throw error
+        return send(false)
+      })
+      .catch((error: unknown) => {
+        // A revocation that the timer aborts can have reached Tempo ID, and a second revocation counts
+        // as a reuse, which revokes the app's tokens on the user's other devices. It counts as
+        // answered, as one that a page's unload aborts does.
+        if (controller.signal.aborted) return undefined
+        throw new RequestError({
+          cause: error,
+          code: 'server_error',
+          message:
+            'The revocation received no response. Check the connection, and sign out again.',
+          status: 0,
+        })
+      })
     if (!response) return
     if (response.ok) {
       await response.body?.cancel()
