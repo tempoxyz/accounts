@@ -653,8 +653,15 @@ export function create(options: create.Options): create.ReturnType {
     // next sign-in requests the access key.
     if (entry.silent && previous) {
       const outcome = (() => {
-        if (check.id !== undefined && check.id !== entry.id) return 'superseded'
         if (held === 'unknown') return 'unknown'
+        // Only a check runs over a live session. The cookie of an earlier check outlives it, so a
+        // silent sign-in over an ended session is no superseded check.
+        if (
+          held !== undefined &&
+          check.id !== undefined &&
+          check.id !== entry.id
+        )
+          return 'superseded'
         // A sign-out in another tab after the check started deleted the held session.
         if (held === undefined && check.id === entry.id) return 'ended'
         if (
