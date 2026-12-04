@@ -130,6 +130,10 @@ export function refresh(
       spansContexts ||
       (context.config.store?.local === true &&
         (locks || !!context.config.store.lock))
+    // Whether no other context can record a send of the token during the client assertion: the
+    // lock serializes every refresh, or the run holds the store's own lock, which spans every
+    // process, such as the lease of `Store.postgres`. Elsewhere the record reads the rotations again.
+    const exclusive = serialized || hold.store
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
@@ -189,7 +193,7 @@ export function refresh(
           // sends no request.
           if (firstSentAt === undefined)
             await change.prepare(
-              serialized
+              exclusive
                 ? { sentAt: earlier === undefined ? undefined : joined?.sentAt }
                 : {
                     // Another context can record its send of the token during the client
