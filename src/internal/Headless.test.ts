@@ -81,6 +81,21 @@ describe('closed', () => {
     `)
   })
 
+  test('throws the error of a ceremony whose refusal holds a message that is no string', () => {
+    const error = thrown({
+      message: Object.create(null),
+      name: 'OperationError',
+    })
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "message": "The ceremony failed.",
+        "name": "Error",
+        "rethrown": true,
+      }
+    `)
+  })
+
   test('throws the error of a ceremony that the authenticator refused for another reason', () => {
     const error = thrown(
       new DOMException(
@@ -188,7 +203,7 @@ function authorized(options: { expiry: number }): Authorization {
  * Returns the name and message that `Headless.closed` throws for a ceremony error, which ox wraps,
  * and whether it throws that error itself.
  */
-function thrown(cause: DOMException) {
+function thrown(cause: unknown) {
   const ceremonyError = new Error('The ceremony failed.', { cause })
   try {
     Headless.closed(ceremonyError)
