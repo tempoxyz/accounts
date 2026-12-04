@@ -1391,8 +1391,9 @@ export type Accounts<
        * @throws {SignedOutError} Without a session, when the access token expires within 5 seconds
        *   and the session holds no refresh token, such as after a sign-in without `offline_access`,
        *   when Tempo ID refuses the refresh token of an expired access token, such as a revoked one,
-       *   with its `RequestError` as `cause`, when the refresh finds another user's session or
-       *   none, and when the renewal signs in another user.
+       *   with its `RequestError` as `cause`, when the refresh finds another user's or another
+       *   resource's session or none, and when the renewal signs in another user or for another
+       *   resource.
        *
        * @example
        * ```ts
@@ -1461,8 +1462,8 @@ export type Accounts<
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
-       * A session without a refresh token, a failed refresh, and a sign-in of another user return
-       * the first response. A refused refresh token ends the session.
+       * A session without a refresh token, a failed refresh, and a sign-in of another user or for
+       * another resource return the first response. A refused refresh token ends the session.
        *
        * A cross-origin API that answers with no such body must list `WWW-Authenticate` in
        * `Access-Control-Expose-Headers`. Without it, the page cannot read the challenge, and the
@@ -1477,7 +1478,8 @@ export type Accounts<
        *   and the session holds no refresh token, and when Tempo ID refuses the refresh token of an
        *   expired access token, such as a revoked one, with Tempo ID's `RequestError` as `cause`. The call sends
        *   no request to the API. The refresh reads the store first, so it also throws when another
-       *   context, such as another tab, signed out or signed in another user before that read.
+       *   context, such as another tab, signed out or signed in another user or for another
+       *   resource before that read.
        * @throws {RequestError} With `invalid_dpop_proof` and status 400, when the access token is a
        *   DPoP token, and the instance holds no `dpop` key or another one than the one that bound
        *   it. The call sends no request.
@@ -2071,11 +2073,23 @@ export function create<
       'Invalid `handler.relay`: `plugins` holds no `relay` plugin, so the handler answers each relay request with 404. Add `relay()` to `plugins`, or remove `handler.relay`.',
     )
 
-  // A session belongs to one deployment, app, and configured chain, so another one never restores
-  // it. The JSON tuple keeps the key unique, since an origin and a client ID can both hold a colon.
-  // Its `[` keeps the name apart from the `backend` plugin's sessions in a shared store, whose keys
-  // follow the same prefix with a session ID, which holds no bracket.
-  const name = `tempo-id:session:${JSON.stringify([new URL(config.url).origin, config.clientId, config.chainId])}`
+  // A session belongs to one deployment, app, configured chain, and configured resource set, so
+  // another instance never restores it. The JSON tuple keeps the key unique, since an origin, a
+  // client ID, and a resource can each hold a colon. Its `[` keeps the name apart from the
+  // `backend` plugin's sessions in a shared store, whose keys follow the same prefix with a session
+  // ID, which holds no bracket.
+  const resources = (() => {
+    const { resource } = config
+    if (resource === undefined) return []
+    const list = typeof resource === 'string' ? [resource] : resource
+    return [...new Set(list)].sort()
+  })()
+  const name = `tempo-id:session:${JSON.stringify([
+    new URL(config.url).origin,
+    config.clientId,
+    config.chainId,
+    ...(resources.length > 0 ? [resources] : []),
+  ])}`
   const store = DefaultStore.get(config.store)
   const chain = InstanceChain.create({
     chainId: config.chainId,
@@ -2400,9 +2414,15 @@ export function create<
       await context.session.load()
     const current = context.session.get()
     if (!current) throw new SignedOutError()
-    // A renewal that signs in another user sends none of that user's tokens to a call that started
-    // for the renewed user.
-    if (renewing && Session.subject(current) !== Session.subject(renewing))
+    // A renewal that signs in another user, or for another resource, sends none of that session's
+    // tokens to a call that started for the renewed session.
+    if (
+      renewing &&
+      (Session.subject(current) !== Session.subject(renewing) ||
+        (Session.tempoId(renewing) &&
+          Session.tempoId(current) &&
+          !Api.sameAudience(renewing.accessToken, current.accessToken)))
+    )
       throw new SignedOutError()
     if (Session.guest(current)) throw new GuestSessionError()
     if (Session.local(current)) throw new LocalSessionError()
@@ -2428,12 +2448,14 @@ export function create<
           throw error
         })) ?? context.session.get()
       if (!latest) throw new SignedOutError()
-      // A call that started for one user never sends the token of another user that another
-      // context signed in.
+      // A call that started for one user and audience never sends the token of another user or
+      // another resource that another context signed in.
       if (Session.subject(latest) !== Session.subject(current))
         throw new SignedOutError()
       if (Session.guest(latest)) throw new GuestSessionError()
       if (Session.local(latest)) throw new LocalSessionError()
+      if (!Api.sameAudience(current.accessToken, latest.accessToken))
+        throw new SignedOutError()
       // A session without a refresh token keeps its access token until its expiry. A token that
       // expires within 5 seconds can expire before the request arrives, so the call sends none.
       // A refreshed session keeps the token that Tempo ID issued, whatever its lifetime.
@@ -2972,7 +2994,8 @@ export function create<
           })
         }
         const token = await until(accessToken())
-        // The call started for the user of this token, so its retry never sends another user's token.
+        // The call started for the user and audience of this token, so its retry never sends
+        // another user's or another resource's token.
         const started = context.session.get()
         const subject = started && Session.subject(started)
         const response = await Actions.fetch(config, {
@@ -3001,12 +3024,14 @@ export function create<
         // A stream body reads once, so the call returns the first response. The refresh still ran,
         // so the next call sends the new token, and a refused refresh token ends the session.
         if (!Api.resendable(parameters.init?.body)) return response
-        // The resend takes the token of the session that the subject check read, so a sign-in of
-        // another user during the cancel of the first body never authenticates the request.
+        // The resend takes the token of the session that the subject and audience checks read, so a
+        // sign-in of another user or for another resource during the call never authenticates the
+        // request.
         const latest = context.session.get()
         if (!latest || Session.subject(latest) !== subject) return response
         const renewed = latest.accessToken
-        if (!renewed || renewed === token) return response
+        if (!renewed || renewed === token || !Api.sameAudience(token, renewed))
+          return response
         await response.body?.cancel()
         return Actions.fetch(config, {
           ...parameters,

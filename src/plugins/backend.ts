@@ -360,7 +360,16 @@ export function backend(options: backend.Options) {
             )
             // Sessions that ignore `nonce`, such as of an earlier release, sign no proof of it, which
             // the API refuses again, so the call sends no second request.
-            if (!proved?.dpop || nonceOf(proved.dpop) !== nonce) return first
+            const firstToken = accessTokenOf(first.sent)
+            const provedToken = proved && accessTokenOf(proved)
+            if (
+              !proved?.dpop ||
+              nonceOf(proved.dpop) !== nonce ||
+              (firstToken &&
+                provedToken &&
+                !Api.sameAudience(firstToken, provedToken))
+            )
+              return first
             await response.body?.cancel()
             return { response: await send(proved), sent: proved }
           }
@@ -382,9 +391,11 @@ export function backend(options: backend.Options) {
             () => headers({ refused }).catch(() => undefined),
             signal,
           )
+          const nextToken = renewed && accessTokenOf(renewed)
           if (
             !renewed ||
-            accessTokenOf(renewed) === refused ||
+            nextToken === refused ||
+            (refused && nextToken && !Api.sameAudience(refused, nextToken)) ||
             !Api.resendable(init.body)
           )
             return response
