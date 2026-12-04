@@ -8,6 +8,7 @@ import * as Fs from 'node:fs'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { P256, PublicKey, Secp256k1 } from 'ox'
+import { Authentication, Registration } from 'ox/webauthn'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
@@ -1124,6 +1125,104 @@ describe('passkey', () => {
       `[Accounts.RequestError: The registration received no response. Check the connection, and register the passkey again.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
+  })
+
+  test('signIn and register throw an `AbortError`, send no assertion, and keep the user signed out, while another passkey prompt of the page is pending', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input) => {
+        const { pathname } = new URL(
+          input instanceof Request ? input.url : input,
+        )
+        requests.push(pathname)
+        // Tempo ID answers the options requests. Any later request would carry an assertion.
+        const options = new Map<string, unknown>([
+          [
+            '/v1/account/passkey/options',
+            Registration.serializeOptions(
+              Registration.getOptions({
+                challenge: '0x02',
+                name: 'user@example.com',
+                rp: { id: 'app.example.com', name: 'Example' },
+              }),
+            ),
+          ],
+          [
+            '/v1/auth/passkey/options',
+            Authentication.serializeOptions(
+              Authentication.getOptions({
+                challenge: '0x01',
+                rpId: 'app.example.com',
+              }),
+            ),
+          ],
+        ]).get(pathname)
+        if (!options)
+          return Promise.reject(new Error(`Unexpected request to ${pathname}.`))
+        return Promise.resolve(Response.json({ options }))
+      },
+      plugins: [
+        passkey({
+          // Chromium refuses a ceremony while another one of the page is pending.
+          createFn: () =>
+            Promise.reject(
+              new DOMException(
+                'A request is already pending.',
+                'OperationError',
+              ),
+            ),
+          getFn: () =>
+            Promise.reject(
+              new DOMException(
+                'A request is already pending.',
+                'OperationError',
+              ),
+            ),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'https://id.example.com',
+    })
+
+    const errors = await Promise.all([
+      accounts.passkey.signIn({ accessKey: false }).then(
+        () => undefined,
+        (error: Error) => error,
+      ),
+      accounts.passkey.register().then(
+        () => undefined,
+        (error: Error) => error,
+      ),
+    ])
+
+    expect(
+      errors.map((error) => ({ message: error?.message, name: error?.name })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "message": "Another passkey prompt is pending on the page. Complete or close it, then try again.",
+          "name": "AbortError",
+        },
+        {
+          "message": "Another passkey prompt is pending on the page. Complete or close it, then try again.",
+          "name": "AbortError",
+        },
+      ]
+    `)
+    expect({
+      requests: requests.toSorted(),
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/v1/account/passkey/options",
+          "/v1/auth/passkey/options",
+        ],
+        "session": undefined,
+      }
+    `)
   })
 
   test('throws invalid_public_key, which quotes no part of the value, for a private key passed as `accessKey.publicKey` to `passkey.signIn` and `passkey.register`', async () => {

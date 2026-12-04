@@ -372,19 +372,37 @@ export declare namespace post {
 }
 
 /**
- * Throws an `AbortError` for a ceremony that the user closed, as for a closed dialog, else the
- * ceremony's error. The browser rejects a closed or timed-out prompt with a `NotAllowedError`, which
- * ox wraps. The `AbortError` holds ox's error as its `cause`. It is an `Error`, since Hermes has no
+ * Throws an `AbortError` for a ceremony that the user closed, as for a closed dialog, or that the
+ * browser refused while another ceremony of the page is pending, else the ceremony's error. The
+ * browser rejects a closed or timed-out prompt with a `NotAllowedError`, which ox wraps. The
+ * `AbortError` holds ox's error as its `cause`. It is an `Error`, since Hermes has no
  * `DOMException`.
  */
 export function closed(error: unknown): never {
-  const name = (error as { cause?: { name?: unknown } } | undefined)?.cause
-    ?.name
+  const cause = (
+    error as
+      | { cause?: { message?: unknown; name?: unknown } | undefined }
+      | undefined
+  )?.cause
+  const name = cause?.name
   if (name === 'NotAllowedError' || name === 'AbortError')
     throw Object.assign(new Error('The user closed the passkey prompt.'), {
       cause: error,
       name: 'AbortError',
     })
+  // The browser runs one ceremony at a time. Chromium refuses another with an `OperationError`, and
+  // earlier releases with an `InvalidStateError`, whose message names the pending request. The
+  // pending prompt continues, so the app ignores the refusal as it ignores a closed prompt.
+  if (
+    (name === 'OperationError' || name === 'InvalidStateError') &&
+    /pending/i.test(String(cause?.message ?? ''))
+  )
+    throw Object.assign(
+      new Error(
+        'Another passkey prompt is pending on the page. Complete or close it, then try again.',
+      ),
+      { cause: error, name: 'AbortError' },
+    )
   throw error
 }
 

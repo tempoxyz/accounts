@@ -836,7 +836,8 @@ function forget(options: { credentialId: string; rpId: string }) {
 function excluded(error: unknown, options: excluded.Options): never {
   const cause = (error as excluded.Wrapped | undefined)?.cause
 
-  // Chromium also rejects a creation with an `InvalidStateError` while another ceremony is pending.
+  // Earlier Chromium releases also reject a creation with an `InvalidStateError` while another
+  // ceremony is pending, which {@link Headless.closed} reads.
   if (
     options.excludes &&
     cause?.name === 'InvalidStateError' &&
