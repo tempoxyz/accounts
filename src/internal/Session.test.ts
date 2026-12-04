@@ -4107,18 +4107,27 @@ describe('create', () => {
     // Wait for the background expired-update check to finish while rotations are still unreadable.
     await instance.exclusive(() => Promise.resolve())
     const beforeRecovery = [...revoked]
+    const unavailable = await instance
+      .signOut()
+      .catch((error: unknown) => (error as Error).message)
 
     failRotations = false
     await instance.signOut()
     const remaining = await backing.getItem('tempo-id:session:unanswered')
 
-    expect({ beforeRecovery, remaining, revoked }).toMatchInlineSnapshot(`
+    expect({
+      beforeRecovery,
+      remaining,
+      revoked,
+      unavailable,
+    }).toMatchInlineSnapshot(`
       {
         "beforeRecovery": [],
         "remaining": undefined,
         "revoked": [
           "refresh-2",
         ],
+        "unavailable": "rotations unavailable",
       }
     `)
   })
@@ -4208,6 +4217,103 @@ describe('create', () => {
       {
         "beforeRecovery": [],
         "revoked": [],
+      }
+    `)
+  })
+
+  test('rejects a cross-instance sign-out when the queued expired-update successor revocation receives no answer', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry: Math.floor(Date.now() / 1_000) + 1,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const initial = Session.from({
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, { signature }),
+        ),
+        privateKey: accessKeyPrivateKey,
+      },
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const a = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.reject(new Error('offline')),
+      store,
+    })
+    const b = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: (_session, options) => {
+        for (const entry of options?.pending ?? [])
+          entry.onUnanswered?.(new Error('offline'))
+        return Promise.resolve()
+      },
+      store,
+    })
+    await a.change().commit(initial)
+    await b.load()
+
+    let releaseRefresh!: () => void
+    const held = new Promise<void>((resolve) => {
+      releaseRefresh = resolve
+    })
+    let entered!: () => void
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const refresh = a.exclusive(async () => {
+      const update = a.change({ locked: true, sent: 'refresh-1', update: true })
+      entered()
+      await held
+      await update.commit({
+        ...initial,
+        accessToken: 'access-2',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-2',
+      })
+    })
+    await ready
+
+    const signOut = b
+      .signOut()
+      .then(() => undefined)
+      .catch((error: unknown) => (error as Error).message)
+    await expect.poll(() => b.get()).toBeUndefined()
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    releaseRefresh()
+    const [, error] = await Promise.all([refresh, signOut])
+    await a.exclusive(() => Promise.resolve())
+    const remaining = await store.getItem('tempo-id:session:unanswered')
+
+    expect({ error, remaining }).toMatchInlineSnapshot(`
+      {
+        "error": "offline",
+        "remaining": [
+          "refresh-2",
+        ],
       }
     `)
   })

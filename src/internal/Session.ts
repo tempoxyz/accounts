@@ -925,10 +925,15 @@ export function create(options: create.Options): create.ReturnType {
    * nothing, so the instance retains the tokens that no store holds then.
    */
   const unanswered = {
-    async read(): Promise<readonly string[] | undefined> {
+    async read(options?: {
+      onError?: ((error: unknown) => void) | undefined
+    }): Promise<readonly string[] | undefined> {
       const result = await (async () => ({
         value: await store?.getItem(`${name}:unanswered`),
-      }))().catch(() => undefined)
+      }))().catch((error) => {
+        options?.onError?.(error)
+        return undefined
+      })
       if (!result) return undefined
       return Array.isArray(result.value)
         ? result.value.filter(
@@ -1001,10 +1006,15 @@ export function create(options: create.Options): create.ReturnType {
    */
   const rotations = {
     /** Reads the rotations, or `undefined` when the read fails. */
-    async read(): Promise<readonly Rotation[] | undefined> {
+    async read(options?: {
+      onError?: ((error: unknown) => void) | undefined
+    }): Promise<readonly Rotation[] | undefined> {
       const result = await (async () => ({
         value: await store?.getItem(`${name}:rotated`),
-      }))().catch(() => undefined)
+      }))().catch((error) => {
+        options?.onError?.(error)
+        return undefined
+      })
       if (!result) return undefined
       return Array.isArray(result.value) ? result.value : []
     },
@@ -1541,11 +1551,15 @@ export function create(options: create.Options): create.ReturnType {
             await dropUnanswered(refreshToken)
             return { failed: undefined, settled: true }
           }
+          let readError: unknown
+          const onError = (error: unknown) => {
+            readError ??= error
+          }
           const [stored, digests, entries, pending] = await Promise.all([
             read(),
             revoked.read(),
-            rotations.read(),
-            options.queued ? unanswered.read() : undefined,
+            rotations.read({ onError }),
+            options.queued ? unanswered.read({ onError }) : undefined,
           ])
           const spansContexts =
             typeof indexedDB !== 'undefined' &&
@@ -1565,8 +1579,23 @@ export function create(options: create.Options): create.ReturnType {
             unanswered: pending,
           })
           if (decision !== 'revoke') {
-            if (decision === 'drop') await dropUnanswered(refreshToken, pending)
-            return { failed: undefined, settled: true }
+            if (decision === 'drop') {
+              await dropUnanswered(refreshToken, pending)
+              return { failed: undefined, settled: true }
+            }
+            return {
+              failed: {
+                error:
+                  readError ??
+                  new RequestError({
+                    code: 'server_error',
+                    message:
+                      'Revocation failed: could not read session store to verify expired refresh token. Sign out again once storage recovers.',
+                    status: 0,
+                  }),
+              },
+              settled: true,
+            }
           }
           deferred.delete(refreshToken)
           // No store holds the token, so a revocation without an answer keeps it for the next
@@ -2746,12 +2775,19 @@ export function create(options: create.Options): create.ReturnType {
       // earlier copy, or a newer one that another context saved since.
       // The revoked digests and the unanswered entry change only under the lock, so they are read
       // once, beside the store's session.
+      let deferredReadError: unknown
       const [{ failed, stored }, earlier, digests, entries] = await Promise.all(
         [
           emptied.then(async (failed) => ({ failed, stored: await read() })),
           unanswered.read(),
           revoked.read(),
-          unsaved || deferred.size > 0 ? rotations.read() : undefined,
+          unsaved || deferred.size > 0
+            ? rotations.read({
+                onError: (error) => {
+                  deferredReadError ??= error
+                },
+              })
+            : undefined,
         ],
       )
       // After a failed write, another context without a shared channel, such as another process, can
@@ -2823,6 +2859,7 @@ export function create(options: create.Options): create.ReturnType {
       // Deferred expired-update tokens re-check rotations once readable; those confirmed unshared
       // and unrotated join this sign-out's pending revocations, and those shared or rotated drop.
       const deferredRevoking: { remote: number; token: string }[] = []
+      const deferredKept: string[] = []
       if (deferred.size > 0) {
         const now = actor ? context() : undefined
         const spansContexts =
@@ -2857,7 +2894,7 @@ export function create(options: create.Options): create.ReturnType {
               remote: meta.started.logouts.remote,
               token,
             })
-          }
+          } else deferredKept.push(token)
         }
       }
       const deferredTokens = deferredRevoking.map((entry) => entry.token)
@@ -2998,14 +3035,15 @@ export function create(options: create.Options): create.ReturnType {
       if (signedOut) throw signedOut.error
       // The revocation of an unsaved session's token, or of a retained one, is the only end of that
       // token, so one without an answer rejects, as the sign-out's own does. So is the revocation of
-      // an earlier sign-out's token when this sign-out ends no session, such as a retry after a
-      // failed sign-out. The next sign-out sends it again. A token that the revoked digests hold
-      // received its answer already, so it was not sent.
+      // an earlier token when this sign-out sends no session revocation of its own, such as a retry
+      // after a failed sign-out or after another context retired the predecessor and queued its
+      // successor. The next sign-out sends it again. A token that the revoked digests hold received
+      // its answer already, so it was not sent.
       const unsent = [
         ...(unsavedToken ? [unsavedToken] : []),
         ...deferredTokens,
         ...resent,
-        ...(ended ? [] : (earlier ?? [])),
+        ...(revoking ? [] : (earlier ?? [])),
       ]
       const failing = unsent.find(
         (token) => pending.includes(token) && !answered.has(token),
@@ -3019,6 +3057,16 @@ export function create(options: create.Options): create.ReturnType {
             'Revocation failed: no response for the refresh token of the unsaved session. Sign out again once online.',
           status: 0,
         })
+      if (deferredKept.some((token) => deferred.has(token)))
+        throw (
+          deferredReadError ??
+          new RequestError({
+            code: 'server_error',
+            message:
+              'Revocation failed: could not read session store to verify expired refresh token. Sign out again once storage recovers.',
+            status: 0,
+          })
+        )
     })
     // An ordinary sign-out resolves only after any expired-update successor revocation settles,
     // unless an `everywhere` logout starts meanwhile (which waits for this sign-out first).
