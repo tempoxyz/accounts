@@ -1865,6 +1865,87 @@ describe('backend', () => {
       await store.getItem('tempo-id:pending:session_1'),
     ).toMatchInlineSnapshot(`undefined`)
   })
+
+  test('disconnect throws Accounts.RequestError with status 0 without a response and reads Authorization case-insensitively', async () => {
+    const iat = 1_800_000_000
+    const accessToken = [
+      'e30',
+      Base64.fromString(JSON.stringify({ iat }), { pad: false, url: true }),
+      'sig',
+    ].join('.')
+    const ended: {
+      id: string
+      issuedAt?: number | undefined
+      revoke?: boolean | undefined
+    }[] = []
+    const cause = new TypeError('fetch failed')
+    let fail = true
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: () => {
+        if (fail) return Promise.reject(cause)
+        return Promise.resolve(Response.json({ remaining: [], revoked: [] }))
+      },
+      plugins: [
+        backend({
+          sessions: () => ({
+            complete: () => Promise.reject(new Accounts.PendingNotFoundError()),
+            end: (options) => {
+              ended.push(options)
+              return Promise.resolve()
+            },
+            get: () => Promise.resolve(undefined),
+            headers: () =>
+              Promise.resolve({ Authorization: `Bearer ${accessToken}` }),
+            issue: () => Promise.resolve(),
+            save: () => Promise.resolve({ id: 'session_1' }),
+            start: () =>
+              Promise.resolve({ id: 'session_1', url: 'https://id.example' }),
+            take: () => Promise.resolve(undefined),
+          }),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const offline = await accounts.backend
+      .disconnect({ id: 'session_1' })
+      .catch((error: unknown) =>
+        error instanceof Accounts.RequestError
+          ? {
+              caused: error.cause === cause,
+              code: error.code,
+              name: error.name,
+              status: error.status,
+            }
+          : { name: (error as Error).name },
+      )
+    fail = false
+    const result = await accounts.backend.disconnect({ id: 'session_1' })
+
+    expect({ ended, offline, result }).toMatchInlineSnapshot(`
+      {
+        "ended": [
+          {
+            "id": "session_1",
+            "issuedAt": 1800000000000,
+            "revoke": false,
+          },
+        ],
+        "offline": {
+          "caused": true,
+          "code": "server_error",
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "result": {
+          "remaining": [],
+          "revoked": [],
+        },
+      }
+    `)
+  })
 })
 
 describe('session.get', () => {
