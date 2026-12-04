@@ -2557,6 +2557,12 @@ export function create(options: create.Options): create.ReturnType {
             refreshToken,
           })),
           unrevoked: skipped,
+          // A token that the store's unanswered entry can hold, or one whose entry the sign-out could
+          // not read, is sent again by a later sign-out, so its revocation ends at a page's unload.
+          keepalive:
+            !!revoking?.refreshToken &&
+            !!earlier &&
+            !earlier.includes(revoking.refreshToken),
         }),
       )
       // Only a sign-out that rejects leaves its token live, since a page's logout ends it.
@@ -2700,6 +2706,13 @@ export declare namespace create {
          * nothing.
          */
         onLogoutUnknown?: (() => void) | undefined
+        /**
+         * Whether the revocation of the sign-out's own token outlives a page's unload. Defaults to
+         * `true`. A token that the store keeps for a resend sets `false`, since the unload skips the
+         * store's update after the answer, and a second revocation counts as a reuse. Pending
+         * revocations never outlive it.
+         */
+        keepalive?: boolean | undefined
         /** Runs once Tempo ID answers the revocation, so other contexts send it no more. */
         onRevoked?: (() => Promise<void>) | undefined
         /**
