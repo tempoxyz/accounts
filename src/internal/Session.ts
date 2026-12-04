@@ -565,7 +565,7 @@ export function create(options: create.Options): create.ReturnType {
     const bypass = async () => {
       const at = Date.now()
       const unmarked = await store
-        ?.setItem(marker, at, { expiresAt: at + bypassWindow })
+        ?.setItem(marker, at, { expiresAt: at + markLife })
         .then(
           () => undefined,
           (error: unknown) => error ?? new Error('Store refused the mark.'),
@@ -573,19 +573,38 @@ export function create(options: create.Options): create.ReturnType {
       if (unmarked === undefined) return await unheld()
       return await counted({ store: false, unmarked })()
     }
-    /** Runs `fn` under the store's lock, whose check also throws after a recent `bypass`. */
-    const held = (check?: () => Promise<void>) =>
-      counted({
+    /**
+     * Runs `fn` under the store's lock, whose check also throws after a `bypass` since the hold
+     * started, or within `bypassWindow` before it.
+     */
+    const held = (check?: () => Promise<void>) => {
+      // Another process stamps its mark on its own clock. So the check compares the mark with the
+      // one that the store held when the hold started, and a mark written since then throws
+      // whatever its stamp. The read runs beside `fn`, so it adds no round trip. A failed read
+      // makes the check throw.
+      const started =
+        check &&
+        Promise.resolve(store?.getItem(marker)).then(
+          (at) => ({ at }),
+          () => undefined,
+        )
+      return counted({
         check:
           check &&
           (async () => {
             await check()
-            const at = await store?.getItem(marker)
+            const [initial, at] = await Promise.all([
+              started,
+              store?.getItem(marker),
+            ])
+            if (initial === undefined || initial.at !== at)
+              throw new LockBypassedError()
             if (typeof at === 'number' && Date.now() - at < bypassWindow)
               throw new LockBypassedError()
           }),
         store: true,
       })()
+    }
     // The store's lock takes a name apart from the Web Lock's, so a store that locks with Web Locks
     // never waits for the lock that its caller holds.
     const key = `${name}:store`
@@ -2690,6 +2709,12 @@ export type Status<session extends Session.Any = Session.Any> = {
  * throw, which covers its refresh request.
  */
 const bypassWindow = 60_000
+
+/**
+ * Milliseconds that the store keeps the mark of a run without the store's lock. It is longer than
+ * `bypassWindow`, so a mark that another clock stamped late stays readable to the check of a hold.
+ */
+const markLife = 86_400_000
 
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8
