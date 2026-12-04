@@ -1296,9 +1296,9 @@ export type Accounts<
      * such as one above its limits, throws `Actions.account.PageRequiredError` once the access key's
      * attempt ends. A payment above what is left of a limit, which only the node knows, throws it
      * with the node's refusal as its `cause`. A payment of an access key that the chain holds
-     * revoked or expired, or does not hold, such as after a revocation on Tempo ID's connections
-     * page, or on a device whose clock is behind the chain's, throws
-     * {@link AccessKeyRequiredError} with the node's refusal as its `cause`. On an instance without a plugin that sends a payment,
+     * revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
+     * the node's refusal. Examples are a revocation on Tempo ID's connections page, and a device
+     * whose clock is behind the chain's. On an instance without a plugin that sends a payment,
      * such as `viem`, it throws at once outside a page, with a message that names the missing plugin.
      * A session whose every access key expired throws {@link SignedOutError} before any request, as
      * its `viem` client and `mpp` payer do. A session without a live access key on the payment's
