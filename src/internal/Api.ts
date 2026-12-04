@@ -282,6 +282,7 @@ export const sessionTimeout = 10_000
  * Revokes a refresh token at `/oauth2/revoke` (RFC 7009), with the app's client authentication. A
  * revocation without a response, such as offline, throws `Accounts.RequestError` with status 0. One
  * still without a response after {@link revokeTimeout} resolves, since it can have reached Tempo ID.
+ * On a page, the request outlives the page's unload.
  */
 export async function revoke(
   auth: Accounts.Config,
@@ -307,6 +308,10 @@ export async function revoke(
         body,
         // A session cookie fails the issuer's origin check, and the revocation needs none.
         credentials: 'omit',
+        // A page that unloads, such as at a redirect sign-in after the sign-out, cancels its other
+        // requests. The browser still sends this one, so Tempo ID revokes the refresh token that the
+        // store no longer holds.
+        ...(page() ? { keepalive: true } : {}),
         method: 'POST',
         // A redirect would send the refresh token and the client authentication to another origin.
         redirect: 'manual',

@@ -1680,7 +1680,9 @@ export type Accounts<
     }
     /**
      * Empties the session at once, also when the request fails, deletes the saved session, and
-     * revokes its refresh token at `POST /oauth2/revoke`. The user's Tempo ID session, and every
+     * revokes its refresh token at `POST /oauth2/revoke`. On a page, the browser sends the
+     * revocation also when the page unloads during it, such as at a redirect sign-in that follows
+     * the sign-out. The user's Tempo ID session, and every
      * other app's session, stay signed in. The instance saves a signed-out mark, so `session.get`
      * with `reauthorize`, and the `react` plugin's first render, sign the user in again only
      * after the next sign-in, such as through `authorize`. Access tokens work until they expire,
