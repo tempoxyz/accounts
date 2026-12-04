@@ -293,21 +293,28 @@ export async function signIn(
       let session: PageSession.Siwe | undefined
       // The verification runs within the sign-in, so a later sign-in, the signal, or a close of the
       // dialog ends it too.
-      await sign(auth, {
-        crossOriginOpenerPolicy,
-        message: (ended) => siweChallenge(auth, { basePath, signal: ended }),
-        mode,
-        redirectUri,
-        async settle(signed, ended) {
-          session = await siweVerify(auth, {
-            ...signed,
-            basePath,
-            signal: ended,
-          })
-        },
-        signal,
-        timeout,
-      })
+      await sign(
+        auth,
+        PopupWindow.attach(
+          {
+            crossOriginOpenerPolicy,
+            message: (ended) =>
+              siweChallenge(auth, { basePath, signal: ended }),
+            mode,
+            redirectUri,
+            async settle(signed, ended) {
+              session = await siweVerify(auth, {
+                ...signed,
+                basePath,
+                signal: ended,
+              })
+            },
+            signal,
+            timeout,
+          },
+          PopupWindow.read(options),
+        ),
+      )
       return session!
     }
     const { authorization } = await authorize<undefined, PageSession.TempoId>(

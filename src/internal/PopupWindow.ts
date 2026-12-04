@@ -45,11 +45,14 @@ export function openPopup(url: string) {
 /**
  * Opens a blank popup within the user gesture before a lazy action chunk loads, when the call will
  * present directly in a popup. Returns `undefined` when no popup should open now (outside a browser,
- * already aborted, offline, origin mismatch, or iframe mode on a frame-capable browser).
+ * already aborted, offline, origin mismatch, or an implicit popup outside a user gesture or on a
+ * frame-capable browser).
  */
 export function reserve(
   auth: Config,
   options: {
+    /** Whether the call falls back to a popup without an explicit `mode: 'popup'`. */
+    fallback?: boolean | undefined
     mode?: 'iframe' | 'popup' | undefined
     redirectUri?: string | undefined
     signal?: AbortSignal | undefined
@@ -67,7 +70,10 @@ export function reserve(
   } catch {
     return undefined
   }
-  if (options.mode !== 'popup' && !(activated() && !FrameTrust.frames(auth)))
+  if (
+    options.mode !== 'popup' &&
+    !(activated() && (options.fallback || !FrameTrust.frames(auth)))
+  )
     return undefined
   return { popup: openPopup('about:blank') }
 }
@@ -78,7 +84,7 @@ export function attach<options extends object>(
   value: Reserved | undefined,
 ): options {
   if (value === undefined) return options
-  return Object.assign({}, options, { [reserved]: value })
+  return Object.defineProperty({ ...options }, reserved, { value })
 }
 
 /** Reads a reserved popup attached to `options`, if any. */
@@ -87,34 +93,50 @@ export function read(options: object): Reserved | undefined {
 }
 
 /**
- * Awaits `promise` until `signal` aborts, without cancelling the shared `promise` (such as a lazy
- * chunk import). Rejects with `signal.reason`, or an `AbortError` when `signal.reason` is absent.
+ * Awaits `promise` until `signal` or `cancel` aborts, without cancelling the shared `promise`
+ * (such as a lazy chunk import). Rejects with the aborting signal's `reason`, or an `AbortError`
+ * when its `reason` is absent.
  */
 export function until<value>(
   promise: Promise<value>,
   signal?: AbortSignal,
+  cancel?: AbortSignal,
 ): Promise<value> {
-  if (!signal) return promise
-  const reason = () => {
-    if (signal.reason !== undefined) return signal.reason
+  const signals = [signal, cancel].filter(
+    (entry): entry is AbortSignal => entry !== undefined,
+  )
+  if (signals.length === 0) return promise
+  const reason = (entry: AbortSignal) => {
+    if (entry.reason !== undefined) return entry.reason
     const error = new Error('The operation was aborted.')
     error.name = 'AbortError'
     return error
   }
-  if (signal.aborted) {
+  const aborted = signals.find((entry) => entry.aborted)
+  if (aborted) {
     promise.catch(() => undefined)
-    return Promise.reject(reason())
+    return Promise.reject(reason(aborted))
   }
   return new Promise<value>((resolve, reject) => {
-    const abort = () => reject(reason())
-    signal.addEventListener('abort', abort, { once: true })
+    const cleanup = () => {
+      for (const [entry, onAbort] of listeners)
+        entry.removeEventListener('abort', onAbort)
+    }
+    const listeners = signals.map((entry) => {
+      const onAbort = () => {
+        cleanup()
+        reject(reason(entry))
+      }
+      entry.addEventListener('abort', onAbort, { once: true })
+      return [entry, onAbort] as const
+    })
     promise.then(
       (value) => {
-        signal.removeEventListener('abort', abort)
+        cleanup()
         resolve(value)
       },
       (error) => {
-        signal.removeEventListener('abort', abort)
+        cleanup()
         reject(error)
       },
     )

@@ -25,10 +25,14 @@ const payment = {
 
 /** Creates the page's instance, and renders the page. */
 export async function start() {
+  const defaultDialog = App.query.get('default') === '1'
   const accounts = Accounts.create({
     ...(await App.options()),
+    ...(defaultDialog && App.query.has('par')
+      ? { par: App.query.get('par') === '1' }
+      : {}),
     plugins: [
-      ...(App.query.get('default') === '1'
+      ...(defaultDialog
         ? []
         : [
             dialog({

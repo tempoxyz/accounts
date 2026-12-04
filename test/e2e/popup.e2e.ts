@@ -434,4 +434,159 @@ test.describe('popup', () => {
       await capture('signed in')
     })
   })
+
+  test('completes the second popup on a severed page after the default dialog reserves the first', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => (release = resolve))
+    await page.route('**/assets/DefaultDialogLoader-*.js', async (route) => {
+      await hold
+      await route.continue()
+    })
+
+    try {
+      await page.goto(`${urls.severed}?default=1`)
+
+      await test.step('reserves the first popup before the chunk loads, then offers a second popup', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
+        })
+        expect(window.url()).toBe('about:blank')
+        release()
+        await window.waitForURL(`${TempoId.url}/**`)
+        await Playwright.idle(page)
+        const closing = window.waitForEvent('close')
+        await Playwright.signIn(window, { code, email })
+        await closing
+
+        await expect(Playwright.prompt(page)).toContainText(
+          'Continue in a Tempo ID window to finish signing in.',
+        )
+        await capture('offer')
+      })
+
+      await test.step('signs in with the code of the second popup', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.choose(page, { name: 'Continue' }),
+        })
+        await Playwright.approve(window)
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({
+          state: 'fulfilled',
+          value: { email },
+        })
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        await capture('signed in')
+      })
+    } finally {
+      release()
+    }
+  })
+
+  test('offers a popup for a pushed default-dialog sign-in started outside a click', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => (release = resolve))
+    await page.route('**/assets/DefaultDialogLoader-*.js', async (route) => {
+      await hold
+      await route.continue()
+    })
+
+    try {
+      const windows: string[] = []
+      page.on('popup', (window) => windows.push(window.url()))
+      await page.goto(`${urls.dialog}?default=1&par=1`)
+
+      await test.step('offers the popup in a dialog without throwing BlockedError', async () => {
+        await Playwright.call(page, { name: 'Sign in' })
+        release()
+
+        await expect(Playwright.prompt(page)).toContainText(
+          'Continue in a Tempo ID window to finish signing in.',
+        )
+        expect(windows).toEqual([])
+        await capture('offer')
+      })
+
+      await test.step('signs in after a click on Continue', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.choose(page, { name: 'Continue' }),
+        })
+        await Playwright.signIn(window, { code, email })
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in' }),
+        ).toMatchObject({
+          state: 'fulfilled',
+          value: { email },
+        })
+        await capture('signed in')
+      })
+    } finally {
+      release()
+    }
+  })
+
+  test('honors signal abort and sign-out while the default dialog chunk loads', async ({
+    capture,
+    page,
+  }) => {
+    let release!: () => void
+    const hold = new Promise<void>((resolve) => (release = resolve))
+    await page.route('**/assets/DefaultDialogLoader-*.js', async (route) => {
+      await hold
+      await route.continue()
+    })
+
+    try {
+      await page.goto(`${urls.dialog}?default=1`)
+
+      await test.step('rejects at once when the signal aborts while the chunk is held', async () => {
+        await Playwright.start(page, { name: 'Sign in with a signal' })
+        await Playwright.abort(page)
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in with a signal' }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            message: 'The page ended the sign-in.',
+            name: 'Error',
+          }),
+        })
+        await capture('aborted before chunk load')
+      })
+
+      await test.step('closes the reserved popup and rejects on sign-out while the chunk is held', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+        })
+        expect(window.url()).toBe('about:blank')
+        await Promise.all([
+          window.waitForEvent('close'),
+          Playwright.start(page, { name: 'Sign out' }),
+        ])
+
+        expect(
+          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({ name: 'Accounts.SupersededError' }),
+        })
+        await capture('superseded before chunk load')
+      })
+    } finally {
+      release()
+    }
+  })
 })

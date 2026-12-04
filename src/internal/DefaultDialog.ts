@@ -43,22 +43,24 @@ export type Dialog = ReturnType<typeof dialog<{}>>
  * a browser without a connection throws as the loaded sign-in does offline. A revocation or a change
  * of an access key throws the same way.
  */
-export function plugin(options: plugin.Options = {}): Dialog {
-  const {
-    browser = typeof document !== 'undefined',
-    load: loadPlugin = () =>
-      import('./DefaultDialogLoader.js').then((module) => module.create()),
-    reserve: reservePopup = PopupWindow.reserve,
-    visibility: hasVisibility = visibility,
-  } = options
+export function plugin(): Dialog {
+  const browser = typeof document !== 'undefined'
   let loading: Promise<Dialog> | undefined
   // The loaded plugin, whose hooks run without a wait. A sign-in registers only once it loads.
   let loaded_plugin: Dialog | undefined
+  // Sign-ins awaiting the dialog chunk, so a sign-out or another user's sign-in cancels them at once.
+  const pending = new Set<Pending>()
+
+  /** Aborts each pre-load sign-in that a sign-out overtook. */
+  const abort = () => {
+    for (const entry of pending)
+      if (entry.overtaken()) entry.controller.abort(new SupersededError())
+  }
 
   /** Loads the dialog plugin once. A failed load, such as offline, lets the next call try again. */
   function load() {
-    loading ??= loadPlugin()
-      .then((loaded) => (loaded_plugin = loaded))
+    loading ??= import('./DefaultDialogLoader.js')
+      .then((module) => (loaded_plugin = module.create()))
       .catch((error: unknown) => {
         loading = undefined
         throw error
@@ -92,12 +94,9 @@ export function plugin(options: plugin.Options = {}): Dialog {
           const canReserve =
             browser &&
             !loaded_plugin &&
-            Boolean(
-              (parameters?.accessKey && parameters?.account) ||
-              context.session.get(),
-            )
+            hasTarget(context.config, context.session.get(), parameters)
           const reserved = canReserve
-            ? reservePopup(context.config, {
+            ? PopupWindow.reserve(context.config, {
                 mode: parameters?.mode,
                 redirectUri: parameters?.redirectUri,
                 signal,
@@ -133,13 +132,35 @@ export function plugin(options: plugin.Options = {}): Dialog {
           if (signal?.aborted)
             return PopupWindow.until(Promise.resolve(), signal) as never
           const change = browser ? context.session.change() : undefined
+          const supersede = browser ? new AbortController() : undefined
+          const entry: Pending | undefined =
+            change && supersede
+              ? {
+                  controller: supersede,
+                  held: { status: 'restoring' },
+                  overtaken: change.overtaken,
+                }
+              : undefined
+          if (entry) {
+            pending.add(entry)
+            void (async () => {
+              await context.session.settled()
+              const session = await context.session
+                .load()
+                .catch(() => context.session.get())
+              entry.held = {
+                session: session ?? context.session.renewing(),
+                status: 'settled',
+              }
+            })()
+          }
           const reserved =
             browser && !loaded_plugin
-              ? reservePopup(context.config, {
-                  mode: popupMode(context.config, {
-                    mode: parameters?.mode,
-                    pushes: true,
+              ? PopupWindow.reserve(context.config, {
+                  fallback: fallbackPopup(context.config, {
+                    resource: parameters?.resource,
                   }),
+                  mode: parameters?.mode,
                   signal,
                 })
               : undefined
@@ -148,7 +169,9 @@ export function plugin(options: plugin.Options = {}): Dialog {
             const loaded = await PopupWindow.until(
               get().catch((error: unknown) => Api.unloaded(error)),
               signal,
+              supersede?.signal,
             )
+            if (entry) pending.delete(entry)
             if (change?.overtaken()) throw new SupersededError()
             handed = true
             return await loaded.signIn(
@@ -157,6 +180,7 @@ export function plugin(options: plugin.Options = {}): Dialog {
                 : parameters,
             )
           } finally {
+            if (entry) pending.delete(entry)
             if (!handed) reserved?.popup?.close()
           }
         }) as dialog.signIn.Fn,
@@ -166,11 +190,9 @@ export function plugin(options: plugin.Options = {}): Dialog {
             return PopupWindow.until(Promise.resolve(), signal) as never
           const reserved =
             browser && !loaded_plugin
-              ? reservePopup(context.config, {
-                  mode: popupMode(context.config, {
-                    mode: parameters.mode,
-                    pushes: false,
-                  }),
+              ? PopupWindow.reserve(context.config, {
+                  fallback: fallbackPopup(context.config, { resource: [] }),
+                  mode: parameters.mode,
                   signal,
                 })
               : undefined
@@ -197,12 +219,10 @@ export function plugin(options: plugin.Options = {}): Dialog {
           const canReserve =
             browser &&
             !loaded_plugin &&
-            Boolean(
-              (parameters.accessKey && parameters.account) ||
-              context.session.get(),
-            )
+            hasTarget(context.config, context.session.get(), parameters) &&
+            validLimits(parameters.limits)
           const reserved = canReserve
-            ? reservePopup(context.config, {
+            ? PopupWindow.reserve(context.config, {
                 mode: parameters.mode,
                 redirectUri: parameters.redirectUri,
                 signal,
@@ -265,7 +285,7 @@ export function plugin(options: plugin.Options = {}): Dialog {
       }
 
       // A browser without IntersectionObserver v2 loads the frame on every page, also with a session.
-      if (!hasVisibility()) {
+      if (!visibility()) {
         extend()
         return {}
       }
@@ -295,12 +315,28 @@ export function plugin(options: plugin.Options = {}): Dialog {
       })
       return {}
     },
-    // A sign-out closes the loaded plugin's sign-ins in progress. Before the load, none runs.
+    // A sign-out or another user's sign-in cancels pre-load and loaded sign-ins in progress.
     hooks: {
-      afterSignIn: (context, session) =>
-        loaded_plugin?.hooks?.afterSignIn?.(context, session),
-      afterSignOut: (context) => loaded_plugin?.hooks?.afterSignOut?.(context),
+      afterSignIn(context, session) {
+        for (const entry of pending)
+          if (
+            entry.held.status === 'settled' &&
+            !Session.same(entry.held.session, session)
+          )
+            entry.controller.abort(new SupersededError())
+        return loaded_plugin?.hooks?.afterSignIn?.(context, session)
+      },
+      afterSignOut(context) {
+        abort()
+        return loaded_plugin?.hooks?.afterSignOut?.(context)
+      },
       beforeSignOut(context) {
+        if (pending.size > 0)
+          void (async () => {
+            await Promise.resolve()
+            await context.session.ended()
+            abort()
+          })()
         if (loaded_plugin) return loaded_plugin.hooks?.beforeSignOut?.(context)
         // A sign-in can register once the module loads, before the sign-out ends, also one that
         // rejects and runs no `afterSignOut`. The loaded hook then closes it. The sign-out waits for
@@ -315,47 +351,101 @@ export function plugin(options: plugin.Options = {}): Dialog {
   }) as Dialog
 }
 
-export declare namespace plugin {
-  type Options = {
-    /** Whether the instance runs in a browser page. Defaults to `typeof document !== 'undefined'`. */
-    browser?: boolean | undefined
-    /** Loads the dialog plugin chunk. Defaults to importing `DefaultDialogLoader`. */
-    load?: (() => Promise<Dialog>) | undefined
-    /** Reserves a popup window synchronously before loading the dialog chunk. */
-    reserve?: typeof PopupWindow.reserve | undefined
-    /** Returns whether IntersectionObserver v2 visibility is available. */
-    visibility?: (() => boolean) | undefined
-  }
-}
-
 /** The actions of the dialog plugin. */
 type Actions = ReturnType<NonNullable<Dialog['actions']>>
 
+/** A sign-in awaiting the lazy dialog chunk before handing off to the loaded plugin. */
+type Pending = {
+  /** Aborts the chunk wait and closes any reserved popup. */
+  controller: AbortController
+  /** The session held once startup restores settled, or `restoring` until then. */
+  held:
+    | { status: 'restoring' }
+    | { session: Session.Any | undefined; status: 'settled' }
+  /** Returns whether a sign-out overtook this sign-in. */
+  overtaken: () => boolean
+}
+
 /**
- * Returns `'popup'` when the dialog opens in a popup directly: explicit popup mode, an `http:`
- * page against an `https:` Tempo ID, or a pushed sign-in request.
+ * Returns whether the dialog falls back to a popup without an explicit `mode: 'popup'`: a pushed
+ * request, a resource request before a preloaded frame reports resource support, or an `http:` page
+ * against an `https:` Tempo ID.
  */
-function popupMode(
+function fallbackPopup(
   config: Plugin.Context['config'],
-  options: { mode?: 'iframe' | 'popup' | undefined; pushes: boolean },
-): 'iframe' | 'popup' | undefined {
-  if (options.mode === 'popup') return 'popup'
-  if (
-    options.pushes &&
-    (config.par ?? Boolean(config.clientSecret || config.clientAssertion))
-  )
-    return 'popup'
+  options: { resource?: string | readonly string[] | undefined },
+) {
+  if (config.par ?? Boolean(config.clientSecret || config.clientAssertion))
+    return true
+  const resource =
+    options.resource !== undefined ? options.resource : config.resource
+  if (Array.isArray(resource) ? resource.length > 0 : Boolean(resource))
+    return true
   try {
     if (
       typeof location !== 'undefined' &&
       location.protocol === 'http:' &&
       new URL(config.url).protocol === 'https:'
     )
-      return 'popup'
+      return true
   } catch {
     // Ignore unreadable location or URL.
   }
-  return options.mode
+  return false
+}
+
+/**
+ * Returns whether an access-key approval has a synchronous target (explicit `accessKey` and
+ * `account`, or a matching entry on the loaded session), matching `dialog`'s `target` lookup so
+ * missing or guest targets do not flash a blank popup.
+ */
+function hasTarget(
+  config: Plugin.Context['config'],
+  session: Session.Any | undefined,
+  parameters: dialog.AccessKeyTarget = {},
+) {
+  const entries = [session?.accessKey, ...(session?.accessKeys ?? [])].filter(
+    (entry) =>
+      entry !== undefined &&
+      (parameters.accessKey === undefined ||
+        entry.keyAuthorization.keyId.toLowerCase() ===
+          parameters.accessKey.toLowerCase()) &&
+      (parameters.account === undefined ||
+        entry.account.toLowerCase() === parameters.account.toLowerCase()),
+  )
+  const entry =
+    entries.find(
+      (entry) =>
+        Number(entry!.chainId) === (parameters.chainId ?? config.chainId),
+    ) ??
+    (parameters.chainId === undefined &&
+    parameters.accessKey !== undefined &&
+    entries.length === 1
+      ? entries[0]
+      : undefined)
+  return Boolean(
+    (parameters.accessKey ?? entry?.keyAuthorization.keyId) &&
+    (parameters.account ?? entry?.account),
+  )
+}
+
+/**
+ * Returns whether `limits` pass the synchronous validation of `updateAccessKey` (non-negative
+ * limits and no duplicate token addresses), so invalid limits do not flash a blank popup.
+ */
+function validLimits(limits: dialog.updateAccessKey.Parameters['limits'] = []) {
+  return (
+    limits.every((entry) => entry.limit >= 0n) &&
+    limits.every(
+      (entry, index) =>
+        !limits
+          .slice(0, index)
+          .some(
+            (earlier) =>
+              earlier.token.toLowerCase() === entry.token.toLowerCase(),
+          ),
+    )
+  )
 }
 
 /**
