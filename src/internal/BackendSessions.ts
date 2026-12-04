@@ -497,8 +497,9 @@ export function create(
       const { id, url } = options
       // Validate the callback URL before any store read, so a malformed URL, such as a request's
       // path, always surfaces as `invalid_request` on `url`.
+      let parsed: URL
       try {
-        Callback.url(url)
+        parsed = Callback.url(url)
       } catch (error) {
         return Promise.reject(error)
       }
@@ -536,7 +537,7 @@ export function create(
             })
           }
           // A refusal, such as `login_required`, holds no code to send again, so it writes nothing.
-          if (Callback.url(url).searchParams.has('code'))
+          if (parsed.searchParams.has('code'))
             await (store.lock ? store.lock(key, record) : record())
           return redeem(options.pending)
         }
@@ -581,7 +582,7 @@ export function create(
        * issuer completes.
        */
       function check(pending: StoredPending['pending']) {
-        Callback.checkState(Callback.url(url), { state: pending.state })
+        Callback.checkState(parsed, { state: pending.state })
         const { issuer } = pending
         if (issuer !== undefined && issuer !== Verifier.issuerOf(auth))
           throw new PendingNotFoundError()
@@ -591,7 +592,7 @@ export function create(
       async function redeem(pending: StoredPending['pending']) {
         const authorization = await RedirectActions.handleCallback(auth, {
           pending,
-          url: Callback.url(url),
+          url: parsed,
         })
         // The ID token holds the user's personal data, so only its `sid` stays, for a logout token.
         // The access key rebuilds from `accessKey`.

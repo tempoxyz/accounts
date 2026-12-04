@@ -1730,25 +1730,25 @@ describe('backend', () => {
 
   test('refuses a relative callback URL and a non-session ID before calling sessions.complete', async () => {
     const calls: string[] = []
+    const store = Store.memory()
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
       plugins: [
         backend({
-          sessions: () => ({
-            complete: (options) => {
-              calls.push(options.id)
-              return Promise.reject(new Accounts.PendingNotFoundError())
-            },
-            end: () => Promise.resolve(),
-            get: () => Promise.resolve(undefined),
-            headers: () => Promise.resolve(undefined),
-            issue: () => Promise.resolve(),
-            save: () => Promise.resolve({ id: 'saved' }),
-            start: () =>
-              Promise.resolve({ id: 'started', url: 'https://id.example' }),
-            take: () => Promise.resolve(undefined),
-          }),
+          sessions: (app) => {
+            const real = BackendSessions.create(Accounts.from(app), {
+              shared: true,
+              store,
+            })
+            return {
+              ...real,
+              complete: (options) => {
+                calls.push(options.id)
+                return real.complete(options)
+              },
+            }
+          },
         }),
       ],
       url: 'http://127.0.0.1:9',

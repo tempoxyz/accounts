@@ -568,6 +568,7 @@ export function create(options: create.Options): create.ReturnType {
     const redirects = entries.filter((entry) => !entry.dialog)
     if (redirects.length === 0) return relay({ scope })
 
+    const url = new URL(request.url)
     // A silent sign-in over a session compares the two users, so the read runs beside the redemption.
     // A read that fails and keeps the session, such as a rate-limited refresh, is `unknown`, which
     // never counts as another user. A refusal that ends the session counts as no session.
@@ -586,7 +587,7 @@ export function create(options: create.Options): create.ReturnType {
                 : ('unknown' as const),
             )
         : undefined,
-      redeem(request, { entries: redirects, url: request.url }),
+      redeem(request, { entries: redirects, url }),
     ])
     // The newest check after a switch of Tempo ID session, and whether its page requires an access key.
     const check = (() => {
@@ -613,7 +614,6 @@ export function create(options: create.Options): create.ReturnType {
     }
 
     const { entry, result } = match
-    const url = new URL(request.url)
     const path = returnTo(entry.returnTo, { origin: url.origin })
     const headers = cleared(request, {
       ended: [entry.id, ...stale],
@@ -821,7 +821,7 @@ export function create(options: create.Options): create.ReturnType {
       stale,
     } = await redeem(request, {
       entries: dialogs,
-      url: url.href,
+      url,
     })
     // A forged callback ends the dialog's sign-ins, and keeps the redirect sign-ins of other tabs.
     if (!match)
@@ -858,7 +858,7 @@ export function create(options: create.Options): create.ReturnType {
    */
   async function redeem(
     request: Request,
-    options: { entries: readonly Pending[]; url: string },
+    options: { entries: readonly Pending[]; url: URL },
   ): Promise<{
     match?: { entry: Pending; result: Redemption } | undefined
     refusal?: RequestError | undefined
@@ -912,7 +912,7 @@ export function create(options: create.Options): create.ReturnType {
       id: string
       sealed?: string | undefined
       silent?: true | undefined
-      url: string
+      url: URL
     },
   ): Promise<Completion> {
     const { id } = options

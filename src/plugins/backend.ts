@@ -123,21 +123,24 @@ export function backend(options: backend.Options) {
   return Plugin.from({
     actions: (context) => {
       const { config } = context
-      const sessions = (() => {
-        if (options.store)
-          return local(
-            // Several processes, such as replicas, can share a store.
-            BackendSessions.create(config, {
-              shared: true,
-              store: options.store,
-            }),
-          )
-        return options.sessions({
-          clientId: config.clientId,
-          dpop: config.dpop,
-          scope: config.scope,
-          url: config.url,
-        })
+      const { localSessions, sessions } = (() => {
+        if (options.store) {
+          // Several processes, such as replicas, can share a store.
+          const created = BackendSessions.create(config, {
+            shared: true,
+            store: options.store,
+          })
+          return { localSessions: created, sessions: local(created) }
+        }
+        return {
+          localSessions: undefined,
+          sessions: options.sessions({
+            clientId: config.clientId,
+            dpop: config.dpop,
+            scope: config.scope,
+            url: config.url,
+          }),
+        }
       })()
       // The `viem` actions keep their marks of registered access keys in the store, also those that
       // another plugin builds, such as `mpp`. The instance's own `store` holds them only without it.
@@ -684,8 +687,10 @@ export function backend(options: backend.Options) {
         const parsed = Callback.url(url)
         if (!BackendSessions.validId(id)) throw new PendingNotFoundError()
         const session = sealed
-          ? await unseal({ id, parsed, sealed, url })
-          : await sessions.complete({ id, url })
+          ? await unseal({ id, parsed, sealed })
+          : localSessions
+            ? await localSessions.complete({ id, url: parsed })
+            : await sessions.complete({ id, url: parsed.href })
         await Promise.all([
           session.sid
             ? link({
@@ -708,9 +713,8 @@ export function backend(options: backend.Options) {
         id: string
         parsed: URL
         sealed: string
-        url: string
       }) {
-        const { id, parsed, url } = parameters
+        const { id, parsed } = parameters
         const opened = secret
           ? ((await Seal.open(parameters.sealed, {
               context: `${config.clientId} ${id}`,
@@ -729,7 +733,17 @@ export function backend(options: backend.Options) {
         )
           throw new PendingNotFoundError()
         // The sessions redeem the code in the same order with a sign-out as a stored sign-in's.
-        return sessions.complete({ id, pending: opened.pending, url })
+        return localSessions
+          ? localSessions.complete({
+              id,
+              pending: opened.pending,
+              url: parsed,
+            })
+          : sessions.complete({
+              id,
+              pending: opened.pending,
+              url: parsed.href,
+            })
       }
 
       /** Returns when Tempo ID issued the session's tokens, from its access token, or `undefined`. */
@@ -839,9 +853,11 @@ export declare namespace backend {
      * ```
      */
     complete: (
-      parameters: complete.Parameters & {
+      parameters: Omit<complete.Parameters, 'url'> & {
         /** Deletes the session that the new session replaces. Absent, nothing runs beside the index write. */
         replace?: (() => Promise<void>) | undefined
+        /** The callback URL that Tempo ID redirected to, parsed once by the route when called from a handler. */
+        url: string | URL
       },
     ) => Promise<Session.TempoId>
     /** The prefix of the cookies of the routes and of `session.get(request)`. */
