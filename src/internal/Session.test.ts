@@ -6,6 +6,8 @@
  */
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
+import * as Esbuild from 'esbuild'
+import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs/promises'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
@@ -3106,6 +3108,110 @@ describe('create', () => {
       }
     `)
   })
+
+  test('restores and expires a session with an access key in a runtime without `WeakRef`', async () => {
+    // Run in a subprocess without `WeakRef`, as in JavaScriptCore on Android or older Workers.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Session from '../Session.ts'",
+          "import * as DeviceStore from './DeviceStore.ts'",
+          "import { create } from './Session.ts'",
+          'Reflect.deleteProperty(globalThis, "WeakRef")',
+          'const values = new Map()',
+          'const secureStore = {',
+          '  deleteItemAsync: (key) => Promise.resolve(void values.delete(key)),',
+          '  getItemAsync: (key) => Promise.resolve(values.get(key) ?? null),',
+          '  setItemAsync: (key, value) => Promise.resolve(void values.set(key, value)),',
+          '}',
+          'const store = DeviceStore.create(secureStore)',
+          'const name = \'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",42431]\'',
+          'const now = Date.now()',
+          'const ousd = "0x20c0000000000000000000006a37DA5C996874BE"',
+          'const make = (expirySeconds) => Session.from({',
+          '  accessKey: {',
+          "    account: '0x1111111111111111111111111111111111111111',",
+          '    chainId: 42431,',
+          '    keyAuthorization: {',
+          "      address: '0x2222222222222222222222222222222222222222',",
+          "      chainId: '0xa5bf',",
+          "      expiry: '0x' + expirySeconds.toString(16),",
+          "      keyId: '0x2222222222222222222222222222222222222222',",
+          "      keyType: 'secp256k1',",
+          '      limits: [{ limit: "0x5f5e100", token: ousd }],',
+          "      signature: { r: '0x1', s: '0x2', type: 'secp256k1', yParity: '0x0' },",
+          '    },',
+          '    lifetime: 86400,',
+          "    privateKey: '0x0000000000000000000000000000000000000000000000000000000000000001',",
+          '  },',
+          "  accessToken: 'access-token',",
+          '  expiresAt: now + 3_600_000,',
+          "  refreshToken: 'refresh-token',",
+          "  user: { email: 'user@example.com', id: 'user_1' },",
+          '})',
+          'await store.setItem(name, { state: { session: make(Math.floor(now / 1000) + 86_400) }, version: 0 })',
+          'const restored = create({ chainId: () => 42431, enabled: true, name, signOut: () => Promise.resolve(), store })',
+          'const live = await restored.load()',
+          'const restoredStatus = restored.status.get().status',
+          'await restored.signOut()',
+          'const signedOutStatus = restored.status.get().status',
+          'await store.setItem(name, { state: { session: make(Math.ceil((Date.now() + 1_200) / 1000)) }, version: 0 })',
+          'const expiring = create({ chainId: () => 42431, enabled: true, name, signOut: () => Promise.resolve(), store })',
+          'await expiring.load()',
+          'const beforeExpiry = expiring.status.get().status',
+          'await new Promise((resolve) => {',
+          '  const keepAlive = setTimeout(resolve, 5_000)',
+          '  const stop = expiring.status.subscribe((status) => {',
+          "    if (status.status !== 'signedOut') return",
+          '    stop()',
+          '    clearTimeout(keepAlive)',
+          '    resolve()',
+          '  })',
+          '})',
+          'console.log(JSON.stringify({',
+          '  afterExpiry: expiring.status.get().status,',
+          '  beforeExpiry,',
+          '  restoredStatus,',
+          '  signedOutStatus,',
+          '  user: live?.user?.email,',
+          '  weakRef: typeof WeakRef,',
+          '}))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+
+    expect({
+      exitCode: result.status,
+      output: result.stdout ? JSON.parse(result.stdout) : undefined,
+      stderr: result.stderr.trim(),
+    }).toMatchInlineSnapshot(`
+      {
+        "exitCode": 0,
+        "output": {
+          "afterExpiry": "signedOut",
+          "beforeExpiry": "signedIn",
+          "restoredStatus": "signedIn",
+          "signedOutStatus": "signedOut",
+          "user": "user@example.com",
+          "weakRef": "undefined",
+        },
+        "stderr": "",
+      }
+    `)
+  }, 20_000)
 })
 
 describe('toChain', () => {

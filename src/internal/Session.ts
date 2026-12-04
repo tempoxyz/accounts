@@ -3143,9 +3143,10 @@ function laterByBoth(session: Session.Any, options: { other: Session.Any }) {
 /**
  * The clock of the session's actor, whose timers keep no dropped instance alive, such as a server's
  * instance for each request. The actor holds each pending timer, which it receives as the timer's
- * ID, and the platform's timer holds it only weakly. A delay above a timer's limit, about 24.8 days,
- * waits in steps, and an infinite one schedules nothing. A Node process, such as a CLI's, exits with
- * a timer pending.
+ * ID, and the platform's timer holds it only weakly when `WeakRef` exists, or directly in a runtime
+ * without `WeakRef`, such as JavaScriptCore on Android or an older Cloudflare Worker. A delay above
+ * a timer's limit, about 24.8 days, waits in steps, and an infinite one schedules nothing. A Node
+ * process, such as a CLI's, exits with a timer pending.
  */
 const clock = {
   clearTimeout(timer: clock.Timer | undefined) {
@@ -3155,22 +3156,34 @@ const clock = {
     const timer: clock.Timer = { callback, handle: undefined }
     if (!Number.isFinite(delay)) return timer
     const at = Date.now() + delay
-    const ref = new WeakRef(timer)
+    const read =
+      typeof WeakRef === 'function' ? weakReader(timer) : strongReader(timer)
     // A step can end early, so each one waits for the time left, and the callback never runs early.
     const step = () => {
-      const timer = ref.deref()
-      if (!timer) return
+      const target = read()
+      if (!target) return
       const left = at - Date.now()
-      if (left <= 0) return timer.callback()
-      wait(timer, left)
+      if (left <= 0) return target.callback()
+      wait(target, left)
     }
-    const wait = (timer: clock.Timer, left: number) => {
-      timer.handle = setTimeout(step, Math.min(left, 2 ** 31 - 1))
-      ;(timer.handle as { unref?: () => void }).unref?.()
+    const wait = (target: clock.Timer, left: number) => {
+      target.handle = setTimeout(step, Math.min(left, 2 ** 31 - 1))
+      ;(target.handle as { unref?: () => void }).unref?.()
     }
     wait(timer, delay)
     return timer
   },
+}
+
+/** Returns a direct reader of `timer`, for runtimes without `WeakRef`. */
+function strongReader(timer: clock.Timer): () => clock.Timer | undefined {
+  return () => timer
+}
+
+/** Returns a weak reader of `timer`, so the platform's timer keeps no dropped instance alive. */
+function weakReader(timer: clock.Timer): () => clock.Timer | undefined {
+  const ref = new WeakRef(timer)
+  return () => ref.deref()
 }
 
 declare namespace clock {
