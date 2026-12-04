@@ -394,8 +394,9 @@ export function redirect(options: redirect.Options = {}) {
             // app that changes it during the reads, such as its `redirectUri` or `url`, starts with
             // its current values and marks the issuer that the request goes to. Of starts that
             // overlap, only the first marks. A start that sends no request rolls the mark back, and
-            // a failed pushed request waits a minute.
-            let pushed = false
+            // a failed pushed request waits a minute. A failure after a pushed request succeeds keeps
+            // the hour mark.
+            const push = { state: 'none' as 'failed' | 'none' | 'succeeded' }
             const baseFetch = config.fetch ?? globalThis.fetch
             const startConfig = Object.defineProperties(
               Object.create(Object.getPrototypeOf(config)),
@@ -410,9 +411,29 @@ export function redirect(options: redirect.Options = {}) {
                 fetch: {
                   configurable: true,
                   enumerable: true,
-                  value: ((...args: Parameters<typeof fetch>) => {
-                    const response = baseFetch(...args)
-                    pushed = true
+                  value: (async (...args: Parameters<typeof fetch>) => {
+                    push.state = 'failed'
+                    const response = await baseFetch(...args)
+                    if (response.ok) {
+                      const body = await response
+                        .clone()
+                        .text()
+                        .catch(() => undefined)
+                      if (body !== undefined) {
+                        try {
+                          const parsed: unknown = JSON.parse(body)
+                          if (
+                            typeof parsed === 'object' &&
+                            parsed !== null &&
+                            'request_uri' in parsed &&
+                            typeof parsed.request_uri === 'string'
+                          )
+                            push.state = 'succeeded'
+                        } catch {
+                          // Invalid JSON fails the pushed authorization request.
+                        }
+                      }
+                    }
                     return response
                   }) as typeof fetch,
                   writable: true,
@@ -434,8 +455,8 @@ export function redirect(options: redirect.Options = {}) {
               })
               return undefined
             } catch (error) {
-              if (pushed) silentMark.retry()
-              else silentMark.rollback()
+              if (push.state === 'failed') silentMark.retry()
+              else if (push.state === 'none') silentMark.rollback()
               throw error
             }
           }
