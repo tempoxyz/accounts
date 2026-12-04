@@ -3369,11 +3369,11 @@ export function create<
             Api.unloaded(error, { noun: 'request' }),
           ),
         )
-        const token = await until(accessTokenFor(captured))
+        const initial = await until(accessTokenSessionFor(captured))
+        const token = initial.token
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
-        const started = context.session.get()
-        const subject = started && Session.subject(started)
+        const subject = Session.subject(initial.session)
         const response = await Actions.fetch(config, {
           ...parameters,
           accessToken: token,

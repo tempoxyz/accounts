@@ -17,7 +17,7 @@ import * as InternalSession from './Session.js'
  * in this instance empties the session while the call reads the store, the call sends no request
  * and returns the instance's session.
  */
-export function refresh(
+export async function refresh(
   context: Plugin.Context,
   options: refresh.Options = {},
 ): Promise<Session.Any | undefined> {
@@ -25,10 +25,11 @@ export function refresh(
   // The instance's session, and the time, when the call starts, before it waits for the lock.
   const started = context.session.get()
   const startedAt = Date.now()
+  let committed = false
 
   // One refresh runs at a time, also across a browser's tabs, and each reads the stored session
   // first, so it never sends a refresh token that another tab rotated.
-  return context.session.exclusive(async (hold) => {
+  const result = await context.session.exclusive(async (hold) => {
     // A change that is no update yields only to a sign-out that empties this instance's session at
     // once, as its own does. Another tab's sign-out waits for the lock that the refresh holds, so
     // only the refresh's read of the store sets it, which the refresh's own change yields to.
@@ -68,6 +69,7 @@ export function refresh(
       await context.session
         .change({ hold, stored: adopted, update: true })
         .commit(current)
+      committed = true
       return context.session.get()
     }
     // A refresh or a sign-in that held the lock while this call waited saved tokens newer than the
@@ -88,6 +90,7 @@ export function refresh(
       await context.session
         .change({ hold, stored: adopted, update: true })
         .commit(current)
+      committed = true
       return context.session.get()
     }
     // Another context saved other tokens during the reads, so its rotation can have completed
@@ -308,13 +311,19 @@ export function refresh(
       idToken: tokens.idToken ?? current.idToken,
     }
     return change.commit(session).then(
-      () => session,
+      () => {
+        committed = true
+        return session
+      },
       (error: unknown) => {
         if (error instanceof SupersededError) return context.session.get()
         throw error
       },
     )
   })
+  // Deferred `onSignIn` hooks run after the lock releases and can sign out or switch the session.
+  // Re-read the live session so callers never receive credentials that a hook superseded.
+  return committed ? context.session.get() : result
 }
 
 export declare namespace refresh {

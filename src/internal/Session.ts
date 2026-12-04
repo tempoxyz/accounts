@@ -587,7 +587,7 @@ export function create(options: create.Options): create.ReturnType {
     async function finish(pending: Promise<value>): Promise<value> {
       try {
         const result = await pending
-        if (hooks) for (const hook of hooks) await hook()
+        if (hooks) for (const hook of hooks) await hook().catch(() => undefined)
         return result
       } finally {
         if (entered) {

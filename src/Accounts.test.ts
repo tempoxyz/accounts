@@ -6876,6 +6876,100 @@ describe('session.refresh', () => {
     `)
     expect(await stored()).toMatchInlineSnapshot(`undefined`)
   })
+
+  test('returns no superseded credentials when a deferred afterSignIn hook signs out during refresh', async () => {
+    const requests: string[] = []
+    let origin = ''
+    let first = ''
+    let second = ''
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url!, origin)
+      requests.push(`${request.method} ${url.pathname}`)
+      response.setHeader('content-type', 'application/json')
+      if (url.pathname === '/oauth2/token') {
+        response.writeHead(200)
+        return response.end(
+          JSON.stringify({
+            access_token: second,
+            expires_in: 300,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      response.writeHead(200)
+      response.end(JSON.stringify({ ok: true }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud: [origin], iss: origin, sub: 'user_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    first = jwt(1)
+    second = jwt(2)
+    try {
+      const memory = Store.memory()
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          Plugin.from({
+            hooks: {
+              afterSignIn: async () => {
+                await accounts.signOut()
+              },
+            },
+            id: 'sign-out',
+          }),
+        ],
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: first,
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      const error = await accounts.session
+        .fetch({ url: `${origin}/protected` })
+        .catch((error: unknown) => error)
+
+      expect({
+        requests,
+        session: await accounts.session.get(),
+        signedOut: error instanceof Accounts.SignedOutError,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/token",
+            "POST /oauth2/revoke",
+          ],
+          "session": undefined,
+          "signedOut": true,
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
 })
 
 describe('signOut', () => {
@@ -9017,6 +9111,55 @@ describe('switchChain', () => {
     expect(error).toMatchInlineSnapshot(
       `[Error: Invalid plugin ID: switchChain is a member of every instance. Give the plugin another \`id\`.]`,
     )
+  })
+
+  test('keeps the switched chain and moved session when an afterSignIn hook throws', async () => {
+    const store = Store.memory()
+    const [mainnet, moderato] = await Promise.all([
+      createAccessKey(4217),
+      createAccessKey(42431),
+    ])
+    await save(store, {
+      accessKey: mainnet,
+      accessKeys: [mainnet, moderato],
+    })
+    let hookCalls = 0
+    const accounts = Accounts.create({
+      ...options,
+      chains: [4217, 42431],
+      plugins: [
+        Plugin.from({
+          hooks: {
+            afterSignIn: () => {
+              hookCalls += 1
+              throw new Error('afterSignIn failed')
+            },
+          },
+          id: 'failing',
+        }),
+      ],
+      store,
+    })
+
+    await accounts.session.get()
+    await accounts.switchChain({ chainId: 42431 })
+
+    expect({
+      chain: accounts.chain.get(),
+      chains: chains(await accounts.session.get()),
+      hookCalls,
+    }).toMatchInlineSnapshot(`
+      {
+        "chain": 42431,
+        "chains": {
+          "accessKey": 42431,
+          "accessKeys": [
+            4217,
+          ],
+        },
+        "hookCalls": 1,
+      }
+    `)
   })
 })
 
