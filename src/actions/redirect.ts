@@ -191,11 +191,12 @@ export function complete(
     if (mine && error) {
       await removed
       const silent = ours
-        ? stored.silent === true
-        : (ticket !== undefined &&
-            ticket.state === state &&
-            ticket.silent === true) ||
-          started?.silent === true
+        ? stored.silent !== false
+        : ticket !== undefined && ticket.state === state
+          ? ticket.silent !== false
+          : started !== undefined
+            ? started.silent !== false
+            : legacy
       if (silent && SignIn.interactive(error)) SignIn.markSilent(error)
       throw error
     }
@@ -629,7 +630,7 @@ async function redeem(auth: Config, options: redeem.Options) {
   // registered `code` stays on a refusal, so the denial is read first.
   const denial = Callback.error(url, { redirectUri })
   if (denial) {
-    if (options.pending.silent && SignIn.interactive(denial))
+    if (options.pending.silent !== false && SignIn.interactive(denial))
       SignIn.markSilent(denial)
     throw denial
   }
@@ -761,8 +762,8 @@ function finish(
       lifetime,
       redirectUri: _redirectUri,
       resources: _resources,
-      state: _state,
       silent: _silent,
+      state: _state,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {

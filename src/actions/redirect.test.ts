@@ -1056,6 +1056,12 @@ describe('silent refusal marking', () => {
       url: `https://app.example.com/?error=login_required&state=${silent.pending.state}`,
     }).catch((error: unknown) => error)
 
+    const { silent: _, ...legacyPending } = interactive.pending
+    const legacyError = await handleCallback(auth, {
+      pending: legacyPending,
+      url: `https://app.example.com/?error=login_required&state=${legacyPending.state}`,
+    }).catch((error: unknown) => error)
+
     const silentDenied = await handleCallback(auth, {
       pending: silent.pending,
       url: `https://app.example.com/?error=access_denied&state=${silent.pending.state}`,
@@ -1063,11 +1069,13 @@ describe('silent refusal marking', () => {
 
     expect({
       interactive: SignIn.silentRefusal(interactiveError),
+      legacy: SignIn.silentRefusal(legacyError),
       silent: SignIn.silentRefusal(silentError),
       silentDenied: SignIn.silentRefusal(silentDenied),
     }).toMatchInlineSnapshot(`
       {
         "interactive": false,
+        "legacy": true,
         "silent": true,
         "silentDenied": false,
       }
