@@ -2382,6 +2382,16 @@ export function create<
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
+  // Counts `session.get` and `authorize` calls in flight, so a subscription's microtask does not
+  // read the store while `loadCore` resolves and flash `signedOut` before an authorization starts.
+  let reads = 0
+  /** Tracks a read or authorization of the session from its synchronous entry until it settles. */
+  const tracking = <value>(fn: () => Promise<value>) => {
+    reads += 1
+    return fn().finally(() => {
+      reads -= 1
+    })
+  }
   /**
    * Returns the access token that authenticates a read of the user's own data, such as
    * `account.get`, in place of the session cookie. Tempo ID's own pages send its session cookie, with
@@ -2630,11 +2640,13 @@ export function create<
       upgrade: async (parameters?: Core.upgradeAccount.Parameters) =>
         (await loadCore()).upgradeAccount(context, parameters),
     },
-    authorize: async (parameters?: Core.authorize.Parameters) =>
-      (await loadCore()).authorize(context, {
-        ...parameters,
-        renew: accessKey_option === undefined && merged.account !== false,
-      }),
+    authorize: (parameters?: Core.authorize.Parameters) =>
+      tracking(async () =>
+        (await loadCore()).authorize(context, {
+          ...parameters,
+          renew: accessKey_option === undefined && merged.account !== false,
+        }),
+      ),
     chain: { get: chain.get, subscribe: chain.subscribe },
     config,
     connection: {
@@ -3100,35 +3112,35 @@ export function create<
                 ] as { token?: boolean } | undefined
               )?.token === true,
           })
-        const read = async (
-          reauthorize: Core.getSession.Parameters['reauthorize'],
-        ) =>
-          (await loadCore()).getSession(context, {
-            ...parameters,
-            declined: () =>
-              session.actor !== undefined &&
-              InternalSession.machines.declined(session.actor.getSnapshot()),
-            delegate: session.delegate,
-            reauthorize,
-            renew: accessKey_option === undefined && merged.account !== false,
-            async restore() {
-              // A restore, such as a redirect's callback, completes on the selected chain, so the
-              // stored selection loads first. A failed read runs no hook, so a later read restores.
-              // The stored session reads beside it, so a restore waits for one round trip of the
-              // store. A hook's change keeps its session over the read's.
-              const [loaded] = await Promise.all([
-                chain.load().then(
-                  () => true,
-                  () => false,
-                ),
-                session.preload(),
-              ])
-              if (!loaded) return
-              for (const plugin of plugins)
-                await plugin.hooks?.restore?.(context)
-            },
-            signedOut: session.signedOut,
-          })
+        const read = (reauthorize: Core.getSession.Parameters['reauthorize']) =>
+          tracking(async () =>
+            (await loadCore()).getSession(context, {
+              ...parameters,
+              declined: () =>
+                session.actor !== undefined &&
+                InternalSession.machines.declined(session.actor.getSnapshot()),
+              delegate: session.delegate,
+              reauthorize,
+              renew: accessKey_option === undefined && merged.account !== false,
+              async restore() {
+                // A restore, such as a redirect's callback, completes on the selected chain, so the
+                // stored selection loads first. A failed read runs no hook, so a later read restores.
+                // The stored session reads beside it, so a restore waits for one round trip of the
+                // store. A hook's change keeps its session over the read's.
+                const [loaded] = await Promise.all([
+                  chain.load().then(
+                    () => true,
+                    () => false,
+                  ),
+                  session.preload(),
+                ])
+                if (!loaded) return
+                for (const plugin of plugins)
+                  await plugin.hooks?.restore?.(context)
+              },
+              signedOut: session.signedOut,
+            }),
+          )
         // Only calls with `reauthorize: true` share, since another call's own parameters or
         // function decide its authorization. An instance without a session, such as a backend's,
         // serves many users, so each of its calls authorizes on its own.
@@ -3163,6 +3175,7 @@ export function create<
           if (!restores)
             queueMicrotask(() => {
               if (
+                reads === 0 &&
                 session.actor &&
                 !InternalSession.machines.loaded(session.actor.getSnapshot())
               )
