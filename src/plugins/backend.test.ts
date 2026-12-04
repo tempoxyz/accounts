@@ -1866,79 +1866,125 @@ describe('backend', () => {
     ).toMatchInlineSnapshot(`undefined`)
   })
 
-  test('disconnect throws Accounts.RequestError with status 0 without a response and reads Authorization case-insensitively', async () => {
-    const iat = 1_800_000_000
-    const accessToken = [
-      'e30',
-      Base64.fromString(JSON.stringify({ iat }), { pad: false, url: true }),
-      'sig',
-    ].join('.')
-    const ended: {
-      id: string
-      issuedAt?: number | undefined
-      revoke?: boolean | undefined
-    }[] = []
-    const cause = new TypeError('fetch failed')
-    let fail = true
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'https://app.example.com',
-      fetch: () => {
-        if (fail) return Promise.reject(cause)
-        return Promise.resolve(Response.json({ remaining: [], revoked: [] }))
-      },
-      plugins: [
-        backend({
-          sessions: () => ({
-            complete: () => Promise.reject(new Accounts.PendingNotFoundError()),
-            end: (options) => {
-              ended.push(options)
-              return Promise.resolve()
-            },
-            get: () => Promise.resolve(undefined),
-            headers: () =>
-              Promise.resolve({ Authorization: `Bearer ${accessToken}` }),
-            issue: () => Promise.resolve(),
-            save: () => Promise.resolve({ id: 'session_1' }),
-            start: () =>
-              Promise.resolve({ id: 'session_1', url: 'https://id.example' }),
-            take: () => Promise.resolve(undefined),
-          }),
-        }),
-      ],
-      url: 'http://127.0.0.1:9',
+  test('disconnect throws Accounts.RequestError with status 0 without a response and keeps the session', async () => {
+    const store = Store.memory()
+    const accounts = instance({ store })
+    const { id } = await accounts.backend.save({
+      session: session({ expiry: 3600 }),
     })
 
-    const offline = await accounts.backend
-      .disconnect({ id: 'session_1' })
-      .catch((error: unknown) =>
-        error instanceof Accounts.RequestError
+    const error = await accounts.backend
+      .disconnect({ id })
+      .catch((caught: unknown) =>
+        caught instanceof Accounts.RequestError
           ? {
-              caused: error.cause === cause,
-              code: error.code,
-              name: error.name,
-              status: error.status,
+              caused: caught.cause instanceof Error,
+              code: caught.code,
+              name: caught.name,
+              status: caught.status,
             }
-          : { name: (error as Error).name },
+          : { name: (caught as Error).name },
       )
-    fail = false
-    const result = await accounts.backend.disconnect({ id: 'session_1' })
+    const kept = await accounts.backend.get({ id })
 
-    expect({ ended, offline, result }).toMatchInlineSnapshot(`
+    expect({ error, kept: kept !== undefined }).toMatchInlineSnapshot(`
       {
-        "ended": [
-          {
-            "id": "session_1",
-            "issuedAt": 1800000000000,
-            "revoke": false,
-          },
-        ],
-        "offline": {
+        "error": {
           "caused": true,
           "code": "server_error",
           "name": "Accounts.RequestError",
           "status": 0,
         },
+        "kept": true,
+      }
+    `)
+  })
+
+  test('disconnect reads Authorization case-insensitively to keep a newer session', async () => {
+    const token = (iat: number) =>
+      [
+        'e30',
+        Base64.fromString(JSON.stringify({ iat }), { pad: false, url: true }),
+        'sig',
+      ].join('.')
+    const olderToken = token(1_800_000_000)
+    const newerToken = token(1_800_000_010)
+    const store = Store.memory()
+    let id = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      // Replace the session under the same ID with newer tokens while disconnect is in flight.
+      accounts.backend
+        .save({
+          id,
+          session: {
+            ...session({ expiry: 3600 }),
+            accessToken: newerToken,
+          },
+        })
+        .then(() => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ remaining: [], revoked: [] }))
+        })
+        .catch(() => {
+          response.writeHead(500).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          sessions: (app) => {
+            const real = BackendSessions.create(Accounts.from(app), {
+              shared: true,
+              store,
+            })
+            return {
+              complete: (options) => real.complete(options),
+              end: (options) => real.end(options),
+              get: (options) => real.get(options),
+              async headers(options) {
+                const headers = await real.headers(options)
+                if (!headers) return undefined
+                const { authorization, ...rest } = headers
+                return authorization
+                  ? { ...rest, Authorization: authorization }
+                  : rest
+              },
+              issue: (options) => real.issue(options),
+              save: (options) => real.save(options),
+              start: (options) => real.start(options),
+              take: (options) => real.take(options),
+            }
+          },
+        }),
+      ],
+      url,
+    })
+    ;({ id } = await accounts.backend.save({
+      session: {
+        ...session({ expiry: 3600 }),
+        accessToken: olderToken,
+      },
+    }))
+
+    const result = await accounts.backend.disconnect({ id })
+    const kept = await accounts.backend.get({ id })
+
+    expect({
+      keptNewer:
+        !!kept && 'accessToken' in kept && kept.accessToken === newerToken,
+      result,
+    }).toMatchInlineSnapshot(`
+      {
+        "keptNewer": true,
         "result": {
           "remaining": [],
           "revoked": [],
