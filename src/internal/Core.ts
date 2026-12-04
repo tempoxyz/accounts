@@ -417,16 +417,31 @@ export function refresh(
       (context.config.store?.local === true &&
         !pending &&
         (locks || !!context.config.store.lock))
+    // A process records its pending rotation, then checks its hold before it sends. So a process
+    // whose lease ended sends no token, also one whose record a later holder's record replaced. A
+    // mark of a run outside the lock keeps a refusal open, and stops no send. The check adds one
+    // round trip, only for a store whose lock has a check, and only where a refusal can be final.
+    const bypassed =
+      !final && !pending && hold.store && hold.check
+        ? await hold.check().then(
+            () => false,
+            (error: unknown) => {
+              if (error instanceof InternalSession.LockBypassedError)
+                return true
+              throw error
+            },
+          )
+        : false
     /**
      * Returns whether a refusal is final, after the check of the store's lock passes, and while the
      * store holds the record of the pending rotation that this refresh wrote.
      */
     const finalRefusal = async () => {
       if (final) return true
-      if (pending || !hold.store || !hold.check) return false
-      // A process whose hold ended, such as after its lease expired, can record the same token and
-      // send it after the check passes. Its record replaces the one of this refresh, so the refusal
-      // is then not final. The read runs beside the check, so it adds no round trip.
+      if (bypassed || pending || !hold.store || !hold.check) return false
+      // A process of an earlier release, whose hold ended, can record the same token and send it
+      // after the check passes. Its record replaces the one of this refresh, so the refusal is then
+      // not final. The read runs beside the check, so it adds no round trip.
       const [checked, latest] = await Promise.all([
         hold.check().then(
           () => true,

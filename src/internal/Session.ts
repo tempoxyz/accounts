@@ -23,7 +23,7 @@ import * as StoreValue from './StoreValue.js'
 import * as TempoAccount from './TempoAccount.js'
 
 /** Thrown by the check of a hold after a run of another process skipped the store's lock. */
-class LockBypassedError extends Error {
+export class LockBypassedError extends Error {
   override readonly name = 'Session.LockBypassedError'
 }
 
@@ -570,7 +570,13 @@ export function create(options: create.Options): create.ReturnType {
     const bypass = async () => {
       const at = Date.now()
       const unmarked = await store
-        ?.setItem(marker, crypto.randomUUID(), { expiresAt: at + markLife })
+        ?.setItem(
+          marker,
+          at + crypto.getRandomValues(new Uint32Array(1))[0]! / 2 ** 32,
+          {
+            expiresAt: at + markLife,
+          },
+        )
         .then(
           () => undefined,
           (error: unknown) => error ?? new Error('Store refused the mark.'),
@@ -583,7 +589,9 @@ export function create(options: create.Options): create.ReturnType {
      * started, or within `bypassWindow` after this instance first read the mark.
      */
     const held = (check?: () => Promise<void>) => {
-      // Each mark is a unique value, and the check measures its age on this instance's clock only,
+      // Each mark is a unique value: its writer's time plus a random fraction of a millisecond, which
+      // the check of an earlier release reads as a time too. The check measures its age on this
+      // instance's clock only,
       // from the first read of the value. The read runs beside `fn`, so it adds no round trip, and
       // a mark written after the lease but before the read is new to the instance. A failed read
       // makes the check throw.

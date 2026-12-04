@@ -220,7 +220,8 @@ export function create(
             [name, token],
           )
           if (rows.length > 0) return
-          lost = new LockLostError()
+          // Each failed check throws the same error, so a later check keeps the replay.
+          lost ??= new LockLostError()
           throw lost
         }
         try {

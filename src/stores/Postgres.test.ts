@@ -1070,7 +1070,7 @@ describe('Store.postgres', () => {
     }).toMatchInlineSnapshot(`
       {
         "holds": 3,
-        "queries": 19,
+        "queries": 21,
         "refreshes": [
           "refresh-token",
         ],
@@ -1143,6 +1143,38 @@ describe('Store.postgres', () => {
           "passed",
         ],
         "result": "done",
+      }
+    `)
+  })
+
+  test('behavior: a hold whose check throws twice after another replica took the lease runs its callback again with the first error', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    let runs = 0
+
+    // On the first run, another replica takes the lease for 200 milliseconds.
+    const result = await store.lock!('name', async (check) => {
+      runs += 1
+      if (runs === 1)
+        await database.query(
+          `update tempo_id_store set value = json_build_object('token', 'other', 'until', (extract(epoch from clock_timestamp()) * 1000)::bigint + 200)::text where key = 'name:lock'`,
+        )
+      const first = await check!().then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+      await check!().catch(() => undefined)
+      if (first) throw first
+      return 'done'
+    })
+
+    expect({ result, runs }).toMatchInlineSnapshot(`
+      {
+        "result": "done",
+        "runs": 2,
       }
     `)
   })
