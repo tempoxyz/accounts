@@ -21,10 +21,12 @@ import * as Api from '../internal/Api.js'
 import * as BackendCookie from '../internal/BackendCookie.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
+import * as Callback from '../internal/Callback.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as Seal from '../internal/Seal.js'
 import * as LogoutToken from '../LogoutToken.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
 import * as Plugin from '../Plugin.js'
 import * as Session_ from '../Session.js'
@@ -704,6 +706,15 @@ export function backend(options: backend.Options) {
             })) as Sealed | undefined)
           : undefined
         if (!opened || opened.createdAt + opened.lifetime <= Date.now())
+          throw new PendingNotFoundError()
+        // Check `state` and `issuer` before calling `sessions.complete`, so a non-matching sealed
+        // cookie (such as from another tab) wakes no session store while matching callbacks still
+        // pass through `sessions.complete` to consume the sign-in.
+        Callback.checkState(Callback.url(url), { state: opened.pending.state })
+        if (
+          opened.pending.issuer !== undefined &&
+          opened.pending.issuer !== Verifier.issuerOf(config)
+        )
           throw new PendingNotFoundError()
         // The sessions redeem the code in the same order with a sign-out as a stored sign-in's.
         return sessions.complete({ id, pending: opened.pending, url })
