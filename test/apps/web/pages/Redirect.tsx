@@ -11,7 +11,11 @@
  * With `lossy` under `tempo-id-test:second`, a second instance of the app on that chain completes
  * each page load first. With `redis`, the instance keeps its state in `Store.redis`, whose client
  * runs each command in the origin's `localStorage` under one lock of all its tabs, so a `GETDEL` of
- * one tab is atomic.
+ * one tab is atomic. With `1` under `tempo-id-test:par` in the tab's `sessionStorage`, the
+ * redirect plugin pushes each authorization request through `/oauth2/par`. "Sign in silently, then
+ * move Tempo ID" starts at a closed port and moves the instance's `url` back to Tempo ID while the
+ * sign-in reads the store. "Sign in silently, then change the redirect URI" adds `?moved=1` to the
+ * instance's `redirectUri` while the sign-in reads the store.
  * @module
  */
 import { Accounts, Store } from 'accounts'
@@ -28,7 +32,14 @@ export async function start() {
     ...options,
     // An app can name the access key only in its sign-in, so a renewal derives it from the session.
     ...(App.query.get('signInKey') === '1' ? {} : { accessKey }),
-    plugins: [redirect(), ...App.plugins()],
+    plugins: [
+      redirect(
+        sessionStorage.getItem('tempo-id-test:par') === '1'
+          ? { par: true }
+          : {},
+      ),
+      ...App.plugins(),
+    ],
     redirectUri: `${window.location.origin}/redirect/${sessionStorage.getItem('tempo-id-test:redirect-query') ?? ''}`,
     ...store(sessionStorage.getItem('tempo-id-test:store')),
   })
@@ -45,6 +56,21 @@ export async function start() {
         ),
       'Sign in silently': async () =>
         App.describe(await accounts.redirect.signIn({ prompt: 'none' })),
+      // Changes the redirect URI while the silent sign-in reads the store.
+      'Sign in silently, then change the redirect URI': async () => {
+        const signIn = accounts.redirect.signIn({ prompt: 'none' })
+        accounts.config.redirectUri = `${accounts.config.redirectUri}?moved=1`
+        return App.describe(await signIn)
+      },
+      // Starts at a closed port, then moves Tempo ID back to the test server while the silent
+      // sign-in reads the store.
+      'Sign in silently, then move Tempo ID': async () => {
+        const target = accounts.config.url
+        accounts.config.url = 'http://127.0.0.1:9'
+        const signIn = accounts.redirect.signIn({ prompt: 'none' })
+        accounts.config.url = target
+        return App.describe(await signIn)
+      },
       'Switch to the second chain': () =>
         accounts.switchChain({ chainId: tempoDevnet.id }),
     },

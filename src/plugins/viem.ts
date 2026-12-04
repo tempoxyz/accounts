@@ -4,7 +4,7 @@
  * @module
  */
 import { Address } from 'ox'
-import { KeyAuthorization, TokenId } from 'ox/tempo'
+import { KeyAuthorization } from 'ox/tempo'
 import {
   type Chain,
   type Client,
@@ -1303,6 +1303,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           fix: (failure, options) =>
             fix_joined(failure, {
               ...options,
+              feeToken: feeTokenOf(options.chainId),
               parameters: undefined,
               relayed: !!relayOf(options.chainId),
               // The check of a spent limit only reads the chain, so it needs no relay route.
@@ -1766,51 +1767,62 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
-       * Returns whether `token` pays network fees on the chain of `options.chainId`: a TIP-20 token
-       * of the `USD` currency, read through `options.transport` in one round.
+       * Returns whether `token` pays the network fees of `options.account` on the chain of
+       * `options.chainId`, for a transaction that names no fee token: the account's fee token of the
+       * fee manager, if it sets one, else whether `token` is a TIP-20 token of the `USD` currency.
+       * Both reads run through `options.transport` in one round.
        */
       async function pays(
         token: `0x${string}`,
-        options: { chainId: number; transport: Transport },
+        options: {
+          account: `0x${string}`
+          chainId: number
+          transport: Transport
+        },
       ) {
-        const { chainId, transport } = options
+        const { account, chainId, transport } = options
         const client = createClient({ chain: chainOf(chainId), transport })
-        const { currency } = await Actions.token.getMetadata(client, { token })
+        const [preferred, { currency }] = await Promise.all([
+          Actions.fee.getUserToken(client, { account }),
+          Actions.token.getMetadata(client, { token }),
+        ])
+        if (preferred) return Address.isEqual(preferred.address, token)
         return currency === 'USD'
       }
 
       /**
-       * Returns the address of the token that pays the fees of a client on the chain of `chainId`:
-       * `value`, such as the client's own `feeToken`, else the options', else the chain's.
-       * Returns `undefined` without one, or for a value that names no token.
+       * Returns the address of the token that pays the fees of the default client on the chain of
+       * `chainId`: the options' `feeToken`, else the chain's, matching Viem's `createClient` and
+       * chain hook. Returns `undefined` without one, or for a value that names no token.
        */
-      function feeTokenOf(chainId: number, value?: unknown) {
+      function feeTokenOf(chainId: number) {
         const chain = chainOf(chainId)
-        const token =
-          value ??
-          resolve(chainId).feeToken ??
-          (chain && 'feeToken' in chain ? chain.feeToken : undefined)
-        if (typeof token === 'bigint') return TokenId.toAddress(token)
-        if (typeof token === 'string' && Address.validate(token)) return token
-        return undefined
+        return Retry.feeToken({
+          chain: {
+            feeToken:
+              resolve(chainId).feeToken ||
+              (chain && 'feeToken' in chain ? chain.feeToken : undefined),
+          },
+        })
       }
 
       /**
        * Returns the fee allowance that a deposit of `token` holds besides a call, in base units:
        * {@link Retry.fees} if `options.feeToken` is `token`, or without `options.feeToken`, if
-       * `token` pays network fees, else `0n`. A failed read returns `0n`.
+       * `token` pays the network fees of `options.account`, else `0n`. A failed read returns `0n`.
        */
       async function fee(
         token: `0x${string}`,
         options: {
+          account: `0x${string}`
           chainId: number
           feeToken: `0x${string}` | undefined
           transport: Transport
         },
       ) {
-        const { chainId, feeToken, transport } = options
+        const { account, chainId, feeToken, transport } = options
         if (feeToken) return Address.isEqual(feeToken, token) ? Retry.fees : 0n
-        const paying = await pays(token, { chainId, transport }).catch(
+        const paying = await pays(token, { account, chainId, transport }).catch(
           () => false,
         )
         return paying ? Retry.fees : 0n
@@ -2362,8 +2374,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           chainId: number
           /** The error of the failure, which a rejection throws or names as its cause. */
           error: unknown
-          /** The fee token of the client that sent the call, such as its own `feeToken`. */
-          feeToken?: unknown
+          /** The resolved fee token address of the client that sent the call. */
+          feeToken: `0x${string}` | undefined
           /**
            * Whether the failure's `amount` holds the fee already, such as a shortfall that a shared
            * deposit left. Defaults to `false`.
@@ -2398,23 +2410,36 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const current = accessKeyOn(before, { chainId })
         const named = Retry.refused(error, { parameters })
         // Only Viem's error tells a refusal of the fee payment from one of the spend, so a spend
-        // that only the transaction request names raises a limit only above its whole limit.
+        // that only the transaction request names raises a limit only above its whole limit, or
+        // within a fee allowance of it when that token pays fees.
         const requested =
           named !== undefined && Retry.refused(error) === undefined
         // The amount that the new access key's limit of its token adds to the old limit.
         let raise: Retry.Spend | undefined
+        const feeToken = Retry.feeToken(parameters, {
+          fallback: options.feeToken,
+        })
+        const sponsored = Retry.sponsored(parameters, {
+          account: address,
+          relayed: options.relayed,
+        })
         // Whether `limits` hold a named spend within a fee allowance of its whole limit, which the
-        // fee takes. The limit of a token that pays the transaction's fee pays the fee too. The
-        // relay's fee payer pays each fee of a chain with a relay route. Only that band reads the
-        // token.
+        // fee takes. The limit of a token that pays the transaction's fee pays the fee too: the
+        // call's `feeToken`, its `chain.feeToken`, or the client's, else the account's fee token of
+        // the fee manager, else the token of the spend if it is a `USD` stablecoin. A relay or
+        // distinct `feePayer` pays no fee from the account. Only that band reads the token.
         let paying = options.paying
         const band = async (limits: Parameters<typeof Retry.within>[0]) =>
           !!named &&
-          !options.relayed &&
+          !sponsored &&
           !Retry.within(limits, { fees: Retry.fees, parameters: named }) &&
-          (await (paying ??= pays(named.token, { chainId, transport }).catch(
-            () => false,
-          )))
+          (feeToken
+            ? Address.isEqual(feeToken, named.token)
+            : await (paying ??= pays(named.token, {
+                account: address,
+                chainId,
+                transport,
+              }).catch(() => false)))
         // Returns the session, once it holds the user and account that failed. The retry sends only
         // from the account that failed, and the session can change to another user or account
         // during the read of `band`.
@@ -2484,7 +2509,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             parameters: named === undefined ? parameters : named,
           })
           // A named spend within the whole limit, whose fee the limit pays too, needs a higher limit.
-          const fee = within === true && !requested && (await band(limits))
+          const fee = within === true && (await band(limits))
           // Only a spend that Viem's error or a transaction request's transfer names raises a limit,
           // since the call's own `amount` can be that of a mint or a DEX call, which spends none of
           // the limit. A spend within the
@@ -2534,22 +2559,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // send between the refusal and the read changes the balance. The read runs beside the
         // screen, so it adds no round trip to a deposit page.
         // The fee that the deposit holds besides the balance that the node names, which names the
-        // call alone. The fee token pays the fee: the call's `feeToken` or the client's, else the
-        // token of the refusal if it is a `USD` stablecoin. The relay's fee payer pays no fee from
-        // the account. A shortfall that a shared deposit left holds the fee already. The read runs
-        // beside the balance read and the screen's chunk.
+        // call alone. The fee token pays the fee: the call's `feeToken`, its `chain.feeToken`, or
+        // the client's, else the account's fee token of the fee manager, else the token of the
+        // refusal if it is a `USD` stablecoin. A relay or
+        // distinct `feePayer` pays no fee from the account. A shortfall that a shared deposit left
+        // holds the fee already. The read runs beside the balance read and the screen's chunk.
         const allowance =
           failure.kind === 'balance' &&
           failure.token &&
-          !options.relayed &&
+          !sponsored &&
           !options.inclusive
             ? fee(failure.token, {
+                account: address,
                 chainId,
-                feeToken: feeTokenOf(
-                  chainId,
-                  (parameters as { feeToken?: unknown } | undefined)
-                    ?.feeToken ?? options.feeToken,
-                ),
+                feeToken,
                 transport: options.transport,
               })
             : Promise.resolve(0n)
@@ -3072,7 +3095,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               address: extended.account.address,
               chainId,
               error,
-              feeToken: clientOptions.feeToken,
+              feeToken: Retry.feeToken({ chain: extended.chain }),
               parameters,
               // A client's own `transport` sends past the relay route.
               relayed: !transport && !!relayOf(chainId),

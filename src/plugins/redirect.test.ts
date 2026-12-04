@@ -1051,6 +1051,115 @@ describe('redirect', () => {
       }
     `)
   })
+
+  test('silent signIn shortens the throttle to a minute only when the pushed request fails, and keeps the hour mark when the store write fails after a pushed request succeeds', async () => {
+    const directory = Fs.mkdtempSync(
+      Path.join(Os.tmpdir(), 'accounts-redirect-'),
+    )
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Fs from 'node:fs'",
+          "import * as Http from 'node:http'",
+          "import * as Path from 'node:path'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { redirect } from './index.ts'",
+          'const storage = new Map()',
+          'globalThis.document = {}',
+          'globalThis.sessionStorage = {',
+          '  getItem: (key) => storage.get(key) ?? null,',
+          '  removeItem: (key) => { storage.delete(key) },',
+          '  setItem: (key, value) => { storage.set(key, String(value)) },',
+          '}',
+          `const directory = ${JSON.stringify(directory)}`,
+          'async function run(mode) {',
+          '  storage.clear()',
+          '  const file = Path.join(directory, `${mode}.json`)',
+          '  let parRequests = 0',
+          '  const server = Http.createServer((_request, response) => {',
+          '    parRequests += 1',
+          "    if (mode === 'par-fails') {",
+          "      response.writeHead(400, { connection: 'close', 'content-type': 'application/json' })",
+          "      response.end(JSON.stringify({ error: 'invalid_request' }))",
+          '      return',
+          '    }',
+          '    Fs.mkdirSync(file)',
+          "    response.writeHead(200, { connection: 'close', 'content-type': 'application/json' })",
+          "    response.end(JSON.stringify({ expires_in: 60, request_uri: 'urn:ietf:params:oauth:request_uri:test' }))",
+          '  })',
+          "  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))",
+          '  const { port } = server.address()',
+          '  const url = `http://127.0.0.1:${port}`',
+          '  const accounts = Accounts.create({',
+          '    chain: 42431,',
+          "    clientId: 'example-web',",
+          '    plugins: [redirect({ par: true })],',
+          "    redirectUri: 'https://app.example/callback',",
+          '    store: Store.file(file),',
+          '    url,',
+          '  })',
+          '  try {',
+          "    const error = await accounts.redirect.signIn({ prompt: 'none' }).catch((error) => error)",
+          '    const key = `tempo-id:silent:${JSON.stringify([url, "example-web"])}`',
+          '    const remaining = Number(storage.get(key)) - Date.now()',
+          '    const window =',
+          '      remaining > 50 * 60 * 1000 && remaining <= 60 * 60 * 1000',
+          "        ? 'hour'",
+          '        : remaining > 0 && remaining <= 60 * 1000',
+          "          ? 'minute'",
+          "          : 'other'",
+          "    const second = await accounts.redirect.signIn({ prompt: 'none' })",
+          '    return {',
+          '      error: error instanceof Accounts.RequestError ? `${error.code} ${error.status}` : String(error),',
+          '      parRequests,',
+          '      second,',
+          '      window,',
+          '    }',
+          '  } finally {',
+          '    server.closeAllConnections()',
+          '    await new Promise((resolve) => server.close(resolve))',
+          '  }',
+          '}',
+          "const results = { parFails: await run('par-fails'), storeFails: await run('store-fails') }",
+          'console.log(JSON.stringify(results))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    try {
+      const result = ChildProcess.spawnSync(
+        process.execPath,
+        ['--input-type=module'],
+        { encoding: 'utf8', input: output.outputFiles[0]!.text },
+      )
+
+      expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+        {
+          "parFails": {
+            "error": "invalid_request 400",
+            "parRequests": 1,
+            "window": "minute",
+          },
+          "storeFails": {
+            "error": "Error: EISDIR: illegal operation on a directory, read",
+            "parRequests": 1,
+            "window": "hour",
+          },
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 20_000)
 })
 
 /** A call of `open`: its options, and the redirect URI that its URL names. */
