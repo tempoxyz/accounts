@@ -5,11 +5,10 @@
  * @module
  */
 import { Address, Bytes, Hash } from 'ox'
-import { KeyAuthorization } from 'ox/tempo'
-import * as AccountActions from '../actions/account.js'
-import * as Actions from './Actions.js'
 import { RequestError, SupersededError } from '../Accounts.js'
-import * as AccessKey from './AccessKey.js'
+import * as AccountActions from '../actions/account.js'
+import * as AccessKeyMeta from './AccessKeyMeta.js'
+import * as Actions from './Actions.js'
 import * as Api from './Api.js'
 import * as Callback from './Callback.js'
 import * as ClientId from './ClientId.js'
@@ -166,7 +165,7 @@ async function run(
   // app does not hold, or which the user revoked, so it refuses before any request, and the page
   // signs in again.
   const foreign =
-    derived && !AccessKey.held(renewing)
+    derived && !AccessKeyMeta.held(renewing)
       ? new RequestError({
           code: 'invalid_request',
           field: 'accessKey',
@@ -253,11 +252,9 @@ async function run(
   const session = (() => {
     const session = SignIn.toSession({ ...result, account })
     if (!derived || !session.accessKey) return session
-    if (
-      KeyAuthorization.fromRpc(session.accessKey.keyAuthorization).expiry !==
-      derived.expiry
-    )
-      return session
+    const rawExpiry = session.accessKey.keyAuthorization.expiry
+    const grantedExpiry = rawExpiry != null ? Number(rawExpiry) : undefined
+    if (grantedExpiry !== derived.expiry) return session
     return {
       ...session,
       accessKey: { ...session.accessKey, lifetime: renewing?.lifetime },
@@ -887,11 +884,15 @@ export async function upgradeAccount(
   const current = await context.session.load()
   const chainId = context.chain.get()
   const accessKey = current?.accessKey
+  const signer =
+    accessKey && AccessKeyMeta.held(accessKey)
+      ? await import('./AccessKey.js').then((AccessKey) =>
+          AccessKey.toAccount(AccessKey.from(accessKey)),
+        )
+      : undefined
   const upgraded = await AccountActions.upgrade(context.config, {
     // The session's own access key signs its registration, also one with material that the store kept.
-    ...(accessKey && AccessKey.held(accessKey)
-      ? { signer: AccessKey.toAccount(AccessKey.from(accessKey)) }
-      : {}),
+    ...(signer ? { signer } : {}),
     accessKey,
     addOwner: parameters.addOwner,
     chain: chainId,

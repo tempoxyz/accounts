@@ -21,11 +21,11 @@ import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
 import type * as ServerHandler from './internal/handlers/Server.js'
 import * as BackendOperations from './internal/BackendOperations.js'
-import type * as AccountActions from './actions/account.js'
-import type * as PasskeyActions from './actions/passkey.js'
+import * as AccountActions from './actions/account.js'
 import type * as GuestActions from './actions/guest.js'
+import type * as PasskeyActions from './actions/passkey.js'
 import * as AccessKey_internal from './internal/AccessKeyMeta.js'
-import type * as Actions from './internal/Actions.js'
+import * as Actions from './internal/Actions.js'
 import type * as Connections from './internal/Connections.js'
 import * as Handler from './internal/Handler.js'
 import type { Dpop } from './internal/Dpop.js'
@@ -33,13 +33,13 @@ import * as Api from './internal/Api.js'
 import * as Chains from './internal/Chains.js'
 import * as ClientId from './internal/ClientId.js'
 import * as CliStore from './internal/CliStore.js'
-import type * as Core from './internal/Core.js'
+import * as Core from './internal/Core.js'
 import * as DefaultStore from './internal/DefaultStore.js'
 import * as Hint from './internal/Hint.js'
 import * as InstanceChain from './internal/InstanceChain.js'
 import * as InternalSession from './internal/Session.js'
 import type * as KeySet from './internal/KeySet.js'
-import type * as Payment from './internal/Payment.js'
+import * as Payment from './internal/Payment.js'
 import * as ViemSettings from './internal/ViemSettings.js'
 import type { Permissions } from './Permissions.js'
 import * as Plugin from './Plugin.js'
@@ -480,6 +480,8 @@ export class SignedOutError extends Error {
   constructor(options: SignedOutError.Options = {}) {
     super(
       (() => {
+        if (options.expired)
+          return "The session's access token expired, and the session holds no refresh token. Sign in again, or add `offline_access` to `scope` for a refresh token."
         if (options.stateless)
           return "The instance keeps no session without a `store` outside a browser. Pass the sign-in's session as `session`, or create the instance with a `store`."
         if (options.pending)
@@ -498,6 +500,12 @@ export declare namespace SignedOutError {
      * that Tempo ID refuses. Absent otherwise.
      */
     cause?: unknown
+    /**
+     * Whether the session's access token expired, and the session holds no refresh token, such as
+     * after a sign-in without `offline_access`. The session and its access key stay, so the status
+     * stays `signedIn`. Defaults to `false`.
+     */
+    expired?: boolean | undefined
     /**
      * Whether the session's status is `pending`: the instance has not read its saved session, or a
      * sign-in runs. Defaults to `false`.
@@ -2113,34 +2121,6 @@ export function create<
   // from a failed erasure of the stored session, which can reject with the same class.
   const unanswered = new WeakSet<object>()
 
-  let core: Promise<typeof import('./internal/Core.js')> | undefined
-  /** Loads `Core` on demand, so startup keeps authorize, refresh, and account flows out of the initial chunk. */
-  const loadCore = () =>
-    (core ??= import('./internal/Core.js').catch((error: unknown) => {
-      core = undefined
-      throw error
-    }))
-
-  let accountActions: Promise<typeof import('./actions/account.js')> | undefined
-  let loadedAccountActions: typeof import('./actions/account.js') | undefined
-  /** Loads `actions/account` on demand. */
-  const loadAccountActions = () =>
-    (accountActions ??= import('./actions/account.js')
-      .then((module) => (loadedAccountActions = module))
-      .catch((error: unknown) => {
-        accountActions = undefined
-        throw error
-      }))
-
-  /** Discards any preloaded payment frame without loading `actions/account` when none was loaded. */
-  const discardPay = () => {
-    if (loadedAccountActions) return loadedAccountActions.pay_discard(config)
-    void accountActions?.then(
-      (module) => module.pay_discard(config),
-      () => undefined,
-    )
-  }
-
   const session = InternalSession.create({
     chainId: chain.get,
     enabled,
@@ -2155,7 +2135,7 @@ export function create<
     },
     async onSignOut() {
       // The preloaded payment frame shows the payment of the session that loaded it.
-      discardPay()
+      AccountActions.pay_discard(config)
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
     // The revocation ends the app's session, and keeps the user's Tempo ID session unless `logout`.
@@ -2468,11 +2448,9 @@ export function create<
     if (Session.local(current)) throw new LocalSessionError()
     const token = await (async () => {
       if (current.expiresAt - 30_000 > Date.now()) return current.accessToken
-      refreshing ??= loadCore()
-        .then((Core) => Core.refresh(context, { margin: 30_000 }))
-        .finally(() => {
-          refreshing = undefined
-        })
+      refreshing ??= Core.refresh(context, { margin: 30_000 }).finally(() => {
+        refreshing = undefined
+      })
       // A token that stays valid for the request serves it while the refresh runs beside it, so no
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
@@ -2502,7 +2480,8 @@ export function create<
       // expires within 5 seconds can expire before the request arrives, so the call sends none.
       // A refreshed session keeps the token that Tempo ID issued, whatever its lifetime.
       const margin = latest.refreshToken ? 0 : 5_000
-      if (latest.expiresAt - margin <= Date.now()) throw new SignedOutError()
+      if (latest.expiresAt - margin <= Date.now())
+        throw new SignedOutError({ expired: !latest.refreshToken })
       return latest.accessToken
     })()
 
@@ -2560,20 +2539,16 @@ export function create<
 
   /** Refreshes the session's tokens. Overlapping calls share one request. */
   const refresh = () =>
-    (rotating ??= loadCore()
-      .then((Core) => Core.refresh(context))
-      .finally(() => {
-        rotating = undefined
-      }))
+    (rotating ??= Core.refresh(context).finally(() => {
+      rotating = undefined
+    }))
 
   /** Returns the user's Tempo Account, and saves one that the session's access token read. */
   const getAccount = async (parameters: Core.getAccount.Parameters = {}) => {
     const read = async (accessToken: string | undefined) => {
       // The default resolves after the token, whose read loads the stored chain.
       const chainId = parameters.chainId ?? chain.get()
-      const account = await (
-        await loadCore()
-      ).getAccount(context, {
+      const account = await Core.getAccount(context, {
         ...parameters,
         accessToken,
         chainId,
@@ -2627,11 +2602,11 @@ export function create<
     ...namespaces,
     account: {
       get: getAccount,
-      upgrade: async (parameters?: Core.upgradeAccount.Parameters) =>
-        (await loadCore()).upgradeAccount(context, parameters),
+      upgrade: (parameters?: Core.upgradeAccount.Parameters) =>
+        Core.upgradeAccount(context, parameters),
     },
-    authorize: async (parameters?: Core.authorize.Parameters) =>
-      (await loadCore()).authorize(context, {
+    authorize: (parameters?: Core.authorize.Parameters) =>
+      Core.authorize(context, {
         ...parameters,
         renew: accessKey_option === undefined && merged.account !== false,
       }),
@@ -2647,9 +2622,7 @@ export function create<
           started && started.accessToken === token
             ? started.refreshToken
             : undefined
-        const result = await (
-          await loadAccountActions()
-        ).disconnect(config, {
+        const result = await AccountActions.disconnect(config, {
           accessToken: token,
         })
         // Tempo ID revoked every token of the app for the user, so a session of the user ends here
@@ -2669,9 +2642,7 @@ export function create<
         return result
       },
       get: async () =>
-        (await loadAccountActions()).connection(config, {
-          accessToken: await accessToken(),
-        }),
+        AccountActions.connection(config, { accessToken: await accessToken() }),
     },
     connections: {
       connect: async (parameters: Connections.attach.connect.Parameters) =>
@@ -2714,10 +2685,6 @@ export function create<
       options: AccountActions.pay.Parameters & Pick<Payment.Payment, 'session'>,
     ) => {
       const { session: fixed, ...parameters } = options
-      const [AccountActions, Payment] = await Promise.all([
-        loadAccountActions(),
-        import('./internal/Payment.js'),
-      ])
       // A load of the stored session also loads the stored chain, so the default chain resolves
       // again after it.
       const chainOf = () => parameters.chainId ?? chain.get()
@@ -3043,7 +3010,6 @@ export function create<
         // another user's or another resource's token.
         const started = context.session.get()
         const subject = started && Session.subject(started)
-        const Actions = await import('./internal/Actions.js')
         const response = await Actions.fetch(config, {
           ...parameters,
           accessToken: token,
@@ -3100,10 +3066,8 @@ export function create<
                 ] as { token?: boolean } | undefined
               )?.token === true,
           })
-        const read = async (
-          reauthorize: Core.getSession.Parameters['reauthorize'],
-        ) =>
-          (await loadCore()).getSession(context, {
+        const read = (reauthorize: Core.getSession.Parameters['reauthorize']) =>
+          Core.getSession(context, {
             ...parameters,
             declined: () =>
               session.actor !== undefined &&
@@ -3251,9 +3215,7 @@ export function create<
     if (ClientId.thirdParty(config.clientId) || !withAccount(moved)) return
     const chainId = chain.get()
     void (async () => {
-      const account = await (
-        await loadCore()
-      ).getAccount(context, {
+      const account = await Core.getAccount(context, {
         accessToken: moved.accessToken,
         chainId,
       })
@@ -3305,9 +3267,7 @@ export function create<
           !ClientId.thirdParty(config.clientId) &&
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
-            ? await (
-                await loadCore()
-              ).getAccount(context, {
+            ? await Core.getAccount(context, {
                 accessToken: await accessToken(),
                 chainId,
               })
@@ -3397,7 +3357,7 @@ export function create<
     // call ends no session.
     if (options.everywhere && ClientId.thirdParty(config.clientId))
       throw new EverywhereNotAllowedError()
-    discardPay()
+    AccountActions.pay_discard(config)
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
     const before = (async () => {
@@ -3442,9 +3402,7 @@ export function create<
             )?.account)
           : undefined)
       if (!account) return preloaded
-      await (
-        await loadAccountActions()
-      ).pay_preload(config, {
+      await AccountActions.pay_preload(config, {
         ...parameters,
         account,
         chainId,

@@ -55,6 +55,11 @@ type Redemption =
 /** A sign-in in progress, as its cookie holds it. */
 type Pending = {
   /**
+   * Whether the sign-in is a check of a live session after a switch of Tempo ID session, which
+   * `handler.authenticate` started. Absent for any other sign-in.
+   */
+  check?: true | undefined
+  /**
    * Whether the dialog started the sign-in, so only `POST /callback` redeems it. For an entry of an
    * earlier release, the dialog cookie says.
    */
@@ -149,7 +154,7 @@ const relayScript = `(() => {
  * | `POST /backchannel-logout` | Verifies the logout token that Tempo ID posts at the end of a Tempo ID session, ends each session of its `sid` that Tempo ID issued no later than the token, without a revocation, and answers 200. Answers 413 to a body above 64 KiB |
  * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` query parameter, and `prompt=login`, to `backend.start` |
  * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
- * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo` |
+ * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB |
  * | `POST /logout` | Ends the session, deletes its cookie, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
  * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended |
@@ -256,6 +261,11 @@ export function create(options: create.Options): create.ReturnType {
       loginHint?: string | undefined
       par?: boolean | undefined
       prompt?: 'login' | 'none' | undefined
+      /**
+       * The check of a live session after a switch of Tempo ID session: whether the page requires an
+       * access key. Absent for any other sign-in.
+       */
+      check?: { keyed: boolean } | undefined
       refusedTo?: string | undefined
       returnTo: string | null
       silent?: true | undefined
@@ -297,6 +307,7 @@ export function create(options: create.Options): create.ReturnType {
     for (const cookie of pendingCookies(request, {
       entries: [
         {
+          ...(options.check ? { check: true } : {}),
           dialog: false,
           id,
           ...(options.refusedTo === undefined
@@ -311,6 +322,17 @@ export function create(options: create.Options): create.ReturnType {
       ],
     }))
       headers.append('set-cookie', cookie)
+    // The newest `prompt=none` sign-in names itself, so the callback of an earlier one replaces no
+    // session after a check, and extends no mark that a later start saved.
+    if (options.silent)
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({
+          maxAge: pendingMaxAge,
+          name: BackendCookie.names.switch,
+          value: `${id}${options.check?.keyed ? '!' : ''}`,
+        }),
+      )
     return new Response(null, { headers, status: 302 })
   }
 
@@ -343,8 +365,56 @@ export function create(options: create.Options): create.ReturnType {
           throw error
         })
       : undefined
-    if (read && !(read instanceof RequestError))
-      return { session: read, type: 'session' }
+    const page = `${url.pathname}${url.search}`
+    if (read && !(read instanceof RequestError)) {
+      // A presence mark that differs from the one that the app saw shows that the browser switched
+      // to another Tempo ID session, such as another user's. A silent sign-in then follows that
+      // session. The start saves the mark, so a check runs once for each mark. A start that fails
+      // returns to the page once, which then renders the session, and checks again a minute later.
+      const presence = presenceOf(request)
+      if (
+        read.method !== 'tempo-id' ||
+        !navigation(request) ||
+        presence === undefined ||
+        presence ===
+          BackendCookie.get(request, { name: BackendCookie.names.presence })
+      )
+        return { session: read, type: 'session' }
+      const response = await redirect(request, {
+        accessKey: false,
+        check: { keyed: mode === 'required' && Boolean(accessKey) },
+        par: false,
+        prompt: 'none',
+        returnTo: page,
+        silent: true,
+      }).catch(() => undefined)
+      // The mark lasts as long as the check, so an abandoned check runs again. Its callback keeps it.
+      if (response?.status === 302) {
+        response.headers.append(
+          'set-cookie',
+          presenceCookie({ maxAge: pendingMaxAge, value: presence }),
+        )
+        return { response, type: 'response' }
+      }
+      const answer = new Response(null, {
+        headers: {
+          'cache-control': 'no-store',
+          location: returnTo(page, { origin: url.origin }),
+        },
+        status: 302,
+      })
+      answer.headers.append(
+        'set-cookie',
+        presenceCookie({ maxAge: retryMaxAge, value: presence }),
+      )
+      // An earlier check observed another mark, so its callback must not extend this one.
+      if (BackendCookie.get(request, { name: BackendCookie.names.switch }))
+        answer.headers.append(
+          'set-cookie',
+          BackendCookie.serialize({ name: BackendCookie.names.switch }),
+        )
+      return { response: answer, type: 'response' }
+    }
     // A refusal that can pass at the next request keeps the session, so a page that requires one
     // answers 503, and signs nobody in again over it.
     if (
@@ -362,7 +432,6 @@ export function create(options: create.Options): create.ReturnType {
             type: 'response',
           }
 
-    const page = `${url.pathname}${url.search}`
     const returnPath =
       options.returnTo === undefined
         ? page
@@ -397,9 +466,15 @@ export function create(options: create.Options): create.ReturnType {
         silent: true,
       })
       // A refused start shows no error on a page that requires no sign-in.
-      return response.status === 302
-        ? { response, type: 'response' }
-        : { type: 'signedOut' }
+      if (response.status !== 302) return { type: 'signedOut' }
+      // The sign-in reads the current Tempo ID session, as a check does, so it saves the mark too.
+      const presence = presenceOf(request)
+      if (presence)
+        response.headers.append(
+          'set-cookie',
+          presenceCookie({ maxAge: pendingMaxAge, value: presence }),
+        )
+      return { response, type: 'response' }
     }
 
     // A request with its own credentials, such as a bearer access token, reaches the route, which
@@ -478,10 +553,33 @@ export function create(options: create.Options): create.ReturnType {
     const redirects = entries.filter((entry) => !entry.dialog)
     if (redirects.length === 0) return relay()
 
-    const { match, stale } = await redeem(request, {
-      entries: redirects,
-      url: request.url,
+    // A silent sign-in over a session compares the two users, so the read runs beside the redemption.
+    // A read that fails and keeps the session, such as a rate-limited refresh, is `unknown`, which
+    // never counts as another user. A refusal that ends the session counts as no session.
+    const previous = BackendCookie.get(request, {
+      name: BackendCookie.names.session,
     })
+    const [held, { match, stale }] = await Promise.all([
+      previous && redirects.some((entry) => entry.silent)
+        ? backend
+            .get({ id: previous })
+            .catch((error: unknown) =>
+              error instanceof RequestError &&
+              !(BackendSessions.keeps(error) && transient(error))
+                ? undefined
+                : ('unknown' as const),
+            )
+        : undefined,
+      redeem(request, { entries: redirects, url: request.url }),
+    ])
+    // The newest check after a switch of Tempo ID session, and whether its page requires an access key.
+    const check = (() => {
+      const value = BackendCookie.get(request, {
+        name: BackendCookie.names.switch,
+      })
+      if (value === undefined) return { id: undefined, keyed: false }
+      return { id: value.replace(/!$/, ''), keyed: value.endsWith('!') }
+    })()
     // Another `state` names a sign-in that this browser's redirect did not start, such as a signed
     // message's in the dialog's popup. The check runs before the pending sign-in is spent. The
     // sign-ins that the store no longer holds leave the cookie, so they keep no slot from a live one.
@@ -510,16 +608,25 @@ export function create(options: create.Options): create.ReturnType {
           ? path
           : returnTo(entry.refusedTo, { origin: url.origin }),
       )
-      headers.append(
-        'set-cookie',
-        BackendCookie.serialize({
-          maxAge: SignIn.interactive(result.refusal)
-            ? checkedMaxAge
-            : retryMaxAge,
-          name: BackendCookie.names.checked,
-          value: '1',
-        }),
-      )
+      const maxAge = SignIn.interactive(result.refusal)
+        ? checkedMaxAge
+        : retryMaxAge
+      // A refused check keeps the session, and checks again as a silent sign-in does, through its
+      // own mark. The browser stays unchecked, so a silent sign-in after the session ends still runs.
+      const saved = BackendCookie.get(request, {
+        name: BackendCookie.names.presence,
+      })
+      if (!entry.check)
+        headers.append(
+          'set-cookie',
+          BackendCookie.serialize({
+            maxAge,
+            name: BackendCookie.names.checked,
+            value: '1',
+          }),
+        )
+      else if (check.id === entry.id && saved)
+        headers.append('set-cookie', presenceCookie({ maxAge, value: saved }))
       return new Response(null, { headers, status: 302 })
     }
     // A sign-out after the silent start wins, so the redeemed session ends, and the marks stay.
@@ -553,9 +660,88 @@ export function create(options: create.Options): create.ReturnType {
       return new Response(null, { headers, status: 302 })
     }
 
+    // A silent sign-in over a session keeps the session, and ends the new one, if a later check
+    // superseded it, if a sign-out ended the held session, if the read of the held session failed,
+    // or for the session's own user, whose
+    // session keeps its access keys. A failed read checks again a minute later. Another user's
+    // session replaces the app's, unless the page requires an access key. Then both end, and the
+    // next sign-in requests the access key.
+    const saved = entry.silent
+      ? BackendCookie.get(request, { name: BackendCookie.names.presence })
+      : undefined
+    // Only the newest `prompt=none` sign-in observed the saved mark.
+    const newest = entry.silent && check.id === entry.id
+    // A later `prompt=none` sign-in, or an interactive one, supersedes an earlier silent one over a
+    // session, whose callback then replaces no session. Without a session, the earlier one signs in,
+    // but extends no mark.
+    if (entry.silent && (previous || entry.check)) {
+      const outcome = (() => {
+        if (!newest) return 'superseded'
+        if (entry.check && held === 'unknown') return 'unknown'
+        // A sign-out in another tab, or a check of a page with an access key, ended the held session.
+        if (entry.check && (held === undefined || !previous)) return 'ended'
+        if (
+          held !== 'unknown' &&
+          held?.method === 'tempo-id' &&
+          held.user.id === result.session.user.id
+        )
+          return 'same'
+        if (check.id === entry.id && check.keyed) return 'keyed'
+        return 'other'
+      })()
+      if (outcome !== 'other') {
+        await backend.end({ id: result.id }).catch(() => undefined)
+        headers.set('location', path)
+      }
+      // The resolved sign-in keeps its mark for as long as a session cookie.
+      if (saved && newest && outcome !== 'superseded' && outcome !== 'unknown')
+        headers.append('set-cookie', presenceCookie({ value: saved }))
+      // The sign-in that the switch cookie names ends here, so the cookie names no finished one.
+      if (newest)
+        headers.append(
+          'set-cookie',
+          BackendCookie.serialize({ name: BackendCookie.names.switch }),
+        )
+      if (outcome === 'superseded' || outcome === 'ended')
+        return new Response(null, { headers, status: 302 })
+      if (outcome === 'unknown') {
+        if (saved)
+          headers.append(
+            'set-cookie',
+            presenceCookie({ maxAge: retryMaxAge, value: saved }),
+          )
+        return new Response(null, { headers, status: 302 })
+      }
+      if (outcome === 'same') {
+        for (const cookie of signedInCookies(request, { silent: entry.silent }))
+          headers.append('set-cookie', cookie)
+        return new Response(null, { headers, status: 302 })
+      }
+      await replace(request, { id: result.id })
+      if (outcome === 'keyed') {
+        headers.append(
+          'set-cookie',
+          BackendCookie.serialize({ name: BackendCookie.names.session }),
+        )
+        return new Response(null, { headers, status: 302 })
+      }
+    }
     headers.set('location', path)
     headers.append('set-cookie', sessionCookie(result.session))
-    for (const cookie of signedInCookies(request))
+    if (newest && !(previous || entry.check)) {
+      if (saved) headers.append('set-cookie', presenceCookie({ value: saved }))
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.switch }),
+      )
+    }
+    // A later start saved the mark of another Tempo ID session, so the next page checks this one.
+    if (entry.silent && !newest && saved)
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.presence }),
+      )
+    for (const cookie of signedInCookies(request, { silent: entry.silent }))
       headers.append('set-cookie', cookie)
     return new Response(null, { headers, status: 302 })
   }
@@ -642,6 +828,7 @@ export function create(options: create.Options): create.ReturnType {
         result: await complete(request, {
           id: entry.id,
           sealed: entry.sealed,
+          silent: entry.silent,
           url,
         }),
       })),
@@ -672,12 +859,18 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Redeems `url` for the pending session ID `id`, and deletes the session that the cookie named
-   * before, without a revocation, beside the index write of the new session's `sid`. Returns the
+   * before, without a revocation, beside the index write of the new session's `sid`. A silent
+   * sign-in deletes nothing, since its callback compares the users first. Returns the
    * session ID and the session, the refusal, or `stale` for a sign-in that the store no longer holds.
    */
   async function complete(
     request: Request,
-    options: { id: string; sealed?: string | undefined; url: string },
+    options: {
+      id: string
+      sealed?: string | undefined
+      silent?: true | undefined
+      url: string
+    },
   ): Promise<Completion> {
     const { id } = options
 
@@ -685,7 +878,10 @@ export function create(options: create.Options): create.ReturnType {
       try {
         return await operations.complete({
           id,
-          replace: () => replace(request, { id }),
+          // The callback of a silent sign-in decides whether the new session replaces the old one.
+          ...(options.silent
+            ? {}
+            : { replace: () => replace(request, { id }) }),
           sealed: options.sealed,
           url: options.url,
         })
@@ -933,6 +1129,12 @@ export function create(options: create.Options): create.ReturnType {
         name: BackendCookie.names.session,
       }),
     })
+    // The next sign-in saves the presence mark of its own Tempo ID session.
+    if (BackendCookie.get(request, { name: BackendCookie.names.presence }))
+      headers.append(
+        'set-cookie',
+        BackendCookie.serialize({ name: BackendCookie.names.presence }),
+      )
     // The browser keeps its Tempo ID session, so the next sign-in of this browser asks for a new
     // one, and no silent sign-in signs the user in again. A page of the token mode holds no cookie.
     if (!held)
@@ -1145,18 +1347,28 @@ export function create(options: create.Options): create.ReturnType {
  * | Request | `required` | `silent` |
  * | --- | --- | --- |
  * | The cookie names a live session | `session` | `session` |
+ * | A navigation with a live session of Tempo ID, after the browser switched Tempo ID sessions | `response`: a 302 to Tempo ID with `prompt=none` | The same |
  * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
  * | Any other request with an `Authorization` header, such as a bearer access token | `signedOut` | `signedOut` |
  * | A request to the handler's own routes, such as `GET /callback` | `signedOut` | `signedOut` |
  * | A page that a refused sign-in returned to, with `error`, in the next 5 minutes, or with any `error` without a cookie | `response`: a 401 page that links to a new sign-in | `signedOut` |
  * | After a sign-out from the app | `response`: a 302 to Tempo ID with `prompt=login` | `signedOut` |
+ *
+ * Tempo ID's presence mark (`tempo-id-signed-in`) holds a digest of the browser's Tempo ID session.
+ * Each check saves it in `__Host-tempo-id.presence`, so the first page after a sign-in checks once. If the two differ, the browser switched Tempo
+ * ID sessions, so the silent sign-in checks who is signed in. Another user's session replaces the
+ * app's, or ends it on a `required` page with `accessKey`, whose next sign-in requests the access
+ * key. The same user keeps the app's session, with its access keys. A refused or failed check keeps
+ * it too, and checks again after an hour for an answer that needs a Tempo ID page, else a minute.
+ * Without one presence mark, as for an app on another domain, no check runs.
  */
 export declare namespace authenticate {
   type Options = {
     /**
      * The access key that a `required` sign-in requests. A request with an access key opens the
-     * approval page, also for a signed-in first-party user. A `silent` sign-in requests none.
+     * approval page, also for a signed-in first-party user. A `silent` sign-in requests none, also
+     * the check after a switch of Tempo ID session, so another user's session holds no access key.
      * Defaults to `false`.
      */
     accessKey?: backend.start.Parameters['accessKey']
@@ -1364,9 +1576,11 @@ function entry(options: { id: string; value: string }): Pending[] {
   const [path, refused, sealed] = dialog
     ? [undefined, undefined, parts[1]]
     : [parts[1], parts[2], parts[3]]
-  // A silent sign-in's start ends with `~`, which an earlier release's `parseInt` stops at.
+  // A silent sign-in's start ends with `~`, and a check's with `~~`, which an earlier release's
+  // `parseInt` stops at.
   const silent = path !== undefined && head.endsWith('~')
-  const started = dialog || silent ? head.slice(0, -1) : head
+  const check = silent && head.endsWith('~~')
+  const started = head.replace(/(?:!|~~?)$/, '')
   if (!sessionId.test(id) || !started) return []
 
   const startedAt = parseInt(started, 36)
@@ -1375,6 +1589,7 @@ function entry(options: { id: string; value: string }): Pending[] {
   if (path === undefined) return []
   return [
     {
+      ...(check ? { check } : {}),
       dialog,
       id,
       ...(silent && refused ? { refusedTo: decode(refused) } : {}),
@@ -1452,7 +1667,11 @@ function pendingCookies(
         : ''
     // An entry with a sealed state holds the refusal path's part, empty for none.
     const third = refused || (entry.sealed ? ':' : '')
-    return `${head}${entry.silent ? '~' : ''}:${encodeURIComponent(entry.returnTo ?? '/')}${third}${sealed(entry)}`
+    const mark = (() => {
+      if (!entry.silent) return ''
+      return entry.check ? '~~' : '~'
+    })()
+    return `${head}${mark}:${encodeURIComponent(entry.returnTo ?? '/')}${third}${sealed(entry)}`
   }
   // A value above the budget, which a browser refuses, returns to `/`: first at a refusal, then
   // also after the sign-in.
@@ -1778,17 +1997,68 @@ function navigation(request: Request) {
 }
 
 /**
- * Returns the `Set-Cookie` values that delete the marks of a sign-out, of a refused sign-in, and of a
- * silent check, which a sign-in ends. A request without them receives none.
+ * Returns the `Set-Cookie` value that saves Tempo ID's presence mark `value` as the app's, for
+ * `maxAge` seconds. A saved mark that expires checks the session again. Defaults to the lifetime of a
+ * session cookie.
  */
-function signedInCookies(request: Request) {
+function presenceCookie(options: {
+  maxAge?: number | undefined
+  value: string
+}) {
+  return BackendCookie.serialize({
+    maxAge: options.maxAge ?? sessionMaxAge,
+    name: BackendCookie.names.presence,
+    value: options.value,
+  })
+}
+
+/**
+ * Returns Tempo ID's presence mark of `request`, or `undefined` without one. A request with several
+ * cookies of its name, such as one scoped to a path, holds no mark, since each path would read
+ * another value and check again. A value that no Tempo ID writes, such as one too long to save under
+ * the app's name, holds none either.
+ */
+function presenceOf(request: Request) {
+  const values = (request.headers.get('cookie') ?? '')
+    .split(';')
+    .filter((part) => part.trim().startsWith(`${BackendCookie.hints[0]}=`))
+  if (values.length !== 1) return undefined
+  const value = BackendCookie.get(request, { name: BackendCookie.hints[0] })
+  return value && presenceValue.test(value) ? value : undefined
+}
+
+/** A presence mark that Tempo ID writes: a digest of 22 URL-safe Base64 characters, or `1` of an earlier release. */
+const presenceValue = /^[\w-]{1,64}$/
+
+/**
+ * Returns the `Set-Cookie` values that delete the marks of a sign-out, of a refused sign-in, and of a
+ * silent check, which a sign-in ends. An interactive sign-in also deletes the saved presence mark and
+ * the switch cookie. A pending check then counts as superseded, so its delayed callback replaces no
+ * later sign-in. A request without a mark receives no deletion of it, but an interactive sign-in
+ * always deletes the switch cookie, since a check can start after the request left.
+ *
+ * Only the start of a `prompt=none` sign-in saves the presence mark, since that sign-in reads the
+ * current Tempo ID session. An interactive sign-in can end under another session than the mark on its
+ * callback names, so it deletes the mark, and the first page after it checks the session once.
+ */
+function signedInCookies(
+  request: Request,
+  options: { silent?: boolean | undefined } = {},
+) {
   return [
     BackendCookie.names.checked,
     BackendCookie.names.failed,
     BackendCookie.names.signedOut,
+    ...(options.silent ? [] : [BackendCookie.names.presence]),
   ]
     .filter((name) => BackendCookie.get(request, { name }) !== undefined)
     .map((name) => BackendCookie.serialize({ name }))
+    .concat(
+      // A check can start after the request left, so an interactive sign-in deletes its cookie anyway.
+      options.silent
+        ? []
+        : [BackendCookie.serialize({ name: BackendCookie.names.switch })],
+    )
 }
 
 /** Returns whether the browser signed out of the app since its last sign-in. */
