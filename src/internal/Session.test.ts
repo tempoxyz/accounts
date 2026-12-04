@@ -1291,53 +1291,88 @@ describe('machines.session', () => {
     const cases: readonly [
       string,
       Partial<machines.revokesExpired.Options>,
-      boolean,
+      machines.revokesExpired.ReturnType,
     ][] = [
       [
         'when the revoked digests hold the token',
         { digests: ['0xreceived'] },
-        false,
+        'drop',
+      ],
+      [
+        'when queued in the store and the unanswered entry is unreadable',
+        { queued: 'store', unanswered: undefined },
+        'keep',
+      ],
+      [
+        'when queued in the store and removed from the unanswered entry',
+        { queued: 'store', unanswered: [] },
+        'drop',
+      ],
+      [
+        'when queued in the store and still in the unanswered entry',
+        { queued: 'store', unanswered: ['received'] },
+        'revoke',
+      ],
+      [
+        'when queued in retained, no longer retained, and the unanswered entry is unreadable',
+        { queued: 'retained', retained: false, unanswered: undefined },
+        'keep',
+      ],
+      [
+        'when queued in retained, no longer retained, and absent from the unanswered entry',
+        { queued: 'retained', retained: false, unanswered: [] },
+        'drop',
+      ],
+      [
+        'when queued in retained, no longer retained, and moved into the unanswered entry',
+        { queued: 'retained', retained: false, unanswered: ['received'] },
+        'revoke',
+      ],
+      [
+        'when queued in retained and still retained',
+        { queued: 'retained', retained: true, unanswered: [] },
+        'revoke',
       ],
       [
         'for a rotated update when the store holds the token',
         { stored: 'received' },
-        false,
+        'drop',
       ],
       [
         'for a rotated update when rotations name the token as successor',
         { entries: [{ ...rotation, to: 'received' }] },
-        false,
+        'drop',
       ],
       [
         'for a rotated update when rotations start from the token',
         { entries: [{ at: 10, from: '0xreceived' }] },
-        false,
+        'drop',
       ],
       [
         'for a rotated update when rotations are unreadable without Web Locks',
         { entries: undefined, spansContexts: false },
-        false,
+        'keep',
       ],
       [
         'for a rotated update when rotations are unreadable under Web Locks',
         { entries: undefined, spansContexts: true },
-        true,
+        'revoke',
       ],
-      ['for a rotated update when no record names the token', {}, true],
+      ['for a rotated update when no record names the token', {}, 'revoke'],
       [
         'for an unrotated update when this instance rotated the token locally',
         { rotated: false, rotatedLocally: true },
-        false,
+        'drop',
       ],
       [
         'for an unrotated update when the store holds another refresh token',
         { rotated: false, stored: 'other' },
-        false,
+        'drop',
       ],
       [
         'for an unrotated update when rotations are unreadable',
         { entries: undefined, rotated: false },
-        false,
+        'keep',
       ],
       [
         'for an unrotated update when rotations lack history since the session was obtained',
@@ -1346,22 +1381,22 @@ describe('machines.session', () => {
           rotated: false,
           since: 5,
         },
-        false,
+        'drop',
       ],
       [
         'for an unrotated update when rotations rotated the token',
         { entries: [{ at: 10, from: '0xreceived' }], rotated: false },
-        false,
+        'drop',
       ],
       [
         'for an unrotated update when the store holds the same token and rotations show it unrotated',
         { rotated: false, stored: 'received' },
-        true,
+        'revoke',
       ],
       [
         'for an unrotated update when the store is empty and rotations show it unrotated',
         { rotated: false, stored: undefined },
-        true,
+        'revoke',
       ],
     ]
 
@@ -3365,7 +3400,7 @@ describe('create', () => {
       entered = resolve
     })
     const refresh = a.exclusive(async () => {
-      const update = a.change({ sent: 'refresh-1', update: true })
+      const update = a.change({ locked: true, sent: 'refresh-1', update: true })
       entered()
       await held
       await update.commit({
@@ -3661,7 +3696,11 @@ describe('create', () => {
       entered = resolve
     })
     const committing = instance.exclusive(async () => {
-      const update = instance.change({ sent: 'refresh-1', update: true })
+      const update = instance.change({
+        locked: true,
+        sent: 'refresh-1',
+        update: true,
+      })
       entered()
       await held
       await update.commit({
@@ -3694,6 +3733,280 @@ describe('create', () => {
           "refresh-2",
         ],
         "revokedOnSignOut": [
+          "refresh-2",
+        ],
+      }
+    `)
+  })
+
+  test('serializes expired update bookkeeping under exclusive for unlocked callers', async () => {
+    const store = Store.memory()
+    const revoked: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry: Math.floor(Date.now() / 1_000) + 1,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut(session) {
+        if (session?.refreshToken) revoked.push(session.refreshToken)
+        return Promise.reject(new Error('offline'))
+      },
+      store,
+    })
+    const initial = Session.from({
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, { signature }),
+        ),
+        privateKey: accessKeyPrivateKey,
+      },
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    await instance.change().commit(initial)
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+
+    let releaseLock!: () => void
+    const held = new Promise<void>((resolve) => {
+      releaseLock = resolve
+    })
+    let entered!: () => void
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const holding = instance.exclusive(async () => {
+      entered()
+      await held
+      await store.setItem('tempo-id:session:unanswered', ['prior-unanswered'])
+    })
+    await ready
+
+    const committing = update.commit({
+      ...initial,
+      accessToken: 'access-2',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-2',
+    })
+    releaseLock()
+    await holding
+    await committing
+    await instance.exclusive(() => Promise.resolve())
+    const queued = await store.getItem('tempo-id:session:unanswered')
+
+    expect({ queued, revoked }).toMatchInlineSnapshot(`
+      {
+        "queued": [
+          "prior-unanswered",
+          "refresh-2",
+        ],
+        "revoked": [
+          "refresh-2",
+        ],
+      }
+    `)
+  })
+
+  test('keeps queued expired-update token in unanswered when rotation read fails during revocation', async () => {
+    const backing = Store.memory()
+    let failRotations = false
+    const store = Store.from({
+      async getItem(key) {
+        if (key === 'tempo-id:session:rotated' && failRotations)
+          throw new Error('store unavailable')
+        return backing.getItem(key)
+      },
+      removeItem: (key) => backing.removeItem(key),
+      async setItem(key, value) {
+        await backing.setItem(key, value)
+        if (key === 'tempo-id:session:unanswered') failRotations = true
+      },
+    })
+    const revoked: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry: Math.floor(Date.now() / 1_000) + 1,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut(session) {
+        if (session?.refreshToken) revoked.push(session.refreshToken)
+        return Promise.resolve()
+      },
+      store,
+    })
+    const initial = Session.from({
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, { signature }),
+        ),
+        privateKey: accessKeyPrivateKey,
+      },
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    await instance.change().commit(initial)
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+
+    await update.commit({
+      ...initial,
+      accessToken: 'access-2',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-2',
+    })
+    await instance.exclusive(() => Promise.resolve())
+    const queued = await backing.getItem('tempo-id:session:unanswered')
+
+    expect({ queued, revoked }).toMatchInlineSnapshot(`
+      {
+        "queued": [
+          "refresh-2",
+        ],
+        "revoked": [],
+      }
+    `)
+  })
+
+  test('skips second expired-update revocation when an intervening sign-out removed the token after a failed revoked write', async () => {
+    const backing = Store.memory()
+    const store = Store.from({
+      getItem: (key) => backing.getItem(key),
+      removeItem: (key) => backing.removeItem(key),
+      async setItem(key, value) {
+        if (key === 'tempo-id:session:revoked')
+          throw new Error('revoked write failed')
+        return backing.setItem(key, value)
+      },
+    })
+    const revoked: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry: Math.floor(Date.now() / 1_000) + 1,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const initial = Session.from({
+      accessKey: {
+        account: Address.fromPublicKey(
+          Secp256k1.getPublicKey({ privateKey: owner }),
+        ),
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          KeyAuthorization.from(authorization, { signature }),
+        ),
+        privateKey: accessKeyPrivateKey,
+      },
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      async signOut(session, options) {
+        if (session?.refreshToken) {
+          revoked.push(session.refreshToken)
+          await options?.onRevoked?.()
+        }
+        for (const entry of options?.pending ?? []) {
+          revoked.push(entry.refreshToken)
+          await entry.onRevoked()
+        }
+      },
+      store,
+    })
+    await instance.change().commit(initial)
+
+    let releaseRefresh!: () => void
+    const held = new Promise<void>((resolve) => {
+      releaseRefresh = resolve
+    })
+    let entered!: () => void
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const committing = instance.exclusive(async () => {
+      const update = instance.change({
+        locked: true,
+        sent: 'refresh-1',
+        update: true,
+      })
+      entered()
+      await held
+      await update.commit({
+        ...initial,
+        accessToken: 'access-2',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-2',
+      })
+    })
+    await ready
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    const signingOut = instance.signOut()
+    releaseRefresh()
+    await signingOut
+    await committing
+    await instance.exclusive(() => Promise.resolve())
+    const remaining = await backing.getItem('tempo-id:session:unanswered')
+
+    expect({ remaining, revoked }).toMatchInlineSnapshot(`
+      {
+        "remaining": undefined,
+        "revoked": [
           "refresh-2",
         ],
       }

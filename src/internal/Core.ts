@@ -456,7 +456,7 @@ export async function upgradeAccount(
       const address =
         latest.accessKey?.account ?? latest.account?.address ?? latest.address
       if (address && !Address.isEqual(address, upgraded.address)) return
-      const change = context.session.change({ update: true })
+      const change = context.session.change({ locked: true, update: true })
       await change.commit({ ...latest, account: upgraded })
     })
   return upgraded

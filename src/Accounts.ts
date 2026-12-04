@@ -3543,7 +3543,9 @@ export function create<
         // A guest session holds its own account, which no read replaces.
         if (!latest || Session.guest(latest) || !keeps(latest)) return
         if (stored !== chainId) return
-        await session.change({ update: true }).commit({ ...latest, account })
+        await session
+          .change({ locked: true, update: true })
+          .commit({ ...latest, account })
       })
       .catch(() => undefined)
   }
@@ -3592,7 +3594,9 @@ export function create<
           chain.get() !== chainId
         )
           return
-        await session.change({ update: true }).commit({ ...latest, account })
+        await session
+          .change({ locked: true, update: true })
+          .commit({ ...latest, account })
       })
     })().catch(() => undefined)
   }
@@ -3669,7 +3673,7 @@ export function create<
             })()
             if (next === latest) return
             await session
-              .change({ update: true })
+              .change({ locked: true, update: true })
               .commit(next)
               .catch(async (error: unknown) => {
                 // A session that replaced the moved one during the save, such as a sign-in, holds
@@ -3697,7 +3701,7 @@ export function create<
                 // The commit sets the moved session before its save, so the instance takes the
                 // earlier session back, beside the earlier selection.
                 await session
-                  .change({ update: true })
+                  .change({ locked: true, update: true })
                   .commit(latest)
                   .catch(() => undefined)
                 throw error
