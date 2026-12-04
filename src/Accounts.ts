@@ -3394,12 +3394,12 @@ export function create<
             }
             if (ineligible) {
               await context.session.settled()
-              return await session.serialize(async () => {
-                await restore()
-                const loaded = await context.session.load()
-                if (loaded || !(await context.session.settled())) return loaded
+              const loaded = await session.serialize(async () => {
+                await restore(() => session.delegate(runRestore))
                 return await context.session.load()
               })
+              if (loaded || !(await context.session.settled())) return loaded
+              return await context.session.load()
             }
 
             const fn = (() => {

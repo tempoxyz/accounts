@@ -1661,25 +1661,13 @@ export function create(options: create.Options): create.ReturnType {
    * after `authorizeWait`, so a passkey prompt in another tab holds no restore. An uncontended
    * authorization reads nothing more. Without Web Locks, `fn` runs as it is.
    */
-  // Re-entrancy depth of `serialized` on this instance, so a call nested inside one (such as a
-  // restore hook that authorizes) never waits on its own Web Lock.
-  let locked = 0
-
   function serialized<value>(fn: () => Promise<value>): Promise<value> {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
-    if (!locks || !writes || locked > 0) return fn()
+    if (!locks || !writes) return fn()
     const key = `${name}:authorize`
-    const run = async () => {
-      locked++
-      try {
-        return await fn()
-      } finally {
-        locked--
-      }
-    }
     return locks.request(key, { ifAvailable: true }, async (held) => {
-      if (held) return await run()
+      if (held) return await fn()
       // A saved session that holds needs no authorization, so its read waits for no other one. The
       // read is the store's first, which `fn` reads anyway.
       await hydrate().catch(() => undefined)
@@ -1694,7 +1682,7 @@ export function create(options: create.Options): create.ReturnType {
           // The other authorization's session commits nothing here, so its adoption runs the
           // plugins' `afterSignIn` hooks. A failed read leaves the session that `fn` loads.
           await reload({ hooks: true }).catch(() => undefined)
-          return await run()
+          return await fn()
         })
         .catch((error: unknown) => {
           if (error !== signal.reason) throw error

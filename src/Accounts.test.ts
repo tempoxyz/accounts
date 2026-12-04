@@ -4398,6 +4398,122 @@ describe('session.get', () => {
     `)
   })
 
+  test('serializes a second independent ineligible restore on the same instance under the authorization lock, so a peer instance waits for its commit', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const store = Store.memory()
+    const owner = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [local()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const saved = await owner.local.create()
+    await store.removeItem(name)
+
+    let call = 0
+    let secondCall: ReturnType<typeof first.session.get> | undefined
+    let peerCall: ReturnType<typeof peer.session.get> | undefined
+    const first = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            restore: async (context) => {
+              call += 1
+              if (call === 1) {
+                secondCall = first.session.get({ reauthorize: {} })
+                await new Promise((resolve) => setTimeout(resolve, 15))
+                peerCall = peer.session.get({ reauthorize: true })
+                await new Promise((resolve) => setTimeout(resolve, 15))
+                return
+              }
+              if (call === 2) {
+                const change = context.session.change({ restore: true })
+                await new Promise((resolve) => setTimeout(resolve, 50))
+                await change.commit(saved)
+              }
+            },
+          },
+          id: 'callback',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const peer = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    await first.session.get({ reauthorize: {} })
+    const [secondResult, peerResult] = await Promise.all([
+      secondCall!,
+      peerCall!,
+    ])
+
+    expect(secondResult?.accessKey?.keyAuthorization).toEqual(
+      saved.accessKey?.keyAuthorization,
+    )
+    expect(peerResult?.accessKey?.keyAuthorization).toEqual(
+      saved.accessKey?.keyAuthorization,
+    )
+    expect(peer.session.status.get().status).toBe('signedIn')
+  })
+
+  test('releases the authorization lock before waiting for a queued authorization when an ineligible restore loads no session', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example',
+        plugins: [local()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().local.create()
+    await store.removeItem(name)
+
+    const holder = create()
+    const first = create()
+    const holding = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const hold = holder.session.get({
+      reauthorize: async () => {
+        holding.resolve()
+        await release.promise
+        return undefined
+      },
+    })
+    await holding.promise
+
+    const ineligibleRead = first.session.get({ reauthorize: true })
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    const delegatedRead = first.session.get({
+      reauthorize: async () => await first.local.signIn(),
+    })
+    await new Promise((resolve) => setTimeout(resolve, 25))
+
+    const started = Date.now()
+    release.resolve()
+    const [a, b] = await Promise.all([ineligibleRead, delegatedRead])
+    const elapsed = Date.now() - started
+    await hold
+
+    expect(elapsed).toBeLessThan(1000)
+    expect(a?.accessKey?.keyAuthorization).toBeDefined()
+    expect(a?.accessKey?.keyAuthorization).toEqual(
+      b?.accessKey?.keyAuthorization,
+    )
+    expect(first.session.status.get().status).toBe('signedIn')
+  })
+
   test('serializes concurrent restores on one store when `reauthorize` is ineligible, so the later instance returns the earlier one’s session', async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
