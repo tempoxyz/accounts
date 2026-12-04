@@ -16,6 +16,8 @@ import * as InternalSession from './Session.js'
  * the refresh token while the call waited for the lock, and its access token holds. If a sign-out
  * in this instance empties the session while the call reads the store, the call sends no request
  * and returns the instance's session.
+ * If the session's access keys expire while the refresh runs, the session empties for renewal, the
+ * new refresh token is revoked, and the call returns `undefined`.
  */
 export function refresh(
   context: Plugin.Context,
@@ -131,9 +133,7 @@ export function refresh(
     // its own unanswered send. A call that got the lock at once keeps its full retry schedule, also
     // after an earlier failed refresh or a pending rotation from another clock.
     const deadline =
-      recorded && waited >= retryDelays[0]
-        ? startedAt + retryWindow
-        : undefined
+      recorded && waited >= retryDelays[0] ? startedAt + retryWindow : undefined
     const final =
       spansContexts ||
       (context.config.store?.local === true &&

@@ -3106,6 +3106,192 @@ describe('create', () => {
       }
     `)
   })
+
+  test('empties an expired session on update commit without flashing signedIn and revokes the new refresh token', async () => {
+    const store = Store.memory()
+    const revoked: (string | undefined)[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const expiry = Math.floor(Date.now() / 1_000) + 1
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const accessKey = {
+      account: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: owner }),
+      ),
+      chainId: 1337,
+      keyAuthorization: KeyAuthorization.toRpc(
+        KeyAuthorization.from(authorization, { signature }),
+      ),
+      privateKey: accessKeyPrivateKey,
+    } as const
+    const initial = Session.from({
+      accessKey,
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 1337,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: (session) => {
+        revoked.push(session?.refreshToken)
+        return Promise.resolve()
+      },
+      store,
+    })
+    await instance.change().commit(initial)
+
+    const transitions: string[] = []
+    let previous = instance.status.get().status
+    const unsubscribe = instance.status.subscribe(() => {
+      const next = instance.status.get().status
+      if (next !== previous) {
+        transitions.push(`${previous} -> ${next}`)
+        previous = next
+      }
+    })
+    onTestFinished(unsubscribe)
+
+    const update = instance.change({ sent: 'refresh-1', update: true })
+    await expect
+      .poll(() => instance.status.get().status, { timeout: 5_000 })
+      .toBe('signedOut')
+    await update.commit({
+      ...initial,
+      accessToken: 'access-2',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-2',
+    })
+    await expect.poll(() => revoked.length, { timeout: 2_000 }).toBe(1)
+    const persisted = (await store.getItem('tempo-id:session')) as
+      | { state?: { session?: Session.Any } }
+      | undefined
+
+    expect({
+      current: instance.get(),
+      revoked,
+      saved: persisted?.state?.session,
+      status: instance.status.get().status,
+      transitions,
+    }).toMatchInlineSnapshot(`
+      {
+        "current": undefined,
+        "revoked": [
+          "refresh-2",
+        ],
+        "saved": undefined,
+        "status": "signedOut",
+        "transitions": [
+          "signedIn -> signedOut",
+        ],
+      }
+    `)
+  })
+
+  test("marks the rotated refresh token so another instance's waiting sign-out skips it on an expired update commit", async () => {
+    const store = Store.memory()
+    const revoked: string[] = []
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKeyPrivateKey = Secp256k1.randomPrivateKey()
+    const expiry = Math.floor(Date.now() / 1_000) + 1
+    const authorization = KeyAuthorization.from({
+      address: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: accessKeyPrivateKey }),
+      ),
+      chainId: 1337n,
+      expiry,
+      type: 'secp256k1',
+    })
+    const signature = Secp256k1.sign({
+      payload: KeyAuthorization.getSignPayload(authorization),
+      privateKey: owner,
+    })
+    const accessKey = {
+      account: Address.fromPublicKey(
+        Secp256k1.getPublicKey({ privateKey: owner }),
+      ),
+      chainId: 1337,
+      keyAuthorization: KeyAuthorization.toRpc(
+        KeyAuthorization.from(authorization, { signature }),
+      ),
+      privateKey: accessKeyPrivateKey,
+    } as const
+    const initial = Session.from({
+      accessKey,
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const make = () =>
+      create({
+        chainId: () => 1337,
+        enabled: true,
+        name: 'tempo-id:session',
+        signOut: async (session, options) => {
+          if (session?.refreshToken) {
+            revoked.push(session.refreshToken)
+            await options?.onRevoked?.()
+          }
+        },
+        store,
+      })
+    const a = make()
+    const b = make()
+    await a.change().commit(initial)
+    await b.load()
+
+    let releaseRefresh!: () => void
+    const held = new Promise<void>((resolve) => {
+      releaseRefresh = resolve
+    })
+    let entered!: () => void
+    const ready = new Promise<void>((resolve) => {
+      entered = resolve
+    })
+    const refresh = a.exclusive(async () => {
+      const update = a.change({ sent: 'refresh-1', update: true })
+      entered()
+      await held
+      await update.commit({
+        ...initial,
+        accessToken: 'access-2',
+        expiresAt: Date.now() + 3_600_000,
+        refreshToken: 'refresh-2',
+      })
+    })
+    await ready
+
+    // Instance B starts signing out while A holds the lock for the refresh of refresh-1,
+    // capturing refresh-1 from the store before A's expired commit empties it.
+    const signOut = b.signOut()
+    await expect.poll(() => b.get()).toBeUndefined()
+    await expect
+      .poll(() => Session.expired(initial), { timeout: 5_000 })
+      .toBe(true)
+    releaseRefresh()
+    await Promise.all([refresh, signOut])
+    await expect.poll(() => revoked.length, { timeout: 2_000 }).toBe(1)
+
+    expect(revoked).toMatchInlineSnapshot(`
+      [
+        "refresh-2",
+      ]
+    `)
+  })
 })
 
 describe('toChain', () => {
