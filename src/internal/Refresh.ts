@@ -91,16 +91,19 @@ export function refresh(
       return context.session.get()
     }
     // Another context saved other tokens during the reads, so its rotation can have completed
-    // after the read of the rotations. The change then reads them again, after the session, so the
-    // record of the pending rotation never drops that rotation.
+    // after the read of the rotations. The refresh then reads them again, after the session, so the
+    // record of the pending rotation never drops that rotation, and the replay window of another
+    // refresh's sends of those tokens bounds this refresh's sends.
+    const reread =
+      refreshToken === loaded?.refreshToken
+        ? Promise.resolve(rotations)
+        : context.session.rotations()
     const change = context.session.change({
-      rotations:
-        refreshToken === loaded?.refreshToken
-          ? Promise.resolve(rotations)
-          : undefined,
+      rotations: reread,
       sent: refreshToken,
       update: true,
     })
+    const latest = await reread
     const locks = !!(globalThis.navigator as { locks?: unknown } | undefined)
       ?.locks
     // Only a browser's Web Locks span every context on the store: its pages and workers, which
@@ -120,8 +123,7 @@ export function refresh(
       as: 'Hex',
     })
     const pending =
-      !rotations ||
-      rotations.some((entry) => entry.from === sentDigest && !entry.to)
+      !latest || latest.some((entry) => entry.from === sentDigest && !entry.to)
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
@@ -146,7 +148,7 @@ export function refresh(
     let firstSentAt: number | undefined
     // The pending rotation of the sent token that another refresh recorded, such as another tab's,
     // whose attempts went unanswered while this one waited for the lock.
-    const joined = rotations?.find(
+    const joined = latest?.find(
       (entry) => entry.from === sentDigest && !entry.to,
     )
     // When the replay window of its sends started on this context's clock, while it runs. Its sends

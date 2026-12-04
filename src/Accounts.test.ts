@@ -6119,6 +6119,101 @@ describe('session.refresh', () => {
     `)
   })
 
+  test("sends no first attempt of a token that the refresh adopts at its reload past the replay window of another instance's unanswered sends", async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const memory = Store.memory()
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() - 2_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Once the refresh reads the rotations, another instance saves its rotation of the token. It
+    // sent the new refresh token 19.5 seconds ago, and has no answer yet.
+    let rotate = false
+    const sentAt = Date.now() - 19_500
+    const store = Store.from({
+      ...memory,
+      async getItem(key) {
+        const value = await memory.getItem(key)
+        if (!rotate || key !== `${name}:rotated`) return value
+        rotate = false
+        await memory.setItem(name, {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token-2',
+              expiresAt: Date.now() - 1_000,
+              refreshToken: 'refresh-token-2',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        })
+        await memory.setItem(`${name}:rotated`, [
+          {
+            at: sentAt,
+            from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+            to: 'refresh-token-2',
+          },
+          {
+            at: sentAt,
+            from: Hash.sha256(Bytes.fromString('refresh-token-2'), {
+              as: 'Hex',
+            }),
+            sentAt,
+          },
+        ])
+        return value
+      },
+    })
+    // The client assertion ends after the replay window of the other instance's send.
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        await expect
+          .poll(() => Date.now() - sentAt, { interval: 50, timeout: 5_000 })
+          .toBeGreaterThan(20_000)
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+    rotate = true
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      sends: sends.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "sends": 0,
+      }
+    `)
+  }, 60_000)
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
