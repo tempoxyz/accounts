@@ -7,8 +7,8 @@
 import type { Config } from '../Accounts.js'
 import * as FrameTrust from './FrameTrust.js'
 
-/** Internal property key attaching a reserved popup window to an action's options. */
-export const reserved = Symbol('tempo.popup.reserved')
+/** Reserved popups attached to action options without mutating or leaking keys onto them. */
+const reservations = new WeakMap<object, Reserved>()
 
 /** A popup window reserved synchronously within a user gesture. */
 export type Reserved = {
@@ -22,6 +22,24 @@ export type Reserved = {
  */
 export function activated() {
   return navigator.userActivation?.isActive ?? true
+}
+
+/**
+ * Attaches a reserved popup to a shallow copy of `options` that preserves its prototype and own
+ * descriptors without mutating `options`, invoking getters, or letting an object spread forward
+ * the reservation to a retry.
+ */
+export function attach<options extends object>(
+  options: options,
+  value: Reserved | undefined,
+): options {
+  if (value === undefined) return options
+  const copy = Object.create(
+    Object.getPrototypeOf(options),
+    Object.getOwnPropertyDescriptors(options),
+  ) as options
+  reservations.set(copy, value)
+  return copy
 }
 
 /**
@@ -40,6 +58,11 @@ export function openPopup(url: string) {
     '_blank',
     `popup,width=${width},height=${height},left=${left},top=${top}`,
   )
+}
+
+/** Reads a reserved popup attached to `options`, if any. */
+export function read(options: object): Reserved | undefined {
+  return reservations.get(options)
 }
 
 /**
@@ -78,24 +101,10 @@ export function reserve(
   return { popup: openPopup('about:blank') }
 }
 
-/** Attaches a reserved popup to `options` under a non-enumerable symbol key. */
-export function attach<options extends object>(
-  options: options,
-  value: Reserved | undefined,
-): options {
-  if (value === undefined) return options
-  return Object.defineProperty({ ...options }, reserved, { value })
-}
-
-/** Reads a reserved popup attached to `options`, if any. */
-export function read(options: object): Reserved | undefined {
-  return (options as { [reserved]?: Reserved })[reserved]
-}
-
 /**
  * Awaits `promise` until `signal` or `cancel` aborts, without cancelling the shared `promise`
  * (such as a lazy chunk import). Rejects with the aborting signal's `reason`, or an `AbortError`
- * when its `reason` is absent.
+ * when its `reason` is absent. Preserves settlement order across callers with and without a signal.
  */
 export function until<value>(
   promise: Promise<value>,
@@ -105,7 +114,7 @@ export function until<value>(
   const signals = [signal, cancel].filter(
     (entry): entry is AbortSignal => entry !== undefined,
   )
-  if (signals.length === 0) return promise
+  if (signals.length === 0) return promise.then((value) => value)
   const reason = (entry: AbortSignal) => {
     if (entry.reason !== undefined) return entry.reason
     const error = new Error('The operation was aborted.')
