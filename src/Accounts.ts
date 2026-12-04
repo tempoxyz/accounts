@@ -3377,7 +3377,8 @@ export function create<
             // `myapp://callback`, names a native app, whose headless authorization Tempo ID refuses
             // without a client attestation, which the instance never sends. Skipping the
             // authorization before it starts avoids flashing `reauthorizing` or `pending` and
-            // avoids reading the signed-out mark from the store.
+            // avoids reading the signed-out mark from the store, while still serializing restore
+            // hooks across instances on one store under the authorization lock.
             const ineligible =
               reauthorize &&
               typeof reauthorize !== 'function' &&
@@ -3385,11 +3386,20 @@ export function create<
                 (Api.page() === undefined &&
                   (context.config.redirectUri === undefined ||
                     Callback.native(context.config.redirectUri))))
-            if (!reauthorize || ineligible) {
+            if (!reauthorize) {
               await restore()
               const loaded = await context.session.load()
               if (loaded || !(await context.session.settled())) return loaded
               return await context.session.load()
+            }
+            if (ineligible) {
+              await context.session.settled()
+              return await session.serialize(async () => {
+                await restore()
+                const loaded = await context.session.load()
+                if (loaded || !(await context.session.settled())) return loaded
+                return await context.session.load()
+              })
             }
 
             const fn = (() => {

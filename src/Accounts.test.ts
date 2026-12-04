@@ -4398,6 +4398,79 @@ describe('session.get', () => {
     `)
   })
 
+  test('serializes concurrent restores on one store when `reauthorize` is ineligible, so the later instance returns the earlier one’s session', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example",4217]'
+    const store = Store.memory()
+    const owner = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [local()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    const saved = await owner.local.create()
+    await store.removeItem(name)
+
+    let claimed = false
+    const restores: string[] = []
+    const signIns: string[] = []
+    const create = (label: string) =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'https://app.example',
+        plugins: [
+          Plugin.from({
+            hooks: {
+              afterSignIn: () => void signIns.push(label),
+              restore: async (context) => {
+                if (claimed) return
+                claimed = true
+                restores.push(label)
+                const change = context.session.change({ restore: true })
+                await new Promise((resolve) => setTimeout(resolve, 20))
+                await change.commit(saved)
+              },
+            },
+            id: 'callback',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const first = create('first')
+    const second = create('second')
+
+    const [a, b] = await Promise.all([
+      first.session.get({ reauthorize: true }),
+      second.session.get({ reauthorize: true }),
+    ])
+
+    expect(restores).toMatchInlineSnapshot(`
+      [
+        "first",
+      ]
+    `)
+    expect(a?.accessKey?.keyAuthorization).toEqual(
+      b?.accessKey?.keyAuthorization,
+    )
+    expect([
+      first.session.status.get().status,
+      second.session.status.get().status,
+    ]).toMatchInlineSnapshot(`
+      [
+        "signedIn",
+        "signedIn",
+      ]
+    `)
+    expect(signIns.toSorted()).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+      ]
+    `)
+  })
+
   test('returns a saved session that holds while another instance of the session authorizes', async () => {
     const create = (store: Store.Store) =>
       Accounts.create({

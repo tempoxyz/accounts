@@ -1661,13 +1661,25 @@ export function create(options: create.Options): create.ReturnType {
    * after `authorizeWait`, so a passkey prompt in another tab holds no restore. An uncontended
    * authorization reads nothing more. Without Web Locks, `fn` runs as it is.
    */
+  // Re-entrancy depth of `serialized` on this instance, so a call nested inside one (such as a
+  // restore hook that authorizes) never waits on its own Web Lock.
+  let locked = 0
+
   function serialized<value>(fn: () => Promise<value>): Promise<value> {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
-    if (!locks || !writes) return fn()
+    if (!locks || !writes || locked > 0) return fn()
     const key = `${name}:authorize`
+    const run = async () => {
+      locked++
+      try {
+        return await fn()
+      } finally {
+        locked--
+      }
+    }
     return locks.request(key, { ifAvailable: true }, async (held) => {
-      if (held) return await fn()
+      if (held) return await run()
       // A saved session that holds needs no authorization, so its read waits for no other one. The
       // read is the store's first, which `fn` reads anyway.
       await hydrate().catch(() => undefined)
@@ -1682,7 +1694,7 @@ export function create(options: create.Options): create.ReturnType {
           // The other authorization's session commits nothing here, so its adoption runs the
           // plugins' `afterSignIn` hooks. A failed read leaves the session that `fn` loads.
           await reload({ hooks: true }).catch(() => undefined)
-          return await fn()
+          return await run()
         })
         .catch((error: unknown) => {
           if (error !== signal.reason) throw error
@@ -2263,6 +2275,7 @@ export function create(options: create.Options): create.ReturnType {
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
       options.latest ? rotations.latest() : rotations.read(),
+    serialize: (fn) => (actor ? serialized(fn) : fn()),
     async settled() {
       if (authorizations.size === 0) return false
       await Promise.all(authorizations)
@@ -2852,6 +2865,13 @@ export declare namespace create {
        */
       latest?: boolean | undefined
     }) => Promise<readonly Rotation[] | undefined>
+    /**
+     * Serializes `fn` across contexts on one store under the authorization lock, without starting
+     * an authorization. When another context holds the lock without a saved session that holds,
+     * waits up to `authorizeWait` and reloads the store with `afterSignIn` hooks before running
+     * `fn`.
+     */
+    serialize: <value>(fn: () => Promise<value>) => Promise<value>
     /**
      * Resolves once every authorization that runs now, through `authorize`, settles, with whether one
      * ran. Resolves at once with `false` without one. Never rejects.
