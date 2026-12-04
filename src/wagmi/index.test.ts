@@ -1913,7 +1913,7 @@ describe('wagmi', () => {
     `)
   })
 
-  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit reaches the device retry', async () => {
+  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit is sent with `device`', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const token = '0x20c0000000000000000000000000000000000000' as const
     const accessKey = createAccessKey({
@@ -1971,6 +1971,9 @@ describe('wagmi', () => {
       }),
     )
 
+    // Outside a page, `pay` rejects locally with `PageRequiredError` when `device` is not wired
+    // into the default `viem` plugin, and sends the transfer (failing on the unreachable node)
+    // once `extend` registers `device`.
     expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
       {
         "device(), viem(), wagmi()": "ContractFunctionExecutionError",

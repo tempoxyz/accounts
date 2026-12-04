@@ -132,7 +132,7 @@ describe('relay', () => {
     `)
   })
 
-  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit reaches the device retry', async () => {
+  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit is sent with `device`', async () => {
     const root = Account.fromSecp256k1(generatePrivateKey())
     const privateKey = generatePrivateKey()
     const key = Account.fromSecp256k1(privateKey, { access: root })
@@ -205,6 +205,9 @@ describe('relay', () => {
       }),
     )
 
+    // Outside a page, `pay` rejects locally with `PageRequiredError` when `device` is not wired
+    // into the default `viem` plugin, and sends the transfer (failing on the unreachable node)
+    // once `extend` registers `device`.
     expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
       {
         "device(), relay()": "ContractFunctionExecutionError",
