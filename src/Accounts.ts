@@ -2147,6 +2147,8 @@ export function create<
         throw error
       }))
 
+  // The latest `pay.preload` call, which a sign-out, a `pay`, or a later `pay.preload` replaces, so
+  // a call that waits meanwhile loads no frame.
   let payPreloadGeneration = 0
   /** Discards any preloaded payment frame without loading `actions/account` when none was loaded. */
   const discardPay = () => {
@@ -2172,7 +2174,6 @@ export function create<
     },
     async onSignOut() {
       // The preloaded payment frame shows the payment of the session that loaded it.
-      preloading = undefined
       discardPay()
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
@@ -2400,9 +2401,6 @@ export function create<
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
-  // The latest `pay.preload` call, which a sign-out, a `pay`, or a later `pay.preload` replaces, so
-  // a call that waits for the stored session meanwhile loads no frame.
-  let preloading: object | undefined
   /**
    * Returns the access token that authenticates a read of the user's own data, such as
    * `account.get`, in place of the session cookie. Tempo ID's own pages send its session cookie, with
@@ -2766,7 +2764,7 @@ export function create<
     ) => {
       const { session: fixed, ...parameters } = options
       // The payment shows the preloaded frame, or loads its own, so a preload that waits loads none.
-      preloading = undefined
+      payPreloadGeneration += 1
       // A load of the stored session also loads the stored chain, so the default chain resolves
       // again after it.
       const chainOf = () => parameters.chainId ?? chain.get()
@@ -3701,7 +3699,6 @@ export function create<
     // call ends no session.
     if (options.everywhere && ClientId.thirdParty(config.clientId))
       throw new EverywhereNotAllowedError()
-    preloading = undefined
     discardPay()
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
@@ -3734,8 +3731,8 @@ export function create<
             ...options,
           }),
       }
-      const call = {}
-      preloading = call
+      payPreloadGeneration += 1
+      const generation = payPreloadGeneration
       // A page reads the stored session with the instance, so a preload at the page's start waits
       // for that read, and sends no request. The read loads the stored chain too. A session whose
       // access key expired stays for the restore's renewal. The read runs no restore hook, such as a
@@ -3749,7 +3746,7 @@ export function create<
         await session.load({ expired: 'keep' }).catch(() => undefined)
       // A sign-out, a `pay`, or a later preload during the read ended this call's payment, or
       // loaded the frame of its own.
-      if (preloading !== call) return preloaded
+      if (payPreloadGeneration !== generation) return preloaded
       // The session's account, or its access key on the payment's chain, names the account without a
       // read, as `pay` names it.
       const chainId = parameters.chainId ?? chain.get()
@@ -3763,7 +3760,6 @@ export function create<
             )?.account)
           : undefined)
       if (!account) return preloaded
-      const generation = payPreloadGeneration
       const AccountActions = await loadAccountActions().catch(() => undefined)
       if (!AccountActions || payPreloadGeneration !== generation)
         return preloaded
