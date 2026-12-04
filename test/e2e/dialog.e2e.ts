@@ -397,6 +397,7 @@ test.describe('dialog', () => {
       code,
       email,
       fund: false,
+      instanceResource: Apps.mcp.resource,
     })
     await page.goto(
       Web.url({

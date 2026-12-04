@@ -104,7 +104,9 @@ test.describe('mcp', () => {
     await Chain.fund({ address: account })
 
     await test.step('calls the free tool with the access token for the resource', async () => {
-      const call = await cli.run({ args: ['mcp', url, 'whoami'] })
+      const call = await cli.run({
+        args: ['mcp', url, 'whoami', '--resource', resource],
+      })
 
       expect(call.outcome).toMatchObject({
         state: 'fulfilled',
@@ -119,7 +121,9 @@ test.describe('mcp', () => {
 
     await test.step('pays 0.01 OUSD for each of two calls, with no approval', async () => {
       for (const _ of [1, 2]) {
-        const call = await cli.run({ args: ['mcp', url, 'fortune'] })
+        const call = await cli.run({
+          args: ['mcp', url, 'fortune', '--resource', resource],
+        })
 
         expect(call.outcome).toMatchObject({
           state: 'fulfilled',
@@ -144,7 +148,9 @@ test.describe('mcp', () => {
         address: account,
         token: Chain.ousd,
       })
-      const call = await cli.run({ args: ['mcp', url, 'report'] })
+      const call = await cli.run({
+        args: ['mcp', url, 'report', '--resource', resource],
+      })
 
       expect(call.code).toBe(1)
       expect(call.outcome).toMatchObject({
