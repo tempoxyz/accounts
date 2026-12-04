@@ -542,8 +542,11 @@ export function dialog<const options extends dialog.Options = {}>(
           })
           let handed = false
           try {
-            const AccountActions = await import('../actions/account.js').catch(
-              (error: unknown) => Api.unloaded(error, { noun: 'revocation' }),
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'revocation' }),
+              ),
+              parameters.signal,
             )
             handed = true
             const result = await AccountActions.revokeAccessKey(
@@ -833,8 +836,11 @@ export function dialog<const options extends dialog.Options = {}>(
             : undefined
           let handed = false
           try {
-            const AccountActions = await import('../actions/account.js').catch(
-              (error: unknown) => Api.unloaded(error, { noun: 'change' }),
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'change' }),
+              ),
+              parameters.signal,
             )
             handed = true
             return await AccountActions.updateAccessKey(

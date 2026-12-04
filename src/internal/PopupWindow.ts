@@ -85,3 +85,38 @@ export function attach<options extends object>(
 export function read(options: object): Reserved | undefined {
   return (options as { [reserved]?: Reserved })[reserved]
 }
+
+/**
+ * Awaits `promise` until `signal` aborts, without cancelling the shared `promise` (such as a lazy
+ * chunk import). Rejects with `signal.reason`, or an `AbortError` when `signal.reason` is absent.
+ */
+export function until<value>(
+  promise: Promise<value>,
+  signal?: AbortSignal,
+): Promise<value> {
+  if (!signal) return promise
+  const reason = () => {
+    if (signal.reason !== undefined) return signal.reason
+    const error = new Error('The operation was aborted.')
+    error.name = 'AbortError'
+    return error
+  }
+  if (signal.aborted) {
+    promise.catch(() => undefined)
+    return Promise.reject(reason())
+  }
+  return new Promise<value>((resolve, reject) => {
+    const abort = () => reject(reason())
+    signal.addEventListener('abort', abort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', abort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', abort)
+        reject(error)
+      },
+    )
+  })
+}

@@ -2770,8 +2770,11 @@ export function create<
           ? undefined
           : PaymentFields.memo(parameters.memo)
       const loadActions = () =>
-        loadAccountActions().catch((error: unknown) =>
-          Api.unloaded(error, { noun: 'payment' }),
+        PopupWindow.until(
+          loadAccountActions().catch((error: unknown) =>
+            Api.unloaded(error, { noun: 'payment' }),
+          ),
+          typeof document !== 'undefined' ? parameters.signal : undefined,
         )
       // A plugin's challenge, such as the `siwe` plugin's, signs the user in with the payment, which
       // a guest account cannot, so the payment offers no guest session. The offer's change starts
@@ -2824,8 +2827,11 @@ export function create<
                 device?: { fundGuest?: GuestActions.pay.Options['fund'] }
               }
             ).device
-            const Guest = await import('./actions/guest.js').catch(
-              (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
+            const Guest = await PopupWindow.until(
+              import('./actions/guest.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'payment' }),
+              ),
+              parameters.signal,
             )
             // The `viem` plugin's settings, if installed, name the chain and its RPC; otherwise
             // Tempo's default RPC reads the receipt without loading the `viem` plugin.
