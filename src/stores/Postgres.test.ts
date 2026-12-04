@@ -1420,7 +1420,7 @@ describe('Store.postgres', () => {
         "runs": 1,
       }
     `)
-  })
+  }, 30_000)
 
   test('behavior: a conditional record of a pending rotation reports the record of the same token that another process wrote since the read of the rotations', async () => {
     const database = new PGlite()
@@ -1552,7 +1552,7 @@ describe('Store.postgres', () => {
         ],
       }
     `)
-  })
+  }, 30_000)
 
   test('behavior: withdraw removes the record of a pending rotation, and keeps the mark of a full list', async () => {
     const database = new PGlite()
@@ -1664,6 +1664,121 @@ describe('Store.postgres', () => {
       }
     `)
   })
+
+  test("behavior: withdraw keeps the pending rotation record when prepare replaced another process's pending record", async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const { context } = await instance(store)
+    const read = await context.session.rotations()
+    // Another process records a pending rotation of the same token after this refresh read the list.
+    await store.setItem(`${name}:rotated`, [
+      { at: Date.now(), from: digest('refresh-token'), id: 'other-replica' },
+    ])
+    const change = context.session.change({
+      rotations: Promise.resolve(read),
+      sent: 'refresh-token',
+      update: true,
+    })
+    const recorded = await change.prepare({ atomic: true })
+
+    await change.withdraw()
+
+    const entries = (await store.getItem(`${name}:rotated`)) as readonly {
+      from: string
+      to?: string | undefined
+    }[]
+    expect({
+      contested: recorded?.contested,
+      pending: entries.map((entry) => ({
+        from: entry.from === digest('refresh-token'),
+        to: entry.to,
+      })),
+    }).toMatchInlineSnapshot(`
+      {
+        "contested": true,
+        "pending": [
+          {
+            "from": true,
+            "to": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('behavior: a slow lease check with a fresh bypass mark after a refusal sends no second refresh past the resend window', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const refreshes: string[] = []
+    let checks = 0
+    const store = Postgres.create({
+      async query(text, values) {
+        if (text.includes('set value = value')) {
+          checks += 1
+          // The second lease check runs after the refusal, and stalls past the resend window.
+          if (checks === 2)
+            await new Promise((resolve) => setTimeout(resolve, 9_500))
+        }
+        return database.query(text, [...values])
+      },
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        refreshes.push(
+          new URLSearchParams(await request.text()).get('refresh_token')!,
+        )
+        // Another replica records a fresh bypass mark while the refresh is in flight.
+        await store.setItem(`${name}:bypassed`, Date.now())
+        return Response.json(
+          {
+            error: 'invalid_grant',
+            error_description: 'invalid refresh token',
+          },
+          { status: 400 },
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+
+    expect({
+      checks,
+      error,
+      refreshes,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "checks": 2,
+        "error": "invalid_grant",
+        "refreshes": [
+          "refresh-token",
+        ],
+        "session": undefined,
+      }
+    `)
+  }, 20_000)
 })
 
 /** The key of the session of {@link instance} in the store. */

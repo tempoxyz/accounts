@@ -195,8 +195,8 @@ export type Change = {
   >
   /**
    * Removes the record of `prepare` in a conditional write, while the store holds it, for a change
-   * that sends no request. The record stays without `update`, and after a failed write. Never
-   * rejects.
+   * that sends no request. The record stays without `update`, when `prepare` replaced another
+   * context's pending record, and after a failed write. Never rejects.
    */
   withdraw: () => Promise<void>
 }
@@ -2161,7 +2161,10 @@ export function create(options: create.Options): create.ReturnType {
           })
           if (!written.entries) return undefined
           history = Promise.resolve(written.entries)
-          recorded = id
+          // Only a record that replaced no other context's pending record can be removed. A
+          // contested record replaced, or may have replaced, another context's pending rotation of
+          // the same token, which must stay so a later sign-in never revokes that token.
+          recorded = written.contested ? undefined : id
           const entry = written.entries.find((entry) => entry.id === id)!
           return { contested: written.contested, entry }
         },
