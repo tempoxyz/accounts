@@ -95,5 +95,8 @@ export function resolve(path: string, node: Pick<Modules, 'Os' | 'Path'>) {
     .slice(root.length)
     .split(separator)
     .filter((segment) => segment !== '' && segment !== '.')
-  return `${root}${segments.join(Path.sep)}`
+  // A root also keys by `Path.sep`, so `C:/` and `C:\` key one file, as do the spellings of a
+  // UNC root.
+  const base = Path.sep === '\\' ? root.replaceAll('/', '\\') : root
+  return `${base}${segments.join(Path.sep)}`
 }

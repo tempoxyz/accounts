@@ -1001,4 +1001,20 @@ describe('Store.file', () => {
       }
     `)
   })
+
+  test('behavior: on Windows, the connection key of a path names its root with `\\`, as for `/`', () => {
+    const node = { Os, Path: Path.win32 }
+
+    expect({
+      drive:
+        Node.resolve('C:/x/store.json', node) ===
+        Node.resolve('C:\\x\\store.json', node),
+      unc: Node.resolve('//server/share/store.json', node),
+    }).toMatchInlineSnapshot(`
+      {
+        "drive": true,
+        "unc": "\\\\server\\share\\store.json",
+      }
+    `)
+  })
 })
