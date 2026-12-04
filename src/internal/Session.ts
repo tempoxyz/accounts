@@ -5014,11 +5014,12 @@ export namespace machines {
 
   /**
    * Returns whether `current` holds tokens that replace an access token that an API refused, which
-   * a refresh or a sign-in received at or after `requestedAt`, when the refused request read its
-   * token, and whose access token holds at `now`. The refresh after the refusal then returns
-   * `current`, and sends no request. Tokens received earlier, such as another context's tokens that
-   * a Tempo ID session that ended elsewhere also ended, refresh. Without `receivedAt`, `expiresAt`
-   * less `lifetime` is no later than that receipt.
+   * a refresh or a sign-in received after `requestedAt`, when the refused request read its token,
+   * and whose access token holds at `now`. The refresh after the refusal then returns `current`,
+   * and sends no request. Tokens received earlier, such as another context's tokens that a Tempo ID
+   * session that ended elsewhere also ended, refresh. Without `receivedAt`, `expiresAt` less
+   * `lifetime` is no later than that receipt. Tempo ID has not confirmed the grant of `current`
+   * since the refusal, so a caller that the API refuses again refreshes once more.
    */
   export function replaced(
     options: machines.replaced.Options,
@@ -5032,7 +5033,9 @@ export namespace machines {
       current.receivedAt ??
       (lifetime === undefined ? undefined : current.expiresAt - lifetime)
     if (received === undefined) return false
-    return received >= requestedAt
+    // Tokens received in the millisecond the request read its token count as earlier: the call
+    // cannot tell them from tokens that another context saved just before the read, which refresh.
+    return received > requestedAt
   }
 
   export declare namespace replaced {

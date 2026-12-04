@@ -2505,7 +2505,7 @@ describe('machines.session', () => {
         undefined,
         0,
         1,
-        true,
+        false,
       ],
       [
         'tokens received before the refused request read its token',
@@ -2520,8 +2520,16 @@ describe('machines.session', () => {
         renewed,
         1,
         0,
-        1,
+        0,
         true,
+      ],
+      [
+        'tokens whose receipt the lifetime names, in the millisecond the refused request read its token',
+        renewed,
+        1,
+        0,
+        1,
+        false,
       ],
       ['tokens of unknown receipt', renewed, undefined, 0, 0, false],
       [

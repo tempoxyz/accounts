@@ -13,7 +13,7 @@ import * as InternalSession from './Session.js'
  * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
  * session without a request if its access token expires later than `margin` from now. With
  * `refusedToken`, returns the session without a request if it holds another access token that has
- * not expired, and that it received at or after `requestedAt`. Without `margin`, returns the stored
+ * not expired, and that it received after `requestedAt`. Without `margin`, returns the stored
  * session without a request when another refresh or a sign-in replaced the refresh token while the
  * call waited for the lock, and its access token holds. If a sign-out in this instance empties the
  * session while the call reads the store, the call sends no request and returns the instance's
@@ -314,6 +314,7 @@ export function refresh(
       return change.fail(error, { unanswered: rotating || refused })
     })
     if (!tokens) return replaced
+    options.received?.()
     // A sign-in in another tab takes no lock, so the refresh reads the store again. A newer session
     // there overtakes the refresh, and its commit changes nothing.
     //
@@ -346,14 +347,20 @@ export declare namespace refresh {
      */
     margin?: number | undefined
     /**
+     * Runs when Tempo ID answers the refresh's request with new tokens, before the refresh saves
+     * them. A refresh that returns a session without them, such as one that another context saved,
+     * never runs it.
+     */
+    received?: (() => void) | undefined
+    /**
      * The access token that an API refused. If the session holds another access token that has not
-     * expired, and that it received at or after `requestedAt`, the refresh sends no request and
-     * returns the session. Absent, the refresh decides by `margin` alone.
+     * expired, and that it received after `requestedAt`, the refresh sends no request and returns
+     * the session. Absent, the refresh decides by `margin` alone.
      */
     refusedToken?: string | undefined
     /**
      * When the refused request read its access token, in milliseconds since the epoch. Tokens
-     * received earlier refresh. Needs `refusedToken`.
+     * received earlier, or in the same millisecond, refresh. Needs `refusedToken`.
      */
     requestedAt?: number | undefined
   }
