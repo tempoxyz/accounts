@@ -1035,3 +1035,42 @@ describe('start', () => {
     expect(index.length).toMatchInlineSnapshot(`2`)
   })
 })
+
+describe('silent refusal marking', () => {
+  const auth = from({
+    clientId: 'https://app.example.com',
+    redirectUri: 'https://app.example.com/',
+    url: 'https://id.example.com',
+  })
+
+  test('marks login_required as a silent refusal only for a prompt=none redirect', async () => {
+    const interactive = await createUrl(auth)
+    const interactiveError = await handleCallback(auth, {
+      pending: interactive.pending,
+      url: `https://app.example.com/?error=login_required&state=${interactive.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    const silent = await createUrl(auth, { prompt: 'none' })
+    const silentError = await handleCallback(auth, {
+      pending: silent.pending,
+      url: `https://app.example.com/?error=login_required&state=${silent.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    const silentDenied = await handleCallback(auth, {
+      pending: silent.pending,
+      url: `https://app.example.com/?error=access_denied&state=${silent.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    expect({
+      interactive: SignIn.silentRefusal(interactiveError),
+      silent: SignIn.silentRefusal(silentError),
+      silentDenied: SignIn.silentRefusal(silentDenied),
+    }).toMatchInlineSnapshot(`
+      {
+        "interactive": false,
+        "silent": true,
+        "silentDenied": false,
+      }
+    `)
+  })
+})

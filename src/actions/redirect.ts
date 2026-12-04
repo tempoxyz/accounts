@@ -189,11 +189,13 @@ export function complete(
     const error = Callback.error(url, { redirectUri })
     if (mine && error) {
       await removed
-      if (
-        (stored?.silent || ticket?.silent || started?.silent) &&
-        SignIn.interactive(error)
-      )
-        SignIn.markSilent(error)
+      const silent = ours
+        ? stored.silent === true
+        : (ticket !== undefined &&
+            ticket.state === state &&
+            ticket.silent === true) ||
+          started?.silent === true
+      if (silent && SignIn.interactive(error)) SignIn.markSilent(error)
       throw error
     }
     if (!url.searchParams.has('code') || !stored) {
@@ -625,7 +627,11 @@ async function redeem(auth: Config, options: redeem.Options) {
   // A denial, such as `error=access_denied`, has the same fields in every flow as on the page. A
   // registered `code` stays on a refusal, so the denial is read first.
   const denial = Callback.error(url, { redirectUri })
-  if (denial) throw denial
+  if (denial) {
+    if (options.pending.silent && SignIn.interactive(denial))
+      SignIn.markSilent(denial)
+    throw denial
+  }
   const code = url.searchParams.getAll('code').at(-1)
   if (!code)
     throw new RequestError({
@@ -697,8 +703,11 @@ function signedIn(error: RequestError) {
 
 declare namespace redeem {
   type Options = {
-    /** The redirect's state, of which the exchange reads `redirectUri`, `state`, and `verifier`. */
-    pending: Pick<Pending.Pending, 'redirectUri' | 'state' | 'verifier'>
+    /** The redirect's state, of which the exchange reads `redirectUri`, `silent`, `state`, and `verifier`. */
+    pending: Pick<
+      Pending.Pending,
+      'redirectUri' | 'silent' | 'state' | 'verifier'
+    >
     /** The callback URL that Tempo ID redirected to. */
     url: URL
   }

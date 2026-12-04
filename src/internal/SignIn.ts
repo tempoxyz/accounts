@@ -246,18 +246,21 @@ export function interactive(error: unknown): boolean {
   )
 }
 
-/** Interactive OIDC refusals produced by a `prompt=none` redirect. */
-const silentRefusals = new WeakSet<Error>()
+/** Private property marking an interactive OIDC refusal of a `prompt=none` redirect. */
+const silentRefusalKey = Symbol('tempo-id:silent-refusal')
 
 /** Marks `error` as an interactive refusal of a `prompt=none` redirect. */
 export function markSilent(error: Error): void {
-  silentRefusals.add(error)
+  if (Reflect.get(error, silentRefusalKey) === true) return
+  Object.defineProperty(error, silentRefusalKey, { value: true })
 }
 
 /** Returns whether `error` is an interactive refusal of a `prompt=none` redirect. */
 export function silentRefusal(error: unknown): boolean {
   return (
-    error instanceof Error && silentRefusals.has(error) && interactive(error)
+    error instanceof Error &&
+    Reflect.get(error, silentRefusalKey) === true &&
+    interactive(error)
   )
 }
 

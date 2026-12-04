@@ -153,6 +153,57 @@ test.describe('redirect', () => {
     })
   })
 
+  test('surfaces login_required at the return of an interactive redirect, even with another silent ticket in sessionStorage', async ({
+    capture,
+    page,
+  }) => {
+    await page.goto(url)
+
+    const state =
+      await test.step('starts an interactive sign-in, and captures its state', async () => {
+        const authorize = page.waitForRequest(
+          (request) =>
+            request.isNavigationRequest() &&
+            request.url().startsWith(`${TempoId.url}/oauth2/authorize?`),
+        )
+        await Playwright.start(page, { name: 'Sign in' })
+        const request = await authorize
+        await page.waitForURL(`${TempoId.url}/**`)
+        await capture('Tempo ID')
+        const value = new URL(request.url()).searchParams.get('state')
+        expect(value).toBeTruthy()
+        return value!
+      })
+
+    await test.step('starts a silent sign-in in the same tab so sessionStorage holds a silent ticket for another state', async () => {
+      await page.goto(url)
+      await page.route(`${TempoId.url}/oauth2/authorize*`, (route) =>
+        route.fulfill({
+          body: '<!doctype html><link href="data:," rel="icon">',
+          contentType: 'text/html',
+        }),
+      )
+      await Playwright.start(page, { name: 'Sign in silently' })
+      await page.waitForURL(`${TempoId.url}/oauth2/authorize*`)
+      await page.unroute(`${TempoId.url}/oauth2/authorize*`)
+      await capture('silent ticket stored')
+    })
+
+    await test.step('surfaces login_required when the interactive redirect returns', async () => {
+      await page.goto(
+        `${url}?error=login_required&state=${encodeURIComponent(state)}&iss=${encodeURIComponent(TempoId.url)}`,
+      )
+
+      expect(await Playwright.failure(page)).toMatchObject({
+        code: 'login_required',
+        name: 'Accounts.RequestError',
+        status: 0,
+      })
+      expect(page.url()).toBe(url)
+      await capture('refused')
+    })
+  })
+
   test('signs in silently with the Tempo ID session of an earlier sign-in, and shows no page', async ({
     browser,
     capture,
