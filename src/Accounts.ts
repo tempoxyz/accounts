@@ -2144,8 +2144,10 @@ export function create<
         throw error
       }))
 
+  let payPreloadGeneration = 0
   /** Discards any preloaded payment frame without loading `actions/account` when none was loaded. */
   const discardPay = () => {
+    payPreloadGeneration += 1
     if (loadedAccountActions) return loadedAccountActions.pay_discard(config)
     void accountActions?.then(
       (module) => module.pay_discard(config),
@@ -2640,12 +2642,17 @@ export function create<
     ...namespaces,
     account: {
       get: getAccount,
-      upgrade: async (parameters?: Core.upgradeAccount.Parameters) =>
-        (
-          await loadCore().catch((error: unknown) =>
-            Api.unloaded(error, { noun: 'account upgrade' }),
-          )
-        ).upgradeAccount(context, parameters),
+      upgrade: async (parameters?: Core.upgradeAccount.Parameters) => {
+        const current = await context.session.load()
+        const chainId = context.chain.get()
+        const Core = await loadCore().catch((error: unknown) =>
+          Api.unloaded(error, { noun: 'account upgrade' }),
+        )
+        return await Core.upgradeAccount(context, parameters, {
+          chainId,
+          current,
+        })
+      },
     },
     authorize: (parameters?: Core.authorize.Parameters) =>
       session.read(() =>
@@ -3142,9 +3149,23 @@ export function create<
               return sent
             })
           : attempt
+      // Attach a rejection handler synchronously before awaiting the lazy chunk so a fast plugin
+      // rejection never triggers an unhandled rejection while `loadActions()` is in flight.
+      settled?.catch(() => undefined)
       let handed = false
       try {
-        const AccountActions = await loadActions()
+        let AccountActions: typeof import('./actions/account.js')
+        try {
+          AccountActions = await loadActions()
+        } catch (error) {
+          // If a plugin transfer already completed before the chunk failed to load, return it
+          // instead of throwing the load error and hiding a paid transfer.
+          if (settled) {
+            const sent = await settled.catch(() => undefined)
+            if (sent) return sent
+          }
+          throw error
+        }
         handed = true
         // The payment page loads in a hidden dialog while a plugin sends, and shows only if none sent.
         return await AccountActions.pay(
@@ -3171,6 +3192,10 @@ export function create<
         // Rejects at the abort, and leaves `promise` running, since other calls can share it.
         const until = <value>(promise: Promise<value>) => {
           if (!signal) return promise
+          if (signal.aborted) {
+            promise.catch(() => undefined)
+            return Promise.reject(aborted(signal))
+          }
           return new Promise<value>((resolve, reject) => {
             const abort = () => reject(aborted(signal))
             signal.addEventListener('abort', abort, { once: true })
@@ -3184,8 +3209,10 @@ export function create<
         // another user's or another resource's token.
         const started = context.session.get()
         const subject = started && Session.subject(started)
-        const Actions = await import('./internal/Actions.js').catch(
-          (error: unknown) => Api.unloaded(error, { noun: 'request' }),
+        const Actions = await until(
+          import('./internal/Actions.js').catch((error: unknown) =>
+            Api.unloaded(error, { noun: 'request' }),
+          ),
         )
         const response = await Actions.fetch(config, {
           ...parameters,
@@ -3531,14 +3558,16 @@ export function create<
           !ClientId.thirdParty(config.clientId) &&
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
-            ? await (
-                await loadCore().catch((error: unknown) =>
+            ? await (async () => {
+                const token = await accessToken()
+                const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'account read' }),
                 )
-              ).getAccount(context, {
-                accessToken: await accessToken(),
-                chainId,
-              })
+                return await Core.getAccount(context, {
+                  accessToken: token,
+                  chainId,
+                })
+              })()
             : undefined
         await chain.set(chainId)
         if (previous === chainId) return
@@ -3670,8 +3699,10 @@ export function create<
             )?.account)
           : undefined)
       if (!account) return preloaded
+      const generation = payPreloadGeneration
       const AccountActions = await loadAccountActions().catch(() => undefined)
-      if (!AccountActions) return preloaded
+      if (!AccountActions || payPreloadGeneration !== generation)
+        return preloaded
       await AccountActions.pay_preload(config, {
         ...parameters,
         account,

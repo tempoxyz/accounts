@@ -371,6 +371,7 @@ declare namespace scoped {
   }
 }
 
+/** Parameters and options for `session.get`. */
 export declare namespace getSession {
   type Parameters = {
     /**
@@ -425,9 +426,13 @@ export declare namespace getSession {
 export async function upgradeAccount(
   context: Plugin.Context,
   parameters: upgradeAccount.Parameters = {},
+  snapshot?: {
+    chainId: number
+    current: Session.Any | undefined
+  },
 ): Promise<TempoAccount.TempoAccount> {
-  const current = await context.session.load()
-  const chainId = context.chain.get()
+  const current = snapshot ? snapshot.current : await context.session.load()
+  const chainId = snapshot ? snapshot.chainId : context.chain.get()
   const accessKey = current?.accessKey
   const upgraded = await AccountActions.upgrade(context.config, {
     // The session's own access key signs its registration, also one with material that the store kept.

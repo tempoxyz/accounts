@@ -4,7 +4,7 @@
  */
 import { Address, Hex } from 'ox'
 import { RequestError } from '../Accounts.js'
-import type * as Session from '../Session.js'
+export type { Payment } from './Payment.js'
 
 /** A memo that is hex: `0x` and an even count of hex digits. */
 const hexPattern = /^0x(?:[0-9a-fA-F]{2})*$/
@@ -17,31 +17,6 @@ const amountPattern = /^(\d+(\.\d*)?|\.\d+)$/
 
 /** The decimals of a TIP-20 token, which an amount holds at most, past its trailing zeros. */
 const decimals = 6
-
-/** A payment of `accounts.pay`, with its account and its chain resolved, and its memo as hex. */
-export type Payment = {
-  /** The user's Tempo Account that pays, on the payment's chain. */
-  account: `0x${string}`
-  /** The amount that the recipient receives, as a decimal string in whole units, such as `50`. */
-  amount: string
-  /** The payment's chain. */
-  chainId: number
-  /** The transfer's memo, as hex of 1 to 32 bytes. Absent, the transfer holds no memo. */
-  memo?: `0x${string}` | undefined
-  /** Rejects the payment with the signal's reason. */
-  signal?: AbortSignal | undefined
-  /**
-   * A fixed session whose access key sends the payment, such as the session of a backend's request.
-   * Absent, the instance's session sends it.
-   */
-  session?:
-    | Pick<Session.Any, 'accessKey' | 'accessKeys' | 'account'>
-    | undefined
-  /** The recipient's address. */
-  to: `0x${string}`
-  /** The token that the recipient receives: its symbol in any case, such as `ousd`, or its address. */
-  token: string
-}
 
 /**
  * Returns `value`, the amount of a payment, if it is a decimal string above 0 in whole units, with
