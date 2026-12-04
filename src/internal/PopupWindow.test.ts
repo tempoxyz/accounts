@@ -8,7 +8,7 @@ import * as PopupWindow from './PopupWindow.js'
 describe('PopupWindow.attach', () => {
   test('attaches non-enumerably and does not propagate across object spread or prototype inheritance', () => {
     const base = { mode: 'popup' as const }
-    const reserved: PopupWindow.Reserved = { popup: null }
+    const reserved: PopupWindow.Reserved = { popup: {} as Window }
 
     const attached = PopupWindow.attach(base, reserved)
     const spread = { ...attached, retried: true }
@@ -97,5 +97,48 @@ describe('PopupWindow.until', () => {
         "second",
       ]
     `)
+  })
+
+  test('rejects immediately when the reserved popup is already closed without unhandled rejections', async () => {
+    const popup = { closed: true } as Window
+
+    await expect(
+      PopupWindow.until(
+        Promise.reject(new Error('ignored')),
+        undefined,
+        undefined,
+        { noun: 'sign-in', popup },
+      ),
+    ).rejects.toThrow('The user closed the sign-in.')
+  })
+
+  test('rejects when the reserved popup closes before the shared promise settles', async () => {
+    const pending = new Promise<string>(() => {})
+    const popup = { closed: false }
+
+    const waiting = PopupWindow.until(pending, undefined, undefined, {
+      noun: 'revocation',
+      popup: popup as Window,
+    })
+    popup.closed = true
+
+    await expect(waiting).rejects.toThrow('The user closed the revocation.')
+  })
+
+  test('rejects if the reserved popup closed before the shared promise resolved', async () => {
+    let settle!: (value: string) => void
+    const pending = new Promise<string>((resolve) => {
+      settle = resolve
+    })
+    const popup = { closed: false }
+
+    const waiting = PopupWindow.until(pending, undefined, undefined, {
+      noun: 'change',
+      popup: popup as Window,
+    })
+    popup.closed = true
+    settle('loaded')
+
+    await expect(waiting).rejects.toThrow('The user closed the change.')
   })
 })

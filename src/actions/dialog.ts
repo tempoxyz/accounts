@@ -604,7 +604,7 @@ async function authorize<
           responseMode,
         }
       } finally {
-        if (!handed) reserved?.popup?.close()
+        if (!handed) reserved?.popup.close()
       }
     })()
 
@@ -1794,7 +1794,7 @@ export namespace machines {
    */
   export function prompts(options: machines.prompts.Options): boolean {
     return (
-      !options.reserved?.popup &&
+      !options.reserved &&
       (options.requested !== 'popup' || Boolean(options.retried)) &&
       options.mode === 'popup' &&
       !options.activated

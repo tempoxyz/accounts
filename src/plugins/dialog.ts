@@ -332,7 +332,7 @@ export function create<const options extends dialog.Options = {}>(
             handed = true
             return await DialogActions.signIn(config, next)
           } finally {
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
             coordinator?.send({ type: 'signIn.end' })
           }
         }
@@ -484,7 +484,7 @@ export function create<const options extends dialog.Options = {}>(
           await change.commit(session)
           return auth ? { ...session, auth } : session
         } finally {
-          if (!handed) reserved?.popup?.close()
+          if (!handed) reserved?.popup.close()
           entries.delete(entry)
         }
       }
@@ -580,6 +580,10 @@ export function create<const options extends dialog.Options = {}>(
                 Api.unloaded(error, { noun: 'revocation' }),
               ),
               parameters.signal,
+              undefined,
+              reserved
+                ? { noun: 'revocation', popup: reserved.popup }
+                : undefined,
             )
             const next = PopupWindow.attach(
               {
@@ -595,7 +599,7 @@ export function create<const options extends dialog.Options = {}>(
             await drop(revoked)
             return result
           } finally {
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
           }
         },
         /**
@@ -822,7 +826,7 @@ export function create<const options extends dialog.Options = {}>(
             handed = true
             return await DialogActions.signMessage(config, next)
           } finally {
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
           }
         },
         /**
@@ -882,7 +886,7 @@ export function create<const options extends dialog.Options = {}>(
                 signal: parameters.signal,
               })
             else if (reserved) {
-              reserved.popup?.close()
+              reserved.popup.close()
               reserved = undefined
             }
             const AccountActions = await PopupWindow.until(
@@ -890,6 +894,8 @@ export function create<const options extends dialog.Options = {}>(
                 Api.unloaded(error, { noun: 'change' }),
               ),
               parameters.signal,
+              undefined,
+              reserved ? { noun: 'change', popup: reserved.popup } : undefined,
             )
             const next = PopupWindow.attach(
               {
@@ -905,7 +911,7 @@ export function create<const options extends dialog.Options = {}>(
             handed = true
             return await AccountActions.updateAccessKey(config, next)
           } finally {
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
           }
         },
       }

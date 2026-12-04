@@ -10,10 +10,13 @@ import * as FrameTrust from './FrameTrust.js'
 /** Non-enumerable symbol holding a reserved popup on internal action options. */
 const reservation = Symbol('accounts.popup')
 
+/** Milliseconds between two checks of whether the user closed a reserved popup while loading. */
+const closeInterval = 100
+
 /** A popup window reserved synchronously within a user gesture. */
 export type Reserved = {
-  /** The pre-opened popup window, or `null` if the browser blocked `window.open`. */
-  popup: Window | null
+  /** The pre-opened popup window. */
+  popup: Window
 }
 
 /**
@@ -67,9 +70,9 @@ export function read(options: object): Reserved | undefined {
 
 /**
  * Opens a blank popup within the user gesture before a lazy action chunk loads, when the call will
- * present directly in a popup. Returns `undefined` when no popup should open now (outside a browser,
- * already aborted, offline, origin mismatch, or an implicit popup outside a user gesture or on a
- * frame-capable browser).
+ * present directly in a popup. Returns `undefined` when no popup opens now (outside a browser,
+ * already aborted, offline, origin mismatch, an implicit popup outside a user gesture or on a
+ * frame-capable browser, or a blocked `window.open`).
  */
 export function reserve(
   auth: Config,
@@ -98,23 +101,34 @@ export function reserve(
     !(activated() && (options.fallback || !FrameTrust.frames(auth)))
   )
     return undefined
-  return { popup: openPopup('about:blank') }
+  const popup = openPopup('about:blank')
+  return popup ? { popup } : undefined
 }
 
 /**
- * Awaits `promise` until `signal` or `cancel` aborts, without cancelling the shared `promise`
- * (such as a lazy chunk import). Rejects with the aborting signal's `reason`, or an `AbortError`
- * when its `reason` is absent. Preserves settlement order across callers with and without a signal.
+ * Awaits `promise` until `signal` or `cancel` aborts, or `closed.popup` closes, without
+ * cancelling the shared `promise` (such as a lazy chunk import). Rejects with the aborting
+ * signal's `reason`, an `AbortError` when its `reason` is absent, or a close `AbortError` naming
+ * `closed.noun`. Preserves settlement order across callers with and without a signal.
  */
 export function until<value>(
   promise: Promise<value>,
   signal?: AbortSignal,
   cancel?: AbortSignal,
+  closed?: {
+    /** The action noun named in the close error, such as `'sign-in'` or `'revocation'`. */
+    noun: string
+    /** The reserved popup window to watch for user close while awaiting `promise`. */
+    popup: Window
+  },
 ): Promise<value> {
   const signals = [signal, cancel].filter(
     (entry): entry is AbortSignal => entry !== undefined,
   )
-  if (signals.length === 0) return promise.then((value) => value)
+  if (signals.length === 0 && closed === undefined)
+    return promise.then((value) => value)
+  const closedError = () =>
+    new DOMException(`The user closed the ${closed!.noun}.`, 'AbortError')
   const reason = (entry: AbortSignal) => {
     if (entry.reason !== undefined) return entry.reason
     const error = new Error('The operation was aborted.')
@@ -126,8 +140,14 @@ export function until<value>(
     promise.catch(() => undefined)
     return Promise.reject(reason(aborted))
   }
+  if (closed?.popup.closed) {
+    promise.catch(() => undefined)
+    return Promise.reject(closedError())
+  }
   return new Promise<value>((resolve, reject) => {
+    let timer: ReturnType<typeof setInterval> | undefined
     const cleanup = () => {
+      if (timer !== undefined) clearInterval(timer)
       for (const [entry, onAbort] of listeners)
         entry.removeEventListener('abort', onAbort)
     }
@@ -139,9 +159,20 @@ export function until<value>(
       entry.addEventListener('abort', onAbort, { once: true })
       return [entry, onAbort] as const
     })
+    if (closed)
+      timer = setInterval(() => {
+        if (closed.popup.closed) {
+          cleanup()
+          reject(closedError())
+        }
+      }, closeInterval)
     promise.then(
       (value) => {
         cleanup()
+        if (closed?.popup.closed) {
+          reject(closedError())
+          return
+        }
         resolve(value)
       },
       (error) => {

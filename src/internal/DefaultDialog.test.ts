@@ -3,7 +3,7 @@
  * @module
  */
 import { describe, expect, test } from 'vite-plus/test'
-import { createActor } from 'xstate'
+import { createActor, fromCallback } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import { machines } from './DefaultDialog.js'
 
@@ -21,7 +21,7 @@ describe('machines.signIn', () => {
 
     actor.send({ subject: userA, type: 'restore.settled' })
     actor.send({ subject: userA, type: 'session.signedIn' })
-    actor.send({ overtaken: false, type: 'chunk.loaded' })
+    actor.send({ closed: false, overtaken: false, type: 'chunk.loaded' })
 
     const snapshot = actor.getSnapshot()
     expect({
@@ -50,7 +50,7 @@ describe('machines.signIn', () => {
     ).start()
 
     actor.send({ subject: userB, type: 'session.signedIn' })
-    expect(actor.getSnapshot().value).toBe('restoring')
+    expect(actor.getSnapshot().value).toEqual({ waiting: 'restoring' })
     expect(closed).toEqual([])
 
     actor.send({ subject: userA, type: 'restore.settled' })
@@ -76,7 +76,7 @@ describe('machines.signIn', () => {
     `)
   })
 
-  test('cancels and closes the popup on sign-out, abort, load failure, or overtaken load', () => {
+  test('cancels and closes the popup on sign-out, abort, popup close, load failure, or overtaken load', () => {
     const runCase = (event: machines.signIn.Event) => {
       const closed: string[] = []
       const actor = createActor(
@@ -96,14 +96,30 @@ describe('machines.signIn', () => {
 
     expect({
       abort: runCase({ type: 'abort' }),
+      closedOnLoad: runCase({
+        closed: true,
+        overtaken: false,
+        type: 'chunk.loaded',
+      }),
       failed: runCase({ type: 'chunk.failed' }),
-      overtaken: runCase({ overtaken: true, type: 'chunk.loaded' }),
+      overtaken: runCase({
+        closed: true,
+        overtaken: true,
+        type: 'chunk.loaded',
+      }),
+      popupClosed: runCase({ type: 'popup.closed' }),
       signedOut: runCase({ type: 'session.signedOut' }),
     }).toMatchInlineSnapshot(`
       {
         "abort": {
           "closed": 1,
           "failure": "aborted",
+          "handed": false,
+          "value": "cancelled",
+        },
+        "closedOnLoad": {
+          "closed": 1,
+          "failure": "closed",
           "handed": false,
           "value": "cancelled",
         },
@@ -119,12 +135,49 @@ describe('machines.signIn', () => {
           "handed": false,
           "value": "cancelled",
         },
+        "popupClosed": {
+          "closed": 1,
+          "failure": "closed",
+          "handed": false,
+          "value": "cancelled",
+        },
         "signedOut": {
           "closed": 1,
           "failure": "superseded",
           "handed": false,
           "value": "cancelled",
         },
+      }
+    `)
+  })
+
+  test('cancels immediately when the invoked popup actor reports the reserved window closed', () => {
+    let stopped = false
+    const actor = createActor(
+      machines.signIn.provide({
+        actors: {
+          popup: fromCallback<machines.signIn.Event>((args) => {
+            args.sendBack({ type: 'popup.closed' })
+            return () => {
+              stopped = true
+            }
+          }),
+        },
+      }),
+    ).start()
+
+    const snapshot = actor.getSnapshot()
+    expect({
+      done: machines.done(snapshot),
+      failure: machines.failure(snapshot),
+      stopped,
+      value: snapshot.value,
+    }).toMatchInlineSnapshot(`
+      {
+        "done": true,
+        "failure": "closed",
+        "stopped": true,
+        "value": "cancelled",
       }
     `)
   })
@@ -139,18 +192,21 @@ describe('machines.signIn', () => {
         machines.done(state)
           ? []
           : [
-              { overtaken: false, type: 'chunk.loaded' },
-              { overtaken: true, type: 'chunk.loaded' },
+              { closed: false, overtaken: false, type: 'chunk.loaded' },
+              { closed: true, overtaken: false, type: 'chunk.loaded' },
+              { closed: false, overtaken: true, type: 'chunk.loaded' },
             ],
+      'popup.closed': (state) =>
+        machines.done(state) ? [] : [{ type: 'popup.closed' }],
       'restore.settled': (state) =>
-        state.matches('restoring')
+        state.matches({ waiting: 'restoring' })
           ? [
               { subject: undefined, type: 'restore.settled' },
               { subject: userA, type: 'restore.settled' },
             ]
           : [],
       'session.signedIn': (state) =>
-        state.matches('settled')
+        state.matches({ waiting: 'settled' })
           ? [
               { subject: userA, type: 'session.signedIn' },
               { subject: userB, type: 'session.signedIn' },
@@ -170,13 +226,21 @@ describe('machines.signIn', () => {
         }),
     })
 
-    const reached = [...new Set(paths.map((path) => path.state.value))].sort()
+    const reached = [
+      ...new Set(
+        paths.map((path) =>
+          typeof path.state.value === 'string'
+            ? path.state.value
+            : `waiting.${path.state.value.waiting}`,
+        ),
+      ),
+    ].sort()
     expect(reached).toMatchInlineSnapshot(`
       [
         "cancelled",
         "handed",
-        "restoring",
-        "settled",
+        "waiting.restoring",
+        "waiting.settled",
       ]
     `)
 
@@ -196,7 +260,8 @@ describe('machines.signIn', () => {
       if (state.matches('cancelled'))
         expect(machines.failure(state)).toBeDefined()
       else expect(machines.failure(state)).toBeUndefined()
-      if (state.matches('restoring')) expect(state.context.held).toBeUndefined()
+      if (state.matches({ waiting: 'restoring' }))
+        expect(state.context.held).toBeUndefined()
     }
   })
 })

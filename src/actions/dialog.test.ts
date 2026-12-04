@@ -250,17 +250,6 @@ describe('machines.dialog', () => {
         },
       },
       {
-        expected: true,
-        name: 'offers Continue for an implicit popup fallback when a reserved popup was blocked and activation expired',
-        options: {
-          activated: false,
-          mode: 'popup' as const,
-          requested: undefined,
-          reserved: { popup: null },
-          retried: false,
-        },
-      },
-      {
         expected: false,
         name: 'uses an already-opened reserved popup even after activation expires',
         options: {
@@ -273,12 +262,12 @@ describe('machines.dialog', () => {
       },
       {
         expected: false,
-        name: 'does not offer Continue for an explicit popup request whose reserved popup was blocked',
+        name: 'does not offer Continue for an explicit popup request with no reservation',
         options: {
           activated: false,
           mode: 'popup' as const,
           requested: 'popup' as const,
-          reserved: { popup: null },
+          reserved: undefined,
           retried: false,
         },
       },
@@ -289,18 +278,18 @@ describe('machines.dialog', () => {
           activated: false,
           mode: 'popup' as const,
           requested: 'popup' as const,
-          reserved: { popup: null },
+          reserved: undefined,
           retried: true,
         },
       },
       {
         expected: false,
-        name: 'does not offer Continue when activation is still active after a blocked reservation',
+        name: 'does not offer Continue when activation is still active with no reservation',
         options: {
           activated: true,
           mode: 'popup' as const,
           requested: undefined,
-          reserved: { popup: null },
+          reserved: undefined,
           retried: false,
         },
       },
@@ -311,7 +300,7 @@ describe('machines.dialog', () => {
           activated: false,
           mode: 'iframe' as const,
           requested: undefined,
-          reserved: { popup: null },
+          reserved: undefined,
           retried: false,
         },
       },

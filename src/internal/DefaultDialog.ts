@@ -3,13 +3,23 @@
  * chunk, so an app that names its sign-in plugins bundles none of the dialog's code.
  * @module
  */
-import { assertEvent, assign, createActor, setup, waitFor } from 'xstate'
+import {
+  assertEvent,
+  assign,
+  createActor,
+  fromCallback,
+  setup,
+  waitFor,
+} from 'xstate'
 import { SupersededError } from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import type { dialog } from '../plugins/dialog.js'
 import * as Session from '../Session.js'
 import * as Api from './Api.js'
 import * as PopupWindow from './PopupWindow.js'
+
+/** Milliseconds between two checks of whether the user closed a reserved popup while loading. */
+const closeInterval = 100
 
 /** The IDs of the plugins that sign the user in. An instance with none receives {@link plugin}. */
 export const signInIds = new Set([
@@ -127,7 +137,7 @@ export function plugin(): Dialog {
               })
             : undefined
           if (signal?.aborted) {
-            reserved?.popup?.close()
+            reserved?.popup.close()
             return PopupWindow.until(Promise.resolve(), signal) as never
           }
           let handed = false
@@ -137,13 +147,17 @@ export function plugin(): Dialog {
                 Api.unloaded(error, { noun: 'revocation' }),
               ),
               signal,
+              undefined,
+              reserved
+                ? { noun: 'revocation', popup: reserved.popup }
+                : undefined,
             )
             handed = true
             return await hand(reserved, () =>
               loaded.revokeAccessKey(parameters),
             )
           } finally {
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
           }
         },
         // Without `backend`, the session is the stored one, so the read loads no dialog code. The
@@ -174,15 +188,31 @@ export function plugin(): Dialog {
               })
             : undefined
           if (signal?.aborted) {
-            reserved?.popup?.close()
+            reserved?.popup.close()
             return PopupWindow.until(Promise.resolve(), signal) as never
           }
           const actor = createActor(
             machines.signIn.provide({
               actions: {
                 close: () => {
-                  reserved?.popup?.close()
+                  reserved?.popup.close()
                 },
+              },
+              actors: {
+                popup: fromCallback<machines.signIn.Event>((args) => {
+                  if (!reserved) return
+                  if (reserved.popup.closed) {
+                    args.sendBack({ type: 'popup.closed' })
+                    return
+                  }
+                  const timer = setInterval(() => {
+                    if (reserved.popup.closed)
+                      args.sendBack({ type: 'popup.closed' })
+                  }, closeInterval)
+                  return () => {
+                    clearInterval(timer)
+                  }
+                }),
               },
             }),
           ).start()
@@ -224,6 +254,7 @@ export function plugin(): Dialog {
             (resolved) => {
               loaded = resolved
               send({
+                closed: Boolean(reserved?.popup.closed),
                 overtaken: change.overtaken(),
                 type: 'chunk.loaded',
               })
@@ -244,14 +275,24 @@ export function plugin(): Dialog {
             if (!machines.handed(final)) {
               const reason = machines.failure(final)
               if (reason === 'aborted') throw abortError
+              if (reason === 'closed')
+                throw new DOMException(
+                  'The user closed the sign-in.',
+                  'AbortError',
+                )
               if (reason === 'failed') throw loadError
               throw new SupersededError()
             }
+            if (reserved?.popup.closed)
+              throw new DOMException(
+                'The user closed the sign-in.',
+                'AbortError',
+              )
             handed = true
             return await hand(reserved, () => loaded!.signIn(parameters))
           } finally {
             detach()
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
           }
         }) as dialog.signIn.Fn,
         signMessage: async (parameters: dialog.signMessage.Parameters) => {
@@ -267,7 +308,7 @@ export function plugin(): Dialog {
                 })
               : undefined
           if (signal?.aborted) {
-            reserved?.popup?.close()
+            reserved?.popup.close()
             return PopupWindow.until(Promise.resolve(), signal) as never
           }
           let handed = false
@@ -275,11 +316,13 @@ export function plugin(): Dialog {
             const loaded = await PopupWindow.until(
               get().catch((error: unknown) => Api.unloaded(error)),
               signal,
+              undefined,
+              reserved ? { noun: 'sign-in', popup: reserved.popup } : undefined,
             )
             handed = true
             return await hand(reserved, () => loaded.signMessage(parameters))
           } finally {
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
           }
         },
         updateAccessKey: async (
@@ -301,7 +344,7 @@ export function plugin(): Dialog {
               })
             : undefined
           if (signal?.aborted) {
-            reserved?.popup?.close()
+            reserved?.popup.close()
             return PopupWindow.until(Promise.resolve(), signal) as never
           }
           let handed = false
@@ -311,13 +354,15 @@ export function plugin(): Dialog {
                 Api.unloaded(error, { noun: 'change' }),
               ),
               signal,
+              undefined,
+              reserved ? { noun: 'change', popup: reserved.popup } : undefined,
             )
             handed = true
             return await hand(reserved, () =>
               loaded.updateAccessKey(parameters),
             )
           } finally {
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
           }
         },
       } satisfies Actions
@@ -532,14 +577,15 @@ function visibility() {
 export namespace machines {
   /**
    * Coordinates a sign-in while the lazy dialog chunk loads: holds off other-user supersession
-   * until startup restore settles, cancels on abort, sign-out, load failure, or another user's
-   * sign-in, and hands off to the loaded plugin otherwise.
+   * until startup restore settles, cancels on abort, popup close, sign-out, load failure, or
+   * another user's sign-in, and hands off to the loaded plugin otherwise.
    */
   export const signIn = setup({
     actions: {
       /** Closes any reserved popup window. Provided by {@link plugin}. */
       close: () => {},
       recordAborted: assign({ failure: () => 'aborted' as const }),
+      recordClosed: assign({ failure: () => 'closed' as const }),
       recordFailed: assign({ failure: () => 'failed' as const }),
       recordHeld: assign({
         held: (args) => {
@@ -549,7 +595,18 @@ export namespace machines {
       }),
       recordSuperseded: assign({ failure: () => 'superseded' as const }),
     },
+    actors: {
+      /**
+       * Polls a reserved popup window for user close while the dialog chunk loads. Provided by
+       * {@link plugin}.
+       */
+      popup: fromCallback<signIn.Event>(() => {}),
+    },
     guards: {
+      closed: (args) => {
+        assertEvent(args.event, 'chunk.loaded')
+        return args.event.closed
+      },
       differentUser: (args) => {
         assertEvent(args.event, 'session.signedIn')
         return args.context.held !== args.event.subject
@@ -569,11 +626,13 @@ export namespace machines {
       held: undefined,
     },
     id: 'defaultDialogSignIn',
-    initial: 'restoring',
+    initial: 'waiting',
     states: {
       cancelled: { type: 'final' },
       handed: { type: 'final' },
-      restoring: {
+      waiting: {
+        initial: 'restoring',
+        invoke: { src: 'popup' },
         on: {
           abort: {
             actions: ['recordAborted', 'close'],
@@ -589,44 +648,39 @@ export namespace machines {
               guard: 'overtaken',
               target: 'cancelled',
             },
+            {
+              actions: ['recordClosed', 'close'],
+              guard: 'closed',
+              target: 'cancelled',
+            },
             { target: 'handed' },
           ],
-          'restore.settled': {
-            actions: 'recordHeld',
-            target: 'settled',
+          'popup.closed': {
+            actions: ['recordClosed', 'close'],
+            target: 'cancelled',
           },
           'session.signedOut': {
             actions: ['recordSuperseded', 'close'],
             target: 'cancelled',
           },
         },
-      },
-      settled: {
-        on: {
-          abort: {
-            actions: ['recordAborted', 'close'],
-            target: 'cancelled',
-          },
-          'chunk.failed': {
-            actions: ['recordFailed', 'close'],
-            target: 'cancelled',
-          },
-          'chunk.loaded': [
-            {
-              actions: ['recordSuperseded', 'close'],
-              guard: 'overtaken',
-              target: 'cancelled',
+        states: {
+          restoring: {
+            on: {
+              'restore.settled': {
+                actions: 'recordHeld',
+                target: 'settled',
+              },
             },
-            { target: 'handed' },
-          ],
-          'session.signedIn': {
-            actions: ['recordSuperseded', 'close'],
-            guard: 'differentUser',
-            target: 'cancelled',
           },
-          'session.signedOut': {
-            actions: ['recordSuperseded', 'close'],
-            target: 'cancelled',
+          settled: {
+            on: {
+              'session.signedIn': {
+                actions: ['recordSuperseded', 'close'],
+                guard: 'differentUser',
+                target: '#defaultDialogSignIn.cancelled',
+              },
+            },
           },
         },
       },
@@ -656,10 +710,16 @@ export namespace machines {
           type: 'chunk.failed'
         }
       | {
+          /** Whether the user closed the reserved popup window before handoff. */
+          closed: boolean
           /** Whether a sign-out overtook this sign-in before handoff. */
           overtaken: boolean
           /** Loading the lazy dialog chunk succeeded. */
           type: 'chunk.loaded'
+        }
+      | {
+          /** The user closed the reserved popup window while the chunk loaded. */
+          type: 'popup.closed'
         }
       | {
           /** The subject held after startup restore settled, or `undefined` when signed out. */
@@ -679,7 +739,7 @@ export namespace machines {
         }
 
     /** Why a pre-load sign-in cancelled before handing off to the loaded plugin. */
-    export type Failure = 'aborted' | 'failed' | 'superseded'
+    export type Failure = 'aborted' | 'closed' | 'failed' | 'superseded'
 
     /** The snapshot of {@link signIn}. */
     export type Snapshot = ReturnType<Actor['getSnapshot']>
