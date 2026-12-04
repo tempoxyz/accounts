@@ -392,9 +392,11 @@ export function passkey(options: passkey.Options = {}) {
          * `signOut` completes here or in another tab, after the options request, the handle's next
          * `signIn` requests options of its own before the ceremony. Their `select` defaults as
          * `passkey.signIn` defaults it, so after a `signOut` without `everywhere` they offer
-         * every passkey. Prepare a new handle after a `signOut` to keep that request out of the
-         * gesture. A `signIn` during the passkey prompt of the handle's sign-in, such as at a double
-         * click, returns that sign-in's promise, with no request or prompt of its own.
+         * every passkey. If `switchChain` selects another chain after the options request, the
+         * handle's next `signIn` also requests options on that chain. Prepare a new handle after a
+         * `signOut` or `switchChain` to keep that request out of the gesture. A `signIn` during
+         * the passkey prompt of the handle's sign-in, such as at a double click, returns that
+         * sign-in's promise, with no request or prompt of its own.
          *
          * @example
          * ```ts
@@ -410,12 +412,14 @@ export function passkey(options: passkey.Options = {}) {
         ): passkey.prepare.ReturnType {
           // The handle's requests name the instance's chain once the stored selection loads, so a
           // handle that a page prepares at its mount names the chain that another tab selected. A
-          // failed read keeps the chain. The first load sets the chain of every later request.
-          let chainId: number | undefined
+          // failed read keeps the chain.
+          let chainLoaded = false
           const loaded = context.chain
             .load()
             .catch(() => undefined)
-            .then(() => (chainId ??= config.chainId))
+            .then(() => {
+              chainLoaded = true
+            })
           // A refused access key, such as for a store with `json` on a page, prepares no options, and
           // the handle's `signIn` throws it, so the call itself never throws.
           const resolved = (() => {
@@ -456,25 +460,31 @@ export function passkey(options: passkey.Options = {}) {
             // The read of the mark runs beside the realms read and the chain's, and only the options
             // request awaits it.
             const selecting = select(parameters)
+            let requestedChain: number | undefined
             const handle = Promise.all([
               loaded,
               import('../actions/passkey.js'),
-            ]).then(([chainId, PasskeyActions]) =>
-              PasskeyActions.prepare(config, {
+            ]).then(([, PasskeyActions]) => {
+              requestedChain = config.chainId
+              return PasskeyActions.prepare(config, {
                 accessKey: resolved.accessKey,
                 account: resolved.account,
                 available,
-                chainId,
+                chainId: requestedChain,
                 challenge: parameters.challenge,
                 credentialId: parameters.credentialId,
                 mediation: parameters.mediation,
                 select: selecting,
-              }),
-            )
+              })
+            })
             return {
               // Whether passkeys run on the page needs no chain, so only the options request waits
               // for the stored selection.
               available: Promise.resolve(available).catch(() => false),
+              // A chain switch after the options request leaves the prepared options on the prior chain.
+              chainStale: () =>
+                requestedChain !== undefined &&
+                config.chainId !== requestedChain,
               handle,
               // The handle's own later requests, such as after its options expire, keep this
               // request's `select`, so a change since then needs a new handle.
@@ -497,9 +507,11 @@ export function passkey(options: passkey.Options = {}) {
                 // The prepared request names its chain, which a switch since can leave. Until the
                 // stored selection loads, the change starts on the chain that it loads.
                 const change = context.session.change(
-                  chainId === undefined ? { loading: loaded } : { chainId },
+                  chainLoaded
+                    ? { chainId: config.chainId }
+                    : { loading: loaded },
                 )
-                if (!fixed && prepared.stale())
+                if (prepared.chainStale() || (!fixed && prepared.stale()))
                   // The realms read of the handle answered already, so the new options need none.
                   prepared = request(await prepared.available)
                 const handle = await prepared.handle

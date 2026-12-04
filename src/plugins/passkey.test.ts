@@ -5,6 +5,7 @@
  * @module
  */
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { P256, PublicKey, Secp256k1 } from 'ox'
@@ -1097,5 +1098,101 @@ describe('passkey', () => {
         "invalid_public_key",
       ]
     `)
+  })
+
+  test('prepare requests new options on the switched chain at signIn after switchChain, also with select: true', async () => {
+    const requests: { allow: unknown; chainId: number }[] = []
+    const server = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+          allow?: unknown
+          continue?: {
+            authorize?: { key_authorization?: { chainId?: string } }
+          }
+        }
+        requests.push({
+          allow: body.allow ?? null,
+          chainId: Number(body.continue?.authorize?.key_authorization?.chainId),
+        })
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            options: {
+              publicKey: {
+                challenge: 'AAAAAAAAAAAAAAAAAAAAAA',
+                rpId: 'app.example.com',
+              },
+            },
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as { port: number }
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          passkey({
+            getFn: () =>
+              Promise.reject(
+                new DOMException(
+                  'The user closed the prompt.',
+                  'NotAllowedError',
+                ),
+              ),
+          }),
+        ],
+        store: Store.memory(),
+        url: `http://127.0.0.1:${port}`,
+      })
+
+      const prepared = accounts.passkey.prepare({
+        accessKey: { expiry: '1h' },
+        available: true,
+      })
+      await expect.poll(() => requests.length).toBe(1)
+      await accounts.switchChain({ chainId: 1337 })
+      await prepared.signIn().catch(() => undefined)
+
+      const fixed = accounts.passkey.prepare({
+        accessKey: { expiry: '1h' },
+        available: true,
+        select: true,
+      })
+      await expect.poll(() => requests.length).toBe(3)
+      await accounts.switchChain({ chainId: 42431 })
+      await fixed.signIn().catch(() => undefined)
+
+      expect(requests).toMatchInlineSnapshot(`
+        [
+          {
+            "allow": null,
+            "chainId": 42431,
+          },
+          {
+            "allow": null,
+            "chainId": 1337,
+          },
+          {
+            "allow": {
+              "type": "all",
+            },
+            "chainId": 1337,
+          },
+          {
+            "allow": {
+              "type": "all",
+            },
+            "chainId": 42431,
+          },
+        ]
+      `)
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })
