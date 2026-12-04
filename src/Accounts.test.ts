@@ -3931,6 +3931,163 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('sends one refresh request for a request whose resend with the tokens that another context received the API refuses, after a refresh after a first refusal of those tokens received new tokens and before it held them', async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let held = false
+    let release = () => {}
+    const saved = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let refuse = () => {}
+    const resent = new Promise<void>((resolve) => {
+      refuse = resolve
+    })
+    // After the token response, the store holds each read until the test releases it, as a slow
+    // store does, so the instance holds the refused access token after the response.
+    const store: Store.Store = {
+      ...memory,
+      getItem: async (key) => {
+        if (requests.includes('POST /oauth2/token')) {
+          held = true
+          await saved
+        }
+        return memory.getItem(key)
+      },
+    }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        // A revocation of a replaced refresh token runs in the background, so the test ignores it.
+        if (pathname === '/oauth2/revoke') return new Response(null)
+        if (pathname === '/oauth2/token') {
+          // An exchange ends in a later millisecond than it starts, as over a network.
+          const sentAt = Date.now()
+          await expect.poll(() => Date.now()).toBeGreaterThan(sentAt)
+          requests.push(`${request.method} ${pathname}`)
+          const count = requests.filter(
+            (entry) => entry === 'POST /oauth2/token',
+          ).length
+          return Promise.resolve(
+            Response.json({
+              access_token: `access-token-${count}`,
+              expires_in: 300,
+              refresh_token: `refresh-token-${count}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.get('authorization')}`,
+        )
+        // Another context, such as another tab, refreshed during the request, in a later
+        // millisecond than the request read its token, and saved its tokens.
+        if (request.headers.get('authorization') === 'Bearer access-token') {
+          const sentAt = Date.now()
+          await expect.poll(() => Date.now()).toBeGreaterThan(sentAt)
+          await memory.setItem(name, {
+            state: {
+              session: Session.from({
+                accessToken: 'access-token-other',
+                expiresAt: Date.now() + 300_000,
+                receivedAt: Date.now(),
+                refreshToken: 'refresh-token-other',
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          })
+        }
+        // The API refuses the resend once the test lets it.
+        if (
+          pathname === '/a' &&
+          request.headers.get('authorization') === 'Bearer access-token-other'
+        )
+          await resent
+        // The API refuses the tokens of both contexts.
+        if (
+          request.headers.get('authorization') === 'Bearer access-token' ||
+          request.headers.get('authorization') === 'Bearer access-token-other'
+        )
+          return Promise.resolve(
+            Response.json(
+              { error: 'invalid_token' },
+              {
+                headers: {
+                  'www-authenticate': 'Bearer error="invalid_token"',
+                },
+                status: 401,
+              },
+            ),
+          )
+        return Promise.resolve(Response.json({ ok: true }))
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 290_000,
+          receivedAt: Date.now() - 10_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const response = accounts.session.fetch({
+      url: 'https://api.example.com/a',
+    })
+    await expect
+      .poll(() => requests.includes('GET /a Bearer access-token-other'))
+      .toBe(true)
+    // A second request reads the adopted access token, and the API refuses it at once.
+    const second = accounts.session.fetch({
+      url: 'https://api.example.com/b',
+    })
+    await expect.poll(() => held).toBe(true)
+    const receivedAt = Date.now()
+    await expect.poll(() => Date.now()).toBeGreaterThan(receivedAt)
+    refuse()
+    const refusedAt = Date.now()
+    await expect.poll(() => Date.now()).toBeGreaterThan(refusedAt)
+    release()
+    const statuses = await Promise.all(
+      [response, second].map((request) =>
+        request.then((response) => response.status),
+      ),
+    )
+
+    expect({
+      requests: requests.toSorted(),
+      statuses,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /a Bearer access-token",
+          "GET /a Bearer access-token-1",
+          "GET /a Bearer access-token-other",
+          "GET /b Bearer access-token-1",
+          "GET /b Bearer access-token-other",
+          "POST /oauth2/token",
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('sends one refresh request for a request whose resend with the tokens that another context received the API refuses, after a session.refresh received new tokens and before it held them', async () => {
     const memory = Store.memory()
     const name =
