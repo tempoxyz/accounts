@@ -2293,13 +2293,9 @@ describe('mpp', () => {
       const chunks: Buffer[] = []
       request.on('data', (chunk: Buffer) => chunks.push(chunk))
       request.on('end', () => {
-        let payload:
-          | { id: unknown; method: string }
-          | { id: unknown; method: string }[]
+        let payload: unknown
         try {
-          payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as
-            | { id: unknown; method: string }
-            | { id: unknown; method: string }[]
+          payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
         } catch {
           response.writeHead(400, { 'Content-Type': 'application/json' })
           response.end(
@@ -2311,16 +2307,32 @@ describe('mpp', () => {
           )
           return
         }
-        const handle = (call: { id: unknown; method: string }) => {
-          if (call.method === 'eth_chainId')
-            return { id: call.id, jsonrpc: '2.0', result: '0x539' }
-          if (call.method === 'eth_call')
+        const handle = (call: unknown) => {
+          if (typeof call !== 'object' || call === null || Array.isArray(call))
             return {
-              id: call.id,
+              error: { code: -32600, message: 'Invalid Request' },
+              id: null,
+              jsonrpc: '2.0',
+            }
+          const { id = null, method } = call as {
+            id?: unknown
+            method?: unknown
+          }
+          if (typeof method !== 'string')
+            return {
+              error: { code: -32600, message: 'Invalid Request' },
+              id,
+              jsonrpc: '2.0',
+            }
+          if (method === 'eth_chainId')
+            return { id, jsonrpc: '2.0', result: '0x539' }
+          if (method === 'eth_call')
+            return {
+              id,
               jsonrpc: '2.0',
               result: `0x${'00'.repeat(32)}`,
             }
-          if (call.method === 'eth_fillTransaction')
+          if (method === 'eth_fillTransaction')
             return {
               error: {
                 code: 3,
@@ -2331,12 +2343,12 @@ describe('mpp', () => {
                 }),
                 message: 'execution reverted',
               },
-              id: call.id,
+              id,
               jsonrpc: '2.0',
             }
           return {
-            error: { code: -32601, message: `Unexpected: ${call.method}` },
-            id: call.id,
+            error: { code: -32601, message: `Unexpected: ${method}` },
+            id,
             jsonrpc: '2.0',
           }
         }
