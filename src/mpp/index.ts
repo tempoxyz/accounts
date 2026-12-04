@@ -2181,7 +2181,8 @@ async function assertLimit(options: {
   const sends = fee === undefined || remaining > fee
   if (held && (metadata.isRevoked || (sends && amount <= remaining))) return
   // The chain holds no limit of a token that the signed limits do not name, unless `updateLimit`
-  // raised one, so none left names no limit.
+  // raised one. It reads 0 both for no limit and for a raised limit that is spent, so none left
+  // names no limit. In both cases, only an access key whose limits name the token pays the charge.
   const named = limit !== undefined || remaining > 0n
   const left = held && sends && named ? remaining : limit
   throw new LimitError({
