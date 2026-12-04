@@ -271,6 +271,12 @@ describe('machines.restore', () => {
         machines.transient(refusal({ reason: 'webauthn_required', status: 0 })),
       ).toBe(false)
     })
+
+    test('declines SupersededError when a sign-out or newer sign-in overtakes the default authorization', () => {
+      expect(
+        machines.transient(new Accounts.SupersededError()),
+      ).toMatchInlineSnapshot(`false`)
+    })
   })
 
   /** The output of a restore that found the session. */

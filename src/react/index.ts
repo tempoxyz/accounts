@@ -485,11 +485,15 @@ export namespace machines {
    * Returns whether a failure of the default authorization is transient, so the next mount retries:
    * an error without Tempo ID's answer, a server error, a status of 429, or a refusal for load. Any
    * other refusal, such as `webauthn_required` after a passkey prompt that the user dismissed, a
-   * refused redirect, or `interaction_required` for an instance with `resource`, repeats at every
-   * attempt, so it is a decline. The entry loads no error class, so the
-   * error's name and fields identify a `RequestError`.
+   * refused redirect, `interaction_required` for an instance with `resource`, or a sign-out or
+   * newer sign-in that overtook the authorization (`SupersededError`), is a decline. The entry
+   * loads no error class, so the error's name and fields identify `RequestError` and
+   * `SupersededError`.
    */
   export function transient(error: unknown) {
+    // A sign-out or a newer sign-in overtook the authorization, which is no transient failure.
+    if (error instanceof Error && error.name === 'Accounts.SupersededError')
+      return false
     if (!(error instanceof Error) || error.name !== 'Accounts.RequestError')
       return true
     const { code, reason, status } = error as Error & {
