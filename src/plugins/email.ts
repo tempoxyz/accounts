@@ -3,8 +3,8 @@
  * `clientAssertion`, which only a backend holds, it calls the backend's routes.
  * @module
  */
-import * as EmailActions from '../actions/email.js'
-import type * as Api from '../internal/Api.js'
+import type * as EmailActions from '../actions/email.js'
+import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as SignIn from '../internal/SignIn.js'
 import type * as TempoAccount from '../internal/TempoAccount.js'
@@ -171,7 +171,9 @@ export function email(options: email.Options = {}) {
           // follows reads no store before its request. A page loads the chain with the instance. A
           // failed read of the chain keeps it, and the sign-in reads it again.
           await Promise.all([
-            EmailActions.sendCode(config, { email: parameters.email }),
+            import('../actions/email.js').then((EmailActions) =>
+              EmailActions.sendCode(config, { email: parameters.email }),
+            ),
             context.chain.load().catch(() => undefined),
             loadUnlisted(),
           ])
@@ -367,6 +369,7 @@ export function email(options: email.Options = {}) {
               link,
               registration: parameters.registration,
             }
+            const EmailActions = await import('../actions/email.js')
             const result = await EmailActions.signIn(config, request)
             // Only a refusal that Tempo ID returned starts the deadline. A sign-in that sent no chain
             // keeps it, so the refusal expires on time.
@@ -443,7 +446,7 @@ export declare namespace email {
      * Runs the ceremony of the passkey that a sign-in's `link` names, of the passkey that owns the
      * account, or of a new user's passkey account's proof, in place of `navigator.credentials.get`.
      */
-    getFn?: Api.tempoAccount.Options['getFn'] | undefined
+    getFn?: ApiAccount.tempoAccount.Options['getFn'] | undefined
   }
 
   namespace sendCode {

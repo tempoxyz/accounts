@@ -6,6 +6,7 @@ import { Authentication, type Types } from 'ox/webauthn'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from '../internal/Authorization.js'
 import * as Api from '../internal/Api.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
 import * as ClientId from '../internal/ClientId.js'
 import * as Code from '../internal/Code.js'
 import * as Headless from '../internal/Headless.js'
@@ -322,7 +323,7 @@ export async function signIn<
     // its session. Only the first entry, which the access key names, becomes the session's account.
     const read = body.tempo.map((entry) => {
       try {
-        return Api.tempoAccount(entry, { getFn })
+        return ApiAccount.tempoAccount(entry, { getFn })
       } catch {
         return undefined
       }

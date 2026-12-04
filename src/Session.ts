@@ -2,7 +2,8 @@
  * The session of a signed-in user, which an instance holds and saves to its store.
  * @module
  */
-import * as AccessKey from './internal/AccessKey.js'
+import type * as AccessKey from './internal/AccessKey.js'
+import * as AccessKeyMeta from './internal/AccessKeyMeta.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 import type { Tokens } from './internal/Tokens.js'
 import type { User } from './internal/User.js'
@@ -294,10 +295,10 @@ export function expired(session: Any): boolean {
   if (guest(session)) return false
   if (session.accessKey)
     return (
-      AccessKey.expired(session.accessKey) &&
-      !session.accessKeys?.some((entry) => !AccessKey.expired(entry))
+      AccessKeyMeta.expired(session.accessKey) &&
+      !session.accessKeys?.some((entry) => !AccessKeyMeta.expired(entry))
     )
-  if (session.accessKeys?.some((entry) => !AccessKey.expired(entry)))
+  if (session.accessKeys?.some((entry) => !AccessKeyMeta.expired(entry)))
     return false
   if (local(session)) return true
   return !session.refreshToken && session.expiresAt <= Date.now()

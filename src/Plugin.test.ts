@@ -85,8 +85,9 @@ describe('Plugin', () => {
     expect(lazy).toContain('mpp/index.ts')
   })
 
-  test("bundles the default funding plugin with the instance, without the dialog's modules", async () => {
+  test("loads the default funding plugin from a chunk of its own, without the dialog's modules", async () => {
     const {
+      lazy,
       loaded: { files: instance },
     } = await bundle(
       `import { Accounts } from '${Path.join(source, 'index.ts')}'
@@ -94,7 +95,9 @@ describe('Plugin', () => {
       export const tempoId = Accounts.create({ clientId: 'client_test', plugins: [email()] })`,
     )
 
-    expect(instance).toContain('plugins/funding.ts')
+    expect(instance).toContain('internal/DefaultFunding.ts')
+    expect(instance).not.toContain('plugins/funding.ts')
+    expect(lazy).toContain('plugins/funding.ts')
     expect(modules.dialog.filter((file) => instance.includes(file))).toEqual([])
   })
 
@@ -110,11 +113,28 @@ describe('Plugin', () => {
     expect(
       [
         'internal/DefaultDialog.ts',
+        'internal/DefaultFunding.ts',
         'internal/DefaultMpp.ts',
         'mpp/index.ts',
         'plugins/funding.ts',
       ].filter((file) => files.includes(file)),
     ).toEqual([])
+  })
+
+  test('imports no viem or WebAuthn from the initial load of an instance', async () => {
+    const { loaded } = await bundle(
+      `import { Accounts } from '${Path.join(source, 'index.ts')}'
+      export const tempoId = Accounts.create({ clientId: 'client_test' })`,
+    )
+
+    expect(
+      loaded.imports.filter(
+        (name) =>
+          name === 'viem' ||
+          name.startsWith('viem/') ||
+          name.startsWith('ox/webauthn'),
+      ),
+    ).toMatchInlineSnapshot(`[]`)
   })
 
   test("loads `accounts.connections` and the router of `accounts.handler` from chunks of their own, so a page's instance bundles neither", async () => {
