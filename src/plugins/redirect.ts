@@ -372,9 +372,42 @@ export function redirect(options: redirect.Options = {}) {
             // A refused silent sign-in returns to the page, which would start another one, so a tab
             // tries once an hour. A start that sends no request rolls the mark back, and a failed
             // pushed request waits a minute.
-            const silentMark = silent ? markSilent(config) : undefined
-            if (silent && !silentMark) return undefined
             let pushed = false
+            const baseFetch = config.fetch
+            const startConfig = silent
+              ? (Object.defineProperties(
+                  {},
+                  {
+                    ...Object.getOwnPropertyDescriptors(config),
+                    clientId: {
+                      configurable: true,
+                      enumerable: true,
+                      value: config.clientId,
+                      writable: true,
+                    },
+                    fetch: {
+                      configurable: true,
+                      enumerable: true,
+                      value: ((...args: Parameters<typeof fetch>) => {
+                        const response = (baseFetch ?? globalThis.fetch)(
+                          ...args,
+                        )
+                        pushed = true
+                        return response
+                      }) as typeof fetch,
+                      writable: true,
+                    },
+                    url: {
+                      configurable: true,
+                      enumerable: true,
+                      value: config.url,
+                      writable: true,
+                    },
+                  },
+                ) as typeof config)
+              : config
+            const silentMark = silent ? markSilent(startConfig) : undefined
+            if (silent && !silentMark) return undefined
             try {
               // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
               // that runs, such as at a switch of account, revokes its refresh token first. The
@@ -392,26 +425,6 @@ export function redirect(options: redirect.Options = {}) {
                 silentMark?.rollback()
                 return undefined
               }
-              const startConfig = silent
-                ? (Object.defineProperties(
-                    {},
-                    {
-                      ...Object.getOwnPropertyDescriptors(config),
-                      fetch: {
-                        configurable: true,
-                        enumerable: true,
-                        value: ((...args: Parameters<typeof fetch>) => {
-                          const response = (config.fetch ?? globalThis.fetch)(
-                            ...args,
-                          )
-                          pushed = true
-                          return response
-                        }) as typeof fetch,
-                        writable: true,
-                      },
-                    },
-                  ) as typeof config)
-                : config
               const RedirectActions = await import('../actions/redirect.js')
               await RedirectActions.start(startConfig, {
                 ...request(),
