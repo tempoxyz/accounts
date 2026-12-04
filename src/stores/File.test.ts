@@ -11,6 +11,7 @@ import * as Path from 'node:path'
 import { WebCryptoP256 } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as CliStore from '../internal/CliStore.js'
 import * as Session from '../Session.js'
 import * as File from './File.js'
 
@@ -824,5 +825,67 @@ describe('Store.file', () => {
     expect(error).toMatchInlineSnapshot(`undefined`)
 
     await Fs.rm(directory, { force: true, recursive: true })
+  })
+
+  test('behavior: lock removes the lock file of a `~/` path under a relative `HOME` after its hold changes the working directory', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const before = process.env.HOME
+    const cwd = process.cwd()
+    process.chdir(directory)
+    process.env.HOME = 'home'
+    try {
+      const store = File.create('~/store.json')
+      await store.lock!('session', () => {
+        process.chdir(other)
+        return Promise.resolve()
+      })
+    } finally {
+      process.chdir(cwd)
+      if (before === undefined) delete process.env.HOME
+      else process.env.HOME = before
+    }
+    const names = await Fs.readdir(Path.join(directory, 'home'))
+    await Fs.rm(directory, { force: true, recursive: true })
+    await Fs.rm(other, { force: true, recursive: true })
+
+    expect(
+      names.filter((name) => name.endsWith('.lock')),
+    ).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('behavior: the store of a `cli:` instance under a relative `TEMPO_HOME` keeps the file of its creation after the CLI changes the working directory', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const before = process.env.TEMPO_HOME
+    const cwd = process.cwd()
+    process.chdir(directory)
+    process.env.TEMPO_HOME = '.tempo'
+    try {
+      const store = CliStore.get('cli:acme-deploy')!
+      process.chdir(other)
+      await store.setItem('session', 'session-1')
+    } finally {
+      process.chdir(cwd)
+      if (before === undefined) delete process.env.TEMPO_HOME
+      else process.env.TEMPO_HOME = before
+    }
+    const files = {
+      directory: (await Fs.readdir(directory, { recursive: true })).sort(),
+      other: (await Fs.readdir(other, { recursive: true })).sort(),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+    await Fs.rm(other, { force: true, recursive: true })
+
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "directory": [
+          ".tempo",
+          ".tempo/id",
+          ".tempo/id/store.json",
+        ],
+        "other": [],
+      }
+    `)
   })
 })

@@ -166,11 +166,11 @@ export function create(path?: string): Store.Store {
     return entries as Record<string, Expiry.Entry<unknown>>
   }
 
-  /** Returns the path, with `~/` in place of the user's home directory. */
+  /** Returns the absolute path, with `~/` in place of the user's home directory. */
   function resolve() {
     if (!file.startsWith('~/')) return file
     const { Os, Path } = node()
-    return Path.join(Os.homedir(), file.slice(2))
+    return Path.resolve(Os.homedir(), file.slice(2))
   }
 
   /**

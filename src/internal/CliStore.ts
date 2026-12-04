@@ -35,8 +35,10 @@ export function get(clientId: string | undefined): Store | undefined {
 
   /** Loads the file store once. A failed load lets the next call try again. */
   function load() {
+    // The file store takes the path that `connect` uses, so a CLI that changes its working
+    // directory before the first read keeps one file under a relative `TEMPO_HOME`.
     loading ??= import('../stores/File.js')
-      .then((module) => module.create())
+      .then((module) => module.create(path))
       .catch((error: unknown) => {
         loading = undefined
         throw error
