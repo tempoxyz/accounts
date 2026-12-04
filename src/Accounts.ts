@@ -2409,6 +2409,8 @@ export function create<
     string,
     { promise: Promise<Recovery>; requestedAt: number }[]
   >()
+  // The exchange after a refusal of adopted tokens in progress, by the refused access token.
+  const exchanging_last = new Map<string, Promise<Recovery>>()
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
@@ -2658,8 +2660,17 @@ export function create<
       }
     }
     // A refusal of tokens that a refresh adopted exchanges the refresh token, so a second adoption
-    // never spares the check of a Tempo ID session that ended.
-    if (last) return exchange()
+    // never spares the check of a Tempo ID session that ended. Overlapping refusals of the adopted
+    // access token share the exchange and its failure.
+    if (last) {
+      const shared = exchanging_last.get(refusedToken)
+      if (shared) return shared
+      const promise = exchange().finally(() => {
+        exchanging_last.delete(refusedToken)
+      })
+      exchanging_last.set(refusedToken, promise)
+      return promise
+    }
     // A refresh whose request read the access token no earlier adopts only tokens that this
     // request's refresh would adopt too, so the refusal joins it.
     const entries = recovering.get(refusedToken) ?? []

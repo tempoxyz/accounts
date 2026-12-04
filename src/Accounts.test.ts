@@ -4433,6 +4433,8 @@ describe('session.fetch', () => {
     const read = new Promise<void>((resolve) => (reading = resolve))
     let release: () => void = () => {}
     const released = new Promise<void>((resolve) => (release = resolve))
+    let sending: () => void = () => {}
+    const sent = new Promise<void>((resolve) => (sending = resolve))
     const store = Store.from({
       async getItem(key) {
         if (key === name && rotations === 1) {
@@ -4451,6 +4453,10 @@ describe('session.fetch', () => {
         const request = new Request(input, init)
         const { pathname } = new URL(request.url)
         if (pathname === '/oauth2/token') {
+          // Tempo ID responds in a later millisecond than the request read its access token.
+          await sent
+          const sentAt = Date.now()
+          await expect.poll(() => Date.now()).toBeGreaterThan(sentAt)
           rotations += 1
           requests.push(`${request.method} ${pathname}`)
           return Response.json({
@@ -4464,6 +4470,7 @@ describe('session.fetch', () => {
         requests.push(`${request.method} ${pathname} ${authorization}`)
         if (authorization !== 'Bearer access-token')
           return Response.json({ ok: true })
+        sending()
         // The refusal arrives after the response of the refresh, before the instance holds its
         // tokens. The access token expired at the API first, such as with a device clock that runs
         // slow.
@@ -4687,6 +4694,110 @@ describe('session.fetch', () => {
         ],
         "session": undefined,
         "status": 401,
+      }
+    `)
+  })
+
+  test('sends one refresh request for two requests whose resends with the tokens that another context received the API refuses, when Tempo ID fails the refresh', async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const store = Store.memory()
+    const requests: string[] = []
+    let sent = 0
+    let release = () => {}
+    const saved = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const user = { email: 'user@example.com', id: 'user_1' }
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        // A revocation of a replaced refresh token runs in the background, so the test ignores it.
+        if (pathname === '/oauth2/revoke') return new Response(null)
+        if (pathname === '/oauth2/token') {
+          requests.push(`${request.method} ${pathname}`)
+          // Tempo ID fails the refresh without a refusal of the refresh token, so the session stays.
+          return Response.json({ error: 'invalid_request' }, { status: 400 })
+        }
+        const authorization = request.headers.get('authorization')
+        requests.push(`${request.method} ${pathname} ${authorization}`)
+        // Another context, such as another tab, refreshed during the request, in a later
+        // millisecond than the request read its token, and saved its tokens.
+        // Both requests read their token before the save.
+        if (authorization === 'Bearer access-token' && ++sent === 2) {
+          const sentAt = Date.now()
+          await expect.poll(() => Date.now()).toBeGreaterThan(sentAt)
+          await store.setItem(name, {
+            state: {
+              session: Session.from({
+                accessToken: 'access-token-other',
+                expiresAt: Date.now() + 300_000,
+                receivedAt: Date.now(),
+                refreshToken: 'refresh-token-other',
+                user,
+              }),
+            },
+            version: 0,
+          })
+          release()
+        }
+        if (authorization === 'Bearer access-token') await saved
+        // The API refuses each token, since the user's Tempo ID session ended.
+        return Response.json(
+          { error: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 290_000,
+          receivedAt: Date.now() - 10_000,
+          refreshToken: 'refresh-token',
+          user,
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const responses = await Promise.all(
+      [0, 1].map(() =>
+        accounts.session.fetch({
+          init: { body: 'note', method: 'POST' },
+          url: 'https://api.example.com/notes',
+        }),
+      ),
+    )
+
+    expect({
+      requests: requests.toSorted(),
+      session: (await accounts.session.get())?.accessToken,
+      statuses: responses.map((response) => response.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /notes Bearer access-token",
+          "POST /notes Bearer access-token",
+          "POST /notes Bearer access-token-other",
+          "POST /notes Bearer access-token-other",
+          "POST /oauth2/token",
+        ],
+        "session": "access-token-other",
+        "statuses": [
+          401,
+          401,
+        ],
       }
     `)
   })
