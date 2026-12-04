@@ -400,6 +400,83 @@ describe('viem', () => {
     )
   })
 
+  test('pay rejects with AccessKeyRequiredError outside a page for an access key that the chain holds expired or does not hold, as for a revoked one', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const token = Tokens.ousd(4217).address
+    const errors: Record<string, string | undefined> = {}
+
+    for (const name of ['KeyAlreadyRevoked', 'KeyExpired', 'KeyNotFound']) {
+      const store = Store.memory()
+      // The device's clock reads the access key as live, while the chain refuses it.
+      await store.setItem(
+        'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",4217]',
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 4217,
+                limits: [{ limit: 100_000_000n, token }],
+                owner,
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'tempo-example-mobile',
+        plugins: [
+          viem({
+            transport: custom(
+              {
+                request(args) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0x1079')
+                  return Promise.reject(
+                    Object.assign(
+                      new Error(
+                        `execution reverted: Account keychain error: ${name}(${name})`,
+                      ),
+                      { code: 3 },
+                    ),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      await accounts.session.get()
+
+      const error = await accounts
+        .pay({
+          amount: '1',
+          to: '0x000000000000000000000000000000000000dEaD',
+          token: 'ousd',
+        })
+        .then(
+          () => undefined,
+          (error: Error) => error,
+        )
+      errors[name] = error?.name
+    }
+
+    expect(errors).toMatchInlineSnapshot(`
+      {
+        "KeyAlreadyRevoked": "Accounts.AccessKeyRequiredError",
+        "KeyExpired": "Accounts.AccessKeyRequiredError",
+        "KeyNotFound": "Accounts.AccessKeyRequiredError",
+      }
+    `)
+  })
+
   test('ignores a falsy client feeToken of 0n when raising the limit of a retried standalone transfer', async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
