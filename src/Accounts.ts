@@ -2375,12 +2375,13 @@ export function create<
   // The refresh in progress for an access token that expires, which every caller in the meantime
   // awaits, so concurrent requests rotate the refresh token once.
   let refreshing: Promise<Session.Any | undefined> | undefined
-  // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
-  // request, also before the instance first reads the store, or while that refresh saves its tokens.
-  // A refresh after a refusal adopts, so it can return stored tokens and send no request.
-  let rotating:
-    | { adopts: boolean; promise: Promise<Session.Any | undefined> }
-    | undefined
+  // The refresh in progress that exchanges the refresh token, which every overlapping call awaits,
+  // so they send one request, also before the instance first reads the store, or while that refresh
+  // saves its tokens.
+  let exchanging: Promise<Session.Any | undefined> | undefined
+  // The refresh in progress after a refusal, which can return stored tokens and send no request.
+  // Only a later refresh after a refusal awaits it.
+  let adopting: Promise<Session.Any | undefined> | undefined
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
@@ -2571,20 +2572,32 @@ export function create<
   const refresh = (
     options: Core.refresh.Options = {},
   ): Promise<Session.Any | undefined> => {
-    const adopts = options.requestedAt !== undefined
-    if (rotating && (adopts || !rotating.adopts)) return rotating.promise
-    // A refresh without a refusal asks for an exchange, which a refresh after a refusal can skip.
-    // Its own call starts now and waits for the lock, so it sends no request if the earlier refresh
-    // received new tokens, and it throws the earlier refresh's error, such as a refused refresh
-    // token.
-    const earlier = rotating?.promise
+    if (options.requestedAt !== undefined) {
+      // Any refresh in progress gives tokens that are newer than the refused access token.
+      const current = exchanging ?? adopting
+      if (current) return current
+
+      const promise = loadCore()
+        .then((Core) => Core.refresh(context, options))
+        .finally(() => {
+          if (adopting === promise) adopting = undefined
+        })
+      adopting = promise
+      return promise
+    }
+    if (exchanging) return exchanging
+
+    // A refresh after a refusal can skip the exchange that this refresh asks for. This call starts
+    // now and waits for the lock, so it sends no request if the earlier refresh received new
+    // tokens, and it throws the earlier refresh's error, such as a refused refresh token.
+    const earlier = adopting
     const own = loadCore().then((Core) => Core.refresh(context, options))
     const promise = (
       earlier ? Promise.all([earlier, own]).then(([, session]) => session) : own
     ).finally(() => {
-      if (rotating?.promise === promise) rotating = undefined
+      if (exchanging === promise) exchanging = undefined
     })
-    rotating = { adopts, promise }
+    exchanging = promise
     return promise
   }
 
