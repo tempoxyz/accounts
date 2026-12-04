@@ -3639,12 +3639,11 @@ export function create<
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
             ? await (async () => {
+                const token = await accessTokenFor(held)
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'account read' }),
                 )
-                const token = await accessToken()
-                const started = context.session.get()
-                const subject = started && Session.subject(started)
+                const subject = Session.subject(held)
                 const read = (accessToken: string) =>
                   Core.getAccount(context, {
                     accessToken,
@@ -3664,7 +3663,32 @@ export function create<
                     if (!current) return { cause: error }
                     if (Session.subject(current) !== subject)
                       throw new SignedOutError()
-                    if (current.accessToken !== token) {
+                    // A token issued for an external resource is always refused on Tempo ID's own
+                    // routes, and a refreshed token keeps the same audience. Reload the store first
+                    // so a Tempo ID session that another context saved for the same user can still
+                    // replace it.
+                    if (
+                      current.accessToken &&
+                      Api.grant(config, current.accessToken).resource
+                    ) {
+                      const latest = await context.session
+                        .reload()
+                        .catch(() => current)
+                      if (!latest) return { cause: error }
+                      if (Session.subject(latest) !== subject)
+                        throw new SignedOutError()
+                      if (!latest.accessToken || latest.accessToken === token)
+                        throw error
+                      if (Api.grant(config, latest.accessToken).resource)
+                        throw error
+                      if (
+                        latest.expiresAt === undefined ||
+                        latest.expiresAt - 5_000 > Date.now()
+                      )
+                        return undefined
+                      if (!latest.refreshToken)
+                        throw new SignedOutError({ expired: true })
+                    } else if (current.accessToken !== token) {
                       if (current.expiresAt === undefined) return undefined
                       if (current.expiresAt - 5_000 > Date.now())
                         return undefined
@@ -3673,10 +3697,6 @@ export function create<
                     } else if (!current.refreshToken) {
                       throw error
                     }
-                    // A token issued for an external resource is always refused on Tempo ID's own
-                    // routes, so refreshing it cannot yield a token that this read accepts.
-                    if (Api.grant(config, current.accessToken).resource)
-                      throw error
                     const refusal = await refresh().then(
                       () => undefined,
                       (refusal: unknown) => refusal,
