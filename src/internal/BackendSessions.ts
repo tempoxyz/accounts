@@ -495,6 +495,13 @@ export function create(
     },
     complete(options) {
       const { id, url } = options
+      // Validate the callback URL before any store read, so a malformed URL, such as a request's
+      // path, always surfaces as `invalid_request` on `url`.
+      try {
+        Callback.url(url)
+      } catch (error) {
+        return Promise.reject(error)
+      }
       // No redirect starts under a value that is no session ID, so its callback stores no session.
       if (!sessionIdPattern.test(id))
         return Promise.reject(new PendingNotFoundError())
@@ -1555,7 +1562,7 @@ export function keeps(error: RequestError) {
  * ```
  */
 export function checkId(id: string) {
-  if (sessionIdPattern.test(id)) return
+  if (validId(id)) return
   // The message quotes no ID, since a session ID is as secret as a session.
   throw new RequestError({
     code: 'invalid_request',
@@ -1564,6 +1571,19 @@ export function checkId(id: string) {
       'Invalid session ID: it is not 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`. Leave out `id`, or pass an ID of those characters.',
     status: 400,
   })
+}
+
+/**
+ * Returns whether `id` is a valid session ID: 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `-`,
+ * and `_`.
+ *
+ * @example
+ * ```ts
+ * BackendSessions.validId(id)
+ * ```
+ */
+export function validId(id: string): boolean {
+  return sessionIdPattern.test(id)
 }
 
 /** The key of the session `id` in the store. */

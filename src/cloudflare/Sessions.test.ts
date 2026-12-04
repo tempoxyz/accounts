@@ -270,6 +270,39 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: refuses a relative callback URL and a non-session `id` of `complete` before reaching an object', async () => {
+    const result = await run([
+      'const results = []',
+      'names.length = 0',
+      'results.push(',
+      '  await accounts.backend',
+      "    .complete({ id: 'unknown-session', url: '/callback?code=1&state=s' })",
+      '    .catch(error),',
+      ')',
+      'names.length = 0',
+      'results.push(',
+      '  await accounts.backend',
+      "    .complete({ id: 'a b', url: 'https://app.example.com/callback?code=1&state=s' })",
+      '    .catch(error),',
+      ')',
+      'return Response.json(results)',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        {
+          "field": "url",
+          "name": "Accounts.RequestError",
+          "objects": 0,
+        },
+        {
+          "name": "Accounts.PendingNotFoundError",
+          "objects": 0,
+        },
+      ]
+    `)
+  })
+
   test("behavior: a sign-in requests the scope of the Worker's instance", async () => {
     const result = await run([
       'const scoped = Accounts.create({',

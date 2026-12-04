@@ -679,8 +679,12 @@ export function backend(options: backend.Options) {
         parameters: Parameters<backend.Operations['complete']>[0],
       ) {
         const { id, replace, sealed, url } = parameters
+        // Validate the callback URL and session ID before opening a sealed cookie or calling
+        // `sessions.complete`, so malformed inputs reach no session store or Durable Object.
+        const parsed = Callback.url(url)
+        if (!BackendSessions.validId(id)) throw new PendingNotFoundError()
         const session = sealed
-          ? await unseal({ id, sealed, url })
+          ? await unseal({ id, parsed, sealed, url })
           : await sessions.complete({ id, url })
         await Promise.all([
           session.sid
@@ -702,10 +706,11 @@ export function backend(options: backend.Options) {
        */
       async function unseal(parameters: {
         id: string
+        parsed: URL
         sealed: string
         url: string
       }) {
-        const { id, url } = parameters
+        const { id, parsed, url } = parameters
         const opened = secret
           ? ((await Seal.open(parameters.sealed, {
               context: `${config.clientId} ${id}`,
@@ -717,7 +722,7 @@ export function backend(options: backend.Options) {
         // Check `state` and `issuer` before calling `sessions.complete`, so a non-matching sealed
         // cookie (such as from another tab) wakes no session store while matching callbacks still
         // pass through `sessions.complete` to consume the sign-in.
-        Callback.checkState(Callback.url(url), { state: opened.pending.state })
+        Callback.checkState(parsed, { state: opened.pending.state })
         if (
           opened.pending.issuer !== undefined &&
           opened.pending.issuer !== Verifier.issuerOf(config)

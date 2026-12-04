@@ -92,7 +92,8 @@ export function durableObject(
         .byteLength <= maxNameSize
     return {
       async complete(options) {
-        if (!named(options.id)) throw new PendingNotFoundError()
+        if (!BackendSessions.validId(options.id) || !named(options.id))
+          throw new PendingNotFoundError()
         const { pending, ...rest } = options
         const call = { ...rest, jkt, scope, tempoIdUrl }
         // An object of an earlier release reads no `pending`, and would find no sign-in in its
