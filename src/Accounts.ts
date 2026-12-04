@@ -2592,11 +2592,34 @@ export function create<
     return server
   }
 
-  /** Refreshes the session's tokens. Overlapping calls share one request. */
-  const refresh = () =>
-    (exchanging ??= Refresh.refresh(context).finally(() => {
+  /**
+   * Refreshes the session's tokens. Overlapping calls share one request. A call during a refresh
+   * after a refusal of the session's access token keeps the tokens that Tempo ID issued to it.
+   */
+  const refresh = () => {
+    // The instance holds the refused access token until that refresh saves its tokens, which the
+    // refresh under the lock judges older than the call, so it would rotate the refresh token again.
+    // After a refresh that failed, or that adopted tokens of another context, the call sends its
+    // own request.
+    const accessToken = exchanging
+      ? undefined
+      : context.session.get()?.accessToken
+    const pending =
+      accessToken === undefined
+        ? undefined
+        : recovering.get(accessToken)?.at(-1)
+    const exchange = () =>
+      pending
+        ? pending.promise.then(
+            ({ received, session }) =>
+              received && session ? session : Refresh.refresh(context),
+            () => Refresh.refresh(context),
+          )
+        : Refresh.refresh(context)
+    return (exchanging ??= exchange().finally(() => {
       exchanging = undefined
     }))
+  }
 
   /**
    * Refreshes the session's tokens after an API refused `refusedToken`, which its request read at
