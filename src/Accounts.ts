@@ -3378,7 +3378,7 @@ export function create<
             // without a client attestation, which the instance never sends. Skipping the
             // authorization before it starts avoids flashing `reauthorizing` or `pending` and
             // avoids reading the signed-out mark from the store, while still serializing restore
-            // hooks across instances on one store under the authorization lock.
+            // hooks under the authorization lock and tracking them in `settled`.
             const ineligible =
               reauthorize &&
               typeof reauthorize !== 'function' &&
@@ -3392,12 +3392,27 @@ export function create<
               if (loaded || !(await context.session.settled())) return loaded
               return await context.session.load()
             }
+            // A sign-out without `everywhere`, in this instance or in another tab, stops the
+            // authorization, so a signed-out instance holds no authorization, and its status stays
+            // `signedOut`. The check reads no store.
+            if (
+              session.actor !== undefined &&
+              InternalSession.machines.declined(session.actor.getSnapshot())
+            ) {
+              await restore()
+              return await context.session.load()
+            }
+
+            // A session that an authorization in flight sets needs no second authorization.
+            await context.session.settled()
             if (ineligible) {
-              await context.session.settled()
-              const loaded = await session.serialize(async () => {
-                await restore(() => session.delegate(runRestore))
-                return await context.session.load()
-              })
+              const loaded = await session.authorize(
+                async () => {
+                  await restore()
+                  return await context.session.load()
+                },
+                { status: false },
+              )
               if (loaded || !(await context.session.settled())) return loaded
               return await context.session.load()
             }
@@ -3436,20 +3451,6 @@ export function create<
                 return next
               }
             })()
-
-            // A sign-out without `everywhere`, in this instance or in another tab, stops the
-            // authorization, so a signed-out instance holds no authorization, and its status stays
-            // `signedOut`. The check reads no store.
-            if (
-              session.actor !== undefined &&
-              InternalSession.machines.declined(session.actor.getSnapshot())
-            ) {
-              await restore()
-              return await context.session.load()
-            }
-
-            // A session that an authorization in flight sets needs no second authorization.
-            await context.session.settled()
             // One authorization spans the restore, so the status shows no sign-out between the two.
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {

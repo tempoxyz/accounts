@@ -1736,12 +1736,12 @@ export function create(options: create.Options): create.ReturnType {
   return {
     actor,
     async authorize(fn, options = {}) {
-      const { lock = true } = options
+      const { lock = true, status = true } = options
       if (!actor) return await fn()
       // Only the first authorization of the instance takes the lock. A nested one, or one beside
       // another, runs as it is, since the one that holds the lock can wait for it.
       const first = authorizations.size === 0 && context().delegations === 0
-      actor.send({ type: 'authorize.start' })
+      if (status) actor.send({ type: 'authorize.start' })
       const promise = first && lock ? serialized(fn) : fn()
       const entry = promise.then(
         () => undefined,
@@ -1752,7 +1752,7 @@ export function create(options: create.Options): create.ReturnType {
         return await promise
       } finally {
         authorizations.delete(entry)
-        actor.send({ type: 'authorize.end' })
+        if (status) actor.send({ type: 'authorize.end' })
       }
     },
     change(options = {}) {
@@ -2263,7 +2263,6 @@ export function create(options: create.Options): create.ReturnType {
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
       options.latest ? rotations.latest() : rotations.read(),
-    serialize: (fn) => (actor ? serialized(fn) : fn()),
     async settled() {
       if (authorizations.size === 0) return false
       await Promise.all(authorizations)
@@ -2748,6 +2747,12 @@ export declare namespace create {
          * at once. Defaults to `true`.
          */
         lock?: boolean | undefined
+        /**
+         * Whether the authorization holds the status at `pending` or `reauthorizing` while `fn`
+         * runs. With `false`, the call still serializes under the authorization lock and tracks
+         * `settled`, without changing the status or `idle`. Defaults to `true`.
+         */
+        status?: boolean | undefined
       },
     ) => Promise<value>
     /** Begins a change to the session, or with `update`, a change of the current session's tokens. */
@@ -2853,13 +2858,6 @@ export declare namespace create {
        */
       latest?: boolean | undefined
     }) => Promise<readonly Rotation[] | undefined>
-    /**
-     * Serializes `fn` across contexts on one store under the authorization lock, without starting
-     * an authorization. When another context holds the lock without a saved session that holds,
-     * waits up to `authorizeWait` and reloads the store with `afterSignIn` hooks before running
-     * `fn`.
-     */
-    serialize: <value>(fn: () => Promise<value>) => Promise<value>
     /**
      * Resolves once every authorization that runs now, through `authorize`, settles, with whether one
      * ran. Resolves at once with `false` without one. Never rejects.

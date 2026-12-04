@@ -4459,13 +4459,12 @@ describe('session.get', () => {
     const firstCall = first.session.get({ reauthorize: {} })
     await firstEntered.promise
     const secondCall = first.session.get({ reauthorize: {} })
-    await expect.poll(pendingLocks).toBe(1)
-    const peerCall = peer.session.get({ reauthorize: true })
-    await expect.poll(pendingLocks).toBe(2)
 
     releaseFirst.resolve()
     await firstCall
     await secondEntered.promise
+    const peerCall = peer.session.get({ reauthorize: true })
+    await expect.poll(pendingLocks).toBe(1)
     releaseSecond.resolve()
 
     const [secondResult, peerResult] = await Promise.all([secondCall, peerCall])
@@ -4485,6 +4484,10 @@ describe('session.get', () => {
     const lockName = `${name}:authorize`
     const pendingLocks = async () =>
       (await navigator.locks.query()).pending?.filter(
+        (entry) => entry.name === lockName,
+      ).length ?? 0
+    const heldLocks = async () =>
+      (await navigator.locks.query()).held?.filter(
         (entry) => entry.name === lockName,
       ).length ?? 0
     const store = Store.memory()
@@ -4512,18 +4515,28 @@ describe('session.get', () => {
     })
     await holding.promise
 
+    const delegatedEntered = Promise.withResolvers<void>()
+    const releaseDelegated = Promise.withResolvers<void>()
     const ineligibleRead = first.session.get({ reauthorize: true })
-    await expect.poll(pendingLocks).toBe(1)
     const delegatedRead = first.session.get({
-      reauthorize: async () => await first.local.signIn(),
+      reauthorize: async () => {
+        delegatedEntered.resolve()
+        await releaseDelegated.promise
+        return await first.local.signIn()
+      },
     })
-    await expect.poll(pendingLocks).toBe(2)
+    await expect.poll(pendingLocks).toBe(1)
+    await delegatedEntered.promise
 
     const started = Date.now()
     release.resolve()
+    await hold
+    // `ineligibleRead` finishes its restore, releases the lock, and waits on `settled()`
+    // for `delegatedRead` without holding `${name}:authorize`.
+    await expect.poll(heldLocks).toBe(0)
+    releaseDelegated.resolve()
     const [a, b] = await Promise.all([ineligibleRead, delegatedRead])
     const elapsed = Date.now() - started
-    await hold
 
     expect(elapsed).toBeLessThan(1000)
     expect(a?.accessKey?.keyAuthorization).toBeDefined()
@@ -4614,6 +4627,147 @@ describe('session.get', () => {
         "first",
         "second",
       ]
+    `)
+  })
+
+  test('waits for a restore hook authorization before reading session.accessToken on an ineligible client', async () => {
+    const saved = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            restore: async (context) => {
+              await context.session.authorize(async () => {
+                const change = context.session.change({ restore: true })
+                entered.resolve()
+                await release.promise
+                await change.commit(saved)
+                return saved
+              })
+            },
+          },
+          id: 'callback',
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const restoring = accounts.session.get({ reauthorize: true })
+    await entered.promise
+
+    let settled = false
+    let error: unknown
+    const token = accounts.session
+      .accessToken()
+      .catch((value: unknown) => {
+        error = value
+        return undefined
+      })
+      .finally(() => {
+        settled = true
+      })
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const settledBeforeCommit = settled
+
+    release.resolve()
+    const [session, accessToken] = await Promise.all([restoring, token])
+
+    expect({
+      accessToken,
+      error: error instanceof Error ? error.name : undefined,
+      sessionToken: session?.accessToken,
+      settledBeforeCommit,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token",
+        "error": undefined,
+        "sessionToken": "access-token",
+        "settledBeforeCommit": false,
+      }
+    `)
+  })
+
+  test('waits for an in-flight ineligible restore in context.session.settled before settling', async () => {
+    const saved = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let baseline: { session: Session.Any | undefined; settled: boolean } = {
+      session: undefined,
+      settled: false,
+    }
+    let aborted = false
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            restore: async (context) => {
+              const change = context.session.change({ restore: true })
+              entered.resolve()
+              await release.promise
+              await change.commit(saved)
+            },
+          },
+          id: 'callback',
+        }),
+        Plugin.from({
+          actions: (context) => ({
+            observe: async () => {
+              const waited = await context.session.settled()
+              baseline = { session: context.session.get(), settled: true }
+              return waited
+            },
+          }),
+          hooks: {
+            afterSignIn: (_context, session) => {
+              if (baseline.settled && !Session.same(baseline.session, session))
+                aborted = true
+            },
+          },
+          id: 'observer',
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const restoring = accounts.session.get({ reauthorize: true })
+    await entered.promise
+    const observed = accounts.observer.observe()
+    for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    const settledBeforeCommit = baseline.settled
+
+    release.resolve()
+    const [session, waited] = await Promise.all([restoring, observed])
+
+    expect({
+      aborted,
+      baselineToken: baseline.session?.accessToken,
+      sessionToken: session?.accessToken,
+      settledBeforeCommit,
+      waited,
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": false,
+        "baselineToken": "access-token",
+        "sessionToken": "access-token",
+        "settledBeforeCommit": false,
+        "waited": true,
+      }
     `)
   })
 
