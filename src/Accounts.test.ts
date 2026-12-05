@@ -3489,6 +3489,114 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('reads the refusal record of the URL that a relative request reached, when the page changes its path during the request', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    // The request of the relative URL returns its refusal after the page changed its path.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const page = { href: 'https://app.example.com/notes/' }
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: page,
+    })
+    try {
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const request = new Request(input, init)
+          const { pathname } = new URL(request.url)
+          if (pathname === '/oauth2/token') {
+            refreshes++
+            requests.push(request.method + ' ' + pathname)
+            return Promise.resolve(
+              Response.json({
+                access_token: 'access-token-' + refreshes,
+                expires_in: 300,
+                refresh_token: 'refresh-token-' + refreshes,
+                token_type: 'Bearer',
+              }),
+            )
+          }
+          requests.push(
+            request.method +
+              ' ' +
+              pathname +
+              ' ' +
+              request.headers.get('authorization'),
+          )
+          const refusal = () =>
+            Response.json(
+              { error: 'invalid_token' },
+              {
+                headers: {
+                  'www-authenticate': 'Bearer error="invalid_token"',
+                },
+                status: 401,
+              },
+            )
+          if (requests.length === 4) return released.then(refusal)
+          return Promise.resolve(refusal())
+        }) as typeof globalThis.fetch,
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      await store.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      // The API of another path refuses each token, and records its refusal of the token of the
+      // refresh.
+      const statuses = [
+        (
+          await accounts.session.fetch({
+            url: 'https://app.example.com/files/api',
+          })
+        ).status,
+      ]
+      await new Promise((resolve) => setTimeout(resolve))
+      const pending = accounts.session.fetch({ url: 'api' })
+      await expect.poll(() => requests.length).toBe(4)
+      page.href = 'https://app.example.com/files/'
+      release()
+      statuses.push((await pending).status)
+
+      expect({ requests, statuses }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "GET /files/api Bearer access-token",
+            "POST /oauth2/token",
+            "GET /files/api Bearer access-token-1",
+            "GET /notes/api Bearer access-token-1",
+            "POST /oauth2/token",
+            "GET /notes/api Bearer access-token-2",
+          ],
+          "statuses": [
+            401,
+            401,
+          ],
+        }
+      `)
+    } finally {
+      Reflect.deleteProperty(globalThis, 'location')
+    }
+  })
+
   test('keeps the refusal of the current access token, when the resend of an earlier token returns its refusal after it', async () => {
     const store = Store.memory()
     const name =

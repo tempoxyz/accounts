@@ -3290,12 +3290,15 @@ export function create<
         // another user's or another resource's token.
         const started = context.session.get()
         const subject = started && Session.subject(started)
+        // A relative URL resolves against the page once, so the request, its resend and the key of
+        // its API name one URL, also when the page changes its path during the call.
+        const request = { ...parameters, url: pinned(parameters.url) }
+        const key = apiOf(request.url)
         const response = await Actions.fetch(config, {
-          ...parameters,
+          ...request,
           accessToken: token,
           nonces,
         })
-        const key = apiOf(parameters.url)
         // An abort during the read of a slow body rejects at once, as the waits above do.
         if (!(await until(Api.refusesToken(response)))) {
           // An API that accepts the token now refreshes again at its next refusal of it, and a check
@@ -3350,7 +3353,7 @@ export function create<
         // the token while the resend waits ends it unrecorded.
         const finish = refreshed ? refused.check(key, renewed) : undefined
         const resent = await Actions.fetch(config, {
-          ...parameters,
+          ...request,
           accessToken: renewed,
           nonces,
         }).catch((error) => {
@@ -4220,6 +4223,29 @@ function apiOf(url: string | URL): string {
     return key(new URL(url, page()))
   } catch {
     return ''
+  }
+}
+
+/**
+ * Returns `url` resolved as the fetch action resolves it: a URL with a scheme alone, and a relative
+ * URL against the page. Outside a page, or when it does not resolve, returns `url` for the fetch
+ * action to read.
+ */
+function pinned(url: string | URL): string | URL {
+  const text = String(url).replace(/[\t\n\r]/g, '')
+  let index = 0
+  while (text.charCodeAt(index) <= 0x20) index++
+  try {
+    if (/^[a-z][a-z\d+.-]*:/i.test(text.slice(index))) return new URL(url).href
+  } catch {
+    // A malformed URL with a scheme resolves against the page, as the fetch action resolves it.
+  }
+  try {
+    // The getter of `location` throws in Deno without `--location`.
+    const base = globalThis.location?.href
+    return base === undefined ? url : new URL(url, base).href
+  } catch {
+    return url
   }
 }
 
