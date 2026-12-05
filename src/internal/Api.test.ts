@@ -875,7 +875,7 @@ describe('machines.refusal', () => {
     expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
     expect(actor.getSnapshot().context).toMatchInlineSnapshot(`
       {
-        "check": undefined,
+        "checks": [],
         "digest": undefined,
       }
     `)
@@ -903,6 +903,19 @@ describe('machines.refusal', () => {
     expect(late).toMatchInlineSnapshot(`"checking"`)
     expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(false)
     expect(machines.refuses(actor.getSnapshot(), '0x2')).toBe(true)
+  })
+
+  test('records the refusal that one check of a token finds, when another check of that token found none', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, type: 'check.ended' })
+    const pending = actor.getSnapshot().value
+    actor.send({ check: first, type: 'check.refused' })
+
+    expect(pending).toMatchInlineSnapshot(`"checking"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
   })
 
   test('records nothing for a check that found no refusal', () => {
@@ -951,14 +964,21 @@ describe('machines.refusal', () => {
     ) => readonly machines.refusal.Event[]
   } = {
     'check.ended': (snapshot) =>
-      snapshot.context.check
-        ? [{ check: snapshot.context.check, type: 'check.ended' }]
-        : [],
+      snapshot.context.checks.map((check) => ({ check, type: 'check.ended' })),
     'check.refused': (snapshot) =>
-      snapshot.context.check
-        ? [{ check: snapshot.context.check, type: 'check.refused' }]
-        : [],
-    'check.start': () => [{ check: first, digest: '0x1', type: 'check.start' }],
+      snapshot.context.checks.map((check) => ({
+        check,
+        type: 'check.refused',
+      })),
+    'check.start': (snapshot) =>
+      snapshot.context.checks.includes(second)
+        ? []
+        : snapshot.context.checks.includes(first)
+          ? [
+              { check: second, digest: '0x1', type: 'check.start' },
+              { check: second, digest: '0x2', type: 'check.start' },
+            ]
+          : [{ check: first, digest: '0x1', type: 'check.start' }],
     'token.accepted': () => [{ digest: '0x1', type: 'token.accepted' }],
   }
 
@@ -967,6 +987,10 @@ describe('machines.refusal', () => {
     events: (snapshot: machines.refusal.Snapshot) =>
       Object.values(events).flatMap((fn) => fn(snapshot)),
     serializeState: (snapshot: machines.refusal.Snapshot) =>
-      JSON.stringify(snapshot.value),
+      JSON.stringify([
+        snapshot.value,
+        snapshot.context.checks.length,
+        snapshot.context.digest,
+      ]),
   }
 })

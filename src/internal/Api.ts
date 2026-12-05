@@ -1198,8 +1198,9 @@ export namespace machines {
    * The record of one API's refusal of the access token of a refresh. An API that refuses the token
    * of a refresh refuses each token of the session, such as an API of another audience, so
    * `session.fetch` refreshes no more for that API until the token changes. The check of a refusal
-   * reads the body after the call returns, so a success of the API during the check, or a later
-   * check, ends it unrecorded.
+   * reads the body after the call returns, so a success of the API with its token, or a check of
+   * another token, ends it unrecorded. Checks of one token run together, and any of them that finds
+   * the refusal records it.
    *
    * | State      | A refusal of the token                         |
    * | ---------- | ---------------------------------------------- |
@@ -1209,18 +1210,38 @@ export namespace machines {
    */
   export const refusal = setup({
     actions: {
-      /** Holds the check and the digest of its token. */
+      /** Holds the check and the digest of its token, in place of the checks of another token. */
       start: assign((args) => {
         assertEvent(args.event, 'check.start')
-        return { check: args.event.check, digest: args.event.digest }
+        return { checks: [args.event.check], digest: args.event.digest }
       }),
-      /** Clears the check and the digest. */
-      clear: assign(() => ({ check: undefined, digest: undefined })),
+      /** Adds the check to the checks of its token. */
+      join: assign((args) => {
+        assertEvent(args.event, 'check.start')
+        return { checks: [...args.context.checks, args.event.check] }
+      }),
+      /** Removes the check that ended. */
+      leave: assign((args) => {
+        assertEvent(args.event, 'check.ended')
+        const ended = args.event.check
+        return {
+          checks: args.context.checks.filter((check) => check !== ended),
+        }
+      }),
+      /** Clears the checks, once one of them recorded the refusal. */
+      settle: assign(() => ({ checks: [] })),
+      /** Clears the checks and the digest. */
+      clear: assign(() => ({ checks: [], digest: undefined })),
     },
     guards: {
-      /** The event names the check in progress. */
+      /** The event names a check in progress. */
       current: (args) =>
-        'check' in args.event && args.event.check === args.context.check,
+        'check' in args.event && args.context.checks.includes(args.event.check),
+      /** The event names the last check in progress. */
+      last: (args) =>
+        'check' in args.event &&
+        args.context.checks.length === 1 &&
+        args.context.checks[0] === args.event.check,
       /** The event names the token of the check or of the refusal. */
       token: (args) =>
         'digest' in args.event && args.event.digest === args.context.digest,
@@ -1230,19 +1251,25 @@ export namespace machines {
       events: {} as refusal.Event,
     },
   }).createMachine({
-    context: { check: undefined, digest: undefined },
+    context: { checks: [], digest: undefined },
     id: 'refusal',
     initial: 'idle',
     states: {
       checking: {
         on: {
-          'check.ended': { actions: 'clear', guard: 'current', target: 'idle' },
-          'check.refused': { guard: 'current', target: 'refused' },
-          'check.start': {
-            actions: 'start',
-            target: 'checking',
-            reenter: true,
+          'check.ended': [
+            { actions: 'clear', guard: 'last', target: 'idle' },
+            { actions: 'leave', guard: 'current' },
+          ],
+          'check.refused': {
+            actions: 'settle',
+            guard: 'current',
+            target: 'refused',
           },
+          'check.start': [
+            { actions: 'join', guard: 'token' },
+            { actions: 'start', reenter: true, target: 'checking' },
+          ],
           'token.accepted': {
             actions: 'clear',
             guard: 'token',
@@ -1275,8 +1302,8 @@ export namespace machines {
   export namespace refusal {
     /** The context of the record. */
     export type Context = {
-      /** The check in progress, or the check that recorded the refusal. */
-      check: symbol | undefined
+      /** The checks in progress of the token of `digest`. */
+      checks: readonly symbol[]
       /** The SHA-256 digest of the token of the check or of the refusal. */
       digest: string | undefined
     }
