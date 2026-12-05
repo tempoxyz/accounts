@@ -604,24 +604,34 @@ declare namespace request {
 /**
  * Returns `auth` with a `fetch` that throws `RequestError` with status 0 for a poll without a response,
  * such as offline. Only a fetch that rejects is a poll without a response. `options.signal` aborts
- * the poll's request and the read of its body.
+ * the poll's request and the read of its body, and a request with its own signal at either abort.
  */
 function answered(auth: Config, options: answered.Options = {}): Config {
   const { signal } = options
   return {
     ...auth,
     fetch: ((input, init) =>
-      (auth.fetch ?? fetch)(input, signal ? { ...init, signal } : init).catch(
-        (error: unknown) => {
-          throw new RequestError({
-            cause: error,
-            code: 'server_error',
-            message:
-              'The poll received no response. Check the connection, and poll again.',
-            status: 0,
-          })
-        },
-      )) satisfies typeof fetch,
+      (auth.fetch ?? fetch)(
+        input,
+        signal
+          ? {
+              ...init,
+              // A request with its own signal, such as the revocation of a refused approval, keeps
+              // its timeout.
+              signal: init?.signal
+                ? AbortSignal.any([init.signal, signal])
+                : signal,
+            }
+          : init,
+      ).catch((error: unknown) => {
+        throw new RequestError({
+          cause: error,
+          code: 'server_error',
+          message:
+            'The poll received no response. Check the connection, and poll again.',
+          status: 0,
+        })
+      })) satisfies typeof fetch,
   }
 }
 
