@@ -392,6 +392,7 @@ describe('device', () => {
     // The server answers the code request with a code that expires in 2 seconds, and holds each poll
     // open without a response, as a stalled network does.
     const polls: Http.ServerResponse[] = []
+    let polled = 0
     const server = Http.createServer((request, response) => {
       if (request.url === '/device/code') {
         request.resume()
@@ -410,6 +411,9 @@ describe('device', () => {
         return
       }
       request.resume()
+      // The client sends the first poll 1 second after its wait starts, and the code expires 2
+      // seconds after the start, so the expiry falls within 1 second after this poll arrives.
+      polled ||= Date.now()
       polls.push(response)
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -425,18 +429,20 @@ describe('device', () => {
 
     try {
       const signIn = accounts.device.signIn().catch((error: unknown) => error)
-      // The code expires 2 seconds after its request. The test's timeout bounds a sign-in that
-      // outlives it.
       const result = await signIn
+      // The sign-in ends at the expiry, within 1 second after the poll, with room for a slow runner.
+      const elapsed = Date.now() - polled
 
       expect(result).toMatchInlineSnapshot(
         `[Accounts.RequestError: Device code expired. Request a new code.]`,
       )
       expect({
+        atExpiry: elapsed < 2_000,
         code: (result as Accounts.RequestError).code,
         polls: polls.length,
       }).toMatchInlineSnapshot(`
         {
+          "atExpiry": true,
           "code": "expired_token",
           "polls": 1,
         }
