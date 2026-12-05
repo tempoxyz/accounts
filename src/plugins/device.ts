@@ -37,7 +37,7 @@ export class OnCodeRequiredError extends Error {
  *
  * The `viem` plugin's retry shows the code of its device grant through `onCode` too, for a
  * transaction above the balance or the limit of the access key. For a balance, the code's `funding`
- * names the deposit, so the app can ask for it.
+ * names the balance that the account must hold, so the app can ask for a deposit.
  *
  * The user approves the limits of the grant's access key, so they may exceed the headless
  * [ceiling](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#headless-ceiling).
@@ -579,9 +579,9 @@ export declare namespace device {
     /** Seconds until the code expires. */
     expiresIn: number
     /**
-     * The amount that the grant asks the user to deposit, such as for a balance below a
-     * transaction in the `viem` plugin's retry, or for `fundGuest`. Absent for a grant without a
-     * funding hint.
+     * The balance that the account must hold after the approval, not the shortfall, such as the
+     * balance that a transaction needs in the `viem` plugin's retry, or for `fundGuest`. Absent for
+     * a grant without a funding hint.
      */
     funding?: Funding.Funding | undefined
     /** The code that the user enters on the device page, such as `BCDF-GHJK`. */
