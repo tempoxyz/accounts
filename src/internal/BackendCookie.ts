@@ -64,6 +64,13 @@ export const names = {
 export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
 
 /**
+ * The session grant that Tempo ID sets on its account hint domain beside the presence mark. It seals
+ * the browser's Tempo ID session, and only Tempo ID opens it. A first-party app's server exchanges it
+ * for the user's tokens with `Actions.backend.session.signIn`.
+ */
+export const grant = '__Secure-tempo-id-grant'
+
+/**
  * The prefix of each cookie of one sign-in in progress, which the session ID of the sign-in follows.
  * Each cookie holds the sign-in's start, its flow, and its path to return to, for 10 minutes. Each
  * sign-in has a cookie of its own, so the concurrent requests of the browser's tabs never replace
@@ -89,6 +96,7 @@ const defaultStart = `__Host-${defaultScope.prefix}.`
 
 /** A cookie's name. */
 export type Name =
+  | typeof grant
   | (typeof hints)[number]
   | (typeof names)[keyof typeof names]
   | `${typeof pendingPrefix}${string}`

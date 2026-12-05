@@ -2908,6 +2908,7 @@ describe('RequestError', () => {
       'invalid_redirect_uri',
       'invalid_resource',
       'invalid_scope',
+      'invalid_session_grant',
       'invalid_target',
       'invalid_token',
       'limit_exceeds_maximum',
