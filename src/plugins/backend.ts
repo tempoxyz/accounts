@@ -282,7 +282,9 @@ export function backend(options: backend.Options) {
          * page take part. The app needs backend sign-in, and the instance `clientSecret` or
          * `clientAssertion`.
          * @throws {Accounts.RequestError} With `invalid_session_grant` for a grant that does not
-         *   open, expired, or names an ended session, and `backend_sign_in_not_permitted` for an
+         *   open, expired, or names an ended session, also one that a logout token ends during the
+         *   exchange. With `invalid_target` and status 0, before any request, for an instance with
+         *   `resource`, and `backend_sign_in_not_permitted` for an
          *   app without backend sign-in. Sign the browser in through a redirect then. Also as
          *   `Actions.backend.session.signIn` lists.
          *
@@ -295,14 +297,24 @@ export function backend(options: backend.Options) {
           parameters: backend.exchange.Parameters,
         ): Promise<backend.exchange.ReturnType> {
           const { grant, userIp } = parameters
+          // The grant's tokens name Tempo ID's own audience. A refusal sends `handler.authenticate`
+          // to the redirect, which requests each resource.
+          if (config.resource !== undefined)
+            throw new RequestError({
+              code: 'invalid_target',
+              message:
+                'Unsupported resource: the session grant issues tokens for Tempo ID alone. Sign in through a redirect, which requests each resource.',
+              reason: 'invalid_target',
+              status: 0,
+            })
           const accessKey = SignIn.accessKey(context, parameters.accessKey)
           const session = await BackendSessionActions.signIn(config, {
             ...(accessKey ? { accessKey } : {}),
             grant,
             userIp,
           })
-          const saved = await namespace
-            .save({ session })
+          const saved = await sessions
+            .save({ id: newId(), session })
             .catch(async (error: unknown) => {
               // No cookie or store entry names the new refresh token, so it is revoked, as a callback
               // whose write fails revokes its token. A failed revocation leaves the write's error.
@@ -313,6 +325,24 @@ export function backend(options: backend.Options) {
                   () => undefined,
                 )
               throw error
+            })
+          // A logout token of the session's `sid` arrived during the exchange, so `link` ended the
+          // session, and the exchange signs nobody in.
+          if (
+            saved.sid &&
+            (await link({
+              expiresAt: BackendSessions.expiresAt(session),
+              id: saved.id,
+              issuedAt: issuedAt(session),
+              sid: saved.sid,
+            }))
+          )
+            throw new RequestError({
+              code: 'invalid_grant',
+              message:
+                'Invalid session grant: Tempo ID ended its session during the sign-in. Sign the browser in again.',
+              reason: 'invalid_session_grant',
+              status: 400,
             })
           return {
             id: saved.id,
@@ -698,7 +728,8 @@ export function backend(options: backend.Options) {
       /**
        * Indexes the session `id` by its `sid`, so a logout token ends it. A failed write, or an
        * adapter without `link`, keeps the sign-in, since Tempo ID revokes the refresh token at the
-       * logout, and the session then ends at its next refresh.
+       * logout, and the session then ends at its next refresh. Returns whether a logout token of
+       * the `sid` already closed the index, which ends the session.
        */
       async function link(options: BackendSessions.link.Options) {
         // The function also catches an adapter's synchronous throw.
@@ -720,6 +751,7 @@ export function backend(options: backend.Options) {
             )
             .catch(() => undefined)
         }
+        return linked?.closed === true
       }
 
       /**
