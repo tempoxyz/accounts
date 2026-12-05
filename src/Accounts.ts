@@ -1483,8 +1483,9 @@ export type Accounts<
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
-       * A session without a refresh token, a failed refresh, and a sign-in of another user or for
-       * another resource return the first response. A refused refresh token ends the session.
+       * If the tokens refresh beside the request, the refusal waits for that refresh, and sends no
+       * other. A session without a refresh token, a failed refresh, and a sign-in of another user or
+       * for another resource return the first response. A refused refresh token ends the session.
        *
        * A cross-origin API that answers with no such body must list `WWW-Authenticate` in
        * `Access-Control-Expose-Headers`. Without it, the page cannot read the challenge, and the
@@ -2484,7 +2485,17 @@ export function create<
     return accessTokenFor()
   }
 
-  async function accessTokenFor(captured?: Session.Any) {
+  /**
+   * Returns a live access token of `captured`, or else of the instance's session, as
+   * {@link accessToken} does. `options.beside` receives the refresh that runs beside a token that
+   * expires within 30 seconds, so a refusal of that token waits for it.
+   */
+  async function accessTokenFor(
+    captured?: Session.Any,
+    options: {
+      beside?: ((refresh: Promise<Session.Any | undefined>) => void) | undefined
+    } = {},
+  ) {
     await context.session.load()
     const renewing = captured ?? context.session.renewing()
     // An authorization in progress, such as the renewal of an expired access key, sets the session,
@@ -2512,6 +2523,7 @@ export function create<
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
         refreshing.catch(() => undefined)
+        options.beside?.(refreshing)
         return current.accessToken
       }
       // The refresh reloads the store, so without new tokens the instance holds the session that
@@ -3277,7 +3289,15 @@ export function create<
             Api.unloaded(error, { noun: 'request' }),
           ),
         )
-        const token = await until(accessTokenFor(captured))
+        // The refresh beside the request, for an access token that expires within 30 seconds.
+        let beside: Promise<Session.Any | undefined> | undefined
+        const token = await until(
+          accessTokenFor(captured, {
+            beside(refresh) {
+              beside = refresh
+            },
+          }),
+        )
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
         const started = context.session.get()
@@ -3296,9 +3316,11 @@ export function create<
         const current = context.session.get()
         if (!current?.refreshToken) return response
         if (current.accessToken === token) {
-          // A refused refresh token ends the session, and the call returns the first response.
+          // A refused refresh token ends the session, and the call returns the first response. The
+          // refresh beside the request replaces the refused token too, so the call waits for it,
+          // and a failed one sends no second refresh.
           const failed = await until(
-            refresh().then(
+            (beside ?? refresh()).then(
               () => false,
               () => true,
             ),
