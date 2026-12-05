@@ -45,6 +45,7 @@ import {
   waitFor,
 } from 'xstate'
 import * as Accounts from '../Accounts.js'
+import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
 import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
@@ -52,6 +53,7 @@ import * as ClientId from '../internal/ClientId.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
 import * as InternalSession from '../internal/Session.js'
 import type * as SignIn from '../internal/SignIn.js'
+import * as Permissions from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import { pluginOptions, settings, viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
@@ -162,11 +164,12 @@ export class StoreRequiredError extends Error {
  * process's, connects with no sign-in. A session without an access key receives the Tempo Account
  * that Tempo ID selects for the app, as `accounts.account.get` returns it.
  *
- * On a page of a first-party app, wagmi's `reconnect` renews a stored session whose access key
- * expired with `accounts.authorize`, as the `react` plugin's first render does. The renewal
- * requests the expired access key's limits again, and shows no sign-in. If it fails, such as
- * without a Tempo ID session in the browser, wagmi stays disconnected. A page without a stored
- * session sends no request.
+ * On a page of a first-party app, wagmi's `reconnect` renews a Tempo ID session whose access key
+ * expired. It calls `accounts.authorize` with no sign-in, for the same account and limits.
+ *
+ * If the renewal fails, such as without a Tempo ID session in the browser, wagmi stays
+ * disconnected. A local session, a guest session, or a session without an access key never
+ * renews. A page without a stored session sends no request.
  *
  * wagmi's actions use the instance's Viem client, so they sign as the `viem` plugin does. The
  * access key signs transactions, messages, and typed data. The account's owner signs messages and
@@ -1526,9 +1529,13 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         options.renew &&
         typeof document !== 'undefined' &&
         !ClientId.thirdParty(instance.config.clientId)
-      const session = await instance.session.get(
-        renews ? { reauthorize: renew } : {},
-      )
+      // A plain read comes first, so a page without an expired session opens no authorization and
+      // its status stays `signedOut`.
+      const read = await instance.session.get()
+      const session =
+        !read && renews && renewable()
+          ? await instance.session.get({ reauthorize: renew })
+          : read
       const { actor } = instance.session
       if (session || !actor) return session
       // `waitFor` resolves at once for a snapshot that is settled already.
@@ -1541,14 +1548,36 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     }
 
     /**
-     * Renews the stored session whose access key expired, with the same access key's limits, and
-     * returns the new session. Without such a session, it sends no request, so a page without a
-     * session stays signed out. A failed renewal returns `undefined`, and wagmi stays disconnected.
+     * Returns the expired access key that {@link renew} requests again: the access key of a Tempo ID
+     * session that the instance holds as renewing. A local or guest session keeps its own sign-in,
+     * and a session without an access key gains none. An access key without a signer or a lifetime
+     * cannot be requested again.
+     */
+    function renewable() {
+      const renewing = context!.session.renewing()
+      if (!renewing || !Session.tempoId(renewing)) return undefined
+      const { accessKey } = renewing
+      if (!accessKey?.lifetime || !AccessKeyMeta.held(accessKey))
+        return undefined
+      return accessKey
+    }
+
+    /**
+     * Renews the expired session of {@link renewable}, for the same account and limits, and returns
+     * the new session. Tempo ID refuses the renewal for another user. Without such a session, it
+     * sends no request. A failed renewal returns `undefined`, and wagmi stays disconnected.
      */
     async function renew(): Promise<Session.Any | undefined> {
-      if (!context!.session.renewing()) return undefined
+      const accessKey = renewable()
+      if (!accessKey?.lifetime) return undefined
       const result = await getInstance()
-        .authorize()
+        .authorize({
+          accessKey: {
+            ...Permissions.fromAccessKey(accessKey),
+            expiry: Math.floor(Date.now() / 1000) + accessKey.lifetime,
+          },
+          account: accessKey.account,
+        })
         .catch(() => undefined)
       if (!result) return undefined
       const { upgradeAvailable: _, ...session } = result
