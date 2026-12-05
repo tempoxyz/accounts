@@ -2854,7 +2854,7 @@ describe('authenticate', () => {
     `)
   })
 
-  test("exchanges the browser's session grant before the redirect, and redirects after its refusal or a sign-out", async () => {
+  test("exchanges the browser's session grant before the redirect, and redirects after its refusal, a sign-out, or a duplicate grant", async () => {
     const forms: string[] = []
     const server = Http.createServer((request, response) => {
       let body = ''
@@ -2862,7 +2862,7 @@ describe('authenticate', () => {
       request.on('end', () => {
         const form = new URLSearchParams(body)
         forms.push(
-          `${request.url} ${form.get('grant_type')} ${form.get('session_grant')} ${form.has('client_secret')}`,
+          `${request.url} ${form.get('grant_type')} ${form.get('session_grant')} ${form.get('user_ip')} ${form.has('client_secret')}`,
         )
         response.writeHead(400, { 'content-type': 'application/json' })
         response.end(
@@ -2887,11 +2887,12 @@ describe('authenticate', () => {
       url: `http://127.0.0.1:${port}`,
     })
 
-    const [refused, signedOut] = await Promise.all([
+    const [refused, signedOut, duplicated] = await Promise.all([
       accounts.handler.authenticate(
         new Request(page, {
           headers: { ...navigate, cookie: '__Secure-tempo-id-grant=sealed' },
         }),
+        { userIp: '203.0.113.7' },
       ),
       accounts.handler.authenticate(
         new Request(page, {
@@ -2902,10 +2903,19 @@ describe('authenticate', () => {
           },
         }),
       ),
+      // Another host under the domain can add a second grant, so a duplicate names none.
+      accounts.handler.authenticate(
+        new Request(page, {
+          headers: {
+            ...navigate,
+            cookie: '__Secure-tempo-id-grant=one; __Secure-tempo-id-grant=two',
+          },
+        }),
+      ),
     ])
 
     expect(
-      [refused, signedOut].map(
+      [refused, signedOut, duplicated].map(
         (result) =>
           result.type === 'response' &&
           `${result.response.status} ${new URL(result.response.headers.get('location')!).pathname}`,
@@ -2914,11 +2924,12 @@ describe('authenticate', () => {
       [
         "302 /oauth2/authorize",
         "302 /oauth2/authorize",
+        "302 /oauth2/authorize",
       ]
     `)
     expect(forms).toMatchInlineSnapshot(`
       [
-        "/oauth2/token urn:tempo:params:oauth:grant-type:session sealed true",
+        "/oauth2/token urn:tempo:params:oauth:grant-type:session sealed 203.0.113.7 true",
       ]
     `)
   })

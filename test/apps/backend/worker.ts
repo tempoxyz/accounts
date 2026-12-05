@@ -820,8 +820,8 @@ export default new Hono()
     )
     // A session that Tempo ID's session grant signed in sets the app's cookie.
     if (result.type === 'session')
-      for (const cookie of result.headers?.getSetCookie() ?? [])
-        response.headers.append('set-cookie', cookie)
+      for (const [name, value] of result.headers ?? [])
+        response.headers.append(name, value)
     return response
   })
   .route('/fund', fund)

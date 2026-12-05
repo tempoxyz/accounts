@@ -445,20 +445,22 @@ export function create(options: create.Options): create.ReturnType {
     // such as a grant of an ended session, falls back to the redirect.
     const grant =
       navigation(request) && !signedOut(request, { scope })
-        ? BackendCookie.get(request, { name: BackendCookie.grant })
+        ? grantOf(request)
         : undefined
     if (grant) {
       const exchanged = await backend
         .exchange({
           accessKey: mode === 'required' ? accessKey : false,
           grant,
+          userIp: options.userIp,
         })
         .catch((error: unknown) => {
           if (error instanceof RequestError) return undefined
           throw error
         })
       if (exchanged) {
-        const headers = new Headers()
+        // The response sets a live session cookie, so no shared cache keeps it.
+        const headers = new Headers({ 'cache-control': 'private, no-store' })
         headers.append(
           'set-cookie',
           sessionCookie(exchanged.session, { scope }),
@@ -1496,6 +1498,11 @@ export declare namespace authenticate {
      * Defaults to the page's path and query.
      */
     returnTo?: string | undefined
+    /**
+     * The end user's IP address, which Tempo ID counts for the session grant in place of the app
+     * server's. Absent, a client that sends forged grants spends the app's quota.
+     */
+    userIp?: string | undefined
   }
 
   /**
@@ -1505,9 +1512,9 @@ export declare namespace authenticate {
   type ReturnType =
     | {
         /**
-         * The `Set-Cookie` headers of a session that the browser's session grant signed in on this
-         * request. Append them to the page's response. Absent for the session of the request's
-         * cookie.
+         * The headers of a session that the browser's session grant signed in on this request: its
+         * `Set-Cookie` values, and `Cache-Control: private, no-store`. Append them to the page's
+         * response. Absent for the session of the request's cookie.
          */
         headers?: Headers | undefined
         /** The session that the request's cookie names, or that the session grant signed in. */
@@ -2173,6 +2180,18 @@ function presenceOf(request: Request) {
   if (values.length !== 1) return undefined
   const value = BackendCookie.get(request, { name: BackendCookie.hints[0] })
   return value && presenceValue.test(value) ? value : undefined
+}
+
+/**
+ * Returns Tempo ID's session grant of `request`, or `undefined` without one. A request with several
+ * cookies of its name holds none, since one of them can come from another host under the domain.
+ */
+function grantOf(request: Request) {
+  const values = (request.headers.get('cookie') ?? '')
+    .split(';')
+    .filter((part) => part.trim().startsWith(`${BackendCookie.grant}=`))
+  if (values.length !== 1) return undefined
+  return BackendCookie.get(request, { name: BackendCookie.grant })
 }
 
 /** A presence mark that Tempo ID writes: a digest of 22 URL-safe Base64 characters, or `1` of an earlier release. */

@@ -4080,8 +4080,8 @@ export type AccountsHandler = Handler.Handler & {
    *   await next()
    *   // A session that the session grant signed in sets the app's cookie.
    *   if (result.type === 'session' && result.headers)
-   *     for (const cookie of result.headers.getSetCookie())
-   *       c.res.headers.append('set-cookie', cookie)
+   *     for (const [name, value] of result.headers)
+   *       c.res.headers.append(name, value)
    * })
    * ```
    */
