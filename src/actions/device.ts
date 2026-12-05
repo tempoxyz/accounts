@@ -184,10 +184,12 @@ export async function authorize<
       const expiry = new AbortController()
       // The abort waits for the clock that the loop reads, so no poll follows it. A delay past
       // 2³¹ - 1 ms fires at once, so a later expiry re-arms the timer in steps.
+      // After an abort of `signal` the expiry ends no poll, so an approval that the poll carries
+      // still reaches the caller, which revokes its tokens.
       const timer: { handle?: ReturnType<typeof setTimeout> | undefined } = {}
       const arm = () => {
         const left = deadline - Date.now()
-        if (left <= 0) return expiry.abort()
+        if (left <= 0) return signal?.aborted ? undefined : expiry.abort()
         timer.handle = setTimeout(arm, Math.min(left, 2 ** 31 - 1))
       }
       arm()

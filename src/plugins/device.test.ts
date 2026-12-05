@@ -446,4 +446,79 @@ describe('device', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   }, 10_000)
+
+  test('signIn lets a poll in flight finish past the expiry of the code, after an abort of signal', async () => {
+    // The server answers the code request with a code that expires in 2 seconds, and holds each poll
+    // open until the test answers it.
+    const polls: {
+      request: Http.IncomingMessage
+      response: Http.ServerResponse
+    }[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/device/code') {
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({
+            device_code: 'code',
+            expires_in: 2,
+            interval: 1,
+            user_code: 'BCDF-GHJK',
+            verification_uri: 'https://id.tempo.xyz/device',
+            verification_uri_complete:
+              'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
+          }),
+        )
+        return
+      }
+      polls.push({ request, response })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} })],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+    const controller = new AbortController()
+
+    try {
+      let settled = false
+      const signIn = accounts.device
+        .signIn({ signal: controller.signal })
+        .catch((error: unknown) => error)
+        .finally(() => {
+          settled = true
+        })
+      await expect.poll(() => polls.length, { timeout: 5_000 }).toBe(1)
+      const [poll] = polls
+      let closed = false
+      poll!.response.on('close', () => {
+        closed = true
+      })
+      controller.abort(new Error('Signed out.'))
+      // The code expires 2 seconds after its request, and the poll stays open past it.
+      await new Promise((resolve) => setTimeout(resolve, 2_500))
+
+      expect({ closed, settled }).toMatchInlineSnapshot(`
+        {
+          "closed": false,
+          "settled": false,
+        }
+      `)
+
+      poll!.response.statusCode = 400
+      poll!.response.setHeader('content-type', 'application/json')
+      poll!.response.end(JSON.stringify({ error: 'authorization_pending' }))
+
+      expect(await signIn).toMatchInlineSnapshot(`[Error: Signed out.]`)
+      expect(polls.length).toMatchInlineSnapshot(`1`)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }, 10_000)
 })
