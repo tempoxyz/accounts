@@ -3353,15 +3353,18 @@ export function create<
           nonces,
         })
         // A resend that followed a redirect names the refusal of another API, so only the API of the
-        // URL records it. A late resend records nothing once another call replaced its token.
-        if (
-          !resent.redirected &&
-          (await until(Api.refusesToken(resent))) &&
-          context.session.get()?.accessToken === renewed
-        )
-          refused.set(
-            key,
-            Hash.sha256(Bytes.fromString(renewed), { as: 'Hex' }),
+        // URL records it. The check reads a clone after the call returns, so a slow body never
+        // delays the response. A late check records nothing once another call replaced its token.
+        if (resent.status === 401 && !resent.redirected)
+          void Api.refusesToken(resent.clone()).then(
+            (refuses) => {
+              if (refuses && context.session.get()?.accessToken === renewed)
+                refused.set(
+                  key,
+                  Hash.sha256(Bytes.fromString(renewed), { as: 'Hex' }),
+                )
+            },
+            () => undefined,
           )
         return resent
       },
