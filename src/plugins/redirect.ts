@@ -311,6 +311,11 @@ export function redirect(options: redirect.Options = {}) {
               'Missing `open`: outside a page, a redirect has no page to leave. Pass `open` to the plugin, to show the sign-in URL, such as in a system browser.',
             )
           }
+          // The actions load beside the reads of the store, so a store over a network adds no round
+          // trip before the URL. A sign-in that returns before it builds the URL awaits no load, so
+          // the catch keeps its failed load from an unhandled rejection.
+          const actions = import('../actions/redirect.js')
+          void actions.catch(() => undefined)
           // The request names the instance's chain, so its access key waits for the stored
           // selection. The reads of the hint and of the sign-out flag need no chain, so they run
           // beside it. A failed read of the selection alone keeps the chain. The change starts at
@@ -383,7 +388,7 @@ export function redirect(options: redirect.Options = {}) {
             // A sign-out that started during the reads holds requests in flight too. Without one,
             // `ended` resolves at once.
             await context.session.ended()
-            const RedirectActions = await import('../actions/redirect.js')
+            const RedirectActions = await actions
             // A sign-out that started during the reads keeps the Tempo ID session too.
             if (silent && (await context.session.signedOut())) return undefined
             if (!silent) {
@@ -528,7 +533,7 @@ export function redirect(options: redirect.Options = {}) {
             if (change.overtaken()) throw new SupersededError()
             return undefined
           }
-          const RedirectActions = await import('../actions/redirect.js')
+          const RedirectActions = await actions
           const { pending, url } = await RedirectActions.createUrl(config, {
             ...request(),
             loginHint,
