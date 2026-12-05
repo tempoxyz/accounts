@@ -417,6 +417,39 @@ describe('mpp', () => {
     `)
   })
 
+  test("rejects a charge of the instance's session whose access key on the chain expired with Accounts.AccessKeyRequiredError, before any request, while an access key on another chain holds", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          ...session({ expiry: -60, owner }),
+          accessKeys: [
+            session({ chainId: 4217, expiry: 3600, owner }).accessKey!,
+          ],
+        }),
+      },
+      version: 0,
+    })
+    const accounts = instance({ store })
+
+    // Nothing listens at the URL, so a request that the payer sends rejects with a network error.
+    const error = await accounts
+      .fetch('http://127.0.0.1:9/fortune')
+      .catch((error: unknown) => error)
+    const held = await accounts.session.get()
+
+    expect({
+      error: (error as Error).name,
+      signedIn: held !== undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.AccessKeyRequiredError",
+        "signedIn": true,
+      }
+    `)
+  })
+
   test('pays with the stored session in a session manager of a new instance, without a read of the session first', async () => {
     const store = Store.memory()
     await store.setItem(name, {
@@ -2375,6 +2408,8 @@ const name =
 
 /** Returns a session whose access key expires `expiry` seconds from now, with a signed key authorization. */
 function session(options: {
+  /** The chain of the access key. Defaults to `42431`. */
+  chainId?: number | undefined
   expiry: number
   /** The token limits of the access key. Absent, the access key spends any token. */
   limits?: KeyAuthorization.KeyAuthorization['limits']
@@ -2386,7 +2421,7 @@ function session(options: {
   const privateKey = Secp256k1.randomPrivateKey()
   const authorization = KeyAuthorization.from({
     address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
-    chainId: 42431n,
+    chainId: BigInt(options.chainId ?? 42431),
     expiry: Math.floor(Date.now() / 1000) + options.expiry,
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.scopes ? { scopes: options.scopes } : {}),
@@ -2401,7 +2436,7 @@ function session(options: {
       account: Address.fromPublicKey(
         Secp256k1.getPublicKey({ privateKey: owner }),
       ),
-      chainId: 42431,
+      chainId: options.chainId ?? 42431,
       keyAuthorization: KeyAuthorization.toRpc(
         KeyAuthorization.from(authorization, { signature }),
       ),

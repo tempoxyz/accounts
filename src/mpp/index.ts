@@ -1025,10 +1025,16 @@ export function mpp(options: mpp.Options = {}) {
           })
         }
         if (!current.accessKey) throw new Accounts.AccessKeyRequiredError()
-        // The chain refuses an expired access key, so the payer sends no request. A payment of the
-        // instance's session refuses it too, since `load` empties an expired session.
-        if (AccessKey.expired(current.accessKey))
+        // The chain refuses an expired access key, so the payer sends no request. An instance's
+        // session whose every access key expired is signed out, since `load` empties it. A live
+        // access key on another chain keeps the session, which then needs an access key on this
+        // chain, as for `accounts.pay`. A fixed session pays only with its `accessKey`.
+        if (AccessKey.expired(current.accessKey)) {
+          const live = overrides.session ? undefined : context.session.get()
+          if (live && !Session.expired(live))
+            throw new Accounts.AccessKeyRequiredError()
           throw new Accounts.SignedOutError()
+        }
         const { clientId, maxAmount, maxDeposit, mode } = settings
         const accessKey = AccessKey.from(current.accessKey)
         // The store read of the access key's registration runs beside the request, and the access
@@ -1849,15 +1855,16 @@ export declare namespace mpp {
      * `fetch` of a named `account` pays only a subscription, in a browser, for that account on the
      * instance's chain.
      *
-     * @throws {Accounts.SignedOutError} Without a session, or for a session whose access key
+     * @throws {Accounts.SignedOutError} Without a session, or for a session whose every access key
      *   expired, before any request. Before the access key signs a charge, when the access key
      *   expires while the request waits for its 402 challenge. Before the access key signs a
      *   charge, when the instance, another tab of a browser, or another instance on the store, such
      *   as another process of a server, signed out or signed in another user or Tempo Account.
      *   Before the dialog opens, for a subscription challenge after the tab signed out or switched
      *   accounts.
-     * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For a charge
-     *   that the chain refuses, since it holds the access key revoked, with the chain's refusal as
+     * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For the
+     *   instance's session whose access key on the chain expired while another of its access keys
+     *   holds, before any request. For a charge that the chain refuses, since it holds the access key revoked, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
      *   or dialog pays it, a later charge of the same access key throws it at its challenge, before
      *   the access key signs or any read of the chain. In a browser,
@@ -1918,8 +1925,7 @@ export declare namespace mpp {
      * for no new access key, and shows no deposit page, so `retry` does not apply.
      *
      * @throws {Accounts.SignedOutError} As for `fetch`.
-     * @throws {Accounts.AccessKeyRequiredError} For a session without an access key, and for a
-     *   charge that the chain refuses, since it holds the access key revoked, as for `fetch`.
+     * @throws {Accounts.AccessKeyRequiredError} As for `fetch`.
      * @throws {LimitError} As for `fetch`.
      * @throws {MaxAmountError} For a charge that costs more than `maxAmount`.
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
