@@ -1913,6 +1913,76 @@ describe('wagmi', () => {
     `)
   })
 
+  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit is sent with `device`', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const token = '0x20c0000000000000000000000000000000000000' as const
+    const accessKey = createAccessKey({
+      chainId: 1337,
+      limits: [{ limit: 1_000_000n, token }],
+      owner,
+    })
+    const cases = {
+      'device(), viem(), wagmi()': [
+        device({ onCode: () => {} }),
+        viem(),
+        wagmi(),
+      ],
+      'device(), wagmi()': [device({ onCode: () => {} }), wagmi()],
+      'wagmi()': [wagmi()],
+    } as const
+
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, plugins]) => {
+        const store = Store.memory()
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",1337]',
+          {
+            state: {
+              session: Session.from({
+                accessKey,
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const accounts = Accounts.create({
+          chain: 1337,
+          clientId: 'cli:acme-example',
+          plugins,
+          store,
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.session.get()
+
+        const error = await accounts
+          .pay({
+            amount: '20',
+            to: '0x0000000000000000000000000000000000000001',
+            token,
+          })
+          .then(
+            () => undefined,
+            (caught: Error) => caught,
+          )
+        return [name, error?.name] as const
+      }),
+    )
+
+    // Outside a page, `pay` rejects locally with `PageRequiredError` when `device` is not wired
+    // into the default `viem` plugin, and sends the transfer (failing on the unreachable node)
+    // once `extend` registers `device`.
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "device(), viem(), wagmi()": "ContractFunctionExecutionError",
+        "device(), wagmi()": "ContractFunctionExecutionError",
+        "wagmi()": "Actions.account.PageRequiredError",
+      }
+    `)
+  })
+
   test('keeps the actions of guest sessions out of the initial load of an app that builds its wagmi config from the instance', async () => {
     const source = (path: string) =>
       JSON.stringify(Path.join(import.meta.dirname, '..', path))
@@ -2578,12 +2648,17 @@ async function sessionStore(
 }
 
 /** Returns an access key on `chainId` that `owner` authorized, with its private key. */
-function createAccessKey(options: { chainId: number; owner: `0x${string}` }) {
+function createAccessKey(options: {
+  chainId: number
+  limits?: KeyAuthorization.TokenLimit[] | undefined
+  owner: `0x${string}`
+}) {
   const privateKey = Secp256k1.randomPrivateKey()
   const authorization = KeyAuthorization.from({
     address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
     chainId: BigInt(options.chainId),
     expiry: Math.floor(Date.now() / 1000) + 3600,
+    ...(options.limits ? { limits: options.limits } : {}),
     type: 'secp256k1',
   })
   const signature = Secp256k1.sign({
