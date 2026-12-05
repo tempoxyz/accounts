@@ -991,17 +991,19 @@ export function user(tokens: Tokens): User {
 
 /**
  * Reads a token response into `Tokens`. Its `expires_in` counts from `options.sentAt`, the start of
- * the request that issued the tokens, or from the read without it. A response without a string
- * `access_token` or a finite `expires_in` throws `server_error` with status 200.
+ * the request that issued the tokens, or from the read without it. A response that is no object, or
+ * without a string `access_token` or a finite `expires_in`, throws `server_error` with status 200.
  */
 export function tokens(
   response: TokenResponse,
   options: tokens.Options = {},
 ): Tokens {
-  // A success response without an access token or a lifetime, such as from a proxy, would save a
-  // session that sends no credential and never expires. The refusal quotes none of the response,
-  // which can hold a token, and has no `cause`.
+  // A success response without tokens, an access token, or a lifetime, such as from a proxy, would
+  // save a session that sends no credential and never expires. The refusal quotes none of the
+  // response, which can hold a token, and has no `cause`.
   if (
+    typeof response !== 'object' ||
+    response === null ||
     typeof response.access_token !== 'string' ||
     response.access_token === '' ||
     typeof response.expires_in !== 'number' ||
@@ -1034,6 +1036,20 @@ export declare namespace tokens {
      */
     sentAt?: number | undefined
   }
+}
+
+/**
+ * Reads the `tokens` of a headless response: a token response, or `Tokens` that the server read
+ * already. `Tokens` return as they are. Any other value goes through `tokens`, which refuses it unless
+ * it is a complete token response.
+ */
+export function headlessTokens(
+  value: Headless['tokens'],
+  options: tokens.Options = {},
+): Tokens {
+  if (typeof value === 'object' && value !== null && 'accessToken' in value)
+    return value
+  return tokens(value, options)
 }
 
 /**
@@ -1083,10 +1099,7 @@ export function withoutAccessKey(
   body: Omit<Headless, 'type'>,
   options: challengeSignature.Options & tokens.Options = {},
 ): WithoutAccessKey {
-  const tokens_ =
-    'accessToken' in body.tokens
-      ? body.tokens
-      : tokens(body.tokens, { sentAt: options.sentAt })
+  const tokens_ = headlessTokens(body.tokens, { sentAt: options.sentAt })
   return {
     ...tokens_,
     ...challengeSignature(body, options),
