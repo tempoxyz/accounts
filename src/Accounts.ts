@@ -3303,13 +3303,14 @@ export function create<
         // If another call replaced the refused token already, the request sends its token.
         const current = context.session.get()
         if (!current?.refreshToken) return response
-        // An API that refused the token of a refresh refuses each token of the session, such as an
-        // API of another audience, so the call refreshes no more for that API until the token
-        // changes.
         const origin = originOf(parameters.url)
-        const digest = Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
-        if (refused.get(origin) === digest) return response
         if (current.accessToken === token) {
+          // An API that refused the token of a refresh refuses each token of the session, such as
+          // an API of another audience, so the call refreshes no more for that API until the token
+          // changes. A response that followed a redirect came from another API, so it refreshes.
+          const digest = Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
+          if (!response.redirected && refused.get(origin) === digest)
+            return response
           // A refused refresh token ends the session, and the call returns the first response.
           const failed = await until(
             refresh().then(
@@ -3340,7 +3341,9 @@ export function create<
           accessToken: renewed,
           nonces,
         })
-        if (await until(Api.refusesToken(resent)))
+        // A resend that followed a redirect names the refusal of another API, so only the API of the
+        // URL records it.
+        if (!resent.redirected && (await until(Api.refusesToken(resent))))
           refused.set(
             origin,
             Hash.sha256(Bytes.fromString(renewed), { as: 'Hex' }),
