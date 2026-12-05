@@ -1736,7 +1736,11 @@ async function create(
     // A store of structured clones without `CryptoKey`, such as a Durable Object's storage, refuses
     // the WebCrypto key pair and writes nothing. It then keeps a P256 private key, but only when no
     // other party reads it: a `local` or `private` store, as `Store.durableObject` is.
-    if (store.json || (error as { name?: unknown }).name !== 'DataCloneError')
+    if (
+      store.json ||
+      (error as { name?: unknown } | null | undefined)?.name !==
+        'DataCloneError'
+    )
       throw error
     if (!store.local && !store.private) throw error
     return await save(p256())
