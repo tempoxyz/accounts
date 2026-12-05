@@ -3337,7 +3337,14 @@ export function create<
                   () => true,
                 )
                 if (context.session.get()?.accessToken !== token) return false
-                if (failed) return true
+                if (failed) {
+                  // Another context can save new tokens while the refresh fails, so the call reads
+                  // the store before it gives up on the refused token.
+                  const stored = await context.session
+                    .reload()
+                    .catch(() => undefined)
+                  return stored?.accessToken === token || !stored?.accessToken
+                }
               }
               return refresh().then(
                 () => false,
