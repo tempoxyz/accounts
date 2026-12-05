@@ -1480,8 +1480,9 @@ export type Accounts<
        * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
        * body whose `error` is `invalid_token` refreshes them too. Examples are an access token
        * that expired at the API first, or a Tempo ID session that ended elsewhere. If the API refuses
-       * the new access token too, such as an API of another audience, later calls to that API's
-       * origin with that access token return the refusal with no refresh.
+       * the new access token too, such as an API of another audience, later calls to that URL's
+       * origin and path with that access token return the refusal with no refresh, until the API
+       * accepts the token.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
        * A stream body returns the first response after the refresh, so the next call sends the new
@@ -2408,8 +2409,8 @@ export function create<
   // in its first proof.
   const nonces = new Map<string, string>()
   // The SHA-256 digest of the access token that each API refused after the refresh of its own
-  // refusal, by origin, so `session.fetch` refreshes no more for that token at that API. Another
-  // API's refusal of the token still refreshes it.
+  // refusal, by origin and path, so `session.fetch` refreshes no more for that token at that API.
+  // Another API's refusal of the token still refreshes it, and the API's acceptance of it clears it.
   const refused = new Map<string, string>()
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
@@ -3295,21 +3296,31 @@ export function create<
           accessToken: token,
           nonces,
         })
+        const key = apiOf(parameters.url)
         // An abort during the read of a slow body rejects at once, as the waits above do.
-        if (!(await until(Api.refusesToken(response)))) return response
+        if (!(await until(Api.refusesToken(response)))) {
+          // An API that accepts the token now refreshes again at its next refusal of it.
+          if (
+            !response.redirected &&
+            refused.has(key) &&
+            refused.get(key) ===
+              Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
+          )
+            refused.delete(key)
+          return response
+        }
 
         // The API refused a live access token. A slow device clock or a Tempo ID session that ended
         // elsewhere causes this. One refresh separates the two cases, as `account.get` does.
         // If another call replaced the refused token already, the request sends its token.
         const current = context.session.get()
         if (!current?.refreshToken) return response
-        const origin = originOf(parameters.url)
         if (current.accessToken === token) {
           // An API that refused the token of a refresh refuses each token of the session, such as
           // an API of another audience, so the call refreshes no more for that API until the token
           // changes. A response that followed a redirect came from another API, so it refreshes.
           const digest = Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
-          if (!response.redirected && refused.get(origin) === digest)
+          if (!response.redirected && refused.get(key) === digest)
             return response
           // A refused refresh token ends the session, and the call returns the first response.
           const failed = await until(
@@ -3342,10 +3353,14 @@ export function create<
           nonces,
         })
         // A resend that followed a redirect names the refusal of another API, so only the API of the
-        // URL records it.
-        if (!resent.redirected && (await until(Api.refusesToken(resent))))
+        // URL records it. A late resend records nothing once another call replaced its token.
+        if (
+          !resent.redirected &&
+          (await until(Api.refusesToken(resent))) &&
+          context.session.get()?.accessToken === renewed
+        )
           refused.set(
-            origin,
+            key,
             Hash.sha256(Bytes.fromString(renewed), { as: 'Hex' }),
           )
         return resent
@@ -4160,11 +4175,13 @@ const reserved = new Set([
 ])
 
 /**
- * The origin of a `session.fetch` URL, which keys the access tokens that each API refused. A
- * relative or malformed URL resolves against the page. Outside a page, such a URL keys as empty, as
+ * The origin and path of a `session.fetch` URL, which key the access tokens that each API refused.
+ * A relative or malformed URL resolves against the page. Outside a page, such a URL keys as empty, as
  * its request throws before it reaches an API.
  */
-function originOf(url: string | URL): string {
+function apiOf(url: string | URL): string {
+  // One origin can serve APIs of several audiences on its paths, so the path keys them apart.
+  const key = (parsed: URL) => `${parsed.origin}${parsed.pathname}`
   // As the fetch action reads it, a URL with a scheme parses alone, so a URL such as
   // `https:api.example.com` names its own host, not the page's. As the URL parser does, the check
   // drops every tab and newline, and skips leading C0 controls and spaces.
@@ -4180,13 +4197,12 @@ function originOf(url: string | URL): string {
     }
   }
   try {
-    if (/^[a-z][a-z\d+.-]*:/i.test(text.slice(index)))
-      return new URL(url).origin
+    if (/^[a-z][a-z\d+.-]*:/i.test(text.slice(index))) return key(new URL(url))
   } catch {
     // A malformed URL with a scheme resolves against the page, as the fetch action resolves it.
   }
   try {
-    return new URL(url, page()).origin
+    return key(new URL(url, page()))
   } catch {
     return ''
   }
