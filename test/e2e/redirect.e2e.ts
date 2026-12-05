@@ -934,11 +934,18 @@ test.describe('redirect', () => {
             .length,
       )
       await Playwright.start(page, { name: 'Sign in' })
-      await expect.poll(elapsed).not.toBeNull()
+      // The page leaves for Tempo ID after the reads, so the poll keeps the one read it takes.
+      let measured: number | null = null
+      await expect
+        .poll(async () => {
+          measured = await elapsed()
+          return measured
+        })
+        .not.toBeNull()
 
       expect(before).toBe(0)
-      expect(await elapsed()).toBeGreaterThanOrEqual(0)
-      expect(await elapsed()).toBeLessThan(200)
+      expect(measured).toBeGreaterThanOrEqual(0)
+      expect(measured).toBeLessThan(200)
       await page.waitForURL(`${TempoId.url}/**`)
       await capture('Tempo ID')
     })
