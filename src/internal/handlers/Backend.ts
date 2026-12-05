@@ -472,6 +472,12 @@ export function create(options: create.Options): create.ReturnType {
           )
         for (const cookie of signedInCookies(request, { scope, silent: true }))
           headers.append('set-cookie', cookie)
+        // A silent check in progress in another tab counts as superseded, so its callback replaces
+        // no session that the grant signed in.
+        headers.append(
+          'set-cookie',
+          BackendCookie.serialize({ name: BackendCookie.names.switch, scope }),
+        )
         return { headers, session: exchanged.session, type: 'session' }
       }
     }

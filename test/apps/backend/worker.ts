@@ -811,13 +811,18 @@ export default new Hono()
       result.type === 'session' && result.session.method === 'tempo-id'
         ? result.session.user.email
         : undefined
-    return c.html(
+    const response = await c.html(
       html`<!doctype html>
         <title>Authenticated</title>
         <output id="session"
           >${email ? `Signed in as ${email}` : 'Signed out'}</output
         >`,
     )
+    // A session that Tempo ID's session grant signed in sets the app's cookie.
+    if (result.type === 'session')
+      for (const cookie of result.headers?.getSetCookie() ?? [])
+        response.headers.append('set-cookie', cookie)
+    return response
   })
   .route('/fund', fund)
   // The longer path comes first, since the first route that matches a path answers it.
