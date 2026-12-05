@@ -17,6 +17,7 @@
  * ```
  * @module
  */
+import { Bytes, Hash } from 'ox'
 import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
 import type * as ServerHandler from './internal/handlers/Server.js'
@@ -1478,7 +1479,9 @@ export type Accounts<
        * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
        * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
        * body whose `error` is `invalid_token` refreshes them too. Examples are an access token
-       * that expired at the API first, or a Tempo ID session that ended elsewhere.
+       * that expired at the API first, or a Tempo ID session that ended elsewhere. If the API refuses
+       * the new access token too, such as an API of another audience, later calls with that access
+       * token return the refusal with no refresh.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
        * A stream body returns the first response after the refresh, so the next call sends the new
@@ -2404,6 +2407,9 @@ export function create<
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
+  // The SHA-256 digest of the access token that an API refused after the refresh of its own
+  // refusal, so `session.fetch` refreshes no more for that token. Absent before such a refusal.
+  let refusedDigest: string | undefined
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
@@ -3296,6 +3302,10 @@ export function create<
         // If another call replaced the refused token already, the request sends its token.
         const current = context.session.get()
         if (!current?.refreshToken) return response
+        // An API that refused the token of a refresh refuses each token of the session, such as an
+        // API of another audience, so the call refreshes no more until the token changes.
+        const digest = Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
+        if (digest === refusedDigest) return response
         if (current.accessToken === token) {
           // A refused refresh token ends the session, and the call returns the first response.
           const failed = await until(
@@ -3322,11 +3332,14 @@ export function create<
         )
           return response
         await response.body?.cancel()
-        return Actions.fetch(config, {
+        const resent = await Actions.fetch(config, {
           ...parameters,
           accessToken: renewed,
           nonces,
         })
+        if (await until(Api.refusesToken(resent)))
+          refusedDigest = Hash.sha256(Bytes.fromString(renewed), { as: 'Hex' })
+        return resent
       },
       get: (parameters: Core.getSession.Parameters | Request = {}) => {
         if (parameters instanceof Request)
