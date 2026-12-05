@@ -925,9 +925,19 @@ test.describe('redirect', () => {
       })
 
     await test.step('requests the code before the reads of the store answer', async () => {
+      // The page loads no code of the redirect before the click, so the click starts the request.
+      const before = await page.evaluate(
+        () =>
+          performance
+            .getEntriesByType('resource')
+            .filter((entry) => /\/redirect-[\w-]+\.js$/.test(entry.name))
+            .length,
+      )
       await Playwright.start(page, { name: 'Sign in' })
       await expect.poll(elapsed).not.toBeNull()
 
+      expect(before).toBe(0)
+      expect(await elapsed()).toBeGreaterThanOrEqual(0)
       expect(await elapsed()).toBeLessThan(200)
       await page.waitForURL(`${TempoId.url}/**`)
       await capture('Tempo ID')
