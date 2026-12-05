@@ -2853,6 +2853,143 @@ describe('pay', () => {
     `)
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
+
+  test('loads the stored chain selection alongside the stored session at a `pay.preload`, and reads nothing outside a page when `account` is given', async () => {
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_1",4217]'
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+      { access: owner },
+    )
+    const makeStore = async () => {
+      const memory = Store.memory()
+      await memory.setItem(`${name}:chain`, 42431)
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 42431,
+              keyAuthorization: KeyAuthorization.toRpc(
+                await owner.signKeyAuthorization(accessKey, {
+                  chainId: 42431n,
+                  expiry: Math.floor(Date.now() / 1000) + 86_400,
+                }),
+              ),
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const reads: string[] = []
+      let inFlight = 0
+      const store = Store.from({
+        async getItem(key) {
+          reads.push(`${key.slice(name.length) || 'session'} ${inFlight}`)
+          inFlight++
+          try {
+            return await memory.getItem(key)
+          } finally {
+            inFlight--
+          }
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      })
+      return { reads, store }
+    }
+    const payment = {
+      amount: '1',
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+    const requests: string[] = []
+    const recordedFetch: typeof fetch = (input, init) => {
+      requests.push(String(input))
+      return fetch(input, init)
+    }
+
+    const first = await makeStore()
+    const fromSession = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      fetch: recordedFetch,
+      store: first.store,
+      url: 'http://127.0.0.1:9',
+    })
+    await fromSession.pay.preload(payment)
+
+    const second = await makeStore()
+    const withAccount = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      fetch: recordedFetch,
+      store: second.store,
+      url: 'http://127.0.0.1:9',
+    })
+    await withAccount.pay.preload({
+      ...payment,
+      account: owner.address,
+    })
+
+    const third = await makeStore()
+    const withAccountAndChain = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      fetch: recordedFetch,
+      store: third.store,
+      url: 'http://127.0.0.1:9',
+    })
+    await withAccountAndChain.pay.preload({
+      ...payment,
+      account: owner.address,
+      chainId: 42431,
+    })
+
+    expect({
+      fromSession: {
+        chainId: fromSession.chain.get(),
+        reads: first.reads,
+        status: fromSession.session.status.get().status,
+      },
+      requests,
+      withAccount: {
+        chainId: withAccount.chain.get(),
+        reads: second.reads,
+        status: withAccount.session.status.get().status,
+      },
+      withAccountAndChain: {
+        reads: third.reads,
+        status: withAccountAndChain.session.status.get().status,
+      },
+    }).toMatchInlineSnapshot(`
+      {
+        "fromSession": {
+          "chainId": 42431,
+          "reads": [
+            "session 0",
+            ":chain 1",
+          ],
+          "status": "signedIn",
+        },
+        "requests": [],
+        "withAccount": {
+          "chainId": 4217,
+          "reads": [],
+          "status": "pending",
+        },
+        "withAccountAndChain": {
+          "reads": [],
+          "status": "pending",
+        },
+      }
+    `)
+  })
 })
 
 describe('RequestError', () => {
