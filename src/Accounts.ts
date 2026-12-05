@@ -3346,26 +3346,33 @@ export function create<
         )
           return response
         await response.body?.cancel()
+        // The check of this call's own refresh starts before the resend, so a success of the API with
+        // the token while the resend waits ends it unrecorded.
+        const finish = refreshed ? refused.check(key, renewed) : undefined
         const resent = await Actions.fetch(config, {
           ...parameters,
           accessToken: renewed,
           nonces,
+        }).catch((error) => {
+          finish?.(false)
+          throw error
         })
         // A success of the resend is the API's acceptance of the token, as for the first response.
         if (resent.ok && !resent.redirected) refused.accepted(key, renewed)
         // A resend that followed a redirect names the refusal of another API, so only the API of the
-        // URL records it, and a resend whose token another call replaced checks nothing, so it never
+        // URL records it, and a resend whose token another call replaced records nothing, so it never
         // replaces the record of the new token. The check clones the body before the call returns and
         // reads the clone after, so a slow body never delays the response. A late check records
         // nothing once another call replaced its token, or the API accepted it.
         if (
-          !refreshed ||
+          !finish ||
           resent.status !== 401 ||
           resent.redirected ||
           context.session.get()?.accessToken !== renewed
-        )
+        ) {
+          finish?.(false)
           return resent
-        const finish = refused.check(key, renewed)
+        }
         void Api.refusesToken(resent).then(
           (refuses) =>
             finish(refuses && context.session.get()?.accessToken === renewed),
