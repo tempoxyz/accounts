@@ -1562,20 +1562,19 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     }
 
     /**
-     * Renews the expired session of {@link renewable} and returns the new session. The renewal of
-     * `Core` names the expired access key's account, so Tempo ID refuses it for another user. It
-     * requests the same permissions for the same lifetime, and keeps that lifetime in the session.
+     * Renews the expired session of {@link renewable} through the instance's `authorize`, and
+     * returns the new session. It names the expired access key's account, so Tempo ID refuses it
+     * for another user. Without the instance's `accessKey`, it requests the expired access key's
+     * permissions for the same lifetime, and keeps that lifetime in the session; with one, it
+     * requests the instance's `accessKey`. A sign-out or sign-in during the renewal overtakes it.
      * Without such a session, it sends no request. A failed renewal returns `undefined`.
      */
     async function renew(): Promise<Session.Any | undefined> {
       const accessKey = renewable()
       if (!accessKey) return undefined
-      const Core = await import('../internal/Core.js').catch(() => undefined)
-      if (!Core) return undefined
-      const result = await Core.authorize(context!, {
-        account: accessKey.account,
-        renew: true,
-      }).catch(() => undefined)
+      const result = await getInstance()
+        .authorize({ account: accessKey.account })
+        .catch(() => undefined)
       if (!result) return undefined
       const { upgradeAvailable: _, ...session } = result
       return session
