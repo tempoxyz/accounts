@@ -2412,6 +2412,7 @@ export function create<
   // refusal, by origin and path, so `session.fetch` refreshes no more for that token at that API.
   // Another API's refusal of the token still refreshes it, and the API's acceptance of it clears it.
   const refused = new Map<string, string>()
+  const refusedLimit = 32
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
@@ -3299,8 +3300,10 @@ export function create<
         const key = apiOf(parameters.url)
         // An abort during the read of a slow body rejects at once, as the waits above do.
         if (!(await until(Api.refusesToken(response)))) {
-          // An API that accepts the token now refreshes again at its next refusal of it.
+          // An API that accepts the token now refreshes again at its next refusal of it. Only a
+          // success counts as acceptance, since an outage such as a 503 says nothing of the token.
           if (
+            response.ok &&
             !response.redirected &&
             refused.has(key) &&
             refused.get(key) ===
@@ -3353,16 +3356,22 @@ export function create<
           nonces,
         })
         // A resend that followed a redirect names the refusal of another API, so only the API of the
-        // URL records it. The check reads a clone after the call returns, so a slow body never
-        // delays the response. A late check records nothing once another call replaced its token.
+        // URL records it. The check clones the body before the call returns and reads the clone
+        // after, so a slow body never delays the response. A late check records nothing once
+        // another call replaced its token.
         if (resent.status === 401 && !resent.redirected)
-          void Api.refusesToken(resent.clone()).then(
+          void Api.refusesToken(resent).then(
             (refuses) => {
-              if (refuses && context.session.get()?.accessToken === renewed)
-                refused.set(
-                  key,
-                  Hash.sha256(Bytes.fromString(renewed), { as: 'Hex' }),
-                )
+              if (!refuses || context.session.get()?.accessToken !== renewed)
+                return
+              refused.delete(key)
+              refused.set(
+                key,
+                Hash.sha256(Bytes.fromString(renewed), { as: 'Hex' }),
+              )
+              // The oldest API leaves first, so a page that calls many paths keeps a bounded record.
+              if (refused.size > refusedLimit)
+                refused.delete(refused.keys().next().value!)
             },
             () => undefined,
           )
