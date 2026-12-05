@@ -182,11 +182,15 @@ export async function authorize<
       // A poll without a response by the code's expiry ends then, since no later poll redeems the
       // code. So a stalled connection never holds the wait past the expiry.
       const expiry = new AbortController()
-      // A delay past 2³¹ - 1 ms fires at once, so a later expiry ends a stalled poll in steps.
-      const timer = setTimeout(
-        () => expiry.abort(),
-        Math.min(Math.max(0, deadline - Date.now()), 2 ** 31 - 1),
-      )
+      // The abort waits for the clock that the loop reads, so no poll follows it. A delay past
+      // 2³¹ - 1 ms fires at once, so a later expiry re-arms the timer in steps.
+      const timer: { handle?: ReturnType<typeof setTimeout> | undefined } = {}
+      const arm = () => {
+        const left = deadline - Date.now()
+        if (left <= 0) return expiry.abort()
+        timer.handle = setTimeout(arm, Math.min(left, 2 ** 31 - 1))
+      }
+      arm()
       // Only a fetch that rejects is a poll without a response. A fault before it, such as in the
       // client assertion or the DPoP proof, rejects the poll at once.
       // An abort of `signal` lets a poll in flight finish, so an approval that it carries reaches
@@ -214,7 +218,7 @@ export async function authorize<
           backoff *= 2
           return undefined
         })
-        .finally(() => clearTimeout(timer))
+        .finally(() => clearTimeout(timer.handle))
       if (result?.status === 'approved')
         return withLifetime(result.authorization)
       if (signal?.aborted) throw aborted()
