@@ -804,7 +804,7 @@ describe('authorize', () => {
     `)
   })
 
-  test("settles the status that a page's startup read left `pending` when a third-party authorize rejects with `rejected`", async () => {
+  test("settles the status that a restore's read left `pending` when a third-party authorize rejects with `rejected`", async () => {
     const memory = Store.memory()
     await memory.setItem(
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
@@ -820,45 +820,112 @@ describe('authorize', () => {
         version: 0,
       },
     )
-    // A page reads the stored session at the instance's creation.
-    const global = globalThis as { document?: unknown }
-    global.document = {}
-    const accounts = (() => {
-      try {
-        return Accounts.create({
-          chain: 42431,
-          clientId: 'https://app.example.com',
-          plugins: [
-            Plugin.from({
-              actions: (context) => ({
-                held: () => context.session.get() !== undefined,
-              }),
-              id: 'test',
-            }),
-          ],
-          store: memory,
-          url: 'http://127.0.0.1:9',
-        })
-      } finally {
-        delete global.document
-      }
-    })()
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            held: () => context.session.get() !== undefined,
+          }),
+          // A restore, such as a redirect's callback, runs after the read of the stored session,
+          // which sets no status.
+          hooks: { restore: () => released },
+          id: 'test',
+        }),
+      ],
+      store: memory,
+      url: 'http://127.0.0.1:9',
+    })
+    const restored = accounts.session.get()
     await expect.poll(() => accounts.test.held()).toBe(true)
 
     const reason = await accounts.authorize().then(
       () => undefined,
       (error: Accounts.RequestError) => error.reason,
     )
+    const status = accounts.session.status.get().status
+    release()
+    await restored
 
-    expect({
-      reason,
-      status: accounts.session.status.get().status,
-    }).toMatchInlineSnapshot(`
+    expect({ reason, status }).toMatchInlineSnapshot(`
       {
         "reason": "rejected",
         "status": "signedIn",
       }
     `)
+  })
+
+  test('returns the session for a resource that another context commits during a third-party authorize to a token read that overlaps it', async () => {
+    const payload = Base64.fromString(
+      JSON.stringify({
+        aud: 'https://mcp.example/mcp',
+        iss: 'http://127.0.0.1:9',
+      }),
+      { pad: false, url: true },
+    )
+    const accessToken = `header.${payload}.signature`
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    // Another context, such as another tab, holds the authorization until it commits its session.
+    await new Promise<void>((resolve) => {
+      void navigator.locks.request(`${name}:authorize`, () => {
+        resolve()
+        return released
+      })
+    })
+
+    const authorized = accounts.authorize().then(
+      (session) => session?.accessToken === accessToken,
+      (error: Accounts.RequestError) => error.reason,
+    )
+    const read = accounts.session.accessToken().then(
+      (token) => token === accessToken,
+      (error: Error) => error.name,
+    )
+    await expect
+      .poll(async () =>
+        ((await navigator.locks.query()).pending ?? []).some(
+          (lock) => lock.name === `${name}:authorize`,
+        ),
+      )
+      .toBe(true)
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    release()
+
+    expect({ authorized: await authorized, read: await read })
+      .toMatchInlineSnapshot(`
+        {
+          "authorized": true,
+          "read": true,
+        }
+      `)
   })
 
   test('reads the store once for a third-party renewal that a read kept as renewing', async () => {

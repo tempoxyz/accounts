@@ -1652,6 +1652,8 @@ export function create(options: create.Options): create.ReturnType {
 
   // The authorizations that run now, each settled to `undefined`, which `settled` waits for.
   const authorizations = new Set<Promise<void>>()
+  // The authorizations whose `before` runs, which `idle` waits for.
+  const preflights = new Set<Promise<void>>()
 
   /**
    * Resolves with whether another instance on the store holds or waits for the lock of an
@@ -1766,13 +1768,16 @@ export function create(options: create.Options): create.ReturnType {
           settle = resolve
         })
         authorizations.add(entry)
+        preflights.add(entry)
         try {
           await before({ contended: !first || (await contended()) })
         } catch (error) {
           authorizations.delete(entry)
+          preflights.delete(entry)
           settle()
           throw error
         }
+        preflights.delete(entry)
         // The authorization replaces the entry in the same turn, so `settled` waits on.
         const result = run()
         authorizations.delete(entry)
@@ -2271,7 +2276,15 @@ export function create(options: create.Options): create.ReturnType {
       else actor.send({ type: 'hydrate.defer' })
     },
     async idle() {
-      if (!actor || machines.idle(actor.getSnapshot())) return false
+      if (!actor) return false
+      // An authorization whose `before` runs starts no machine authorization yet, so a read
+      // waits for `before` too, and then for the authorization that follows it.
+      if (preflights.size > 0) {
+        await Promise.all(preflights)
+        await waitFor(actor, machines.idle)
+        return true
+      }
+      if (machines.idle(actor.getSnapshot())) return false
       await waitFor(actor, machines.idle)
       return true
     },
