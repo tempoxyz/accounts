@@ -311,11 +311,6 @@ export function redirect(options: redirect.Options = {}) {
               'Missing `open`: outside a page, a redirect has no page to leave. Pass `open` to the plugin, to show the sign-in URL, such as in a system browser.',
             )
           }
-          // The actions load beside the reads of the store, so a store over a network adds no round
-          // trip before the URL. A sign-in that returns before it builds the URL awaits no load, so
-          // the catch keeps its failed load from an unhandled rejection.
-          const actions = import('../actions/redirect.js')
-          void actions.catch(() => undefined)
           // The request names the instance's chain, so its access key waits for the stored
           // selection. The reads of the hint and of the sign-out flag need no chain, so they run
           // beside it. A failed read of the selection alone keeps the chain. The change starts at
@@ -358,6 +353,14 @@ export function redirect(options: redirect.Options = {}) {
             throw new TypeError(
               'Invalid `prompt: "none"`: a silent sign-in shows no Tempo ID page, so it takes no `accessKey`, `challenge`, or `funding`. Remove them, or remove `prompt`.',
             )
+          // A refused silent sign-in returns to the page, which would start another one, so a tab
+          // tries once an hour. A throttled tab returns before the reads and loads no actions.
+          if (!change && silent && !silentAllowed(config)) return undefined
+          // The actions load beside the reads of the store, so a store over a network adds no round
+          // trip before the URL. A sign-in that returns before it builds the URL awaits no load, so
+          // the catch keeps its failed load from an unhandled rejection.
+          const actions = import('../actions/redirect.js')
+          void actions.catch(() => undefined)
           /** Returns the request, on the selected chain. */
           const request = () => ({
             accessKey: silent
@@ -374,9 +377,6 @@ export function redirect(options: redirect.Options = {}) {
             // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
             // sign-in after it would sign the user straight back in.
             if (silent && (await context.session.signedOut())) return undefined
-            // A refused silent sign-in returns to the page, which would start another one, so a tab
-            // tries once an hour. A throttled tab returns before the reads.
-            if (silent && !silentAllowed(config)) return undefined
             // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
             // that runs, such as at a switch of account, revokes its refresh token first. The
             // revocation and the logout each settle within their own deadline.
