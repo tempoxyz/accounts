@@ -425,12 +425,9 @@ describe('device', () => {
 
     try {
       const signIn = accounts.device.signIn().catch((error: unknown) => error)
-      // The code expires 2 seconds after its request, so a sign-in that still waits 3 seconds later
-      // outlived it.
-      const result = await Promise.race([
-        signIn,
-        new Promise((resolve) => setTimeout(() => resolve('pending'), 5_000)),
-      ])
+      // The code expires 2 seconds after its request. The test's timeout bounds a sign-in that
+      // outlives it.
+      const result = await signIn
 
       expect(result).toMatchInlineSnapshot(
         `[Accounts.RequestError: Device code expired. Request a new code.]`,
