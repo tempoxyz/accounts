@@ -209,7 +209,7 @@ export async function fromJwk(jwk: JsonWebKey): Promise<Dpop> {
         'verify',
       ]),
     ])
-    // WebCrypto imports a `d` beside the `x` and `y` of another key pair, whose proofs then fail.
+    // A runtime can import a `d` beside the `x` and `y` of another key pair, whose proofs then fail.
     const signature = await crypto.subtle.sign(algorithm, privateKey, data)
     if (!(await crypto.subtle.verify(algorithm, publicKey, signature, data)))
       return undefined
