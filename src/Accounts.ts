@@ -3340,8 +3340,10 @@ export function create<
                 if (failed) {
                   // Another context can save new tokens while the refresh fails, so the call reads
                   // the store before it gives up on the refused token.
+                  // An adopted session of another user runs the plugins' sign-in hooks, as a
+                  // restore does.
                   const stored = await context.session
-                    .reload()
+                    .reload({ hooks: true })
                     .catch(() => undefined)
                   return stored?.accessToken === token || !stored?.accessToken
                 }
