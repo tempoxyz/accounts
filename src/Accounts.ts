@@ -2413,6 +2413,8 @@ export function create<
   // Another API's refusal of the token still refreshes it, and the API's acceptance of it clears it.
   const refused = new Map<string, string>()
   const refusedLimit = 32
+  // The refusal check in progress for each API. A success of the API ends its check unrecorded.
+  const checking = new Map<string, symbol>()
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
@@ -3310,6 +3312,8 @@ export function create<
               Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
           )
             refused.delete(key)
+          // A check of an earlier refusal that ends after this success records nothing.
+          if (response.ok && !response.redirected) checking.delete(key)
           return response
         }
 
@@ -3318,6 +3322,10 @@ export function create<
         // If another call replaced the refused token already, the request sends its token.
         const current = context.session.get()
         if (!current?.refreshToken) return response
+        // Whether this call's refresh supplied the resend's token. A token that a refresh beside
+        // the call supplied never records a refusal, so a later refusal of it still refreshes, and
+        // a session that ended in between signs out.
+        let refreshed = false
         if (current.accessToken === token) {
           // An API that refused the token of a refresh refuses each token of the session, such as
           // an API of another audience, so the call refreshes no more for that API until the token
@@ -3333,6 +3341,7 @@ export function create<
             ),
           )
           if (failed) return response
+          refreshed = true
         }
         // A stream body reads once, so the call returns the first response. The refresh still ran,
         // so the next call sends the new token, and a refused refresh token ends the session.
@@ -3358,11 +3367,19 @@ export function create<
         // A resend that followed a redirect names the refusal of another API, so only the API of the
         // URL records it. The check clones the body before the call returns and reads the clone
         // after, so a slow body never delays the response. A late check records nothing once
-        // another call replaced its token.
-        if (resent.status === 401 && !resent.redirected)
-          void Api.refusesToken(resent).then(
+        // another call replaced its token, or the API accepted it.
+        if (!refreshed || resent.status !== 401 || resent.redirected)
+          return resent
+        const mark = Symbol()
+        checking.set(key, mark)
+        void Api.refusesToken(resent)
+          .then(
             (refuses) => {
-              if (!refuses || context.session.get()?.accessToken !== renewed)
+              if (
+                !refuses ||
+                checking.get(key) !== mark ||
+                context.session.get()?.accessToken !== renewed
+              )
                 return
               refused.delete(key)
               refused.set(
@@ -3375,6 +3392,9 @@ export function create<
             },
             () => undefined,
           )
+          .finally(() => {
+            if (checking.get(key) === mark) checking.delete(key)
+          })
         return resent
       },
       get: (parameters: Core.getSession.Parameters | Request = {}) => {
