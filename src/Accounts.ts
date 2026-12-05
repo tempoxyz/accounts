@@ -868,7 +868,7 @@ export type Accounts<
      *   - `invalid_origin`: The request came from an origin other than the redirect URI's.
      *   - `rejected`: Tempo ID refused the app or its request, or the user holds no Tempo Account
      *     and the app's first realm creates none. A third-party client ID, such as an origin,
-     *     rejects with status 400 before any authorization request. Sign in with `dialog.signIn`
+     *     rejects with status 400 before any authorization request, and `session.status` stays. Sign in with `dialog.signIn`
      *     or `redirect.signIn`, or from a `cli:` client ID with `device.signIn`.
      *   - `webauthn_required`: A passkey owns the Tempo Account, and the call has no `passkey`,
      *     the passkey's relying party does not cover the page, or the ceremony failed, with its
@@ -2680,20 +2680,62 @@ export function create<
       session.read(() =>
         // Enter the authorization synchronously before loading `Core`, so `session.settled()` and
         // `session.status` observe it at once.
-        context.session.authorize(async () => {
-          await context.session.load()
-          const change = context.session.change({ restore: true })
-          const Core = await loadCore().catch((error: unknown) =>
-            Api.unloaded(error, { noun: 'authorization' }),
-          )
-          const result = await Core.runAuthorize(context, {
-            ...parameters,
-            change,
-            renew: accessKey_option === undefined && merged.account !== false,
-          })
-          if (result instanceof RequestError) throw result
-          return result
-        }),
+        session.authorize(
+          async () => {
+            await context.session.load()
+            const change = context.session.change({ restore: true })
+            const Core = await loadCore().catch((error: unknown) =>
+              Api.unloaded(error, { noun: 'authorization' }),
+            )
+            const result = await Core.runAuthorize(context, {
+              ...parameters,
+              change,
+              renew: accessKey_option === undefined && merged.account !== false,
+            })
+            if (result instanceof RequestError) throw result
+            return result
+          },
+          {
+            // Tempo ID refuses the headless authorization of a third-party app, so the call rejects
+            // before the status of the authorization, and `session.status` shows no `pending`. The
+            // load settles a status that no read settled yet. An instance or a session for a
+            // resource sends no authorization, and `Core.runAuthorize` returns its held session.
+            // The load keeps an expired session, also one that expired after an earlier load, so
+            // the authorization renews it, and refuses the renewal of an access key without a
+            // signer with `missing_key`. A read that found the session expired keeps it as the
+            // renewing session, which renews the same way. A session or a renewing session in
+            // memory needs no load, so the authorization's load is the only read of the store. An
+            // authorization in progress, such as another tab's, can commit a session for a
+            // resource, so the call then waits for it as on any other client ID.
+            before:
+              ClientId.thirdParty(config.clientId) &&
+              [config.resource ?? []].flat().length === 0
+                ? async ({ contended }) => {
+                    if (contended) return
+                    // A page's startup read sets the stored session without settling the status,
+                    // so only a renewing session or a loaded one skips the load.
+                    const loaded =
+                      session.actor?.getSnapshot().context.loaded === true
+                    if (!session.renewing() && !(loaded && session.get()))
+                      await session.load({ expired: 'keep' })
+                    const current = session.get() ?? session.renewing()
+                    const renews =
+                      current !== undefined && Session.expired(current)
+                    const scoped =
+                      current?.accessToken !== undefined &&
+                      Api.grant(config, current.accessToken).resource !==
+                        undefined
+                    if (!renews && !scoped)
+                      throw new RequestError({
+                        code: 'invalid_request',
+                        message: ClientId.refusal(config.clientId),
+                        reason: 'rejected',
+                        status: 400,
+                      })
+                  }
+                : undefined,
+          },
+        ),
       ),
     chain: { get: chain.get, subscribe: chain.subscribe },
     config,
