@@ -3304,7 +3304,8 @@ export function create<
           // An API that accepts the token now refreshes again at its next refusal of it, and a check
           // of an earlier refusal that ends after this success records nothing. Only a success
           // counts as acceptance, since an outage such as a 503 says nothing of the token.
-          if (response.ok && !response.redirected) refused.accepted(key, token)
+          if (response.ok && reached(response, key))
+            refused.accepted(key, token)
           return response
         }
 
@@ -3321,7 +3322,7 @@ export function create<
           // An API that refused the token of a refresh refuses each token of the session, such as
           // an API of another audience, so the call refreshes no more for that API until the token
           // changes. A response that followed a redirect came from another API, so it refreshes.
-          if (!response.redirected && refused.refuses(key, token))
+          if (reached(response, key) && refused.refuses(key, token))
             return response
           // A refused refresh token ends the session, and the call returns the first response.
           const failed = await until(
@@ -3365,7 +3366,7 @@ export function create<
           throw error
         })
         // A success of the resend is the API's acceptance of the token, as for the first response.
-        if (resent.ok && !resent.redirected) refused.accepted(key, renewed)
+        if (resent.ok && reached(resent, key)) refused.accepted(key, renewed)
         // A resend that followed a redirect names the refusal of another API, so only the API of the
         // URL records it, and a resend whose token another call replaced records nothing, so it never
         // replaces the record of the new token. The check clones the body before the call returns and
@@ -3374,7 +3375,7 @@ export function create<
         if (
           !finish ||
           resent.status !== 401 ||
-          resent.redirected ||
+          !reached(resent, key) ||
           context.session.get()?.accessToken !== renewed
         ) {
           finish?.(false)
@@ -4228,6 +4229,16 @@ function apiOf(url: string | URL): string {
   } catch {
     return ''
   }
+}
+
+/**
+ * Returns whether `response` came from the API of `key`, and not from a redirect to another URL.
+ * React Native's fetch never sets `redirected`, so the URL of the response, when it has one, names
+ * the API too.
+ */
+function reached(response: Response, key: string): boolean {
+  if (response.redirected) return false
+  return !response.url || apiOf(response.url) === key
 }
 
 /**
