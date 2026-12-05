@@ -976,6 +976,17 @@ export type Accounts<
        * nothing, since Tempo ID revoked the app's tokens. A failed erasure of the stored session
        * rejects.
        *
+       * If Tempo ID refuses the session's live access token with `invalid_token`, and the token
+       * targets Tempo ID alone, the call refreshes the tokens once and disconnects again. If Tempo
+       * ID refuses the refresh token too, the session ends, and the status is `signedOut`.
+       *
+       * @throws {SignedOutError} Without a session, when Tempo ID refuses both the access token and
+       *   its refresh token (with the refresh's `RequestError` as `cause`), when the session ends
+       *   during the refresh (with the disconnection's refusal as `cause`), or when another user
+       *   signs in during the refresh.
+       * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
+       *   after it fails without an end of the session, with the refresh's error, as
+       *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the disconnection receives
        *   no response, such as offline. `cause` holds the platform's error. The session stays.
        *   Disconnect again.
@@ -994,6 +1005,17 @@ export type Accounts<
        * first, with each one's `holder`, `{ kind: 'app' }`, or `{ kind: 'api', identifier, name }`
        * for an API that holds it for the connection.
        *
+       * If Tempo ID refuses the session's live access token with `invalid_token`, and the token
+       * targets Tempo ID alone, the call refreshes the tokens once and reads again. If Tempo ID
+       * refuses the refresh token too, the session ends, and the status is `signedOut`.
+       *
+       * @throws {SignedOutError} Without a session, when Tempo ID refuses both the access token and
+       *   its refresh token (with the refresh's `RequestError` as `cause`), when the session ends
+       *   during the refresh (with the read's refusal as `cause`), or when another user signs in
+       *   during the refresh.
+       * @throws {RequestError} When Tempo ID refuses the session's access token, and the refresh
+       *   after it fails without an end of the session, with the refresh's error, as
+       *   `session.refresh` throws it.
        * @throws {RequestError} With `server_error` and status 0, when the read receives no
        *   response, such as offline. `cause` holds the platform's error. Read the connection again.
        *
@@ -2165,7 +2187,6 @@ export function create<
       () => undefined,
     )
   }
-
   const session = InternalSession.create({
     chainId: chain.get,
     enabled,
@@ -2486,6 +2507,10 @@ export function create<
   }
 
   async function accessTokenFor(captured?: Session.Any) {
+    return (await accessTokenSessionFor(captured)).token
+  }
+
+  async function accessTokenSessionFor(captured?: Session.Any) {
     await context.session.load()
     const renewing = captured ?? context.session.renewing()
     // An authorization in progress, such as the renewal of an expired access key, sets the session,
@@ -2502,8 +2527,9 @@ export function create<
       throw new SignedOutError()
     if (Session.guest(current)) throw new GuestSessionError()
     if (Session.local(current)) throw new LocalSessionError()
-    const token = await (async () => {
-      if (current.expiresAt - 30_000 > Date.now()) return current.accessToken
+    const resolved = await (async () => {
+      if (current.expiresAt - 30_000 > Date.now())
+        return { session: current, token: current.accessToken }
       refreshing ??= Refresh.refresh(context, { margin: 30_000 }).finally(
         () => {
           refreshing = undefined
@@ -2513,7 +2539,7 @@ export function create<
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
         refreshing.catch(() => undefined)
-        return current.accessToken
+        return { session: current, token: current.accessToken }
       }
       // The refresh reloads the store, so without new tokens the instance holds the session that
       // another context saved there, or none after its sign-out.
@@ -2540,13 +2566,13 @@ export function create<
       const margin = latest.refreshToken ? 0 : 5_000
       if (latest.expiresAt - margin <= Date.now())
         throw new SignedOutError({ expired: !latest.refreshToken })
-      return latest.accessToken
+      return { session: latest, token: latest.accessToken }
     })()
 
     // Every API refuses a token that another DPoP key binds, so the call sends no request. A session
     // without a refresh token returns its own token near expiry, so the check covers it too.
-    Api.checkBound(config, { accessToken: token })
-    return token
+    Api.checkBound(config, { accessToken: resolved.token })
+    return resolved
   }
 
   // The connections load at their first call, so a page's bundle holds no token verifier.
@@ -2600,6 +2626,80 @@ export function create<
     (rotating ??= Refresh.refresh(context).finally(() => {
       rotating = undefined
     }))
+
+  /**
+   * Runs `fn` with `initial`'s live access token. If Tempo ID refuses a Tempo ID-audience access
+   * token with `invalid_token`, refreshes once and retries for the same user and audience, or
+   * throws `SignedOutError` when Tempo ID refuses the refresh token too.
+   */
+  async function withFreshToken<value>(
+    initial: { session: Session.Any; token: string },
+    fn: (token: string, session: Session.Any) => Promise<value>,
+  ): Promise<value> {
+    // Re-check the live session before dispatching so a sign-out or user switch while the lazy
+    // account actions chunk loaded never sends a superseded session's access token.
+    const active = context.session.get()
+    if (
+      !active ||
+      !Session.tempoId(active) ||
+      !sameSession(active, { other: initial.session })
+    )
+      throw new SignedOutError()
+    const refreshed =
+      active.accessToken !== initial.token &&
+      active.expiresAt - 5_000 > Date.now()
+    const started = refreshed ? active : initial.session
+    const token = refreshed ? active.accessToken : initial.token
+    if (refreshed) Api.checkBound(config, { accessToken: token })
+    const subject = Session.subject(started)
+    return await fn(token, started).catch(async (error: unknown) => {
+      // Tempo ID refuses a live access token when the device clock lags or the user's Tempo ID
+      // session ended elsewhere. One refresh separates the two cases, as `account.get` does.
+      // Tokens issued for an external resource are always refused on Tempo ID's own routes, and
+      // a refreshed token keeps the same audience, so skip refreshing them.
+      if (
+        !(error instanceof RequestError) ||
+        error.reason !== 'invalid_token' ||
+        Api.grant(config, token).resource
+      )
+        throw error
+      const current = context.session.get()
+      if (!current) throw new SignedOutError({ cause: error })
+      if (Session.subject(current) !== subject) throw new SignedOutError()
+      const replaced = current.accessToken !== token
+      if (
+        !replaced ||
+        (current.expiresAt !== undefined &&
+          current.expiresAt - 5_000 <= Date.now())
+      ) {
+        if (!current.refreshToken)
+          throw replaced ? new SignedOutError({ expired: true }) : error
+        if (session.refreshBlocked()) throw error
+        const refusal = await refresh().then(
+          () => undefined,
+          (refusal: unknown) => refusal,
+        )
+        if (refusal === undefined) {
+          if (!context.session.get()) throw new SignedOutError({ cause: error })
+        } else if (endedBy(refusal)) {
+          throw new SignedOutError({ cause: refusal })
+        } else {
+          throw refusal
+        }
+      }
+      const latest = context.session.get()
+      if (!latest || Session.subject(latest) !== subject)
+        throw new SignedOutError()
+      const renewed = latest.accessToken
+      if (
+        !renewed ||
+        renewed === token ||
+        !Api.sameAudience(token, { other: renewed })
+      )
+        throw error
+      return await fn(renewed, latest)
+    })
+  }
 
   /** Returns the user's Tempo Account, and saves one that the session's access token read. */
   const getAccount = async (parameters: Core.getAccount.Parameters = {}) => {
@@ -2699,20 +2799,26 @@ export function create<
     config,
     connection: {
       async disconnect() {
-        const token = await accessToken()
-        const started = context.session.get()
-        // Only the session that holds the sent access token lost its tokens at the disconnection.
-        // Another user's sign-in that commits before the read keeps its refresh token live.
-        const revoked =
-          started && started.accessToken === token
-            ? started.refreshToken
-            : undefined
-        const result = await (
-          await loadAccountActions().catch((error: unknown) =>
+        // Capture the active or renewing session before loading account actions so a concurrent
+        // session change during the chunk load cannot disconnect another session.
+        const captured = context.session.renewing() ?? context.session.get()
+        if (!captured && context.session.status.get().status === 'signedOut')
+          throw new SignedOutError()
+        const [AccountActions, initial] = await Promise.all([
+          loadAccountActions().catch((error: unknown) =>
             Api.unloaded(error, { noun: 'disconnection' }),
-          )
-        ).disconnect(config, {
-          accessToken: token,
+          ),
+          accessTokenSessionFor(captured),
+        ])
+        let started: Session.Any | undefined
+        let revoked: string | undefined
+        const result = await withFreshToken(initial, (token, current) => {
+          started = current
+          // Only the session that holds the sent access token lost its tokens at the disconnection.
+          // Another user's sign-in that commits before the read keeps its refresh token live.
+          revoked =
+            current.accessToken === token ? current.refreshToken : undefined
+          return AccountActions.disconnect(config, { accessToken: token })
         })
         // Tempo ID revoked every token of the app for the user, so a session of the user ends here
         // too. A session of another user, which a sign-in committed during the request, stays. A
@@ -2734,12 +2840,17 @@ export function create<
         // Capture the active or renewing session before loading account actions so a concurrent
         // session change during the chunk load cannot supply another session's access token.
         const captured = context.session.renewing() ?? context.session.get()
-        const AccountActions = await loadAccountActions().catch(
-          (error: unknown) => Api.unloaded(error, { noun: 'connection read' }),
+        if (!captured && context.session.status.get().status === 'signedOut')
+          throw new SignedOutError()
+        const [AccountActions, initial] = await Promise.all([
+          loadAccountActions().catch((error: unknown) =>
+            Api.unloaded(error, { noun: 'connection read' }),
+          ),
+          accessTokenSessionFor(captured),
+        ])
+        return await withFreshToken(initial, (token) =>
+          AccountActions.connection(config, { accessToken: token }),
         )
-        return AccountActions.connection(config, {
-          accessToken: await accessTokenFor(captured),
-        })
       },
     },
     connections: {
@@ -3278,11 +3389,11 @@ export function create<
             Api.unloaded(error, { noun: 'request' }),
           ),
         )
-        const token = await until(accessTokenFor(captured))
+        const initial = await until(accessTokenSessionFor(captured))
+        const token = initial.token
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
-        const started = context.session.get()
-        const subject = started && Session.subject(started)
+        const subject = Session.subject(initial.session)
         const response = await Actions.fetch(config, {
           ...parameters,
           accessToken: token,
@@ -3534,7 +3645,7 @@ export function create<
       })
     if (!keeps(session.get())) return
     void session
-      .exclusive(async () => {
+      .exclusive(async (hold) => {
         const [latest, stored] = await Promise.all([
           session.reload(),
           chain.stored(),
@@ -3542,7 +3653,9 @@ export function create<
         // A guest session holds its own account, which no read replaces.
         if (!latest || Session.guest(latest) || !keeps(latest)) return
         if (stored !== chainId) return
-        await session.change({ update: true }).commit({ ...latest, account })
+        await session
+          .change({ hold, update: true })
+          .commit({ ...latest, account })
       })
       .catch(() => undefined)
   }
@@ -3580,7 +3693,7 @@ export function create<
         chainId,
       })
       if (!account) return
-      await session.exclusive(async () => {
+      await session.exclusive(async (hold) => {
         const latest = await session.reload()
         if (
           !latest ||
@@ -3591,7 +3704,9 @@ export function create<
           chain.get() !== chainId
         )
           return
-        await session.change({ update: true }).commit({ ...latest, account })
+        await session
+          .change({ hold, update: true })
+          .commit({ ...latest, account })
       })
     })().catch(() => undefined)
   }
@@ -3648,7 +3763,7 @@ export function create<
         // moved session restores the earlier selection, so the store never pairs the selected chain
         // with the earlier chain's session.
         await session
-          .exclusive(async () => {
+          .exclusive(async (hold) => {
             const latest = await session.reload()
             // A guest session's account is the same on every chain.
             if (!latest || Session.guest(latest)) return
@@ -3668,7 +3783,7 @@ export function create<
             })()
             if (next === latest) return
             await session
-              .change({ update: true })
+              .change({ hold, update: true })
               .commit(next)
               .catch(async (error: unknown) => {
                 // A session that replaced the moved one during the save, such as a sign-in, holds
@@ -3684,7 +3799,7 @@ export function create<
                 // The commit sets the moved session before its save, so the instance takes the
                 // earlier session back, beside the earlier selection.
                 await session
-                  .change({ update: true })
+                  .change({ hold, update: true })
                   .commit(latest)
                   .catch(() => undefined)
                 throw error
