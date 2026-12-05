@@ -441,8 +441,20 @@ export function create(options: create.Options): create.ReturnType {
             type: 'response',
           }
 
+    // A refused sign-in returns to the page with `error` and marks the browser, so a page never
+    // redirects again from it. An `error` without the mark, such as one in a typed URL, counts not.
+    // A browser that sends no cookie completes no sign-in, so its `error` stops the redirect too.
+    const failed =
+      url.searchParams.has('error') &&
+      (!request.headers.has('cookie') ||
+        BackendCookie.get(request, {
+          name: BackendCookie.names.failed,
+          scope,
+        }) !== undefined)
+
     // A browser with Tempo ID's session grant signs in on this request, with no redirect. A refusal,
     // such as a grant of an ended session, falls back to the redirect.
+    // A refused sign-in's callback keeps its refusal, so the grant overrides no denial.
     // A silent page that a refused check marked waits for the mark's end, as its own check does.
     const throttled =
       mode === 'silent' &&
@@ -450,6 +462,7 @@ export function create(options: create.Options): create.ReturnType {
     const grant =
       options.sessionGrant &&
       navigation(request) &&
+      !failed &&
       !signedOut(request, { scope }) &&
       !throttled
         ? grantOf(request)
@@ -466,6 +479,8 @@ export function create(options: create.Options): create.ReturnType {
           throw error
         })
       if (exchanged) {
+        // A cookie whose read the store refused names a session that the grant replaces, as a callback does.
+        await replace(request, { id: exchanged.session.id })
         // The response sets a live session cookie, so no shared cache keeps it.
         const headers = new Headers({ 'cache-control': 'private, no-store' })
         headers.append(
@@ -495,16 +510,6 @@ export function create(options: create.Options): create.ReturnType {
       options.returnTo === undefined
         ? page
         : returnTo(options.returnTo, { origin: url.origin })
-    // A refused sign-in returns to the page with `error` and marks the browser, so a page never
-    // redirects again from it. An `error` without the mark, such as one in a typed URL, counts not.
-    // A browser that sends no cookie completes no sign-in, so its `error` stops the redirect too.
-    const failed =
-      url.searchParams.has('error') &&
-      (!request.headers.has('cookie') ||
-        BackendCookie.get(request, {
-          name: BackendCookie.names.failed,
-          scope,
-        }) !== undefined)
     if (mode === 'silent') {
       if (
         !navigation(request) ||
