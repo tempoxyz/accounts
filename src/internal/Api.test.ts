@@ -9,10 +9,13 @@
 import { decodeJwt } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
+import { createActor } from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
 import * as Polyfill from 'whatwg-fetch'
 import * as Accounts from '../Accounts.js'
 import type { RequestError } from '../Accounts.js'
 import * as Api from './Api.js'
+import { machines } from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
 import * as Dpop from './Dpop.js'
 
@@ -849,4 +852,157 @@ describe('tokenHeaders', () => {
       ]
     `)
   })
+})
+
+describe('machines.refusal', () => {
+  const first = Symbol('first')
+  const second = Symbol('second')
+
+  test('records the refusal of the token of a check, until the API answers that token with a success', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: first, type: 'check.refused' })
+    const refused = actor.getSnapshot()
+    actor.send({ digest: '0x2', type: 'token.accepted' })
+    const other = actor.getSnapshot().value
+    actor.send({ digest: '0x1', type: 'token.accepted' })
+
+    expect(refused.value).toMatchInlineSnapshot(`"refused"`)
+    expect(machines.refuses(refused, '0x1')).toBe(true)
+    expect(machines.refuses(refused, '0x2')).toBe(false)
+    expect(other).toMatchInlineSnapshot(`"refused"`)
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
+    expect(actor.getSnapshot().context).toMatchInlineSnapshot(`
+      {
+        "checks": [],
+        "digest": undefined,
+      }
+    `)
+  })
+
+  test('records nothing for a check that ends after a success of its token', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ digest: '0x1', type: 'token.accepted' })
+    actor.send({ check: first, type: 'check.refused' })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
+  })
+
+  test('records only the latest check, when an earlier check ends after it started', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, digest: '0x2', type: 'check.start' })
+    actor.send({ check: first, type: 'check.refused' })
+    const late = actor.getSnapshot().value
+    actor.send({ check: second, type: 'check.refused' })
+
+    expect(late).toMatchInlineSnapshot(`"checking"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(false)
+    expect(machines.refuses(actor.getSnapshot(), '0x2')).toBe(true)
+  })
+
+  test('records the refusal that one check of a token finds, when another check of that token found none', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, type: 'check.ended' })
+    const pending = actor.getSnapshot().value
+    actor.send({ check: first, type: 'check.refused' })
+
+    expect(pending).toMatchInlineSnapshot(`"checking"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
+  })
+
+  test('keeps the refusal of a token, when a later check of that token finds none', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: first, type: 'check.refused' })
+    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, type: 'check.ended' })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"refused"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
+  })
+
+  test('records nothing for a check that found no refusal', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: first, type: 'check.ended' })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(false)
+  })
+
+  test('reaches every state along its shortest paths, handles every event type, and ends in no transient state', () => {
+    const snapshots = getShortestPaths(machines.refusal, traversal).map(
+      (path) => path.state,
+    )
+
+    const reached = new Set(snapshots.map((snapshot) => snapshot.value))
+    const handled = new Set(
+      snapshots.flatMap((snapshot) =>
+        traversal
+          .events(snapshot)
+          .filter((event) => snapshot.can(event))
+          .map((event) => event.type),
+      ),
+    )
+
+    expect([...reached].sort()).toMatchInlineSnapshot(`
+      [
+        "checking",
+        "idle",
+        "refused",
+      ]
+    `)
+    expect([...handled].sort()).toEqual(Object.keys(events).sort())
+    for (const snapshot of snapshots)
+      expect(snapshot.matches('idle')).toBe(
+        snapshot.context.digest === undefined,
+      )
+  })
+
+  /** The events of each type that the runner sends from a snapshot. */
+  const events: {
+    [type in machines.refusal.Event['type']]: (
+      snapshot: machines.refusal.Snapshot,
+    ) => readonly machines.refusal.Event[]
+  } = {
+    'check.ended': (snapshot) =>
+      snapshot.context.checks.map((check) => ({ check, type: 'check.ended' })),
+    'check.refused': (snapshot) =>
+      snapshot.context.checks.map((check) => ({
+        check,
+        type: 'check.refused',
+      })),
+    'check.start': (snapshot) =>
+      snapshot.context.checks.includes(second)
+        ? []
+        : snapshot.context.checks.includes(first)
+          ? [
+              { check: second, digest: '0x1', type: 'check.start' },
+              { check: second, digest: '0x2', type: 'check.start' },
+            ]
+          : [{ check: first, digest: '0x1', type: 'check.start' }],
+    'token.accepted': () => [{ digest: '0x1', type: 'token.accepted' }],
+  }
+
+  /** The traversal of the machine's graph. */
+  const traversal = {
+    events: (snapshot: machines.refusal.Snapshot) =>
+      Object.values(events).flatMap((fn) => fn(snapshot)),
+    serializeState: (snapshot: machines.refusal.Snapshot) =>
+      JSON.stringify([
+        snapshot.value,
+        snapshot.context.checks.length,
+        snapshot.context.digest,
+      ]),
+  }
 })
