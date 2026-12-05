@@ -581,7 +581,8 @@ export declare namespace device {
     /**
      * The funding hint of the grant. In the `viem` plugin's retry, it is the balance that the
      * account must hold for the transaction, not the shortfall. In a guest payment's `fundGuest`, it
-     * is the amount that the guest account lacks. Absent for a grant without a funding hint.
+     * is the amount that the guest account lacks, as `Actions.guest.funding` returns it: if the quote
+     * names no shortfall token, it is the payment's amount. Absent for a grant without a funding hint.
      */
     funding?: Funding.Funding | undefined
     /** The code that the user enters on the device page, such as `BCDF-GHJK`. */
