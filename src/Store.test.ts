@@ -194,6 +194,61 @@ describe('Store.memory', () => {
     expect(await store.getItem('names')).toMatchInlineSnapshot(`undefined`)
   })
 
+  test('runs `fn` of an update again if a getter of its value writes the key during the clone', async () => {
+    const store = Store.memory()
+    const reads: unknown[] = []
+    let written = false
+
+    const result = await store.update!('names', (value) => {
+      reads.push(value)
+      return {
+        result: value,
+        value: {
+          // The clone reads the getter, which writes the key once.
+          get names() {
+            if (!written) {
+              written = true
+              void store.update!('names', () => ({
+                result: undefined,
+                value: { names: ['other'] },
+              }))
+            }
+            return [
+              ...((value as { names: string[] } | undefined)?.names ?? []),
+              'first',
+            ]
+          },
+        },
+      }
+    })
+
+    expect(reads).toMatchInlineSnapshot(`
+      [
+        undefined,
+        {
+          "names": [
+            "other",
+          ],
+        },
+      ]
+    `)
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "names": [
+          "other",
+        ],
+      }
+    `)
+    expect(await store.getItem('names')).toMatchInlineSnapshot(`
+      {
+        "names": [
+          "other",
+          "first",
+        ],
+      }
+    `)
+  })
+
   test('rejects a write of a value that a structured clone refuses, such as a function, and keeps the entry as it was', async () => {
     const store = Store.memory()
     await store.setItem('session', { refreshToken: 'refresh' })

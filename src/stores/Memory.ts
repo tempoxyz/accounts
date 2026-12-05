@@ -67,7 +67,7 @@ export function create(): Store.Store {
     setItem(key, value, options = {}) {
       // A refused clone rejects the write, and keeps the entry as it was.
       try {
-        write(key, { expiresAt: options.expiresAt, value })
+        write(key, { expiresAt: options.expiresAt, value: clone(value) })
         return Promise.resolve()
       } catch (error) {
         return Promise.reject(error)
@@ -81,34 +81,42 @@ export function create(): Store.Store {
       return Promise.resolve(entry.value)
     },
     // The read, `fn`, and the write run in one synchronous step. No other call of the process runs
-    // between them, so the write always lands on the value that `fn` read.
+    // between them, so the write lands on the value that `fn` read.
     update(key, fn) {
       try {
-        const entry = entries.get(key)
-        const current =
-          entry && !Expiry.expired(entry) ? clone(entry.value) : undefined
-        const { expiresAt, result, value } = fn(current)
-        if (value === undefined) entries.delete(key)
-        else write(key, { expiresAt, value })
-        return Promise.resolve(result)
+        while (true) {
+          const entry = entries.get(key)
+          const current =
+            entry && !Expiry.expired(entry) ? clone(entry.value) : undefined
+          const { expiresAt, result, value } = fn(current)
+          const copy = value === undefined ? undefined : clone(value)
+          // The clone runs the getters of `value`, and a getter can write `key`. Then `fn` runs
+          // again on the new entry, as `Store.update` allows.
+          if (entries.get(key) !== entry) continue
+          if (copy === undefined) entries.delete(key)
+          else write(key, { expiresAt, value: copy })
+          return Promise.resolve(result)
+        }
       } catch (error) {
         return Promise.reject(error)
       }
     },
   }
 
-  /** Writes a clone of `value` at `key`. Throws for a value that a structured clone refuses. */
+  /**
+   * Writes `value`, a clone that the caller made, at `key`. At the sweep size, the write first
+   * deletes the expired entries.
+   */
   function write(
     key: string,
     options: { expiresAt: number | undefined; value: unknown },
   ) {
     const { expiresAt, value } = options
-    const copy = clone(value)
     if (entries.size >= sweepAt) {
       for (const [name, entry] of entries)
         if (Expiry.expired(entry)) entries.delete(name)
       sweepAt = Math.max(64, entries.size * 2)
     }
-    entries.set(key, { expiresAt, value: copy })
+    entries.set(key, { expiresAt, value })
   }
 }
