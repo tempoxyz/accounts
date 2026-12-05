@@ -162,6 +162,12 @@ export class StoreRequiredError extends Error {
  * process's, connects with no sign-in. A session without an access key receives the Tempo Account
  * that Tempo ID selects for the app, as `accounts.account.get` returns it.
  *
+ * On a page of a first-party app, wagmi's `reconnect` renews a stored session whose access key
+ * expired with `accounts.authorize`, as the `react` plugin's first render does. The renewal
+ * requests the expired access key's limits again, and shows no sign-in. If it fails, such as
+ * without a Tempo ID session in the browser, wagmi stays disconnected. A page without a stored
+ * session sends no request.
+ *
  * wagmi's actions use the instance's Viem client, so they sign as the `viem` plugin does. The
  * access key signs transactions, messages, and typed data. The account's owner signs messages and
  * typed data for a session without an access key. The client's account throws
@@ -761,6 +767,11 @@ type SavedOptions = {
    * `chainId`, so the instance's first load is current. Defaults to `false`.
    */
   created?: boolean | undefined
+  /**
+   * Whether the read renews a stored session whose access key expired, as wagmi's `reconnect`
+   * does on a page of a first-party app. Defaults to `false`.
+   */
+  renew?: boolean | undefined
 }
 
 /** The `signIn` of a sign-in plugin's namespace. */
@@ -1505,9 +1516,19 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
      * restore with `reauthorize`, so wagmi stays reconnecting while the status is `pending` or
      * `reauthorizing`.
      */
-    async function restored(): Promise<Session.Any | undefined> {
+    async function restored(
+      options: Pick<SavedOptions, 'renew'> = {},
+    ): Promise<Session.Any | undefined> {
       const instance = getInstance()
-      const session = await instance.session.get()
+      // On a page of a first-party app, as the `react` plugin's first render does, wagmi's
+      // `reconnect` renews a stored session whose access key expired. Every other read empties it.
+      const renews =
+        options.renew &&
+        typeof document !== 'undefined' &&
+        !ClientId.thirdParty(instance.config.clientId)
+      const session = await instance.session.get(
+        renews ? { reauthorize: renew } : {},
+      )
       const { actor } = instance.session
       if (session || !actor) return session
       // `waitFor` resolves at once for a snapshot that is settled already.
@@ -1517,6 +1538,21 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           snapshot.matches('signedIn') || snapshot.matches('signedOut'),
       )
       return instance.session.status.get().session
+    }
+
+    /**
+     * Renews the stored session whose access key expired, with the same access key's limits, and
+     * returns the new session. Without such a session, it sends no request, so a page without a
+     * session stays signed out. A failed renewal returns `undefined`, and wagmi stays disconnected.
+     */
+    async function renew(): Promise<Session.Any | undefined> {
+      if (!context!.session.renewing()) return undefined
+      const result = await getInstance()
+        .authorize()
+        .catch(() => undefined)
+      if (!result) return undefined
+      const { upgradeAvailable: _, ...session } = result
+      return session
     }
 
     /**
@@ -1538,7 +1574,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         created && actor
           ? !InternalSession.machines.loaded(actor.getSnapshot())
           : false
-      const session = await restored()
+      const session = await restored(options)
       if (typeof document !== 'undefined') return session
       if (loading || options.created) return session
       // A held session can be stale: another context can end it, or save one that replaces it.
@@ -1741,7 +1777,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         settle(() => getProvider(parameters.chainId)),
       id: 'tempoId',
       async isAuthorized() {
-        const session = await saved()
+        const session = await saved({ renew: true })
         if (!session) return false
         return !foreign(session)
       },
