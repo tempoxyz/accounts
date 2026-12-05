@@ -4157,27 +4157,42 @@ const reserved = new Set([
 ])
 
 /**
- * Returns the error of an aborted `signal`: its `reason`, or an `AbortError`. React Native's
- * `AbortSignal` holds no `reason`, and its `fetch` rejects an abort with an `AbortError` too.
- */
-/**
  * The origin of a `session.fetch` URL, which keys the access tokens that each API refused. A
- * relative URL resolves against the page. Outside a page, or for a malformed URL, the key is empty,
- * as such a request throws before it reaches an API.
+ * relative or malformed URL resolves against the page. Outside a page, such a URL keys as empty, as
+ * its request throws before it reaches an API.
  */
 function originOf(url: string | URL): string {
-  let base: string | undefined
+  // As the fetch action reads it, a URL with a scheme parses alone, so a URL such as
+  // `https:api.example.com` names its own host, not the page's. As the URL parser does, the check
+  // drops every tab and newline, and skips leading C0 controls and spaces.
+  const text = String(url).replace(/[\t\n\r]/g, '')
+  let index = 0
+  while (text.charCodeAt(index) <= 0x20) index++
+  const page = () => {
+    try {
+      // The getter of `location` throws in Deno without `--location`.
+      return globalThis.location?.href
+    } catch {
+      return undefined
+    }
+  }
   try {
-    // `location`'s getter throws in Deno without `--location`.
-    base = globalThis.location?.href
-  } catch {}
+    if (/^[a-z][a-z\d+.-]*:/i.test(text.slice(index)))
+      return new URL(url).origin
+  } catch {
+    // A malformed URL with a scheme resolves against the page, as the fetch action resolves it.
+  }
   try {
-    return new URL(url, base).origin
+    return new URL(url, page()).origin
   } catch {
     return ''
   }
 }
 
+/**
+ * Returns the error of an aborted `signal`: its `reason`, or an `AbortError`. React Native's
+ * `AbortSignal` holds no `reason`, and its `fetch` rejects an abort with an `AbortError` too.
+ */
 function aborted(signal: AbortSignal): unknown {
   if (signal.reason !== undefined) return signal.reason
   const error = new Error('The operation was aborted.')
