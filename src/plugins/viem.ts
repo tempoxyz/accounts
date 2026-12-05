@@ -3473,8 +3473,8 @@ export declare namespace viem {
     | {
         /**
          * An access key that the chain does not hold, expired, or revoked, signs in for a new one
-         * with the same limits and scopes: the node's `KeyNotFound`, `KeyExpired`, and
-         * `KeyAlreadyRevoked`. The embedded sign-in shows. An expired access key renews with no
+         * with the same limits and scopes: the node's `ExpiryInPast`, `KeyNotFound`, `KeyExpired`,
+         * and `KeyAlreadyRevoked`. The embedded sign-in shows. An expired access key renews with no
          * screen first.
          *
          * A session with an access key on another chain, such as after `accounts.switchChain`,
