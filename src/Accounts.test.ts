@@ -3489,6 +3489,114 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('keeps the refusal of a newer token, when a call resumes from the cancel of its first body after another call refreshed', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    // The cancel of the first response body waits, so another call refreshes in between.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let cancels = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(request.method + ' ' + pathname)
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token-' + refreshes,
+              expires_in: 300,
+              refresh_token: 'refresh-token-' + refreshes,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          request.method +
+            ' ' +
+            pathname +
+            ' ' +
+            request.headers.get('authorization'),
+        )
+        const headers = {
+          'content-type': 'application/json',
+          'www-authenticate': 'Bearer error="invalid_token"',
+        }
+        if (requests.length === 1)
+          return Promise.resolve(
+            new Response(
+              new ReadableStream({
+                cancel: () => {
+                  cancels++
+                  return released
+                },
+              }),
+              { headers, status: 401 },
+            ),
+          )
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'invalid_token' }), {
+            headers,
+            status: 401,
+          }),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const url = 'https://app.example.com/api'
+    const pending = accounts.session.fetch({ url })
+    await expect.poll(() => cancels).toBe(1)
+    // Another call refreshes, and the API refuses the token of its refresh.
+    const statuses = [(await accounts.session.fetch({ url })).status]
+    await new Promise((resolve) => setTimeout(resolve))
+    release()
+    statuses.push((await pending).status)
+    await new Promise((resolve) => setTimeout(resolve))
+    // The API refused the session's token after a refresh, so the call refreshes no more.
+    statuses.push((await accounts.session.fetch({ url })).status)
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /api Bearer access-token",
+          "POST /oauth2/token",
+          "GET /api Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /api Bearer access-token-2",
+          "GET /api Bearer access-token-1",
+          "GET /api Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          401,
+          401,
+        ],
+      }
+    `)
+  })
+
   test('reads the refusal record of the URL that a relative request reached, when the page changes its path during the request', async () => {
     const store = Store.memory()
     const name =
