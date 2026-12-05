@@ -725,7 +725,7 @@ describe('authorize', () => {
       ]
     `)
   })
-  test('returns the session for a resource that another context commits while it holds the authorization of a third-party app', async () => {
+  test('returns the session for a resource that another context commits while it holds the authorization of a third-party app, which `session.settled` waits for', async () => {
     const payload = Base64.fromString(
       JSON.stringify({
         aud: 'https://mcp.example/mcp',
@@ -740,6 +740,14 @@ describe('authorize', () => {
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            settled: () => context.session.settled(),
+          }),
+          id: 'test',
+        }),
+      ],
       store,
       url: 'http://127.0.0.1:9',
     })
@@ -763,6 +771,8 @@ describe('authorize', () => {
     void result.finally(() => {
       settled = true
     })
+    // A plugin reads the session after the call, so it waits for the authorization.
+    const waited = accounts.test.settled()
     await expect
       .poll(
         async () =>
@@ -785,8 +795,15 @@ describe('authorize', () => {
     })
     release()
 
-    expect(await result).toMatchInlineSnapshot(`true`)
+    expect({ result: await result, waited: await waited })
+      .toMatchInlineSnapshot(`
+      {
+        "result": true,
+        "waited": true,
+      }
+    `)
   })
+
   test('reads the store once for a third-party renewal that a read kept as renewing', async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',

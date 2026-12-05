@@ -1654,6 +1654,20 @@ export function create(options: create.Options): create.ReturnType {
   const authorizations = new Set<Promise<void>>()
 
   /**
+   * Resolves with whether another instance on the store holds or waits for the lock of an
+   * authorization, through its Web Lock, such as another tab's restore. It reads no store.
+   */
+  async function contended() {
+    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
+      ?.locks
+    if (!locks || !writes) return false
+    const { held = [], pending = [] } = await locks.query()
+    return [...held, ...pending].some(
+      (lock) => lock.name === `${name}:authorize`,
+    )
+  }
+
+  /**
    * Runs `fn`, an authorization, while no authorization of another instance on the store runs, such
    * as another tab's restore of the same Tempo ID session. An authorization that waited reads the
    * store first, so a session that the other one saved returns with no request, and runs the plugins'
@@ -1736,35 +1750,52 @@ export function create(options: create.Options): create.ReturnType {
   return {
     actor,
     async authorize(fn, options = {}) {
-      const { lock = true } = options
-      if (!actor) return await fn()
+      const { before, lock = true } = options
+      if (!actor) {
+        await before?.({ contended: false })
+        return await fn()
+      }
       // Only the first authorization of the instance takes the lock. A nested one, or one beside
       // another, runs as it is, since the one that holds the lock can wait for it.
       const first = authorizations.size === 0 && context().delegations === 0
-      actor.send({ type: 'authorize.start' })
-      const promise = first && lock ? serialized(fn) : fn()
-      const entry = promise.then(
-        () => undefined,
-        () => undefined,
-      )
-      authorizations.add(entry)
-      try {
-        return await promise
-      } finally {
+      if (before) {
+        // The authorization counts at once, so `settled` and the reads wait for it, also while
+        // `before` runs, which holds no status.
+        let settle = () => {}
+        const entry = new Promise<void>((resolve) => {
+          settle = resolve
+        })
+        authorizations.add(entry)
+        try {
+          await before({ contended: !first || (await contended()) })
+        } catch (error) {
+          authorizations.delete(entry)
+          settle()
+          throw error
+        }
+        // The authorization replaces the entry in the same turn, so `settled` waits on.
+        const result = run()
         authorizations.delete(entry)
-        actor.send({ type: 'authorize.end' })
+        void result.then(settle, settle)
+        return await result
       }
-    },
-    async contended() {
-      if (authorizations.size > 0) return true
-      const locks = (
-        globalThis.navigator as { locks?: LockManager } | undefined
-      )?.locks
-      if (!locks || !writes) return false
-      const { held = [], pending = [] } = await locks.query()
-      return [...held, ...pending].some(
-        (lock) => lock.name === `${name}:authorize`,
-      )
+      return await run()
+
+      async function run() {
+        actor!.send({ type: 'authorize.start' })
+        const promise = first && lock ? serialized(fn) : fn()
+        const entry = promise.then(
+          () => undefined,
+          () => undefined,
+        )
+        authorizations.add(entry)
+        try {
+          return await promise
+        } finally {
+          authorizations.delete(entry)
+          actor!.send({ type: 'authorize.end' })
+        }
+      }
     },
     change(options = {}) {
       // An instance without a session, such as a backend's, serves many users at once, so no
@@ -2753,6 +2784,14 @@ export declare namespace create {
       fn: () => Promise<value>,
       options?: {
         /**
+         * Runs first, inside the authorization but before its status, such as a check that rejects
+         * a refused call with no `pending`. `contended` is whether another authorization runs, in the
+         * instance, or in another one on the store, which can still set a session.
+         */
+        before?:
+          | ((options: { contended: boolean }) => Promise<void>)
+          | undefined
+        /**
          * Whether the authorization waits for one of another instance on the store, such as another
          * tab's restore. A renewal that a transaction retries waits for none, so its request starts
          * at once. Defaults to `true`.
@@ -2762,11 +2801,6 @@ export declare namespace create {
     ) => Promise<value>
     /** Begins a change to the session, or with `update`, a change of the current session's tokens. */
     change: (options?: ChangeOptions) => Change
-    /**
-     * Resolves with whether an authorization runs, in this instance, or in another one on the store
-     * that holds or waits for its Web Lock, such as another tab's restore. It reads no store.
-     */
-    contended: () => Promise<boolean>
     /**
      * Runs `fn`, a callback inside an authorization, such as a function `reauthorize` or a plugin's
      * `restore` hook. While it runs, `idle` waits for that authorization no more, so a call in `fn`
