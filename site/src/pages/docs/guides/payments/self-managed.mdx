@@ -321,15 +321,49 @@ export const accounts = Accounts.create({
 
 The payment page needs a Tempo ID session of the user who holds the account. The instance's session is not one, so the page can still ask for a sign-in, such as in a dialog without a frame cookie. For the session's own account, <SourceLink name="pay" path="src/Accounts.ts">`accounts.pay`</SourceLink> sends the session's email as <SourceLink name="pay.loginHint" path="src/actions/account.ts">`loginHint`</SourceLink>. The sign-in's email field holds it, and a page of another user names it as the user to sign in as. A sign-in on the page never changes the instance's session. A payment that the user leaves there rejects with `access_denied`.
 
-```ts
-// Another user's email, such as one that the app's server holds, overrides the session's.
-await accounts.pay({
-  amount: '5',
-  loginHint: 'user@example.com', // [!code hl]
-  to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
-  token: 'ousd',
+:::code-group
+
+```tsx [PayAsUser.tsx]
+import { accounts } from './tempo.config.js'
+
+export function PayAsUser(props: PayAsUser.Props) {
+  return (
+    <button
+      onClick={() =>
+        accounts.pay({
+          amount: '5',
+          // The email of the user that the app's server holds overrides the session's.
+          loginHint: props.email, // [!code hl]
+          to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+          token: 'ousd',
+        })
+      }
+      type="button"
+    >
+      Pay 5 OUSD
+    </button>
+  )
+}
+
+export declare namespace PayAsUser {
+  type Props = {
+    /** The email of the user who holds the session's account. */
+    email: string
+  }
+}
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { react } from 'accounts/react'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  plugins: [react()],
 })
 ```
+
+:::
 
 ### Pay as a guest
 

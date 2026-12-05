@@ -611,6 +611,13 @@ export declare namespace open {
      */
     currency?: string | undefined
     /**
+     * The email address of the user who holds `address`, as OpenID Connect's `login_hint`. The
+     * sign-in as another user from a page of another user fills its email field with it, and the
+     * page names it. The `funding` plugin sends the session's email for the session's own account.
+     * Absent, the field starts empty.
+     */
+    loginHint?: string | undefined
+    /**
      * `frame` for a frame in a dialog on the page, `popup` for a popup window, or `redirect` for a
      * redirect of the page in the same tab. Defaults to `frame`. Tempo ID frames the page at
      * `/embed/deposit` for any enabled web app, from the origin of `redirectUri`. A page that runs
@@ -623,12 +630,6 @@ export declare namespace open {
      * offers a popup, which opens from the user's click.
      */
     mode?: 'frame' | 'popup' | 'redirect' | undefined
-    /**
-     * The email address of the user who holds `address`, as OpenID Connect's `login_hint`. The
-     * sign-in as another user from a page of another user fills its email field with it, and the
-     * page names it. The `funding` plugin sends the session's email. Absent, the field starts empty.
-     */
-    loginHint?: string | undefined
     /**
      * One of the app's registered redirect URIs, which the page returns to. The page offers no way
      * back to the app for a redirect URI that the app did not register. Defaults to the instance's

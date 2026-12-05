@@ -82,28 +82,47 @@ export function funding(options: funding.Options = {}) {
           }
         | undefined
       /**
+       * Returns the session's Tempo Account on `chainId` without a read: its account on the
+       * instance's chain, its access key's account on `chainId`, or the account that an earlier read
+       * of the same session returned. Returns `undefined` for none.
+       */
+      const own = (session: Session.Any | undefined, chainId: number) => {
+        const held =
+          (chainId === context.config.chainId
+            ? session?.account?.address
+            : undefined) ??
+          [session?.accessKey, ...(session?.accessKeys ?? [])].find(
+            (entry) => entry && Number(entry.chainId) === chainId,
+          )?.account
+        if (held) return held
+        if (session && read?.session === session && read.chainId === chainId)
+          return read.address
+        return undefined
+      }
+      /**
+       * Returns the email of the session's user for a deposit to the session's own account at
+       * `address`, which the deposit page sends as `login_hint`. Returns `undefined` for another
+       * account, an address that a later read resolves, and a guest, a local, or no session.
+       */
+      const hint = (
+        session: Session.Any | undefined,
+        options: { address: unknown; chainId: number },
+      ) => {
+        const mine = own(session, options.chainId)
+        if (!mine || typeof options.address !== 'string') return undefined
+        if (options.address.toLowerCase() !== mine.toLowerCase())
+          return undefined
+        return loginHint(session)
+      }
+      /**
        * Returns the session's Tempo Account on `chainId`, or the read that returns it. The
        * session's account belongs to the instance's chain, and each access key to its own chain, so
        * a chain without either reads its own account. A third-party app reads none, so for a loaded
        * session without either, it throws {@link AddressRequiredError}.
        */
       const resolve = (chainId: number) => {
-        const own = (session: Session.Any | undefined) => {
-          const held =
-            (chainId === context.config.chainId
-              ? session?.account?.address
-              : undefined) ??
-            [session?.accessKey, ...(session?.accessKeys ?? [])].find(
-              (entry) => entry && Number(entry.chainId) === chainId,
-            )?.account
-          if (held) return held
-          if (session && read?.session === session && read.chainId === chainId)
-            return read.address
-          return undefined
-        }
-
         const held = context.session.get()
-        const found = own(held)
+        const found = own(held, chainId)
         if (found) return found
         // Tempo ID refuses a third-party app's access token on the account read, and grants its page
         // no CORS for it, so the call throws before any popup or request.
@@ -118,7 +137,7 @@ export function funding(options: funding.Options = {}) {
           const session =
             context.session.get() ?? (await context.session.load())
           if (!session) throw new SignedOutError()
-          const found = own(session)
+          const found = own(session, chainId)
           if (found) return found
           if (ClientId.thirdParty(context.config.clientId)) {
             if (Session.local(session)) throw new LocalSessionError()
@@ -200,8 +219,9 @@ export function funding(options: funding.Options = {}) {
           // and the popup opens, so a popup still opens within the gesture. A session in memory
           // without an address refuses at `resolve`, before the action runs.
           try {
-            // The session in memory names the address at once, so the hint names its user. An
-            // address that a later read resolves, such as on a cold start, sends no hint.
+            // The session in memory names its own account at once, so a deposit to it names the
+            // session's user. An address that a later read resolves, such as on a cold start,
+            // sends no hint.
             const held = context.session.get()
             const address = page
               ? (parameters.address ?? resolve(chainId))
@@ -212,10 +232,7 @@ export function funding(options: funding.Options = {}) {
               chainId: parameters.chainId,
               currency: parameters.currency,
               loginHint:
-                parameters.loginHint ??
-                (parameters.address === undefined && typeof address === 'string'
-                  ? loginHint(held)
-                  : undefined),
+                parameters.loginHint ?? hint(held, { address, chainId }),
               mode: parameters.mode ?? options.mode,
               redirectUri: parameters.redirectUri ?? options.redirectUri,
               signal: parameters.signal,
@@ -298,9 +315,8 @@ export function funding(options: funding.Options = {}) {
             // the reads names another user, so the preload sends no hint.
             loginHint:
               parameters.loginHint ??
-              (parameters.address === undefined &&
-              context.session.get() === held
-                ? loginHint(held)
+              (context.session.get() === held
+                ? hint(held, { address, chainId })
                 : undefined),
             redirectUri,
             token: parameters.token,

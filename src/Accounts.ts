@@ -3187,16 +3187,16 @@ export function create<
               return sent
             })
           : attempt
-      // The page's sign-in can name any user, so it starts with the email of the session's user for
-      // the session's own account.
-      const current = context.session.get()
+      // The page's sign-in can name any user, so it starts with the email of the session's user. A
+      // fixed session is not the instance's, so its payment names no user.
       const loginHint =
         parameters.loginHint ??
-        (current &&
-        Session.tempoId(current) &&
-        own()?.toLowerCase() === account.toLowerCase()
-          ? current.user.email
-          : undefined)
+        (fixed
+          ? undefined
+          : loginHintOf(context.session.get(), {
+              named: parameters.account,
+              own: own(),
+            }))
       // Attach a rejection handler synchronously before awaiting the lazy chunk so a fast plugin
       // rejection never triggers an unhandled rejection while `loadActions()` is in flight.
       settled?.catch(() => undefined)
@@ -3800,11 +3800,7 @@ export function create<
       // The hint matches the one that `pay` sends, so `pay` takes this frame.
       const loginHint =
         parameters.loginHint ??
-        (held &&
-        Session.tempoId(held) &&
-        own?.toLowerCase() === account.toLowerCase()
-          ? held.user.email
-          : undefined)
+        loginHintOf(held, { named: parameters.account, own })
       const AccountActions = await loadAccountActions().catch(() => undefined)
       if (!AccountActions || payPreloadGeneration !== generation)
         return preloaded
@@ -4158,6 +4154,32 @@ const reserved = new Set([
   'signOut',
   'switchChain',
 ])
+
+/**
+ * Returns the email of the session's user for a payment of the session's own account, which `pay`
+ * and `pay.preload` send as `login_hint`. The account is the session's own if the call named none,
+ * so the session or its read resolved it, or if the call named the session's account. Returns
+ * `undefined` for another account, and for a guest, a local, or no session.
+ */
+function loginHintOf(
+  session: Session.Any | undefined,
+  options: loginHintOf.Options,
+) {
+  if (!session || !Session.tempoId(session)) return undefined
+  const { named, own } = options
+  if (named !== undefined && named.toLowerCase() !== own?.toLowerCase())
+    return undefined
+  return session.user.email
+}
+
+declare namespace loginHintOf {
+  type Options = {
+    /** The account that the call named, or `undefined` for none. */
+    named: string | undefined
+    /** The session's account on the payment's chain, or `undefined` if the session holds none. */
+    own: string | undefined
+  }
+}
 
 /**
  * Returns the error of an aborted `signal`: its `reason`, or an `AbortError`. React Native's
