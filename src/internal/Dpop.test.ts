@@ -87,3 +87,53 @@ describe('Dpop.proof', () => {
     `)
   })
 })
+
+describe('Dpop.fromJwk', () => {
+  test('imports a stored private JWK in one call, as a non-extractable DPoP key whose proofs verify', async () => {
+    const created = await Dpop.create({ extractable: true })
+    const jwk = await crypto.subtle.exportKey('jwk', created.privateKey)
+
+    const dpop = await Dpop.fromJwk(JSON.parse(JSON.stringify(jwk)))
+    const proof = await Dpop.proof(dpop, {
+      method: 'GET',
+      url: 'https://api.example.com/me',
+    })
+    const verified = await jwtVerify(proof, EmbeddedJWK, {
+      typ: 'dpop+jwt',
+    }).then(
+      () => true,
+      () => false,
+    )
+
+    expect({
+      extractable: dpop.privateKey.extractable,
+      jwk: Object.keys(dpop.jwk),
+      thumbprint: Dpop.thumbprint(dpop) === Dpop.thumbprint(created),
+      verified,
+    }).toMatchInlineSnapshot(`
+      {
+        "extractable": false,
+        "jwk": [
+          "crv",
+          "kty",
+          "x",
+          "y",
+        ],
+        "thumbprint": true,
+        "verified": true,
+      }
+    `)
+  })
+
+  test('throws a TypeError for a JWK that is no P-256 private key, without naming its members', async () => {
+    const created = await Dpop.create()
+
+    const error = await Dpop.fromJwk(created.jwk).catch(
+      (error: Error) => `${error.name}: ${error.message}`,
+    )
+
+    expect(error).toMatchInlineSnapshot(
+      `"TypeError: Invalid DPoP key: the JWK is no P-256 private key. Pass the private JWK of an ECDSA P-256 key pair."`,
+    )
+  })
+})

@@ -252,7 +252,7 @@ export declare namespace connections {
  *
  * A DPoP key binds the session's tokens only if the object holds the same DPoP key at each
  * refresh. The object can lose its memory at any time, so `config` imports a stored DPoP key,
- * which `crypto.subtle.importKey` does asynchronously. The object refuses each call of a Worker's
+ * which `Dpop.fromJwk` does asynchronously. The object refuses each call of a Worker's
  * instance whose `dpop` differs from the `dpop` of `config`, since the object signs each proof. A
  * call that ends a session passes, so the session's refresh token is still revoked.
  *
@@ -293,20 +293,9 @@ export declare namespace connections {
  *   async (env: Env, options: { clientId: string }) => {
  *     if (options.clientId !== env.CLIENT_ID) throw new Error('Unknown app.')
  *
- *     const jwk = JSON.parse(env.DPOP_KEY) as JsonWebKey
- *     const privateKey = await crypto.subtle.importKey(
- *       'jwk',
- *       jwk,
- *       { name: 'ECDSA', namedCurve: 'P-256' },
- *       false,
- *       ['sign'],
- *     )
  *     return {
  *       clientSecret: env.CLIENT_SECRET,
- *       dpop: Dpop.from({
- *         jwk: { crv: jwk.crv!, kty: jwk.kty!, x: jwk.x!, y: jwk.y! },
- *         privateKey,
- *       }),
+ *       dpop: await Dpop.fromJwk(JSON.parse(env.DPOP_KEY)),
  *     }
  *   },
  * )

@@ -169,6 +169,37 @@ export function fromKeyPair(
 }
 
 /**
+ * Imports a DPoP key from the private JWK of a P-256 key pair, such as one that a server keeps in a
+ * secret, so the server binds its tokens to the same DPoP key after each restart. The private key
+ * is non-extractable, and the DPoP key holds only the public members of the JWK.
+ *
+ * @throws {TypeError} When `jwk` is no P-256 private key. The message names no member of `jwk`.
+ *
+ * @example
+ * ```ts
+ * import { Dpop } from 'accounts/internal'
+ *
+ * const dpop = await Dpop.fromJwk(JSON.parse(env.DPOP_KEY))
+ * ```
+ */
+export async function fromJwk(jwk: JsonWebKey): Promise<Dpop> {
+  const { crv, d, kty, x, y } = jwk
+  if (kty !== 'EC' || crv !== 'P-256' || !d || !x || !y)
+    throw new TypeError(
+      'Invalid DPoP key: the JWK is no P-256 private key. Pass the private JWK of an ECDSA P-256 key pair.',
+    )
+  // An import of only these members drops any other member, such as `key_ops`, that refuses `sign`.
+  const privateKey = await crypto.subtle.importKey(
+    'jwk',
+    { crv, d, kty, x, y },
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign'],
+  )
+  return from({ jwk: { crv, kty, x, y }, privateKey })
+}
+
+/**
  * Returns the JWK thumbprint of a DPoP key (RFC 7638), which a DPoP token names in `cnf.jkt`.
  *
  * @example
