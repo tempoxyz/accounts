@@ -153,11 +153,6 @@ export async function authorize<
     let backoff = 1
     let failure: unknown
     const deadline = Date.now() + code.expires_in * 1000
-    // Only a fetch that rejects is a poll without a response. A fault before it, such as in the
-    // client assertion or the DPoP proof, rejects the poll at once.
-    // An abort lets a poll in flight finish, so an approval that it carries reaches the caller,
-    // which revokes its tokens, such as a sign-in that a sign-out overtook.
-    const poll = answered(auth)
     while (Date.now() < deadline) {
       if (signal?.aborted) throw aborted()
       // A wait never outlasts the code, so a doubled interval ends at its expiry. An abort ends the
@@ -177,24 +172,42 @@ export async function authorize<
         signal?.addEventListener('abort', abort, { once: true })
       })
       failure = undefined
+      // A poll without a response by the code's expiry ends then, since no later poll redeems the
+      // code. So a stalled connection never holds the wait past the expiry.
+      const expiry = new AbortController()
+      const timer = setTimeout(
+        () => expiry.abort(),
+        Math.max(0, deadline - Date.now()),
+      )
+      // Only a fetch that rejects is a poll without a response. A fault before it, such as in the
+      // client assertion or the DPoP proof, rejects the poll at once.
+      // An abort of `signal` lets a poll in flight finish, so an approval that it carries reaches
+      // the caller, which revokes its tokens, such as a sign-in that a sign-out overtook.
       const result = await request<ChainId<accessKey>, HasAccessKey<accessKey>>(
-        poll,
+        answered(auth, { signal: expiry.signal }),
         {
           accessKey: resolved,
           challenged,
           deviceCode: code.device_code,
         },
-      ).catch((error: unknown) => {
-        // A failure after an approval keeps its error, so the caller still empties the session.
-        if (error instanceof RequestError && error.signedIn) throw error
-        if (signal?.aborted) throw aborted()
-        // A rate limit, a server error, or a request without a response doubles the wait until a
-        // poll is answered, since the code stays valid.
-        if (!transient(error)) throw error
-        failure = error
-        backoff *= 2
-        return undefined
-      })
+      )
+        .catch((error: unknown) => {
+          // A failure after an approval keeps its error, so the caller still empties the session.
+          if (error instanceof RequestError && error.signedIn) throw error
+          if (signal?.aborted) throw aborted()
+          // The code expired while the poll waited, so the wait ends with `expired_token`.
+          if (expiry.signal.aborted) {
+            failure = error
+            return undefined
+          }
+          // A rate limit, a server error, or a request without a response doubles the wait until a
+          // poll is answered, since the code stays valid.
+          if (!transient(error)) throw error
+          failure = error
+          backoff *= 2
+          return undefined
+        })
+        .finally(() => clearTimeout(timer))
       if (result?.status === 'approved')
         return withLifetime(result.authorization)
       if (signal?.aborted) throw aborted()
@@ -315,7 +328,8 @@ export declare namespace authorize {
     /**
      * Resolves with the authorization once the user approves, and throws on a denial or expiry. A
      * poll that fails with a network error, a rate limit, or a server error doubles the wait until a
-     * poll is answered, and the poll continues until the code expires. If `options.signal` aborts,
+     * poll is answered, and the poll continues until the code expires. A poll without a response
+     * by the expiry ends then, and the wait throws `expired_token`. If `options.signal` aborts,
      * it sends no further poll. A poll in flight finishes, and an approval that it carries resolves.
      */
     wait: (options?: wait.Options) => Promise<Authorized<chainId, hasAccessKey>>
@@ -589,21 +603,32 @@ declare namespace request {
 
 /**
  * Returns `auth` with a `fetch` that throws `RequestError` with status 0 for a poll without a response,
- * such as offline. Only a fetch that rejects is a poll without a response.
+ * such as offline. Only a fetch that rejects is a poll without a response. `options.signal` aborts
+ * the poll's request and the read of its body.
  */
-function answered(auth: Config): Config {
+function answered(auth: Config, options: answered.Options = {}): Config {
+  const { signal } = options
   return {
     ...auth,
     fetch: ((input, init) =>
-      (auth.fetch ?? fetch)(input, init).catch((error: unknown) => {
-        throw new RequestError({
-          cause: error,
-          code: 'server_error',
-          message:
-            'The poll received no response. Check the connection, and poll again.',
-          status: 0,
-        })
-      })) satisfies typeof fetch,
+      (auth.fetch ?? fetch)(input, signal ? { ...init, signal } : init).catch(
+        (error: unknown) => {
+          throw new RequestError({
+            cause: error,
+            code: 'server_error',
+            message:
+              'The poll received no response. Check the connection, and poll again.',
+            status: 0,
+          })
+        },
+      )) satisfies typeof fetch,
+  }
+}
+
+declare namespace answered {
+  type Options = {
+    /** Aborts each request of the poll, and the read of its body. Absent, a request ends only with its response. */
+    signal?: AbortSignal | undefined
   }
 }
 

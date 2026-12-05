@@ -7,6 +7,7 @@ import { PGlite } from '@electric-sql/pglite'
 import * as ChildProcess from 'node:child_process'
 import * as Events from 'node:events'
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
@@ -386,4 +387,66 @@ describe('device', () => {
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
+
+  test('signIn throws expired_token once the code expires, while a poll receives no response', async () => {
+    // The server answers the code request with a code that expires in 2 seconds, and holds each poll
+    // open without a response, as a stalled network does.
+    const polls: Http.ServerResponse[] = []
+    const server = Http.createServer((request, response) => {
+      if (request.url === '/device/code') {
+        request.resume()
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({
+            device_code: 'code',
+            expires_in: 2,
+            interval: 1,
+            user_code: 'BCDF-GHJK',
+            verification_uri: 'https://id.tempo.xyz/device',
+            verification_uri_complete:
+              'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
+          }),
+        )
+        return
+      }
+      request.resume()
+      polls.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} })],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const signIn = accounts.device.signIn().catch((error: unknown) => error)
+      // The code expires 2 seconds after its request, so a sign-in that still waits 3 seconds later
+      // outlived it.
+      const result = await Promise.race([
+        signIn,
+        new Promise((resolve) => setTimeout(() => resolve('pending'), 5_000)),
+      ])
+
+      expect(result).toMatchInlineSnapshot(
+        `[Accounts.RequestError: Device code expired. Request a new code.]`,
+      )
+      expect({
+        code: (result as Accounts.RequestError).code,
+        polls: polls.length,
+      }).toMatchInlineSnapshot(`
+        {
+          "code": "expired_token",
+          "polls": 1,
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }, 10_000)
 })
