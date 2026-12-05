@@ -2684,12 +2684,17 @@ export function create<
       // expired session, also one that expired after an earlier load, so the authorization renews
       // it, and refuses the renewal of an access key without a signer with `missing_key`. A read
       // that found the session expired keeps it as the renewing session, which renews the same way.
+      // A session or a renewing session in memory needs no load, so the authorization's load is the
+      // only read of the store. An authorization in progress, such as another tab's, can commit a
+      // session for a resource, so the call then waits for it as the authorization does.
       if (
         ClientId.thirdParty(config.clientId) &&
-        [config.resource ?? []].flat().length === 0
+        [config.resource ?? []].flat().length === 0 &&
+        !(await session.contended())
       ) {
-        await session.load({ expired: 'keep' })
-        const current = session.get() ?? session.renewing()
+        const held = () => session.get() ?? session.renewing()
+        if (!held()) await session.load({ expired: 'keep' })
+        const current = held()
         const renews = current !== undefined && Session.expired(current)
         const scoped =
           current?.accessToken !== undefined &&
