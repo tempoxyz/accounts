@@ -5,6 +5,9 @@
  * passkey owner of a coordinated transaction, the machine of a retry's screen, and the machine of the hold of a registration.
  * @module
  */
+import * as Fs from 'node:fs/promises'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
 import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -19,7 +22,7 @@ import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions, Addresses } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
 import * as Tokens from 'viem/tokens'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import {
   createActor,
   fromPromise,
@@ -35,6 +38,7 @@ import * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
+import * as File from '../stores/File.js'
 import { dialog } from '../test/dialog.js'
 import { backend } from './backend.js'
 import { device } from './device.js'
@@ -222,6 +226,125 @@ describe('viem', () => {
           "stale": "Plugins.viem.AccountChangedError",
         }
       `)
+  })
+
+  test('holds the first fill of an access key, which carries its authorization, across two instances on one shared store, such as two runs of a CLI on `Store.file`, until its transaction lands', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    // The node holds the receipt of the first instance's transaction until the second instance
+    // starts its own.
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const create = (name: 'a' | 'b') => {
+      // Each instance holds its own handle on the file, as a process does.
+      const store = File.create(path)
+      return Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          dialog({ privateKey: owner }),
+          viem({
+            retry: false,
+            transport: custom({
+              async request(args: { method: string; params?: unknown }) {
+                const [first] = (args.params ?? []) as readonly unknown[]
+                if (args.method === 'eth_chainId') return '0xa5bf'
+                if (args.method === 'eth_fillTransaction') {
+                  const request = first as Record<string, unknown>
+                  log.push(
+                    `${name}:fill:${request.keyAuthorization ? 'authorization' : 'none'}`,
+                  )
+                  return {
+                    raw: '0x',
+                    tx: {
+                      ...request,
+                      chainId: '0xa5bf',
+                      gas: '0x186a0',
+                      maxFeePerGas: '0x3b9aca00',
+                      maxPriorityFeePerGas: '0x1',
+                      nonce: request.nonce ?? '0x7',
+                      nonceKey: request.nonceKey ?? '0x0',
+                      type: '0x76',
+                    },
+                  }
+                }
+                if (args.method === 'eth_sendRawTransactionSync') {
+                  const envelope = TxEnvelopeTempo.deserialize(
+                    first as TxEnvelopeTempo.Serialized,
+                  )
+                  log.push(`${name}:send`)
+                  if (name === 'a') await landed
+                  const hash = `0x${'11'.repeat(32)}`
+                  return {
+                    blockHash: `0x${'22'.repeat(32)}`,
+                    blockNumber: '0x1',
+                    contractAddress: null,
+                    cumulativeGasUsed: '0x5208',
+                    effectiveGasPrice: '0x1',
+                    from: (
+                      envelope.signature as
+                        | { userAddress?: string | undefined }
+                        | undefined
+                    )?.userAddress,
+                    gasUsed: '0x5208',
+                    logs: [],
+                    logsBloom: `0x${'00'.repeat(256)}`,
+                    status: '0x1',
+                    to: '0x00000000000000000000000000000000000000aa',
+                    transactionHash: hash,
+                    transactionIndex: '0x0',
+                    type: '0x76',
+                  }
+                }
+                throw new Error(`Unexpected request: ${args.method}`)
+              },
+            }),
+          }),
+        ],
+        // The store records each lock of a registration's hold that its instance takes.
+        store: Store.from({
+          ...store,
+          lock: (key, fn) => {
+            if (key.endsWith(':hold')) log.push(`${name}:lock`)
+            return store.lock!(key, fn)
+          },
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+    }
+    const a = create('a')
+    await a.dialog.signIn()
+    const b = create('b')
+    await b.session.get()
+    const calls = [
+      { data: '0x', to: '0x00000000000000000000000000000000000000aa' },
+    ] as const
+    const feeToken = '0x20c0000000000000000000000000000000000001'
+
+    const first = a.viem.sendTransactionSync({ calls, feeToken })
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const second = b.viem.sendTransactionSync({ calls, feeToken })
+    await expect
+      .poll(() => log.some((entry) => entry.startsWith('b:')))
+      .toBe(true)
+    land()
+    await Promise.all([first, second])
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "a:lock",
+        "a:fill:authorization",
+        "a:send",
+        "b:lock",
+        "b:fill:authorization",
+        "b:send",
+      ]
+    `)
   })
 
   test('rejects a retry with RetryAccountError, and starts no device grant, when the session changes to another user before the fix reads it', async () => {
