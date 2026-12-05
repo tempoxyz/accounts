@@ -7,6 +7,8 @@ import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64 } from 'ox'
@@ -1007,6 +1009,64 @@ describe('redirect', () => {
         "opened": 1,
         "session": undefined,
       }
+    `)
+  })
+
+  test('redeems no code of a sign-in that a sign-out overtook while open was pending', async () => {
+    const requests: string[] = []
+    // Tempo ID answers each revocation, and refuses each code exchange.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (request.url === '/oauth2/revoke') return response.writeHead(200).end()
+      response.writeHead(400, { 'content-type': 'application/json' })
+      response.end('{"error":"invalid_grant"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const store = Store.file(Path.join(directory, 'session.json'))
+    await store.setItem(`tempo-id:session:["${url}","example-mobile",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          // The user signs out in the app while the system browser shows the sign-in.
+          async open(sent) {
+            await accounts.signOut()
+            const state = new URL(sent).searchParams.get('state')
+            return `com.example.app:/callback?code=code&state=${state}`
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.redirect
+      .signIn({ accessKey: false })
+      .catch((error: unknown) => error)
+    server.close()
+
+    expect((error as Error).name).toMatchInlineSnapshot(
+      `"Accounts.SupersededError"`,
+    )
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/revoke",
+      ]
     `)
   })
 

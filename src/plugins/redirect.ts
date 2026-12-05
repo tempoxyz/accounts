@@ -277,7 +277,8 @@ export function redirect(options: redirect.Options = {}) {
          *   the same way. Keep the state in a store that persists across page loads, such as the
          *   default.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
-         *   this sign-in was pending.
+         *   this sign-in was pending. With `open`, a sign-out that completed while `open` was
+         *   pending throws before the redemption of the code, so Tempo ID issues no tokens.
          * @throws {TypeError} Without `open`, outside a page, such as in Node or React Native,
          *   before any request or store write. Pass `open`.
          * @throws {Store.InvalidFileError} With `open`, before `open`, when the `Store.file`
@@ -536,6 +537,9 @@ export function redirect(options: redirect.Options = {}) {
           })
           const callback = await open(url, { redirectUri: pending.redirectUri })
           if (!callback) return undefined
+          // A sign-out that completed while `open` was pending ended the session, so the sign-in
+          // redeems no code. A redemption only issues tokens that the commit then revokes.
+          if (change.overtaken()) throw new SupersededError()
           const result = await (async () => {
             const returned = Callback.url(callback)
             // `open` resolves with any URL that the browser returns, so the code of a URL outside
