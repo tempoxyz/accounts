@@ -45,6 +45,7 @@ import {
   waitFor,
 } from 'xstate'
 import * as Accounts from '../Accounts.js'
+import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
 import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
@@ -161,6 +162,13 @@ export class StoreRequiredError extends Error {
  * a session, so a session that another instance saved to a shared store since, such as another
  * process's, connects with no sign-in. A session without an access key receives the Tempo Account
  * that Tempo ID selects for the app, as `accounts.account.get` returns it.
+ *
+ * On a page of a first-party app, wagmi's `reconnect` renews a Tempo ID session whose access key
+ * expired. It calls `accounts.authorize` with no sign-in, for the same account and limits.
+ *
+ * If the renewal fails, such as without a Tempo ID session in the browser, wagmi stays
+ * disconnected. A local session, a guest session, or a session without an access key never
+ * renews. A page without a stored session sends no request.
  *
  * wagmi's actions use the instance's Viem client, so they sign as the `viem` plugin does. The
  * access key signs transactions, messages, and typed data. The account's owner signs messages and
@@ -761,6 +769,11 @@ type SavedOptions = {
    * `chainId`, so the instance's first load is current. Defaults to `false`.
    */
   created?: boolean | undefined
+  /**
+   * Whether the read renews a stored session whose access key expired, as wagmi's `reconnect`
+   * does on a page of a first-party app. Defaults to `false`.
+   */
+  renew?: boolean | undefined
 }
 
 /** The `signIn` of a sign-in plugin's namespace. */
@@ -1505,9 +1518,23 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
      * restore with `reauthorize`, so wagmi stays reconnecting while the status is `pending` or
      * `reauthorizing`.
      */
-    async function restored(): Promise<Session.Any | undefined> {
+    async function restored(
+      options: Pick<SavedOptions, 'renew'> = {},
+    ): Promise<Session.Any | undefined> {
       const instance = getInstance()
-      const session = await instance.session.get()
+      // On a page of a first-party app, as the `react` plugin's first render does, wagmi's
+      // `reconnect` renews a stored session whose access key expired. Every other read empties it.
+      const renews =
+        options.renew &&
+        typeof document !== 'undefined' &&
+        !ClientId.thirdParty(instance.config.clientId)
+      // A plain read comes first, so a page without an expired session opens no authorization and
+      // its status stays `signedOut`.
+      const read = await instance.session.get()
+      const session =
+        !read && renews && renewable()
+          ? await instance.session.get({ reauthorize: renew })
+          : read
       const { actor } = instance.session
       if (session || !actor) return session
       // `waitFor` resolves at once for a snapshot that is settled already.
@@ -1517,6 +1544,40 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           snapshot.matches('signedIn') || snapshot.matches('signedOut'),
       )
       return instance.session.status.get().session
+    }
+
+    /**
+     * Returns the expired access key that {@link renew} requests again: the access key of a Tempo ID
+     * session that the instance holds as renewing. A local or guest session keeps its own sign-in,
+     * and a session without an access key gains none. An access key without a signer or a lifetime
+     * cannot be requested again.
+     */
+    function renewable() {
+      const renewing = context!.session.renewing()
+      if (!renewing || !Session.tempoId(renewing)) return undefined
+      const { accessKey } = renewing
+      if (!accessKey?.lifetime || !AccessKeyMeta.held(accessKey))
+        return undefined
+      return accessKey
+    }
+
+    /**
+     * Renews the expired session of {@link renewable} through the instance's `authorize`, and
+     * returns the new session. It names the expired access key's account, so Tempo ID refuses it
+     * for another user. Without the instance's `accessKey`, it requests the expired access key's
+     * permissions for the same lifetime, and keeps that lifetime in the session; with one, it
+     * requests the instance's `accessKey`. A sign-out or sign-in during the renewal overtakes it.
+     * Without such a session, it sends no request. A failed renewal returns `undefined`.
+     */
+    async function renew(): Promise<Session.Any | undefined> {
+      const accessKey = renewable()
+      if (!accessKey) return undefined
+      const result = await getInstance()
+        .authorize({ account: accessKey.account })
+        .catch(() => undefined)
+      if (!result) return undefined
+      const { upgradeAvailable: _, ...session } = result
+      return session
     }
 
     /**
@@ -1538,7 +1599,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         created && actor
           ? !InternalSession.machines.loaded(actor.getSnapshot())
           : false
-      const session = await restored()
+      const session = await restored(options)
       if (typeof document !== 'undefined') return session
       if (loading || options.created) return session
       // A held session can be stale: another context can end it, or save one that replaces it.
@@ -1741,7 +1802,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         settle(() => getProvider(parameters.chainId)),
       id: 'tempoId',
       async isAuthorized() {
-        const session = await saved()
+        const session = await saved({ renew: true })
         if (!session) return false
         return !foreign(session)
       },
