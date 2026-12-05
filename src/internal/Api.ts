@@ -990,18 +990,27 @@ export function user(tokens: Tokens): User {
 }
 
 /**
- * Reads a token response into `Tokens`. Its `expires_in` counts from `options.sentAt`, the start of
- * the request that issued the tokens, or from the read without it. A response without a string
- * `access_token` or a finite `expires_in` throws `server_error` with status 200.
+ * Reads a token response into `Tokens`, and returns `Tokens` that a response holds as they are. Its
+ * `expires_in` counts from `options.sentAt`, the start of the request that issued the tokens, or
+ * from the read without it. A response that is no object, or without a string `access_token` or a
+ * finite `expires_in`, throws `server_error` with status 200.
  */
 export function tokens(
-  response: TokenResponse,
+  response: TokenResponse | Tokens,
   options: tokens.Options = {},
 ): Tokens {
-  // A success response without an access token or a lifetime, such as from a proxy, would save a
-  // session that sends no credential and never expires. The refusal quotes none of the response,
-  // which can hold a token, and has no `cause`.
   if (
+    typeof response === 'object' &&
+    response !== null &&
+    'accessToken' in response
+  )
+    return response
+  // A success response without tokens, an access token, or a lifetime, such as from a proxy, would
+  // save a session that sends no credential and never expires. The refusal quotes none of the
+  // response, which can hold a token, and has no `cause`.
+  if (
+    typeof response !== 'object' ||
+    response === null ||
     typeof response.access_token !== 'string' ||
     response.access_token === '' ||
     typeof response.expires_in !== 'number' ||
@@ -1083,10 +1092,7 @@ export function withoutAccessKey(
   body: Omit<Headless, 'type'>,
   options: challengeSignature.Options & tokens.Options = {},
 ): WithoutAccessKey {
-  const tokens_ =
-    'accessToken' in body.tokens
-      ? body.tokens
-      : tokens(body.tokens, { sentAt: options.sentAt })
+  const tokens_ = tokens(body.tokens, { sentAt: options.sentAt })
   return {
     ...tokens_,
     ...challengeSignature(body, options),

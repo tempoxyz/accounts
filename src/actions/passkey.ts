@@ -548,8 +548,7 @@ async function challenge(auth: Config, options: challenge.Options) {
       }),
     })
     const body = await Api.json<Api.Headless>(response)
-    const tokens =
-      'accessToken' in body.tokens ? body.tokens : Api.tokens(body.tokens)
+    const tokens = Api.tokens(body.tokens)
     // The registration's tokens hold the session, so this grant's refresh token goes.
     if (tokens.refreshToken)
       await Api.revoke(auth, { refreshToken: tokens.refreshToken }).catch(
