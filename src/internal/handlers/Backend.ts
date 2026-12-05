@@ -448,7 +448,10 @@ export function create(options: create.Options): create.ReturnType {
       mode === 'silent' &&
       BackendCookie.get(request, { name: BackendCookie.names.checked, scope })
     const grant =
-      navigation(request) && !signedOut(request, { scope }) && !throttled
+      options.sessionGrant &&
+      navigation(request) &&
+      !signedOut(request, { scope }) &&
+      !throttled
         ? grantOf(request)
         : undefined
     if (grant) {
@@ -1447,7 +1450,7 @@ export function create(options: create.Options): create.ReturnType {
  * | Request | `required` | `silent` |
  * | --- | --- | --- |
  * | The cookie names a live session | `session` | `session` |
- * | A navigation without a session, with Tempo ID's session grant (`__Secure-tempo-id-grant`) | `session`, with `headers` that set the app's cookie | The same, without an access key, unless a refused check marked the browser in the last hour |
+ * | With `sessionGrant`, a navigation without a session, with Tempo ID's session grant (`__Secure-tempo-id-grant`) | `session`, with `headers` that set the app's cookie | The same, without an access key, unless a refused check marked the browser in the last hour |
  * | A navigation with a live session of Tempo ID, after the browser switched Tempo ID sessions | `response`: a 302 to Tempo ID with `prompt=none` | The same |
  * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
@@ -1465,7 +1468,7 @@ export function create(options: create.Options): create.ReturnType {
  * Without one presence mark, as for an app on another domain, no check runs.
  *
  * Tempo ID's session grant reaches only the servers of first-party apps under its parent domain, such
- * as `tempo.xyz`, with backend sign-in. Such a server exchanges it at the first navigation, so the
+ * as `tempo.xyz`, with backend sign-in. With `sessionGrant`, such a server exchanges it at the first navigation, so the
  * page renders signed in, with no redirect and no Tempo ID page. A `required` page's `accessKey` must
  * fit the headless ceiling, or the exchange fails, and the redirect follows. A sign-out from the app
  * stops the exchange, as it stops a silent sign-in.
@@ -1502,6 +1505,12 @@ export declare namespace authenticate {
      * Defaults to the page's path and query.
      */
     returnTo?: string | undefined
+    /**
+     * Whether a navigation without a session exchanges Tempo ID's session grant, and returns the
+     * session with `headers` that set the app's cookie. The app appends `headers` to its response.
+     * Otherwise, each navigation exchanges the grant again. Defaults to `false`.
+     */
+    sessionGrant?: boolean | undefined
     /**
      * The end user's IP address, which Tempo ID counts for the session grant in place of the app
      * server's. Absent, a client that sends forged grants spends the app's quota.

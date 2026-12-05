@@ -4056,7 +4056,7 @@ export type AccountsHandler = Handler.Handler & {
    * a Tempo ID session returns to the page signed out, with no `error`, and is checked again
    * after an hour. Any other request returns `signedOut`.
    *
-   * Before either redirect, a navigation that carries Tempo ID's session grant
+   * With `sessionGrant: true`, before either redirect, a navigation that carries Tempo ID's session grant
    * (`__Secure-tempo-id-grant`) signs in on the same request. Tempo ID sets it on its parent
    * domain, such as `tempo.xyz`, so only a first-party app's server there with backend sign-in
    * receives it. The result is `session`, with `headers` that set the app's session cookie. The
@@ -4074,7 +4074,9 @@ export type AccountsHandler = Handler.Handler & {
    * @example
    * ```ts
    * app.use('*', async (c, next) => {
-   *   const result = await accounts.handler.authenticate(c.req.raw)
+   *   const result = await accounts.handler.authenticate(c.req.raw, {
+   *     sessionGrant: true,
+   *   })
    *   if (result.type === 'response') return result.response
    *   if (result.type === 'session') c.set('session', result.session)
    *   await next()

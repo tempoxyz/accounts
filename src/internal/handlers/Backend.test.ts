@@ -2854,7 +2854,7 @@ describe('authenticate', () => {
     `)
   })
 
-  test("exchanges the browser's session grant before the redirect, and redirects after its refusal, a sign-out, or a duplicate grant, and waits on a checked silent page", async () => {
+  test("exchanges the browser's session grant before the redirect, and redirects after its refusal, a sign-out, or a duplicate grant, waits on a checked silent page, and runs only with sessionGrant", async () => {
     const forms: string[] = []
     const server = Http.createServer((request, response) => {
       let body = ''
@@ -2887,45 +2887,55 @@ describe('authenticate', () => {
       url: `http://127.0.0.1:${port}`,
     })
 
-    const [refused, signedOut, duplicated, checked] = await Promise.all([
-      accounts.handler.authenticate(
-        new Request(page, {
-          headers: { ...navigate, cookie: '__Secure-tempo-id-grant=sealed' },
-        }),
-        { userIp: '203.0.113.7' },
-      ),
-      accounts.handler.authenticate(
-        new Request(page, {
-          headers: {
-            ...navigate,
-            cookie:
-              '__Secure-tempo-id-grant=other; __Host-tempo-id.signed-out=1',
-          },
-        }),
-      ),
-      // Another host under the domain can add a second grant, so a duplicate names none.
-      accounts.handler.authenticate(
-        new Request(page, {
-          headers: {
-            ...navigate,
-            cookie: '__Secure-tempo-id-grant=one; __Secure-tempo-id-grant=two',
-          },
-        }),
-      ),
-      // A refused silent check marks the browser, and its silent pages exchange no grant until then.
-      accounts.handler.authenticate(
-        new Request(page, {
-          headers: {
-            ...navigate,
-            cookie: '__Secure-tempo-id-grant=late; __Host-tempo-id.checked=1',
-          },
-        }),
-        { mode: 'silent' },
-      ),
-    ])
+    const [refused, signedOut, duplicated, checked, optedOut] =
+      await Promise.all([
+        accounts.handler.authenticate(
+          new Request(page, {
+            headers: { ...navigate, cookie: '__Secure-tempo-id-grant=sealed' },
+          }),
+          { sessionGrant: true, userIp: '203.0.113.7' },
+        ),
+        accounts.handler.authenticate(
+          new Request(page, {
+            headers: {
+              ...navigate,
+              cookie:
+                '__Secure-tempo-id-grant=other; __Host-tempo-id.signed-out=1',
+            },
+          }),
+          { sessionGrant: true },
+        ),
+        // Another host under the domain can add a second grant, so a duplicate names none.
+        accounts.handler.authenticate(
+          new Request(page, {
+            headers: {
+              ...navigate,
+              cookie:
+                '__Secure-tempo-id-grant=one; __Secure-tempo-id-grant=two',
+            },
+          }),
+          { sessionGrant: true },
+        ),
+        // A refused silent check marks the browser, and its silent pages exchange no grant until then.
+        accounts.handler.authenticate(
+          new Request(page, {
+            headers: {
+              ...navigate,
+              cookie: '__Secure-tempo-id-grant=late; __Host-tempo-id.checked=1',
+            },
+          }),
+          { mode: 'silent', sessionGrant: true },
+        ),
+        // An app that never appends `headers` leaves out `sessionGrant`, and exchanges no grant.
+        accounts.handler.authenticate(
+          new Request(page, {
+            headers: { ...navigate, cookie: '__Secure-tempo-id-grant=unasked' },
+          }),
+        ),
+      ])
 
     expect(
-      [refused, signedOut, duplicated, checked].map((result) =>
+      [refused, signedOut, duplicated, checked, optedOut].map((result) =>
         result.type === 'response'
           ? `${result.response.status} ${new URL(result.response.headers.get('location')!).pathname}`
           : result.type,
@@ -2936,6 +2946,7 @@ describe('authenticate', () => {
         "302 /oauth2/authorize",
         "302 /oauth2/authorize",
         "signedOut",
+        "302 /oauth2/authorize",
       ]
     `)
     expect(forms).toMatchInlineSnapshot(`

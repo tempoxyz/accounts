@@ -804,7 +804,7 @@ export default new Hono()
     const silent = c.req.path.startsWith('/authenticated/silent')
     const result = await main.handler.authenticate(
       c.req.raw,
-      silent ? { hint: false, mode: 'silent' } : {},
+      silent ? { hint: false, mode: 'silent' } : { sessionGrant: true },
     )
     if (result.type === 'response') return result.response
     const email =

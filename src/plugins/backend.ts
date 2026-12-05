@@ -301,7 +301,19 @@ export function backend(options: backend.Options) {
             grant,
             userIp,
           })
-          const saved = await namespace.save({ session })
+          const saved = await namespace
+            .save({ session })
+            .catch(async (error: unknown) => {
+              // No cookie or store entry names the new refresh token, so it is revoked, as a callback
+              // whose write fails revokes its token. A failed revocation leaves the write's error.
+              const refreshToken =
+                'refreshToken' in session ? session.refreshToken : undefined
+              if (refreshToken)
+                await Api.revoke(config, { refreshToken }).catch(
+                  () => undefined,
+                )
+              throw error
+            })
           return {
             id: saved.id,
             session: BackendSessions.viewSession(session, saved.id),
