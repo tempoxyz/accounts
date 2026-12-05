@@ -9,6 +9,7 @@ import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
 import * as Headless from './Headless.js'
 import { permissions, request } from './Request.js'
@@ -140,7 +141,7 @@ export async function authorize<
     body,
     fn: () =>
       resolved
-        ? Api.authorization(body, {
+        ? ApiAccount.authorization(body, {
             ...resolved,
             challenged: options.challenge !== undefined,
             sentAt,
@@ -165,8 +166,8 @@ export async function authorize<
       if (!first) return resolved || !body.tempo ? {} : { account: undefined }
       try {
         return {
-          account: Api.tempoAccount(first, {
-            getFn: options.getFn as Api.tempoAccount.Options['getFn'],
+          account: ApiAccount.tempoAccount(first, {
+            getFn: options.getFn as ApiAccount.tempoAccount.Options['getFn'],
           }),
         }
       } catch {

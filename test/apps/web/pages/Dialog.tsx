@@ -6,6 +6,8 @@
  * options:
  * `par=1` pushes each request, so the sign-in opens a popup, `par=0` sets `par: false`, whose plugin
  * holds a copy of the instance's configuration, and `preload=0` loads no frame before a sign-in.
+ * `payment=preload` preloads the payment of 150 OUSD right after `Accounts.create`, as an app that
+ * preloads at its start does.
  * @module
  */
 import { Accounts } from 'accounts'
@@ -39,6 +41,20 @@ export async function start() {
       ...App.plugins(),
     ],
   })
+  // The payment that "Preload the payment of 150 OUSD" preloaded, if any.
+  let preloaded:
+    | Awaited<
+        ReturnType<
+          typeof accounts.pay.preload<typeof payment & { amount: '150' }>
+        >
+      >
+    | undefined
+  // An app that preloads at its start calls `pay.preload` before the stored session loads. The page
+  // renders without waiting for it, and the preload never rejects.
+  if (App.query.get('payment') === 'preload')
+    void accounts.pay
+      .preload({ ...payment, amount: '150' })
+      .then((value) => (preloaded = value))
 
   App.mount(accounts, {
     actions: {
@@ -53,6 +69,15 @@ export async function start() {
         accounts.pay({ ...payment, amount: '100', mode: 'popup' }),
       // An amount below 0, which the instance refuses before any page opens.
       'Pay -5 OUSD': () => accounts.pay({ ...payment, amount: '-5' }),
+      // The preloaded payment's `pay` sends it, and the next `Pay 150 OUSD` takes its frame too.
+      'Pay the preloaded payment': () => {
+        if (!preloaded) throw new Error('No payment preloaded.')
+        return preloaded.pay()
+      },
+      // The payment page of 150 OUSD, in a hidden frame.
+      'Preload the payment of 150 OUSD': async () => {
+        preloaded = await accounts.pay.preload({ ...payment, amount: '150' })
+      },
       'Revoke the access key': () => accounts.dialog.revokeAccessKey(),
       // Second transfers, which a spec starts while the sign-in of a first one shows.
       'Send 11 OUSD': async () => {

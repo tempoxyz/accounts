@@ -15,9 +15,11 @@ import type { Authorization } from '../internal/Authorization.js'
 import type * as Funding from '../internal/Funding.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
+import * as SignIn from '../internal/SignIn.js'
 import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
 import type {
@@ -56,8 +58,14 @@ export function complete(
   options: complete.Options = {},
 ): Promise<complete.ReturnType> {
   // Instances that differ in their app, configured chain, or Tempo ID deployment each complete their
-  // own redirect. The configured chain names the instance also after `switchChain`.
-  const owner = `${auth.clientId}:${Verifier.configuredOf(auth)}:${Verifier.issuerOf(auth)}`
+  // own redirect, and instances with different configured resources stay apart too. The configured
+  // chain names the instance also after `switchChain`.
+  const owner = JSON.stringify([
+    auth.clientId,
+    Verifier.configuredOf(auth),
+    Verifier.issuerOf(auth),
+    Verifier.resourcesOf(auth),
+  ])
   const store = DefaultStore.get(auth.store)!
   let results = completed.get(store)
   if (!results) completed.set(store, (results = new Map()))
@@ -182,6 +190,14 @@ export function complete(
     const error = Callback.error(url, { redirectUri })
     if (mine && error) {
       await removed
+      const silent = ours
+        ? stored.silent !== false
+        : ticket !== undefined && ticket.state === state
+          ? ticket.silent !== false
+          : started !== undefined
+            ? started.silent !== false
+            : legacy
+      if (silent && SignIn.interactive(error)) SignIn.markSilent(error)
       throw error
     }
     if (!url.searchParams.has('code') || !stored) {
@@ -345,9 +361,10 @@ export declare namespace createUrl {
     loginHint?: string | undefined
     /**
      * `login` requests a new sign-in of a user whom the browser holds signed in, with the email field
-     * filled. Absent, Tempo ID reuses the browser's session.
+     * filled. `none` shows no Tempo ID page: a browser without a Tempo ID session returns
+     * `login_required` to the callback. Absent, Tempo ID reuses the browser's session.
      */
-    prompt?: 'login' | undefined
+    prompt?: 'login' | 'none' | undefined
     /** Defaults to the instance's `redirectUri`, or the page's origin. */
     redirectUri?: string | undefined
     /**
@@ -382,6 +399,7 @@ export declare namespace createUrl {
  * response, such as offline, throws `server_error` with status 0 and `signedIn`. A fault before the
  * request, such as in the client assertion or the DPoP proof, throws `server_error` with status 0,
  * `signedIn`, and the fault as its `cause`. Its message names the client assertion and the DPoP key.
+ * A refused client authentication, such as for a rotated client secret, throws `invalid_client`.
  *
  * @example
  * ```ts
@@ -612,7 +630,11 @@ async function redeem(auth: Config, options: redeem.Options) {
   // A denial, such as `error=access_denied`, has the same fields in every flow as on the page. A
   // registered `code` stays on a refusal, so the denial is read first.
   const denial = Callback.error(url, { redirectUri })
-  if (denial) throw denial
+  if (denial) {
+    if (options.pending.silent !== false && SignIn.interactive(denial))
+      SignIn.markSilent(denial)
+    throw denial
+  }
   const code = url.searchParams.getAll('code').at(-1)
   if (!code)
     throw new RequestError({
@@ -651,6 +673,24 @@ async function redeem(auth: Config, options: redeem.Options) {
         signedIn: true,
         status: error.status,
       })
+    // The issuer refuses the client authentication of a confidential app, such as a rotated secret,
+    // with `invalid_client` and a description that names no fix.
+    if (
+      error instanceof RequestError &&
+      error.code === 'invalid_client' &&
+      error.reason === undefined
+    )
+      throw new RequestError({
+        cause: error,
+        code: error.code,
+        field: error.field,
+        message:
+          "Refused client authentication: the issuer does not accept the app's `clientSecret` or `clientAssertion` for its `clientId`. Check them, then sign in again.",
+        meta: error.meta,
+        signedIn: true,
+        status: error.status,
+        uri: error.uri,
+      })
     if (error instanceof RequestError) throw signedIn(error)
     // The user signed in on Tempo ID's pages, so the error is `signedIn` too, which ends the app's
     // earlier session.
@@ -684,8 +724,11 @@ function signedIn(error: RequestError) {
 
 declare namespace redeem {
   type Options = {
-    /** The redirect's state, of which the exchange reads `redirectUri`, `state`, and `verifier`. */
-    pending: Pick<Pending.Pending, 'redirectUri' | 'state' | 'verifier'>
+    /** The redirect's state, of which the exchange reads `redirectUri`, `silent`, `state`, and `verifier`. */
+    pending: Pick<
+      Pending.Pending,
+      'redirectUri' | 'silent' | 'state' | 'verifier'
+    >
     /** The callback URL that Tempo ID redirected to. */
     url: URL
   }
@@ -737,12 +780,15 @@ function finish(
       key: earlier,
       lifetime,
       redirectUri: _redirectUri,
+      resources: _resources,
+      silent: _silent,
       state: _state,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {
       configured?: number | undefined
       key?: 'address' | false | undefined
+      resources?: readonly string[] | undefined
     }
     const kind = latest ?? earlier
     // `pending.accessKey` decides both the type and the runtime value of the result.
@@ -779,7 +825,7 @@ function finish(
         user: Api.user(tokens),
       }
     }
-    const authorization = Api.authorization(
+    const authorization = ApiAccount.authorization(
       {
         account: body.account,
         ...(body.challenge_signature
@@ -934,6 +980,7 @@ export async function start(
     ]
     const expired = rows.filter((entry) => entry.expiresAt <= now)
     const kept = rows.filter((entry) => entry.expiresAt > now)
+    const resources = Verifier.resourcesOf(auth)
     // The lock holds until every write settles, so a write that fails first never lets another
     // tab read the index while this tab's index write still runs.
     const results = await Promise.allSettled([
@@ -941,11 +988,15 @@ export async function start(
       store.setItem(indexKey, kept, {
         expiresAt,
       }),
-      // The entry names the instance's configured chain, so the return completes it also after a
-      // `switchChain` in another tab.
+      // The entry names the instance's configured chain and resources, so the return completes it
+      // also after a `switchChain` in another tab, and an instance for another resource leaves it.
       store.setItem(
         storeKey(pending.state),
-        { ...pending, configured: Verifier.configuredOf(auth) },
+        {
+          ...pending,
+          configured: Verifier.configuredOf(auth),
+          ...(resources.length > 0 ? { resources } : {}),
+        },
         { expiresAt },
       ),
     ])
@@ -1000,9 +1051,9 @@ function exclusive<value>(
 }
 
 /**
- * The redirect this page load returns from, for each store, app, configured chain, and Tempo ID
- * deployment, so its code is redeemed once, and only by an instance that started it, also after
- * `switchChain`.
+ * The redirect this page load returns from, for each store, app, configured chain, Tempo ID
+ * deployment, and configured resources, so its code is redeemed once, and only by an instance that
+ * started it, also after `switchChain`.
  */
 const completed = new WeakMap<
   object,
@@ -1046,6 +1097,7 @@ function outdated(auth: Config, stored: NonNullable<Stored>) {
 type Stored =
   | ((Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey) & {
       configured?: number | undefined
+      resources?: readonly string[] | undefined
     })
   | null
   | undefined

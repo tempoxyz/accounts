@@ -695,7 +695,7 @@ describe('siwe.complete', () => {
     `)
   })
 
-  test("refuses an access key's keychain envelope in a form other than a hex string before any request", async () => {
+  test("refuses an access key's keychain envelope in a form other than a hex string of whole bytes before any request", async () => {
     // The chain answers each call with `true`, as an account's code that accepts any signature.
     const { sent, transport } = node({ answer: () => one })
     const { accounts } = instance({ transport })
@@ -721,6 +721,10 @@ describe('siwe.complete', () => {
     const results = {
       'byte array': await attempt((signature) => [...hexToBytes(signature)]),
       bytes: await attempt(hexToBytes),
+      // Viem pads the string to the envelope again, whose first digit is zero.
+      'odd number of digits': await attempt(
+        (signature) => `0x${signature.slice(3)}`,
+      ),
       'upper case prefix': await attempt(
         (signature) => `0X${signature.slice(2)}`,
       ),
@@ -731,6 +735,7 @@ describe('siwe.complete', () => {
         "results": {
           "byte array": "signer",
           "bytes": "signer",
+          "odd number of digits": "signer",
           "upper case prefix": "signer",
         },
         "sent": [],

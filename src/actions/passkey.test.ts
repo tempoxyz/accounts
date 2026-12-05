@@ -1,0 +1,168 @@
+/**
+ * Runs `Actions.passkey.register` with `accessKey` against a scripted Tempo ID, and checks the
+ * tokens that the registration's own authorization returns.
+ * @module
+ */
+import { Base64, Bytes } from 'ox'
+import { KeyAuthorization } from 'ox/tempo'
+import { Authentication, Registration } from 'ox/webauthn'
+import { Account } from 'viem/tempo'
+import { describe, expect, test } from 'vite-plus/test'
+import type { Config } from '../Accounts.js'
+import * as Passkey from './passkey.js'
+
+const base64url = { pad: false, url: true } as const
+
+/** The lifetime of the access token that the scripted Tempo ID issues, in seconds. */
+const lifetime = 300
+
+/**
+ * Returns the configuration of an instance whose `fetch` answers as Tempo ID, the ceremonies of an
+ * authenticator, and the times at which the verify request arrived and its response returned.
+ */
+async function setup() {
+  const owner = Account.fromSecp256k1(
+    '0x0123456789012345678901234567890123456789012345678901234567890123',
+  )
+  const accessKey = Account.fromSecp256k1(
+    '0x0123456789012345678901234567890123456789012345678901234567890124',
+  )
+  const keyAuthorization = KeyAuthorization.toRpc(
+    await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n },
+    ),
+  )
+  const idToken = `e30.${Base64.fromString(
+    JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+    base64url,
+  )}.signature`
+
+  const keyPair = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['sign', 'verify'],
+  )
+  const spki = await crypto.subtle.exportKey('spki', keyPair.publicKey)
+  const rawId = Bytes.fromString('credential-1')
+  const id = Base64.fromBytes(rawId, base64url)
+  const buffer = (value: string) =>
+    Bytes.fromString(value).buffer as ArrayBuffer
+  const createFn = () =>
+    Promise.resolve({
+      authenticatorAttachment: 'platform',
+      id,
+      rawId: rawId.buffer,
+      response: {
+        attestationObject: buffer('attestation'),
+        authenticatorData: buffer('authenticator-data'),
+        clientDataJSON: buffer('{"type":"webauthn.create"}'),
+        getPublicKey: () => spki,
+      },
+      type: 'public-key',
+    })
+  // A DER signature of two 32-byte integers. The scripted Tempo ID verifies nothing.
+  const signature = new Uint8Array([
+    0x30,
+    0x44,
+    0x02,
+    0x20,
+    ...new Uint8Array(32).fill(0x11),
+    0x02,
+    0x20,
+    ...new Uint8Array(32).fill(0x22),
+  ])
+  const getFn = () =>
+    Promise.resolve({
+      authenticatorAttachment: 'platform',
+      id,
+      rawId: rawId.buffer,
+      response: {
+        authenticatorData: buffer('authenticator-data'),
+        clientDataJSON: buffer('{"type":"webauthn.get","challenge":"x"}'),
+        signature: signature.buffer,
+      },
+      type: 'public-key',
+    })
+
+  // When the verify request arrived and its response returned, in milliseconds.
+  const verify = { arrivedAt: 0, returnedAt: 0 }
+  const fetch = (async (input: RequestInfo | URL) => {
+    const { pathname } = new URL(String(input))
+    if (pathname === '/v1/account/passkey/options')
+      return Response.json({
+        options: Registration.serializeOptions(
+          Registration.getOptions({
+            challenge: '0x01',
+            name: 'user@example.com',
+            rp: { id: 'example.com', name: 'Example' },
+          }),
+        ),
+        proof: {
+          options: Authentication.serializeOptions(
+            Authentication.getOptions({
+              challenge: '0x02',
+              rpId: 'example.com',
+            }),
+          ),
+        },
+      })
+    if (pathname === '/v1/account/passkey/verify') {
+      // Tempo ID issues the tokens at the arrival of the request, and the response returns later,
+      // as on a slow network.
+      const arrivedAt = Date.now()
+      while (Date.now() < arrivedAt + 20) await Promise.resolve()
+      verify.arrivedAt = arrivedAt
+      verify.returnedAt = Date.now()
+      return Response.json({
+        address: owner.address,
+        authorization: {
+          account: owner.address,
+          key_authorization: keyAuthorization,
+          tokens: {
+            access_token: 'access-token',
+            expires_in: lifetime,
+            id_token: idToken,
+            refresh_token: 'refresh-token',
+          },
+          type: 'tokens',
+        },
+        id,
+      })
+    }
+    throw new Error(`Unexpected request to ${pathname}.`)
+  }) as typeof globalThis.fetch
+
+  const auth = {
+    chainId: 42431,
+    clientId: 'example',
+    fetch,
+    redirectUri: 'https://app.example.com/',
+    scope: 'openid email offline_access',
+    url: 'https://id.example.com',
+  } as Config
+  return { accessKey, auth, createFn, getFn, verify }
+}
+
+describe('register', () => {
+  test("counts the lifetime of the access token from the start of the verify request, so a slow response ends no later than the token's expiry", async () => {
+    const { accessKey, auth, createFn, getFn, verify } = await setup()
+
+    const result = await Passkey.register(auth, {
+      accessKey: { account: accessKey, expiry: 0 },
+      createFn: createFn as never,
+      getFn: getFn as never,
+    })
+
+    expect({
+      delayed: verify.returnedAt - verify.arrivedAt >= 20,
+      expiresAtOrBeforeExpiry:
+        result.authorization.expiresAt <= verify.arrivedAt + lifetime * 1000,
+    }).toMatchInlineSnapshot(`
+      {
+        "delayed": true,
+        "expiresAtOrBeforeExpiry": true,
+      }
+    `)
+  })
+})

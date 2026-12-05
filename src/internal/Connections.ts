@@ -163,6 +163,8 @@ export declare namespace Adapter {
     apiClientId: string
     /** The API's registered resource. */
     resource: string
+    /** The URL of the instance's Tempo ID, where the connections redeem and revoke. */
+    url: string
   }
 
   type ReturnType = {
@@ -204,7 +206,7 @@ export function attach(auth: Config, options: Options): attach.ReturnType {
         connections: create(auth, { resource, store: options.store }),
         prepared: pending(options.store, { resource }),
       }
-    : options.adapter({ apiClientId: auth.clientId, resource })
+    : options.adapter({ apiClientId: auth.clientId, resource, url: auth.url })
 
   return {
     accessKeyEndpoint: AccessKeyEndpoint.create({

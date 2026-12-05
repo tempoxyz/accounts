@@ -1,15 +1,28 @@
 /**
  * The cookies of the `backend` and `siwe` plugins' routes, and the session ID of the `siwe` plugin's
  * token mode in the `Authorization` header: the session ID, the session ID of a
- * sign-in in progress, the path to return to after it, and the mark of a sign-in in the dialog. Each is `HttpOnly`, `Secure`, and `SameSite=Lax`,
- * with the `__Host-` prefix, so a sibling host cannot set one.
+ * sign-in in progress, the path to return to after it, the mark of a sign-in in the dialog, and the
+ * marks of a sign-out, of a refused sign-in, and of a silent check, and the presence mark that the
+ * app last saw. It also reads the hint cookies of Tempo ID. Each is `HttpOnly`, `Secure`, and `SameSite=Lax`,
+ * with the `__Host-` prefix, so a sibling host cannot set one. A {@link Scope} renames the cookies,
+ * for an app that shares its origin with other apps.
  * @module
  */
 
 /** The name of each cookie. The `__Host-` prefix needs `Secure`, `Path=/`, and no `Domain`. */
 export const names = {
+  /**
+   * Present after a refused silent sign-in, so `handler.authenticate` checks the browser again only
+   * after it: for an hour if no Tempo ID session showed, and for a minute after any other refusal.
+   */
+  checked: '__Host-tempo-id.checked',
   /** Present while a sign-in that the dialog started is in progress, for 10 minutes. */
   dialog: '__Host-tempo-id.dialog',
+  /**
+   * Present for 5 minutes after Tempo ID refused a redirect sign-in, so `handler.authenticate` renders
+   * the page with `error` instead of a new redirect.
+   */
+  failed: '__Host-tempo-id.failed',
   /** The session ID of the newest sign-in in progress, for 10 minutes. */
   pending: '__Host-tempo-id.pending',
   /**
@@ -18,13 +31,44 @@ export const names = {
    * the sign-ins' cookies.
    */
   pendings: '__Host-tempo-id.pendings',
+  /**
+   * The value of Tempo ID's presence mark (`tempo-id-signed-in`) at the app's last check of the
+   * session. If the presence mark differs, the browser switched to another Tempo ID session,
+   * so `handler.authenticate` checks the app's session silently. It lasts as long as a session cookie.
+   */
+  presence: '__Host-tempo-id.presence',
   /** The app's path to return to after the newest sign-in in progress, for 10 minutes. */
   return: '__Host-tempo-id.return',
   /** The session ID. */
   session: '__Host-tempo-id.sid',
+  /**
+   * Present after a sign-out from the app, until the next sign-in. The browser keeps its Tempo ID
+   * session, so `handler.authenticate` redirects with `prompt=login`, and runs no silent sign-in.
+   */
+  signedOut: '__Host-tempo-id.signed-out',
   /** The session ID of a SIWE sign-in in progress, for 10 minutes. */
   siwe: '__Host-tempo-id.siwe',
+  /**
+   * The session ID of the newest check after a switch of Tempo ID session, then `!` if its page
+   * requires an access key, for 10 minutes. Only the callback of that check replaces a session.
+   */
+  switch: '__Host-tempo-id.switch',
 } as const
+
+/**
+ * The cookies that Tempo ID sets on its account hint domain, such as `tempo.xyz`, while the browser
+ * holds a Tempo ID session: the presence mark first, then the account hint. They authorize nothing.
+ * `handler.authenticate` reads them to decide whether a silent sign-in can succeed. The presence
+ * mark holds a digest of the Tempo ID session, so a change of it shows a switch of session.
+ */
+export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
+
+/**
+ * The session grant that Tempo ID sets on its account hint domain beside the presence mark. It seals
+ * the browser's Tempo ID session, and only Tempo ID opens it. A first-party app's server exchanges it
+ * for the user's tokens with `Actions.backend.session.signIn`.
+ */
+export const grant = '__Secure-tempo-id-grant'
 
 /**
  * The prefix of each cookie of one sign-in in progress, which the session ID of the sign-in follows.
@@ -34,8 +78,26 @@ export const names = {
  */
 export const pendingPrefix = '__Host-tempo-id.pending.'
 
+/**
+ * The prefix of the cookies of one app. The {@link names} hold the default scope's names. A scope
+ * replaces their `tempo-id` with its `prefix`. Each cookie keeps `__Host-` and `Path=/`, so a
+ * sibling host cannot set one, and the prefix alone keeps the apps of one origin apart.
+ */
+export type Scope = {
+  /** The part of each name after `__Host-`, such as `tempo-console`. */
+  prefix: string
+}
+
+/** The scope of the {@link names}: the prefix `tempo-id`. */
+export const defaultScope = { prefix: 'tempo-id' } as const satisfies Scope
+
+/** The start of each name of the default scope, except the hint cookies. */
+const defaultStart = `__Host-${defaultScope.prefix}.`
+
 /** A cookie's name. */
 export type Name =
+  | typeof grant
+  | (typeof hints)[number]
   | (typeof names)[keyof typeof names]
   | `${typeof pendingPrefix}${string}`
 
@@ -56,7 +118,8 @@ export function get(
   for (const part of header.split(';')) {
     const index = part.indexOf('=')
     if (index < 0) continue
-    if (part.slice(0, index).trim() !== options.name) continue
+    if (part.slice(0, index).trim() !== rename(options.name, options.scope))
+      continue
     const value = part.slice(index + 1).trim()
     return value || undefined
   }
@@ -65,8 +128,10 @@ export function get(
 
 export declare namespace get {
   type Options = {
-    /** The cookie's name. */
+    /** The cookie's name, as the default scope names it. */
     name: Name
+    /** The scope of the app's cookies. Defaults to {@link defaultScope}. */
+    scope?: Scope | undefined
   }
 }
 
@@ -91,7 +156,8 @@ export function bearer(request: Request): string | undefined {
 
 /**
  * Returns the name and value of each cookie in `request`'s `Cookie` header whose name starts with
- * `prefix`, in the order of the header. A cookie without a value is left out.
+ * `prefix`, in the order of the header. A cookie without a value is left out. Each name is the name
+ * of the default scope, also under another `scope`.
  *
  * @example
  * ```ts
@@ -104,20 +170,25 @@ export function list(
 ): readonly (readonly [Name, string])[] {
   const header = request.headers.get('cookie')
   if (!header) return []
+  const prefix = rename(options.prefix, options.scope)
   return header.split(';').flatMap((part) => {
     const index = part.indexOf('=')
     if (index < 0) return []
     const name = part.slice(0, index).trim()
     const value = part.slice(index + 1).trim()
-    if (!name.startsWith(options.prefix) || !value) return []
-    return [[name as Name, value] as const]
+    if (!name.startsWith(prefix) || !value) return []
+    return [
+      [`${options.prefix}${name.slice(prefix.length)}` as Name, value] as const,
+    ]
   })
 }
 
 export declare namespace list {
   type Options = {
-    /** The prefix of the cookies' names. */
+    /** The prefix of the cookies' names, as the default scope names it. */
     prefix: typeof pendingPrefix
+    /** The scope of the app's cookies. Defaults to {@link defaultScope}. */
+    scope?: Scope | undefined
   }
 }
 
@@ -131,20 +202,30 @@ export declare namespace list {
  * ```
  */
 export function serialize(options: serialize.Options): string {
-  const { maxAge, name, value } = options
+  const { maxAge, name, scope, value } = options
   const attributes = ['Path=/', 'HttpOnly', 'Secure', 'SameSite=Lax']
   if (value === undefined) attributes.push('Max-Age=0')
   else if (maxAge !== undefined) attributes.push(`Max-Age=${maxAge}`)
-  return [`${name}=${value ?? ''}`, ...attributes].join('; ')
+  return [`${rename(name, scope)}=${value ?? ''}`, ...attributes].join('; ')
 }
 
 export declare namespace serialize {
   type Options = {
     /** How long the cookie lasts, in seconds. Absent, until the browser closes. */
     maxAge?: number | undefined
-    /** The cookie's name. */
+    /** The cookie's name, as the default scope names it. */
     name: Name
+    /** The scope of the app's cookies. Defaults to {@link defaultScope}. */
+    scope?: Scope | undefined
     /** The cookie's value. Absent, the cookie is deleted. */
     value?: string | undefined
   }
+}
+
+/**
+ * Returns the name of the cookie `name` under `scope`. A hint cookie of Tempo ID keeps its name.
+ */
+function rename(name: string, scope: Scope | undefined) {
+  if (!scope || !name.startsWith(defaultStart)) return name
+  return `__Host-${scope.prefix}.${name.slice(defaultStart.length)}`
 }

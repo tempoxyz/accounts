@@ -43,7 +43,7 @@ import * as Popup from '../internal/Popup.js'
 import * as Sheet from '../internal/Sheet.js'
 import type { Store } from '../Store.js'
 import * as Funding from './funding.js'
-import * as redirect from './redirect.js'
+import type * as redirect from './redirect.js'
 
 /**
  * The browser blocked the popup, since `signIn` ran outside a user gesture such as a click.
@@ -216,6 +216,9 @@ export declare namespace preload {
  *   reported that Tempo ID trusts the app.
  * - `popup` opens Tempo ID's pages in a popup window, with `display=popup`, so they show compact
  *   screens. An access key may exceed the headless ceiling, since the approval page shows it.
+ *
+ * A preloaded frame that failed to load, such as after a dropped connection, closes, and the call
+ * loads a new frame in its place.
  *
  * The page must be on the origin of the redirect URI, since the callback reaches the page only on
  * that origin. Outside a secure context, `iframe` signs in with `popup`. A page on `http:`, such as
@@ -659,14 +662,26 @@ async function authorize<
   // The sign-in takes the preloaded frame of the same redirect URI, and keeps it loaded for the next
   // sign-in once it settles. A frame of another redirect URI closes, and so does one that the page
   // removed, such as when a framework mounts into the body after the client preloads it, or one
-  // in a scheme that the page no longer declares.
-  const reused =
-    mode === 'iframe' &&
-    entry?.redirectUri === redirectUri &&
-    entry.sheet.connected()
-      ? entry.sheet
-      : undefined
-  if (entry) actor.send({ reuse: reused !== undefined, type: 'take' })
+  // in a scheme that the page no longer declares. A frame that failed to load closes once, such as
+  // after a dropped connection at the page's load, so the sign-in loads a new frame in its place.
+  // A page whose frames always fail to load, such as one whose CSP refuses Tempo ID, keeps each
+  // later failed frame, so the dialog offers the popup at the click.
+  // The machine decides, and emits `taken` synchronously within `send`.
+  let reused: Sheet.create.ReturnType | undefined
+  if (entry) {
+    const subscription = actor.on('taken', (event) => {
+      if (event.reuse) reused = entry.sheet
+    })
+    actor.send({
+      failed: entry.sheet.failure() === 'unavailable',
+      fits:
+        mode === 'iframe' &&
+        entry.redirectUri === redirectUri &&
+        entry.sheet.connected(),
+      type: 'take',
+    })
+    subscription.unsubscribe()
+  }
 
   const store = items(auth)
   let broadcast: BroadcastChannel | undefined
@@ -691,6 +706,15 @@ async function authorize<
           challenge(ending.signal))(rest.challenge)
       : undefined
   message?.catch(() => {})
+  // Preload the callback handler while the user signs in, so handling the posted authorization
+  // adds no round trip.
+  const redirectModule = backend ? undefined : import('./redirect.js')
+  redirectModule?.catch(() => {})
+  // Retry with a fresh dynamic import if the preload rejected while offline.
+  const loadRedirect = () =>
+    (redirectModule ?? import('./redirect.js')).catch(
+      () => import('./redirect.js'),
+    )
   try {
     // Tempo ID's pages in a popup window show their compact screens, as OpenID Connect's
     // `display=popup` asks. Better Auth signs it into the query of each page, and a pushed request
@@ -855,8 +879,14 @@ async function authorize<
     }
     // Tempo ID redeemed the code of a request in the web message mode, and posted its authorization.
     if ('authorization' in callback) {
-      const authorization = (() => {
+      const authorization = await (async () => {
         try {
+          const redirect = await Promise.race([
+            aborted,
+            closed,
+            replaced,
+            loadRedirect(),
+          ])
           return redirect.handleResult({
             accessKey: rest.accessKey,
             authorization: callback.authorization,
@@ -865,9 +895,9 @@ async function authorize<
             state: callback.state,
           }) as result
         } catch (error) {
-          // No session holds the refresh token of a refused response, so it is revoked, as a refused
-          // redemption's is. The call rejects at once, and the revocation runs beside it, so a slow
-          // or failing revocation holds back no refusal.
+          // No session holds the refresh token of a refused, closed, or replaced response, so it is
+          // revoked, as a refused redemption's is. The call rejects at once, and the revocation
+          // runs beside it, so a slow or failing revocation holds back no refusal.
           const refreshToken = callback.authorization.refresh_token
           if (typeof refreshToken === 'string')
             void Api.revoke(auth, { refreshToken }).catch(() => undefined)
@@ -893,11 +923,13 @@ async function authorize<
     // nothing. No caller then holds the tokens that the redemption returns, so they are revoked.
     const redemption = backend
       ? undefined
-      : redirect.handleCallback(auth, {
-          accessKey: rest.accessKey,
-          pending: pending!,
-          url: callbackUrl,
-        })
+      : loadRedirect().then((redirect) =>
+          redirect.handleCallback(auth, {
+            accessKey: rest.accessKey,
+            pending: pending!,
+            url: callbackUrl,
+          }),
+        )
     const authorization = (await Promise.race([
       redemption ?? complete(auth, { ...backend!, url: callbackUrl }),
       aborted,
@@ -1510,8 +1542,15 @@ export namespace machines {
         call: context.calls + 1,
         calls: context.calls + 1,
       })),
+      /** Holds that a sign-in replaced a frame that failed to load, which none does again. */
+      reload: assign({ reloaded: true }),
       /** Releases the preloaded frame, which a sign-in owns or closed. */
       take: assign({ entry: undefined }),
+      /** Emits `taken`, with whether the sign-in shows the preloaded frame. */
+      taken: emit((_, params: { reuse: boolean }) => ({
+        reuse: params.reuse,
+        type: 'taken' as const,
+      })),
     },
     guards: {
       /** Whether the sign-in that ended kept its frame loaded for the next one. */
@@ -1519,8 +1558,19 @@ export namespace machines {
       /** Whether the sign-in that ended still holds the dialog. */
       owned: ({ context, event }) =>
         event.type === 'end' && event.call === context.call,
+      /**
+       * Whether the sign-in closes a frame that failed to load, to load a new one in its place. A
+       * sign-in does so once, so a page whose frames always fail offers the popup at later clicks.
+       * Only a frame that the sign-in would show counts: a popup sign-in, or one of another redirect
+       * URI, closes the frame without loading a new one in its place.
+       */
+      reload: ({ context, event }) =>
+        event.type === 'take' &&
+        event.failed &&
+        event.fits &&
+        !context.reloaded,
       /** Whether the sign-in shows the preloaded frame. */
-      reuse: ({ event }) => event.type === 'take' && event.reuse,
+      reuse: ({ event }) => event.type === 'take' && event.fits,
     },
     types: {
       context: {} as machines.dialog.Context,
@@ -1528,7 +1578,13 @@ export namespace machines {
       events: {} as machines.dialog.Event,
     },
   }).createMachine({
-    context: { call: undefined, calls: 0, entry: undefined, queued: undefined },
+    context: {
+      call: undefined,
+      calls: 0,
+      entry: undefined,
+      queued: undefined,
+      reloaded: false,
+    },
     id: 'dialog',
     states: {
       call: {
@@ -1567,8 +1623,29 @@ export namespace machines {
                 target: 'preloaded',
               },
               take: [
-                { actions: 'take', guard: 'reuse', target: 'empty' },
-                { actions: ['close', 'take'], target: 'empty' },
+                {
+                  actions: [
+                    'close',
+                    'reload',
+                    'take',
+                    { params: { reuse: false }, type: 'taken' },
+                  ],
+                  guard: 'reload',
+                  target: 'empty',
+                },
+                {
+                  actions: ['take', { params: { reuse: true }, type: 'taken' }],
+                  guard: 'reuse',
+                  target: 'empty',
+                },
+                {
+                  actions: [
+                    'close',
+                    'take',
+                    { params: { reuse: false }, type: 'taken' },
+                  ],
+                  target: 'empty',
+                },
               ],
             },
           },
@@ -1603,6 +1680,11 @@ export namespace machines {
       entry: Entry | undefined
       /** The options of a preload that waits for the sign-in that holds the dialog, if any. */
       queued: Entry['options'] | undefined
+      /**
+       * Whether a sign-in closed a preloaded frame that failed to load, to load a new one in its
+       * place. No later sign-in does so again.
+       */
+      reloaded: boolean
     }
 
     /** An event of the machine. */
@@ -1640,19 +1722,28 @@ export namespace machines {
           type: 'start'
         }
       | {
-          /** Whether the sign-in shows the preloaded frame, which it then owns, or closes it. */
-          reuse: boolean
-          /** A sign-in takes the preloaded frame. */
+          /** Whether the preloaded frame failed to load, as opposed to a page that asked for a popup. */
+          failed: boolean
+          /** Whether the frame can show the sign-in: its redirect URI, its scheme, and the page hold it. */
+          fits: boolean
+          /** A sign-in takes the preloaded frame, which it then shows and owns, or closes. */
           type: 'take'
         }
 
     /** An event that the machine emits. */
-    export type Emitted = {
-      /** The token of the sign-in that the next one replaced. */
-      call: number
-      /** A later sign-in replaced the sign-in of `call`, which rejects. */
-      type: 'replaced'
-    }
+    export type Emitted =
+      | {
+          /** The token of the sign-in that the next one replaced. */
+          call: number
+          /** A later sign-in replaced the sign-in of `call`, which rejects. */
+          type: 'replaced'
+        }
+      | {
+          /** Whether the sign-in shows the preloaded frame, or closed it. */
+          reuse: boolean
+          /** A sign-in took the preloaded frame. */
+          type: 'taken'
+        }
 
     /** A running instance of {@link machine}. */
     export type Actor = XStateActor<typeof dialog>
@@ -1703,6 +1794,11 @@ export namespace machines {
   /** Returns whether a sign-in holds the dialog, so a preload waits for it. */
   export function running(snapshot: machines.dialog.Snapshot) {
     return snapshot.matches({ call: 'running' })
+  }
+
+  /** Returns whether a sign-in replaced a preloaded frame that failed to load, which none does again. */
+  export function reloaded(snapshot: machines.dialog.Snapshot) {
+    return snapshot.context.reloaded
   }
 
   /** Returns the preloaded frame, or `undefined` without one. */

@@ -12,6 +12,7 @@ import * as AccessKey from '../internal/AccessKey.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Lock from '../internal/Lock.js'
 import * as Node from '../internal/Node.js'
+import * as Request from '../internal/Request.js'
 import * as Permissions from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -247,6 +248,9 @@ export function local(options: local.Options = {}) {
           context.accessKey() ??
           context.defaultAccessKey()
         if (!permissions) throw new AccessKeyDisabledError()
+        // The checks of every other sign-in apply, so an expiry in milliseconds or of `NaN` throws
+        // before the store changes, in place of an access key that never expires.
+        Request.permissions(context.config, { accessKey: permissions })
         return permissions
       }
 
@@ -340,6 +344,8 @@ export function local(options: local.Options = {}) {
          * Creates an owner key, stores it, and signs in with it.
          *
          * @throws {ExistsError} While the store already holds an owner key.
+         * @throws {Accounts.RequestError} `invalid_expiry`, `expiry_passed`, or another refusal of the
+         *   access key's permissions, as every sign-in throws it. The store keeps no owner key.
          * @throws {StoreRequiredError} Outside a browser without `store`.
          * @throws {SharedStoreError} For a store that other parties read.
          *
@@ -400,6 +406,8 @@ export function local(options: local.Options = {}) {
          * Stores `privateKey` as the owner key, and signs in with it.
          *
          * @throws {ExistsError} While the store already holds an owner key.
+         * @throws {Accounts.RequestError} `invalid_expiry`, `expiry_passed`, or another refusal of the
+         *   access key's permissions, as every sign-in throws it. The store keeps no owner key.
          *
          * @example
          * ```ts
@@ -447,6 +455,8 @@ export function local(options: local.Options = {}) {
          * chain serves a sign-in without `accessKey`. Otherwise the owner signs a new one.
          *
          * @throws {MissingError} While the store holds no owner key.
+         * @throws {Accounts.RequestError} `invalid_expiry`, `expiry_passed`, or another refusal of the
+         *   access key's permissions, as every sign-in throws it.
          *
          * @example
          * ```ts

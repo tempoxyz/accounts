@@ -11,6 +11,7 @@ import * as Verifier from './Verifier.js'
 /** Returns the configuration of an instance on `chain`, after a switch to `selected`. */
 async function config(options: {
   chain: number
+  resource?: Accounts.Config['resource']
   selected?: number | undefined
 }) {
   let captured: Plugin.Context['config'] | undefined
@@ -26,6 +27,7 @@ async function config(options: {
         id: 'capture',
       }),
     ],
+    ...(options.resource !== undefined ? { resource: options.resource } : {}),
     store: Store.memory(),
     url: 'https://id.example',
   })
@@ -83,6 +85,46 @@ describe('Verifier.owns', () => {
         "earlier": false,
         "other": false,
         "switched": true,
+      }
+    `)
+  })
+
+  test('owns a redirect of its configured resources, also in another order, and refuses one of another resource or without one', async () => {
+    const none = await config({ chain: 42431 })
+    const a = await config({
+      chain: 42431,
+      resource: 'https://mcp-a.example/mcp',
+    })
+    const ab = await config({
+      chain: 42431,
+      resource: ['https://mcp-a.example/mcp', 'https://mcp-b.example/mcp'],
+    })
+    const ba = await config({
+      chain: 42431,
+      resource: ['https://mcp-b.example/mcp', 'https://mcp-a.example/mcp'],
+    })
+    const base = {
+      chainId: 42431,
+      clientId: 'tempo-example-web',
+      configured: 42431,
+      issuer: 'https://id.example',
+    }
+    const forA = { ...base, resources: Verifier.resourcesOf(a) }
+    const forAB = { ...base, resources: Verifier.resourcesOf(ab) }
+
+    expect({
+      aOwnsForA: Verifier.owns(a, forA),
+      aOwnsForNone: Verifier.owns(a, base),
+      baOwnsForAB: Verifier.owns(ba, forAB),
+      noneOwnsForA: Verifier.owns(none, forA),
+      noneOwnsForNone: Verifier.owns(none, base),
+    }).toMatchInlineSnapshot(`
+      {
+        "aOwnsForA": true,
+        "aOwnsForNone": false,
+        "baOwnsForAB": true,
+        "noneOwnsForA": false,
+        "noneOwnsForNone": true,
       }
     `)
   })

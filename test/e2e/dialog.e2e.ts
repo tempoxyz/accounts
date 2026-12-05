@@ -392,12 +392,6 @@ test.describe('dialog', () => {
     page,
   }) => {
     const message = 'Sign in to the web test app'
-    const key = await Web.enter_dialog(page, {
-      capture,
-      code,
-      email,
-      fund: false,
-    })
     await page.goto(
       Web.url({
         instanceResource: Apps.mcp.resource,
@@ -405,6 +399,18 @@ test.describe('dialog', () => {
         path: Apps.web.paths.dialog,
       }),
     )
+    const key =
+      await test.step('signs in through the popup for the resource', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
+        })
+        await window.waitForURL(`${TempoId.url}/**`)
+        await Playwright.signIn(window, { code, email })
+        const session = await Playwright.outcome(page, { name: 'Sign in' })
+        expect(session.state).toBe('fulfilled')
+        await capture('signed in')
+        return session.value.key as Web.Key
+      })
     await expect(page.locator('#status')).toHaveText('signedIn')
 
     await test.step('signs the message in the frame, since the signature keeps no token', async () => {
@@ -860,6 +866,47 @@ test.describe('dialog', () => {
 
     // The browser logs the load that the test aborted.
     errors.splice(0)
+  })
+
+  test('replaces a preloaded frame that failed to load, and signs in in the dialog', async ({
+    capture,
+    code,
+    email,
+    errors,
+    page,
+  }) => {
+    // The preload's page fails, as at a 503 of a proxy while the page loads. Later loads pass.
+    let loads = 0
+    await page.route(`${TempoId.url}/embed**`, (route) =>
+      loads++ === 0
+        ? route.fulfill({ body: 'Service unavailable', status: 503 })
+        : route.fallback(),
+    )
+    await page.goto(url)
+
+    await test.step('holds no frame once the preload fails', async () => {
+      await expect.poll(() => loads).toBe(1)
+      await expect(Playwright.frame(page)).toHaveCount(0)
+      await capture('failed preload')
+    })
+
+    await test.step('loads a new frame at the click, and offers no popup', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await expect(Playwright.frame(page)).toHaveCount(1)
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        {
+          state: 'fulfilled',
+          value: { email },
+        },
+      )
+      expect(loads).toBe(2)
+      await capture('signed in')
+    })
+
+    // The browser logs the load that the test refused.
+    expect(errors.splice(0)).toEqual([Web.consoleErrors[503]])
   })
 
   test('rejects a sign-in in a browser without a connection at once, and offers no popup', async ({

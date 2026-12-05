@@ -102,7 +102,7 @@ function merchant(kv: SyncKvStorage) {
         hooks: { activated: record, renewed: record },
         // The Worker names the subscriber from the user's session. The account that signs the
         // credential must be one of that user's, so no one attaches another account's approval.
-        resolve({ input, source }) {
+        resolve({ input, request, source }) {
           const userId = input.headers.get(userHeader)
           if (!userId) return null
           const accounts = (input.headers.get(accountsHeader) ?? '').split(',')
@@ -114,7 +114,9 @@ function merchant(kv: SyncKvStorage) {
             )
           )
             return null
-          return { key: `user:${userId}` }
+          // mppx keeps one access key for each key, and Tempo refuses a second approval of an
+          // access key. The expiry in the key gives each subscription of the user its own.
+          return { key: `user:${userId}:${request.subscriptionExpires}` }
         },
         // The object's storage is synchronous, so each update reads and writes atomically.
         store: Store.cloudflare({
