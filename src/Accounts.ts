@@ -3351,6 +3351,8 @@ export function create<
           accessToken: renewed,
           nonces,
         })
+        // A success of the resend is the API's acceptance of the token, as for the first response.
+        if (resent.ok && !resent.redirected) refused.accepted(key, renewed)
         // A resend that followed a redirect names the refusal of another API, so only the API of the
         // URL records it, and a resend whose token another call replaced checks nothing, so it never
         // replaces the record of the new token. The check clones the body before the call returns and
