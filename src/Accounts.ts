@@ -1753,7 +1753,10 @@ export type Accounts<
      * on the selected chain reads its account there before the selection, with the session's access
      * token, since an account's owners, and its address, can differ by chain. A third-party client ID,
      * such as an origin, sends no read, since Tempo ID returns the account only to a first-party app. A failed read rejects
-     * with its error, and selects nothing. A sign-in that a switch overtook keeps its access key in
+     * with its error, and selects nothing. If Tempo ID refuses the session's live access token with
+     * `invalid_token`, and the token targets Tempo ID alone, the call refreshes the tokens once and
+     * reads again. If Tempo ID refuses the refresh token too, the session ends, and the status is
+     * `signedOut`. A sign-in that a switch overtook keeps its access key in
      * `accessKeys`, and drops an account without one. A sign-in whose `accessKey` names another
      * chain on purpose keeps that access key as `accessKey`. If a stored selection no longer
      * restores, such as after `chains` narrows, the restored session uses its access key on the
@@ -1783,6 +1786,15 @@ export type Accounts<
      *
      * @throws {ChainInvalidError} For a chain ID outside the instance's `chains`. The call selects
      *   nothing.
+     * @throws {SignedOutError} When Tempo ID refuses the session's access token and its refresh
+     *   token (with the refresh's `RequestError` as `cause`), when the session ends during the
+     *   refresh (with the read's refusal as `cause`), when another call replaces the refused
+     *   token with an expiring one and the session holds no refresh token (with `expired: true`),
+     *   or when another user signs in during the refresh.
+     * @throws {RequestError} When Tempo ID refuses the account read (including `invalid_token`
+     *   when the session holds no refresh token, the token targets an external `resource`, or the
+     *   renewed token does not replace it), or when the refresh after `invalid_token` fails
+     *   without ending the session, with the refresh's error as `session.refresh` throws it.
      *
      * @example
      * ```ts
@@ -3628,13 +3640,87 @@ export function create<
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
             ? await (async () => {
-                const token = await accessToken()
+                const token = await accessTokenFor(held)
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'account read' }),
                 )
-                return await Core.getAccount(context, {
-                  accessToken: token,
-                  chainId,
+                const subject = Session.subject(held)
+                const read = (accessToken: string) =>
+                  Core.getAccount(context, {
+                    accessToken,
+                    chainId,
+                  })
+                return await read(token).catch(async (error: unknown) => {
+                  // Tempo ID refuses a live access token when the device clock lags or the user's
+                  // Tempo ID session ended elsewhere. One refresh separates the two cases, as
+                  // `account.get` does.
+                  if (
+                    !(error instanceof RequestError) ||
+                    error.reason !== 'invalid_token'
+                  )
+                    throw error
+                  const current = context.session.get()
+                  const ended = await (async () => {
+                    if (!current) return { cause: error }
+                    if (Session.subject(current) !== subject)
+                      throw new SignedOutError()
+                    // A token issued for an external resource is always refused on Tempo ID's own
+                    // routes, and a refreshed token keeps the same audience. Reload the store first
+                    // so a Tempo ID session that another context saved for the same user can still
+                    // replace it.
+                    if (
+                      current.accessToken &&
+                      Api.grant(config, current.accessToken).resource
+                    ) {
+                      const latest = await context.session
+                        .reload({ hooks: true })
+                        .catch(() => current)
+                      if (!latest) return { cause: error }
+                      if (Session.subject(latest) !== subject)
+                        throw new SignedOutError()
+                      if (!latest.accessToken || latest.accessToken === token)
+                        throw error
+                      if (Api.grant(config, latest.accessToken).resource)
+                        throw error
+                      if (
+                        latest.expiresAt === undefined ||
+                        latest.expiresAt - 5_000 > Date.now()
+                      )
+                        return undefined
+                      if (!latest.refreshToken)
+                        throw new SignedOutError({ expired: true })
+                    } else if (current.accessToken !== token) {
+                      if (current.expiresAt === undefined) return undefined
+                      if (current.expiresAt - 5_000 > Date.now())
+                        return undefined
+                      if (!current.refreshToken)
+                        throw new SignedOutError({ expired: true })
+                    } else if (!current.refreshToken) {
+                      throw error
+                    }
+                    const refusal = await refresh().then(
+                      () => undefined,
+                      (refusal: unknown) => refusal,
+                    )
+                    if (refusal === undefined)
+                      return context.session.get()
+                        ? undefined
+                        : { cause: error }
+                    if (!endedBy(refusal)) throw refusal
+                    return { cause: refusal }
+                  })()
+                  if (ended) throw new SignedOutError(ended)
+                  const latest = context.session.get()
+                  if (!latest || Session.subject(latest) !== subject)
+                    throw new SignedOutError()
+                  const renewed = latest.accessToken
+                  if (
+                    !renewed ||
+                    renewed === token ||
+                    Api.grant(config, renewed).resource
+                  )
+                    throw error
+                  return await read(renewed)
                 })
               })()
             : undefined
