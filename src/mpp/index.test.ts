@@ -1104,6 +1104,45 @@ describe('mpp', () => {
     `)
   })
 
+  test("refuses a charge with Accounts.AccessKeyRequiredError, before the access key signs, once the access key of the instance's session on the chain expires during the request, while an access key on another chain holds", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    const gate = Promise.withResolvers<void>()
+    const endpoint = server({ hold: gate.promise })
+    const accounts = instance({ fetch: endpoint.fetch, store })
+    const stored = Session.from({
+      ...session({ expiry: 2, owner }),
+      accessKeys: [session({ chainId: 4217, expiry: 3600, owner }).accessKey!],
+    })
+    await store.setItem(name, { state: { session: stored }, version: 0 })
+    await accounts.session.get()
+
+    // The endpoint answers the first request only once the access key on the chain expired.
+    const pending = accounts
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+    await expect
+      .poll(() => AccessKey.expired(stored.accessKey!), { timeout: 4_000 })
+      .toBe(true)
+    gate.resolve()
+    const error = await pending
+    const held = await accounts.session.get()
+
+    expect({
+      credentials: endpoint.credentials,
+      error: (error as Error).name,
+      signedIn: held !== undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": "Accounts.AccessKeyRequiredError",
+        "signedIn": true,
+      }
+    `)
+  })
+
   test("signs a charge with a guest session's key pair, and refuses it with Accounts.SignedOutError once a sign-out during the request ends the session", async () => {
     const store = Store.memory()
     const endpoint = server()

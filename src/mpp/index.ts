@@ -1025,16 +1025,15 @@ export function mpp(options: mpp.Options = {}) {
           })
         }
         if (!current.accessKey) throw new Accounts.AccessKeyRequiredError()
-        // The chain refuses an expired access key, so the payer sends no request. An instance's
+        // The chain refuses an expired access key, so the payer signs nothing with it. An instance's
         // session whose every access key expired is signed out, since `load` empties it. A live
         // access key on another chain keeps the session, which then needs an access key on this
         // chain, as for `accounts.pay`. A fixed session pays only with its `accessKey`.
-        if (AccessKey.expired(current.accessKey)) {
-          const live = overrides.session ? undefined : context.session.get()
-          if (live && !Session.expired(live))
-            throw new Accounts.AccessKeyRequiredError()
-          throw new Accounts.SignedOutError()
-        }
+        const expired = (session: Session.Any | undefined) =>
+          !overrides.session && session && !Session.expired(session)
+            ? new Accounts.AccessKeyRequiredError()
+            : new Accounts.SignedOutError()
+        if (AccessKey.expired(current.accessKey)) throw expired(guest)
         const { clientId, maxAmount, maxDeposit, mode } = settings
         const accessKey = AccessKey.from(current.accessKey)
         // The store read of the access key's registration runs beside the request, and the access
@@ -1082,7 +1081,7 @@ export function mpp(options: mpp.Options = {}) {
         const verify = async (options: {
           signal?: AbortSignal | undefined
         }) => {
-          if (AccessKey.expired(accessKey)) throw new Accounts.SignedOutError()
+          if (AccessKey.expired(accessKey)) throw expired(context.session.get())
           if (reads)
             await Retry.abortable(
               context.session.reload().catch(() => undefined),
@@ -1090,7 +1089,7 @@ export function mpp(options: mpp.Options = {}) {
             )
           if (ended()) throw new Accounts.SignedOutError()
           // The access key can also expire while the store read runs, such as a store's timeout.
-          if (AccessKey.expired(accessKey)) throw new Accounts.SignedOutError()
+          if (AccessKey.expired(accessKey)) throw expired(context.session.get())
           // Once the node refused a charge of the access key as revoked, a later challenge that only
           // the access key pays signs nothing and reads no chain. A payment page, a subscription's
           // dialog, or a retry that signs in for a new access key still pays it. The check runs
@@ -1133,8 +1132,9 @@ export function mpp(options: mpp.Options = {}) {
           check:
             signing.check ??
             (() => {
-              if (AccessKey.expired(accessKey) || ended())
-                throw new Accounts.SignedOutError()
+              if (ended()) throw new Accounts.SignedOutError()
+              if (AccessKey.expired(accessKey))
+                throw expired(context.session.get())
             }),
         })
         const { limits } = current.accessKey.keyAuthorization
@@ -1856,15 +1856,17 @@ export declare namespace mpp {
      * instance's chain.
      *
      * @throws {Accounts.SignedOutError} Without a session, or for a session whose every access key
-     *   expired, before any request. Before the access key signs a charge, when the access key
-     *   expires while the request waits for its 402 challenge. Before the access key signs a
+     *   expired, before any request. Before the access key signs a charge, when the access key of a
+     *   fixed `session`, or the last access key of the session, expires while the request waits for
+     *   its 402 challenge. Before the access key signs a
      *   charge, when the instance, another tab of a browser, or another instance on the store, such
      *   as another process of a server, signed out or signed in another user or Tempo Account.
      *   Before the dialog opens, for a subscription challenge after the tab signed out or switched
      *   accounts.
      * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For the
      *   instance's session whose access key on the chain expired while another of its access keys
-     *   holds, before any request. For a charge that the chain refuses, since it holds the access key revoked, with the chain's refusal as
+     *   holds, before any request, or before the access key signs a charge if it expires while the
+     *   request waits for its 402 challenge. For a charge that the chain refuses, since it holds the access key revoked, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
      *   or dialog pays it, a later charge of the same access key throws it at its challenge, before
      *   the access key signs or any read of the chain. In a browser,
