@@ -224,9 +224,9 @@ export function device(options: device.Options = {}) {
           const { signal } = parameters
           const code = await DeviceActions.fund(context.config, parameters)
           if (signal?.aborted) throw signal.reason
+          // A guest payment's hint is a shortfall, not a balance, so it stays out of `Code.funding`.
           await onCode({
             expiresIn: code.expiresIn,
-            funding: parameters.funding,
             userCode: code.userCode,
             verificationUri: code.verificationUri,
             verificationUriComplete: code.verificationUriComplete,
@@ -579,10 +579,9 @@ export declare namespace device {
     /** Seconds until the code expires. */
     expiresIn: number
     /**
-     * The funding hint of the grant. In the `viem` plugin's retry, it is the balance that the
-     * account must hold for the transaction, not the shortfall. In a guest payment's `fundGuest`, it
-     * is the amount that the guest account lacks, as `Actions.guest.funding` returns it: if the quote
-     * names no shortfall token, it is the payment's amount. Absent for a grant without a funding hint.
+     * The balance that the account must hold after the approval, not the shortfall, such as the
+     * balance that a transaction needs in the `viem` plugin's retry. Absent for a sign-in without
+     * `funding`, and for `fundGuest`, whose hint is the amount that the guest account lacks.
      */
     funding?: Funding.Funding | undefined
     /** The code that the user enters on the device page, such as `BCDF-GHJK`. */
