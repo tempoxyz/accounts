@@ -160,6 +160,40 @@ describe('Store.memory', () => {
     expect(taken === stored).toMatchInlineSnapshot(`false`)
   })
 
+  test('keeps every change of concurrent updates of one key, and deletes the entry at an update to undefined', async () => {
+    const store = Store.memory()
+
+    await Promise.all(
+      ['first', 'second', 'third'].map((name) =>
+        store.update!('names', (value) => ({
+          result: undefined,
+          value: [...((value as string[] | undefined) ?? []), name],
+        })),
+      ),
+    )
+    const names = await store.getItem('names')
+    const removed = await store.update!('names', (value) => ({
+      result: value,
+      value: undefined,
+    }))
+
+    expect(names).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+        "third",
+      ]
+    `)
+    expect(removed).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+        "third",
+      ]
+    `)
+    expect(await store.getItem('names')).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('rejects a write of a value that a structured clone refuses, such as a function, and keeps the entry as it was', async () => {
     const store = Store.memory()
     await store.setItem('session', { refreshToken: 'refresh' })

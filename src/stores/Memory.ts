@@ -14,7 +14,9 @@ import type * as Store from '../Store.js'
  * `CryptoKey` stays the same key. A value that a structured clone refuses, such as a function,
  * rejects the write. A runtime without `structuredClone`, such as React Native on Hermes, keeps
  * each value as it is. A read skips an expired entry. A write deletes the expired entries once the
- * store doubles its size since the last such sweep, so each write costs constant time on average. A
+ * store doubles its size since the last such sweep, so each write costs constant time on average.
+ * `update` reads, runs its function, and writes in one step, so the instances on the store never
+ * drop a write of each other, such as the sign-out flag of the `redirect` plugin. A
  * restart loses every value, so it serves one process, such as in development or tests. A page
  * load also loses every value, so `redirect.signIn` without `open` refuses the store with
  * `invalid_request` before any request. The store sets `local`, so where a lock spans the process, such as in Node or a
@@ -64,21 +66,12 @@ export function create(): Store.Store {
     },
     setItem(key, value, options = {}) {
       // A refused clone rejects the write, and keeps the entry as it was.
-      const copy = (() => {
-        try {
-          return { value: clone(value) }
-        } catch (error) {
-          return { error }
-        }
-      })()
-      if ('error' in copy) return Promise.reject(copy.error)
-      if (entries.size >= sweepAt) {
-        for (const [name, entry] of entries)
-          if (Expiry.expired(entry)) entries.delete(name)
-        sweepAt = Math.max(64, entries.size * 2)
+      try {
+        write(key, value, options.expiresAt)
+        return Promise.resolve()
+      } catch (error) {
+        return Promise.reject(error)
       }
-      entries.set(key, { expiresAt: options.expiresAt, value: copy.value })
-      return Promise.resolve()
     },
     takeItem(key) {
       const entry = entries.get(key)
@@ -87,5 +80,31 @@ export function create(): Store.Store {
       // The entry leaves the store, so its own value needs no clone.
       return Promise.resolve(entry.value)
     },
+    // The read, `fn`, and the write run in one synchronous step, so no other call of the process
+    // runs between them, and the write always lands on the value that `fn` read.
+    update(key, fn) {
+      try {
+        const entry = entries.get(key)
+        const current =
+          entry && !Expiry.expired(entry) ? clone(entry.value) : undefined
+        const { expiresAt, result, value } = fn(current)
+        if (value === undefined) entries.delete(key)
+        else write(key, value, expiresAt)
+        return Promise.resolve(result)
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    },
+  }
+
+  /** Writes a clone of `value` at `key`. Throws for a value that a structured clone refuses. */
+  function write(key: string, value: unknown, expiresAt: number | undefined) {
+    const copy = clone(value)
+    if (entries.size >= sweepAt) {
+      for (const [name, entry] of entries)
+        if (Expiry.expired(entry)) entries.delete(name)
+      sweepAt = Math.max(64, entries.size * 2)
+    }
+    entries.set(key, { expiresAt, value: copy })
   }
 }
