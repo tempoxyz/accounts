@@ -3314,6 +3314,7 @@ describe('session.fetch', () => {
     const released = new Promise<void>((resolve) => {
       release = resolve
     })
+    let drained = false
     const replies = ['refuse', 'slow', 'accept', 'refuse', 'accept']
     const accounts = Accounts.create({
       chain: 42431,
@@ -3345,15 +3346,23 @@ describe('session.fetch', () => {
           return Promise.resolve(Response.json({ notes: [] }))
         if (reply === 'slow') {
           const encoder = new TextEncoder()
-          const body = new ReadableStream<Uint8Array>({
-            async start(controller) {
-              await released
-              controller.enqueue(
-                encoder.encode(JSON.stringify({ error: 'invalid_token' })),
-              )
-              controller.close()
+          const chunks = [JSON.stringify({ error: 'invalid_token' })]
+          const body = new ReadableStream<Uint8Array>(
+            {
+              // The read past the last chunk closes the body. The check reads its end and records in
+              // promise callbacks, which all run before the next task marks the body drained.
+              async pull(controller) {
+                await released
+                const chunk = chunks.shift()
+                if (chunk) return controller.enqueue(encoder.encode(chunk))
+                controller.close()
+                setTimeout(() => {
+                  drained = true
+                })
+              },
             },
-          })
+            { highWaterMark: 0 },
+          )
           return Promise.resolve(
             new Response(body, {
               headers: { 'content-type': 'application/json' },
@@ -3392,7 +3401,7 @@ describe('session.fetch', () => {
     statuses.push((await accounts.session.fetch({ url })).status)
     statuses.push((await accounts.session.fetch({ url })).status)
     release()
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    await expect.poll(() => drained).toBe(true)
     statuses.push((await accounts.session.fetch({ url })).status)
 
     expect({ requests, statuses }).toMatchInlineSnapshot(`
@@ -3486,7 +3495,6 @@ describe('session.fetch', () => {
       accounts.session.fetch({ url }),
       accounts.session.fetch({ url: 'https://api.example.com/other' }),
     ])
-    await new Promise((resolve) => setTimeout(resolve, 10))
     const statuses = [
       notes.status,
       other.status,
