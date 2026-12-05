@@ -3326,12 +3326,24 @@ export function create<
         if (current.accessToken === token) {
           // A refused refresh token ends the session, and the call returns the first response. The
           // refresh beside the request replaces the refused token too, so the call waits for it,
-          // and a failed one sends no second refresh.
+          // and a failed one sends no second refresh. A refresh beside it that replaced no token,
+          // such as one whose locked read found the token outside its margin, leaves the call to
+          // refresh, and one that saved a token before it failed leaves that token to resend.
           const failed = await until(
-            (beside ?? refresh()).then(
-              () => false,
-              () => true,
-            ),
+            (async () => {
+              if (beside) {
+                const failed = await beside.then(
+                  () => false,
+                  () => true,
+                )
+                if (context.session.get()?.accessToken !== token) return false
+                if (failed) return true
+              }
+              return refresh().then(
+                () => false,
+                () => true,
+              )
+            })(),
           )
           if (failed) return response
         }
