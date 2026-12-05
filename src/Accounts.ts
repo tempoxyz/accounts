@@ -2682,13 +2682,14 @@ export function create<
       // settles a status that no read settled yet. An instance or a session for a resource sends
       // no authorization, and `Core.runAuthorize` returns its held session. The load keeps an
       // expired session, also one that expired after an earlier load, so the authorization renews
-      // it, and refuses the renewal of an access key without a signer with `missing_key`.
+      // it, and refuses the renewal of an access key without a signer with `missing_key`. A read
+      // that found the session expired keeps it as the renewing session, which renews the same way.
       if (
         ClientId.thirdParty(config.clientId) &&
         [config.resource ?? []].flat().length === 0
       ) {
         await session.load({ expired: 'keep' })
-        const current = session.get()
+        const current = session.get() ?? session.renewing()
         const renews = current !== undefined && Session.expired(current)
         const scoped =
           current?.accessToken !== undefined &&

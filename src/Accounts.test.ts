@@ -657,7 +657,7 @@ describe('authorize', () => {
     `)
   })
 
-  test('rejects a third-party renewal of an access key that the session holds no signer of with `missing_key`, expired before or after the load', async () => {
+  test('rejects a third-party renewal of an access key that the session holds no signer of with `missing_key`, expired before or after the load or read', async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',
     )
@@ -699,6 +699,9 @@ describe('authorize', () => {
     }
     const before = await create(Math.floor(Date.now() / 1000) - 60)
     const after = await create(Math.floor(Date.now() / 1000) + 2)
+    const read = await create(Math.floor(Date.now() / 1000) - 60)
+    // A read finds the session expired and keeps it as the renewing session.
+    await read.session.get()
     // The session loads while its access key holds, and the access key then expires.
     await after.session.get()
     await expect
@@ -706,7 +709,7 @@ describe('authorize', () => {
       .toBe('signedOut')
 
     const reasons = await Promise.all(
-      [before, after].map((accounts) =>
+      [before, after, read].map((accounts) =>
         accounts.authorize().then(
           () => undefined,
           (error: Accounts.RequestError) => error.reason,
@@ -716,6 +719,7 @@ describe('authorize', () => {
 
     expect(reasons).toMatchInlineSnapshot(`
       [
+        "missing_key",
         "missing_key",
         "missing_key",
       ]
