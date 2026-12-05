@@ -539,6 +539,9 @@ export async function pay<const options extends pay.Options>(
       chain_id: String(chainId),
       ...(typeof challenge === 'string' ? { challenge } : {}),
       client_id: auth.clientId,
+      ...(options.loginHint !== undefined
+        ? { login_hint: options.loginHint }
+        : {}),
       ...(memo !== undefined ? { memo } : {}),
       ...(note !== undefined ? { note } : {}),
       redirect_uri: redirectUri,
@@ -616,6 +619,13 @@ export declare namespace pay {
      * Absent, the account signs no message.
      */
     challenge?: string | ((signal: AbortSignal) => Promise<string>) | undefined
+    /**
+     * The email address of the user who holds `account`, as OpenID Connect's `login_hint`. A page
+     * without a Tempo ID session fills its sign-in's email field with it, and a page of another user
+     * names it. `accounts.pay` sends the session's email for the session's account. Absent, the
+     * field starts empty.
+     */
+    loginHint?: string | undefined
     /**
      * The transfer's memo, which the chain records: text, sent as its UTF-8 bytes, or hex, of 1 to
      * 32 bytes. Hex is `0x` and an even count of hex digits. Any other value is text, such as

@@ -261,6 +261,7 @@ export async function open(
       chainId: options.chainId,
       currency,
       entry,
+      loginHint: options.loginHint,
       redirectUri,
       token,
     })
@@ -421,7 +422,7 @@ export async function preload(
 export declare namespace preload {
   type Options = Pick<
     open.Options,
-    'amount' | 'chainId' | 'currency' | 'redirectUri' | 'token'
+    'amount' | 'chainId' | 'currency' | 'loginHint' | 'redirectUri' | 'token'
   > & {
     /**
      * The Tempo Account that receives the deposit: one of the signed-in user's accounts. Absent,
@@ -541,6 +542,9 @@ function pageUrl(auth: Config, options: pageUrl.Options) {
     ...(currency === undefined ? {} : { funding_currency: currency }),
     ...(amount === undefined ? {} : { funding_hint: amount }),
     ...(token === undefined ? {} : { funding_token: token }),
+    ...(options.loginHint === undefined
+      ? {}
+      : { login_hint: options.loginHint }),
     ...(entry.method ? { method: entry.method } : {}),
     redirect_uri: options.redirectUri,
   }).toString()
@@ -550,7 +554,7 @@ function pageUrl(auth: Config, options: pageUrl.Options) {
 declare namespace pageUrl {
   type Options = Pick<
     open.Options,
-    'amount' | 'chainId' | 'currency' | 'token'
+    'amount' | 'chainId' | 'currency' | 'loginHint' | 'token'
   > & {
     /** The Tempo Account that receives the deposit. Absent, the URL names none. */
     address?: string | undefined
@@ -645,6 +649,12 @@ export declare namespace open {
      * offers a popup, which opens from the user's click.
      */
     mode?: 'frame' | 'popup' | 'redirect' | undefined
+    /**
+     * The email address of the user who holds `address`, as OpenID Connect's `login_hint`. The
+     * sign-in as another user from a page of another user fills its email field with it, and the
+     * page names it. The `funding` plugin sends the session's email. Absent, the field starts empty.
+     */
+    loginHint?: string | undefined
     /**
      * One of the app's registered redirect URIs, which the page returns to. The page offers no way
      * back to the app for a redirect URI that the app did not register. Defaults to the instance's

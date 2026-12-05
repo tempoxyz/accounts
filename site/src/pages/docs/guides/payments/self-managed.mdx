@@ -317,6 +317,20 @@ export const accounts = Accounts.create({
 })
 ```
 
+### Keep the session's user on the page
+
+The payment page needs a Tempo ID session of the user who holds the account. The instance's session is not one, so the page can still ask for a sign-in, such as in a dialog without a frame cookie. For the session's own account, <SourceLink name="pay" path="src/Accounts.ts">`accounts.pay`</SourceLink> sends the session's email as <SourceLink name="pay.loginHint" path="src/actions/account.ts">`loginHint`</SourceLink>. The sign-in's email field holds it, and a page of another user names it as the user to sign in as. A sign-in on the page never changes the instance's session. A payment that the user leaves there rejects with `access_denied`.
+
+```ts
+// Another user's email, such as one that the app's server holds, overrides the session's.
+await accounts.pay({
+  amount: '5',
+  loginHint: 'user@example.com', // [!code hl]
+  to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+  token: 'ousd',
+})
+```
+
 ### Pay as a guest
 
 With a guest session, <SourceLink name="pay" path="src/Accounts.ts">`accounts.pay`</SourceLink> opens the payment page for the guest account, and the key pair in the instance's store signs the transfer in one click. An instance starts guest sessions only with <SourceLink name="Config.guest" path="src/Accounts.ts">`guest`</SourceLink>. [Guest checkout](/docs/guides/guest-checkout) covers the flow, its funds, and its fees.

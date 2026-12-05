@@ -204,6 +204,12 @@ export function funding(options: funding.Options = {}) {
               amount: parameters.amount,
               chainId: parameters.chainId,
               currency: parameters.currency,
+              // Only the session's own account names its user.
+              loginHint:
+                parameters.loginHint ??
+                (parameters.address === undefined
+                  ? loginHint(context.session.get())
+                  : undefined),
               mode: parameters.mode ?? options.mode,
               redirectUri: parameters.redirectUri ?? options.redirectUri,
               signal: parameters.signal,
@@ -281,6 +287,12 @@ export function funding(options: funding.Options = {}) {
             amount: parameters.amount,
             chainId: parameters.chainId,
             currency: parameters.currency,
+            // The URL matches the one that `open` builds, so `open` finds this frame.
+            loginHint:
+              parameters.loginHint ??
+              (parameters.address === undefined
+                ? loginHint(context.session.get())
+                : undefined),
             redirectUri,
             token: parameters.token,
           })
@@ -375,4 +387,13 @@ export declare namespace funding {
       address?: `0x${string}` | undefined
     }
   }
+}
+
+/**
+ * Returns the email of a Tempo ID session's user, which the deposit page of the session's own
+ * account sends as `login_hint`. Returns `undefined` for a guest, a local, or no session.
+ */
+function loginHint(session: Session.Any | undefined) {
+  if (!session || !Session.tempoId(session)) return undefined
+  return session.user.email
 }

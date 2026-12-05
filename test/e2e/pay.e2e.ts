@@ -465,6 +465,8 @@ test.describe('pay', () => {
       })
       const payment = await Playwright.payment(window)
       await capture('payment page in the popup', window)
+      // The page names the session's user, whose sign-in it fills if the popup has no session.
+      expect(new URL(window.url()).searchParams.get('login_hint')).toBe(email)
       await payment.pay.click()
       const result = await paid(page, 'Pay 150 OUSD in a popup')
 

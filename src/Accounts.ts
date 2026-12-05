@@ -2883,8 +2883,22 @@ export function create<
               return sent
             })
           : attempt
+      // The page's sign-in can name any user, so it starts with the email of the session's user for
+      // the session's own account. A payment of a fixed session never opens a page.
+      const current = context.session.get()
+      const loginHint =
+        parameters.loginHint ??
+        (current &&
+        Session.tempoId(current) &&
+        own()?.toLowerCase() === account.toLowerCase()
+          ? current.user.email
+          : undefined)
       // The payment page loads in a hidden dialog while a plugin sends, and shows only if none sent.
-      return await AccountActions.pay(config, { ...payment, attempt: settled })
+      return await AccountActions.pay(config, {
+        ...payment,
+        attempt: settled,
+        loginHint,
+      })
     },
     session: {
       accessToken,
