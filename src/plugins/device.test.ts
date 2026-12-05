@@ -7,6 +7,7 @@ import { PGlite } from '@electric-sql/pglite'
 import * as ChildProcess from 'node:child_process'
 import * as Events from 'node:events'
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
@@ -386,4 +387,156 @@ describe('device', () => {
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
+
+  test('signIn throws expired_token once the code expires, while a poll receives no response', async () => {
+    // The server answers the code request with a code that expires in 2 seconds, and holds each poll
+    // open without a response, as a stalled network does.
+    const polls: Http.ServerResponse[] = []
+    let polled = 0
+    const server = Http.createServer((request, response) => {
+      if (request.url === '/device/code') {
+        request.resume()
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({
+            device_code: 'code',
+            expires_in: 2,
+            interval: 1,
+            user_code: 'BCDF-GHJK',
+            verification_uri: 'https://id.tempo.xyz/device',
+            verification_uri_complete:
+              'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
+          }),
+        )
+        return
+      }
+      request.resume()
+      // The client sends the first poll 1 second after its wait starts, and the code expires 2
+      // seconds after the start, so the expiry falls within 1 second after this poll arrives.
+      polled ||= Date.now()
+      polls.push(response)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} })],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const signIn = accounts.device.signIn().catch((error: unknown) => error)
+      const result = await signIn
+      // The sign-in ends at the expiry, within 1 second after the poll, with room for a slow runner.
+      const elapsed = Date.now() - polled
+
+      expect(result).toMatchInlineSnapshot(
+        `[Accounts.RequestError: Device code expired. Request a new code.]`,
+      )
+      expect({
+        atExpiry: elapsed < 2_000,
+        code: (result as Accounts.RequestError).code,
+        polls: polls.length,
+      }).toMatchInlineSnapshot(`
+        {
+          "atExpiry": true,
+          "code": "expired_token",
+          "polls": 1,
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }, 10_000)
+
+  test('signIn lets a poll in flight finish past the expiry of the code, after an abort of signal', async () => {
+    // The server answers the code request with a code that expires in 2 seconds, and holds each poll
+    // open until the test answers it.
+    const polls: {
+      request: Http.IncomingMessage
+      response: Http.ServerResponse
+    }[] = []
+    let polled = 0
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url === '/device/code') {
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({
+            device_code: 'code',
+            expires_in: 2,
+            interval: 1,
+            user_code: 'BCDF-GHJK',
+            verification_uri: 'https://id.tempo.xyz/device',
+            verification_uri_complete:
+              'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
+          }),
+        )
+        return
+      }
+      // The client sends the first poll 1 second after its wait starts, and the code expires 2
+      // seconds after the start, so the expiry falls within 1 second after this poll arrives.
+      polled ||= Date.now()
+      polls.push({ request, response })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} })],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+    const controller = new AbortController()
+
+    try {
+      let settled = false
+      const signIn = accounts.device
+        .signIn({ signal: controller.signal })
+        .catch((error: unknown) => error)
+        .finally(() => {
+          settled = true
+        })
+      await expect.poll(() => polls.length, { timeout: 5_000 }).toBe(1)
+      const [poll] = polls
+      let closed = false
+      poll!.response.on('close', () => {
+        closed = true
+      })
+      controller.abort(new Error('Signed out.'))
+      // The poll stays open past the expiry of the code, so each read until then finds it open.
+      await expect
+        .poll(
+          () => {
+            if (closed || settled) return 'ended'
+            return Date.now() - polled > 1_250 ? 'expired' : 'waiting'
+          },
+          { interval: 50, timeout: 5_000 },
+        )
+        .not.toBe('waiting')
+
+      expect({ closed, settled }).toMatchInlineSnapshot(`
+        {
+          "closed": false,
+          "settled": false,
+        }
+      `)
+
+      poll!.response.statusCode = 400
+      poll!.response.setHeader('content-type', 'application/json')
+      poll!.response.end(JSON.stringify({ error: 'authorization_pending' }))
+
+      expect(await signIn).toMatchInlineSnapshot(`[Error: Signed out.]`)
+      expect(polls.length).toMatchInlineSnapshot(`1`)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }, 10_000)
 })
