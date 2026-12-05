@@ -200,18 +200,21 @@ export function funding(options: funding.Options = {}) {
           // and the popup opens, so a popup still opens within the gesture. A session in memory
           // without an address refuses at `resolve`, before the action runs.
           try {
+            // The session in memory names the address at once, so the hint names its user. An
+            // address that a later read resolves, such as on a cold start, sends no hint.
+            const held = context.session.get()
+            const address = page
+              ? (parameters.address ?? resolve(chainId))
+              : parameters.address
             return FundingActions.open(context.config, {
-              address: page
-                ? (parameters.address ?? resolve(chainId))
-                : parameters.address,
+              address,
               amount: parameters.amount,
               chainId: parameters.chainId,
               currency: parameters.currency,
-              // Only the session's own account names its user.
               loginHint:
                 parameters.loginHint ??
-                (parameters.address === undefined
-                  ? loginHint(context.session.get())
+                (parameters.address === undefined && typeof address === 'string'
+                  ? loginHint(held)
                   : undefined),
               mode: parameters.mode ?? options.mode,
               redirectUri: parameters.redirectUri ?? options.redirectUri,
@@ -274,6 +277,7 @@ export function funding(options: funding.Options = {}) {
           // The deposit page shows only the signed-in user's accounts, so without a session the
           // preload loads nothing, also for an explicit address.
           if (!(await context.session.load().catch(() => undefined))) return
+          const held = context.session.get()
           const found = parameters.address ?? resolve(chainId)
           // A preload is an optimization, so a failed read of the account loads nothing, and `open`
           // reports the failure. A third-party app without an address throws at `resolve`, before
@@ -290,11 +294,13 @@ export function funding(options: funding.Options = {}) {
             amount: parameters.amount,
             chainId: parameters.chainId,
             currency: parameters.currency,
-            // The URL matches the one that `open` builds, so `open` finds this frame.
+            // The session that resolved the address names its user. A session that changed during
+            // the reads names another user, so the preload sends no hint.
             loginHint:
               parameters.loginHint ??
-              (parameters.address === undefined
-                ? loginHint(context.session.get())
+              (parameters.address === undefined &&
+              context.session.get() === held
+                ? loginHint(held)
                 : undefined),
             redirectUri,
             token: parameters.token,
