@@ -598,6 +598,64 @@ describe('authorize', () => {
       }
     `)
   })
+
+  test('returns the held session of a third-party app for a resource, from the instance or the token', async () => {
+    const payload = Base64.fromString(
+      JSON.stringify({
+        aud: 'https://mcp.example/mcp',
+        iss: 'http://127.0.0.1:9',
+      }),
+      { pad: false, url: true },
+    )
+    const tokens = {
+      instance: 'access-token',
+      token: `header.${payload}.signature`,
+    }
+    const resources = {
+      instance: 'https://mcp.example/mcp',
+      token: undefined,
+    }
+
+    const results = await Promise.all(
+      (['instance', 'token'] as const).map(async (key) => {
+        const accounts = Accounts.create({
+          chain: 42431,
+          clientId: 'https://app.example.com',
+          plugins: [
+            Plugin.from({
+              actions: (context) => ({
+                commit: (session: Session.Any) =>
+                  context.session.change().commit(session),
+              }),
+              id: 'test',
+            }),
+          ],
+          resource: resources[key],
+          store: Store.memory(),
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.test.commit(
+          Session.from({
+            accessToken: tokens[key],
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        )
+        return accounts.authorize().then(
+          (session) => session?.accessToken === tokens[key],
+          (error: Accounts.RequestError) => error.reason,
+        )
+      }),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        true,
+        true,
+      ]
+    `)
+  })
 })
 
 describe('connection.get', () => {
