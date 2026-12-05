@@ -2398,6 +2398,8 @@ export function create<
   // The refresh in progress for an access token that expires, which every caller in the meantime
   // awaits, so concurrent requests rotate the refresh token once.
   let refreshing: Promise<Session.Any | undefined> | undefined
+  // The access token that `refreshing` replaces.
+  let refreshingFor: string | undefined
   // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let rotating: Promise<Session.Any | undefined> | undefined
@@ -2514,16 +2516,22 @@ export function create<
     if (Session.local(current)) throw new LocalSessionError()
     const token = await (async () => {
       if (current.expiresAt - 30_000 > Date.now()) return current.accessToken
-      refreshing ??= Refresh.refresh(context, { margin: 30_000 }).finally(
-        () => {
-          refreshing = undefined
-        },
-      )
+      if (!refreshing) {
+        refreshingFor = current.accessToken
+        refreshing = Refresh.refresh(context, { margin: 30_000 }).finally(
+          () => {
+            refreshing = undefined
+            refreshingFor = undefined
+          },
+        )
+      }
       // A token that stays valid for the request serves it while the refresh runs beside it, so no
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
         refreshing.catch(() => undefined)
-        options.beside?.(refreshing)
+        // A refresh of an earlier token, which saved this token and has not settled yet, replaces
+        // none of it, so the call reports only a refresh of its own token.
+        if (refreshingFor === current.accessToken) options.beside?.(refreshing)
         return current.accessToken
       }
       // The refresh reloads the store, so without new tokens the instance holds the session that
