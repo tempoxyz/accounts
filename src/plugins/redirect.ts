@@ -353,6 +353,17 @@ export function redirect(options: redirect.Options = {}) {
             throw new TypeError(
               'Invalid `prompt: "none"`: a silent sign-in shows no Tempo ID page, so it takes no `accessKey`, `challenge`, or `funding`. Remove them, or remove `prompt`.',
             )
+          // The actions load beside the reads of the store, so a store over a network adds no round
+          // trip before the URL. A sign-in that returns before it builds the URL awaits no load, so
+          // the catch keeps its failed load from an unhandled rejection.
+          const load = () => {
+            const actions = import('../actions/redirect.js')
+            void actions.catch(() => undefined)
+            return actions
+          }
+          // A silent sign-in on the page often returns before it builds the URL, so its actions load
+          // only after those checks.
+          const actions = silent && !change ? undefined : load()
           /** Returns the request, on the selected chain. */
           const request = () => ({
             accessKey: silent
@@ -372,6 +383,7 @@ export function redirect(options: redirect.Options = {}) {
             // A refused silent sign-in returns to the page, which would start another one, so a tab
             // tries once an hour. A throttled tab returns before the reads.
             if (silent && !silentAllowed(config)) return undefined
+            const loaded = actions ?? load()
             // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
             // that runs, such as at a switch of account, revokes its refresh token first. The
             // revocation and the logout each settle within their own deadline.
@@ -383,7 +395,7 @@ export function redirect(options: redirect.Options = {}) {
             // A sign-out that started during the reads holds requests in flight too. Without one,
             // `ended` resolves at once.
             await context.session.ended()
-            const RedirectActions = await import('../actions/redirect.js')
+            const RedirectActions = await loaded
             // A sign-out that started during the reads keeps the Tempo ID session too.
             if (silent && (await context.session.signedOut())) return undefined
             if (!silent) {
@@ -528,7 +540,7 @@ export function redirect(options: redirect.Options = {}) {
             if (change.overtaken()) throw new SupersededError()
             return undefined
           }
-          const RedirectActions = await import('../actions/redirect.js')
+          const RedirectActions = await (actions ?? load())
           const { pending, url } = await RedirectActions.createUrl(config, {
             ...request(),
             loginHint,
