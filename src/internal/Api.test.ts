@@ -875,6 +875,30 @@ describe('tokens', () => {
       ]
     `)
   })
+
+  test('throws server_error with status 200 for a response with an accessToken key but no access_token', () => {
+    const response = {
+      accessToken: 'access-token',
+      refresh_token: 'refresh-token',
+    } as unknown as Api.TokenResponse
+
+    const error = (() => {
+      try {
+        return Api.tokens(response)
+      } catch (error) {
+        const { cause, code, status } = error as RequestError
+        return { cause, code, status }
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "code": "server_error",
+        "status": 200,
+      }
+    `)
+  })
 })
 
 describe('tokenHeaders', () => {

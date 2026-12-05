@@ -63,7 +63,7 @@ export function authorization<chainId extends number = number>(
       })
     }
   })()
-  const tokens_ = Api.tokens(body.tokens, { sentAt })
+  const tokens_ = Api.headlessTokens(body.tokens, { sentAt })
   return {
     ...tokens_,
     signer: AccessKey.toAccount(accessKey, { signer }),
