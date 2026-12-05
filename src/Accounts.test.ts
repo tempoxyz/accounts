@@ -804,6 +804,63 @@ describe('authorize', () => {
     `)
   })
 
+  test("settles the status that a page's startup read left `pending` when a third-party authorize rejects with `rejected`", async () => {
+    const memory = Store.memory()
+    await memory.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // A page reads the stored session at the instance's creation.
+    const global = globalThis as { document?: unknown }
+    global.document = {}
+    const accounts = (() => {
+      try {
+        return Accounts.create({
+          chain: 42431,
+          clientId: 'https://app.example.com',
+          plugins: [
+            Plugin.from({
+              actions: (context) => ({
+                held: () => context.session.get() !== undefined,
+              }),
+              id: 'test',
+            }),
+          ],
+          store: memory,
+          url: 'http://127.0.0.1:9',
+        })
+      } finally {
+        delete global.document
+      }
+    })()
+    await expect.poll(() => accounts.test.held()).toBe(true)
+
+    const reason = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({
+      reason,
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "reason": "rejected",
+        "status": "signedIn",
+      }
+    `)
+  })
+
   test('reads the store once for a third-party renewal that a read kept as renewing', async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',

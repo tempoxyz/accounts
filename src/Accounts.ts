@@ -2707,28 +2707,33 @@ export function create<
             // memory needs no load, so the authorization's load is the only read of the store. An
             // authorization in progress, such as another tab's, can commit a session for a
             // resource, so the call then waits for it as on any other client ID.
-            async before({ contended }) {
-              if (
-                contended ||
-                !ClientId.thirdParty(config.clientId) ||
-                [config.resource ?? []].flat().length > 0
-              )
-                return
-              const held = () => session.get() ?? session.renewing()
-              if (!held()) await session.load({ expired: 'keep' })
-              const current = held()
-              const renews = current !== undefined && Session.expired(current)
-              const scoped =
-                current?.accessToken !== undefined &&
-                Api.grant(config, current.accessToken).resource !== undefined
-              if (!renews && !scoped)
-                throw new RequestError({
-                  code: 'invalid_request',
-                  message: ClientId.refusal(config.clientId),
-                  reason: 'rejected',
-                  status: 400,
-                })
-            },
+            before:
+              ClientId.thirdParty(config.clientId) &&
+              [config.resource ?? []].flat().length === 0
+                ? async ({ contended }) => {
+                    if (contended) return
+                    // A page's startup read sets the stored session without settling the status,
+                    // so only a renewing session or a loaded one skips the load.
+                    const loaded =
+                      session.actor?.getSnapshot().context.loaded === true
+                    if (!session.renewing() && !(loaded && session.get()))
+                      await session.load({ expired: 'keep' })
+                    const current = session.get() ?? session.renewing()
+                    const renews =
+                      current !== undefined && Session.expired(current)
+                    const scoped =
+                      current?.accessToken !== undefined &&
+                      Api.grant(config, current.accessToken).resource !==
+                        undefined
+                    if (!renews && !scoped)
+                      throw new RequestError({
+                        code: 'invalid_request',
+                        message: ClientId.refusal(config.clientId),
+                        reason: 'rejected',
+                        status: 400,
+                      })
+                  }
+                : undefined,
           },
         ),
       ),
