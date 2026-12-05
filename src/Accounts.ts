@@ -3352,10 +3352,16 @@ export function create<
           nonces,
         })
         // A resend that followed a redirect names the refusal of another API, so only the API of the
-        // URL records it. The check clones the body before the call returns and reads the clone
-        // after, so a slow body never delays the response. A late check records nothing once
-        // another call replaced its token, or the API accepted it.
-        if (!refreshed || resent.status !== 401 || resent.redirected)
+        // URL records it, and a resend whose token another call replaced checks nothing, so it never
+        // replaces the record of the new token. The check clones the body before the call returns and
+        // reads the clone after, so a slow body never delays the response. A late check records
+        // nothing once another call replaced its token, or the API accepted it.
+        if (
+          !refreshed ||
+          resent.status !== 401 ||
+          resent.redirected ||
+          context.session.get()?.accessToken !== renewed
+        )
           return resent
         const finish = refused.check(key, renewed)
         void Api.refusesToken(resent).then(
