@@ -579,9 +579,9 @@ export declare namespace device {
     /** Seconds until the code expires. */
     expiresIn: number
     /**
-     * The balance that the account must hold after the approval, not the shortfall, such as the
-     * balance that a transaction needs in the `viem` plugin's retry, or for `fundGuest`. Absent for
-     * a grant without a funding hint.
+     * The funding hint of the grant. In the `viem` plugin's retry, it is the balance that the
+     * account must hold for the transaction, not the shortfall. In a guest payment's `fundGuest`, it
+     * is the amount that the guest account lacks. Absent for a grant without a funding hint.
      */
     funding?: Funding.Funding | undefined
     /** The code that the user enters on the device page, such as `BCDF-GHJK`. */
