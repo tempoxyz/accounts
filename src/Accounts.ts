@@ -3335,7 +3335,7 @@ export function create<
         }
         // A stream body reads once, so the call returns the first response. The refresh still ran,
         // so the next call sends the new token, and a refused refresh token ends the session.
-        if (!Api.resendable(parameters.init?.body)) return response
+        if (!Api.resendable(request.init?.body)) return response
         // The resend takes the token of the session that the subject and audience checks read, so a
         // sign-in of another user or for another resource during the call never authenticates the
         // request.

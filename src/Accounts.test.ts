@@ -3489,6 +3489,100 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('returns the first response of a stream body, when the app replaces the options of the call during the refresh', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    // The refresh waits, so the app replaces the options of the call in between.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let refreshing = false
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          requests.push(request.method + ' ' + pathname)
+          refreshing = true
+          await released
+          return Response.json({
+            access_token: 'access-token-1',
+            expires_in: 300,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          })
+        }
+        requests.push(
+          request.method +
+            ' ' +
+            pathname +
+            ' ' +
+            request.headers.get('authorization') +
+            ' ' +
+            (await request.text()),
+        )
+        return Response.json(
+          { error: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const parameters: Parameters<typeof accounts.session.fetch>[0] = {
+      init: {
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('stream'))
+            controller.close()
+          },
+        }),
+        duplex: 'half',
+        method: 'POST',
+      } as RequestInit,
+      url: 'https://app.example.com/api',
+    }
+    const pending = accounts.session.fetch(parameters)
+    await expect.poll(() => refreshing).toBe(true)
+    parameters.init = { body: 'text', method: 'POST' }
+    release()
+    const status = await pending.then(
+      (response) => response.status,
+      (error: Error) => error.name,
+    )
+
+    expect({ requests, status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /api Bearer access-token stream",
+          "POST /oauth2/token",
+        ],
+        "status": 401,
+      }
+    `)
+  })
+
   test('keeps the refusal of a newer token, when a call resumes from the cancel of its first body after another call refreshed', async () => {
     const store = Store.memory()
     const name =
