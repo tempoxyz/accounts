@@ -2854,6 +2854,75 @@ describe('authenticate', () => {
     `)
   })
 
+  test("exchanges the browser's session grant before the redirect, and redirects after its refusal or a sign-out", async () => {
+    const forms: string[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk: Buffer) => (body += chunk))
+      request.on('end', () => {
+        const form = new URLSearchParams(body)
+        forms.push(
+          `${request.url} ${form.get('grant_type')} ${form.get('session_grant')} ${form.has('client_secret')}`,
+        )
+        response.writeHead(400, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            error: 'invalid_grant',
+            error_description: 'Invalid session grant.',
+            reason: 'invalid_session_grant',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as { port: number }
+    const accounts = Accounts.create({
+      clientId: origin,
+      clientSecret: 'secret',
+      handler: { basePath: '/accounts' },
+      plugins: [backend({ store: Store.memory() })],
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    const [refused, signedOut] = await Promise.all([
+      accounts.handler.authenticate(
+        new Request(page, {
+          headers: { ...navigate, cookie: '__Secure-tempo-id-grant=sealed' },
+        }),
+      ),
+      accounts.handler.authenticate(
+        new Request(page, {
+          headers: {
+            ...navigate,
+            cookie:
+              '__Secure-tempo-id-grant=other; __Host-tempo-id.signed-out=1',
+          },
+        }),
+      ),
+    ])
+
+    expect(
+      [refused, signedOut].map(
+        (result) =>
+          result.type === 'response' &&
+          `${result.response.status} ${new URL(result.response.headers.get('location')!).pathname}`,
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        "302 /oauth2/authorize",
+        "302 /oauth2/authorize",
+      ]
+    `)
+    expect(forms).toMatchInlineSnapshot(`
+      [
+        "/oauth2/token urn:tempo:params:oauth:grant-type:session sealed true",
+      ]
+    `)
+  })
+
   test('answers 401 to a request that is no navigation, such as a fetch or a frame, and sets no cookie', async () => {
     const accounts = instance()
 

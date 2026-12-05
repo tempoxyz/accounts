@@ -398,6 +398,7 @@ export declare namespace RequestError {
     | 'invalid_redirect_uri'
     | 'invalid_resource'
     | 'invalid_scope'
+    | 'invalid_session_grant'
     | 'invalid_target'
     | 'invalid_token'
     | 'limit_exceeds_maximum'
@@ -4055,6 +4056,12 @@ export type AccountsHandler = Handler.Handler & {
    * a Tempo ID session returns to the page signed out, with no `error`, and is checked again
    * after an hour. Any other request returns `signedOut`.
    *
+   * Before either redirect, a navigation that carries Tempo ID's session grant
+   * (`__Secure-tempo-id-grant`) signs in on the same request. Tempo ID sets it on its parent
+   * domain, such as `tempo.xyz`, so only a first-party app's server there with backend sign-in
+   * receives it. The result is `session`, with `headers` that set the app's session cookie. The
+   * page renders signed in, with no redirect. A refused exchange falls back to the redirect.
+   *
    * After `POST /auth/logout`, the browser keeps its Tempo ID session. Until the next
    * sign-in, `required` sends `prompt=login`, and `silent` returns `signedOut`.
    *
@@ -4071,6 +4078,10 @@ export type AccountsHandler = Handler.Handler & {
    *   if (result.type === 'response') return result.response
    *   if (result.type === 'session') c.set('session', result.session)
    *   await next()
+   *   // A session that the session grant signed in sets the app's cookie.
+   *   if (result.type === 'session' && result.headers)
+   *     for (const cookie of result.headers.getSetCookie())
+   *       c.res.headers.append('set-cookie', cookie)
    * })
    * ```
    */

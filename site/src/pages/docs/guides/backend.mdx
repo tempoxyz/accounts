@@ -336,6 +336,10 @@ app.use('*', async (c, next) => {
   if (result.type === 'session' && result.session.method === 'tempo-id')
     c.set('email', result.session.user.email)
   await next()
+  // A session that the session grant signed in sets the app's cookie.
+  if (result.type === 'session' && result.headers)
+    for (const cookie of result.headers.getSetCookie())
+      c.res.headers.append('set-cookie', cookie)
 })
 // [!code hl:end]
 
@@ -417,7 +421,13 @@ app.get('/login', async (c) => {
   })
   // [!code hl:end]
   if (result.type === 'response') return result.response
-  if (result.type === 'session') return c.redirect('/dashboard')
+  if (result.type === 'session') {
+    const response = c.redirect('/dashboard')
+    // A session that the session grant signed in sets the app's cookie.
+    for (const cookie of result.headers?.getSetCookie() ?? [])
+      response.headers.append('set-cookie', cookie)
+    return response
+  }
   return c.html(loginPage)
 })
 ```
@@ -429,6 +439,19 @@ A `returnTo` on another origin returns to `/`.
 If the browser signs in to Tempo ID as another user, the app follows on the next page load. The `tempo-id-signed-in` cookie names the browser's Tempo ID session, and each check saves it. If it changes, <SourceLink name="authenticate" path="src/Accounts.ts">`handler.authenticate`</SourceLink> checks the session with `prompt=none`, in either mode, and needs no code of the app. The first page after a sign-in checks once.
 
 Another user's session replaces the app's. On a page that requires an access key, both sessions end, and the next sign-in requests the access key. The same user keeps the app's session, with its access keys, as does a check that Tempo ID refuses. An app on another site receives no cookie, so no check runs.
+
+### Sign in with the session grant
+
+A [first-party app](https://github.com/tempoxyz/id/blob/main/docs/apps.md#first-party-apps) on Tempo ID's parent domain, such as `tempo.xyz`, signs a browser in with no redirect. Tempo ID sets the `__Secure-tempo-id-grant` cookie there while the browser holds a session, and only Tempo ID opens it. At a navigation without a session, <SourceLink name="authenticate" path="src/Accounts.ts">`handler.authenticate`</SourceLink> exchanges it with the [session grant](https://github.com/tempoxyz/id/blob/main/docs/backend-sign-in.md#session-grant), in either mode.
+
+The result is `session`, with `headers` that set the app's session cookie. The page renders signed in on the first request, so the app appends `headers` to its response, as the middleware of [Redirect signed-out users](#redirect-signed-out-users) does. A refused exchange, such as for an ended session, falls back to the redirect. After a sign-out from the app, no exchange runs until the next sign-in.
+
+The app needs backend sign-in, and the instance needs `clientSecret` or `clientAssertion`. A `required` page's `accessKey` must fit the [headless ceiling](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#headless-and-page-flows), since no page shows it. A `silent` page requests no access key. <SourceLink name="backend.exchange" path="src/plugins/backend.ts">`backend.exchange`</SourceLink> runs the same exchange in a route of the app's own.
+
+```ts [server.ts]
+const grant = getCookie(c, '__Secure-tempo-id-grant')
+const { id, session } = await accounts.backend.exchange({ grant })
+```
 
 ### Seal sign-ins in a cookie
 

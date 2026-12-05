@@ -441,6 +441,41 @@ export function create(options: create.Options): create.ReturnType {
             type: 'response',
           }
 
+    // A browser with Tempo ID's session grant signs in on this request, with no redirect. A refusal,
+    // such as a grant of an ended session, falls back to the redirect.
+    const grant =
+      navigation(request) && !signedOut(request, { scope })
+        ? BackendCookie.get(request, { name: BackendCookie.grant })
+        : undefined
+    if (grant) {
+      const exchanged = await backend
+        .exchange({
+          accessKey: mode === 'required' ? accessKey : false,
+          grant,
+        })
+        .catch((error: unknown) => {
+          if (error instanceof RequestError) return undefined
+          throw error
+        })
+      if (exchanged) {
+        const headers = new Headers()
+        headers.append(
+          'set-cookie',
+          sessionCookie(exchanged.session, { scope }),
+        )
+        // The grant names the current Tempo ID session, so the next page runs no check of it.
+        const presence = presenceOf(request)
+        if (presence)
+          headers.append(
+            'set-cookie',
+            presenceCookie({ scope, value: presence }),
+          )
+        for (const cookie of signedInCookies(request, { scope, silent: true }))
+          headers.append('set-cookie', cookie)
+        return { headers, session: exchanged.session, type: 'session' }
+      }
+    }
+
     const returnPath =
       options.returnTo === undefined
         ? page
@@ -1400,6 +1435,7 @@ export function create(options: create.Options): create.ReturnType {
  * | Request | `required` | `silent` |
  * | --- | --- | --- |
  * | The cookie names a live session | `session` | `session` |
+ * | A navigation without a session, with Tempo ID's session grant (`__Secure-tempo-id-grant`) | `session`, with `headers` that set the app's cookie | The same, without an access key |
  * | A navigation with a live session of Tempo ID, after the browser switched Tempo ID sessions | `response`: a 302 to Tempo ID with `prompt=none` | The same |
  * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
@@ -1415,6 +1451,12 @@ export function create(options: create.Options): create.ReturnType {
  * key. The same user keeps the app's session, with its access keys. A refused or failed check keeps
  * it too, and checks again after an hour for an answer that needs a Tempo ID page, else a minute.
  * Without one presence mark, as for an app on another domain, no check runs.
+ *
+ * Tempo ID's session grant reaches only the servers of first-party apps under its parent domain, such
+ * as `tempo.xyz`, with backend sign-in. Such a server exchanges it at the first navigation, so the
+ * page renders signed in, with no redirect and no Tempo ID page. A `required` page's `accessKey` must
+ * fit the headless ceiling, or the exchange fails, and the redirect follows. A sign-out from the app
+ * stops the exchange, as it stops a silent sign-in.
  */
 export declare namespace authenticate {
   type Options = {
@@ -1456,7 +1498,13 @@ export declare namespace authenticate {
    */
   type ReturnType =
     | {
-        /** The session that the request's cookie names. */
+        /**
+         * The `Set-Cookie` headers of a session that the browser's session grant signed in on this
+         * request. Append them to the page's response. Absent for the session of the request's
+         * cookie.
+         */
+        headers?: Headers | undefined
+        /** The session that the request's cookie names, or that the session grant signed in. */
         session: backend.Session.Cookie
         /** The request has a session. */
         type: 'session'
@@ -1502,6 +1550,9 @@ export declare namespace create {
     /** The plugin's operations, which it keeps off the namespace's enumerable members. */
     [BackendOperations.key]: backend.Operations
     end: (parameters: backend.end.Parameters) => Promise<void>
+    exchange: (
+      parameters: backend.exchange.Parameters,
+    ) => Promise<backend.exchange.ReturnType>
     get: (parameters: {
       id: string
     }) => Promise<backend.Session.Cookie | undefined>

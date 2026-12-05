@@ -16,6 +16,7 @@ import {
 import * as AccessToken from '../AccessToken.js'
 import type * as AccessToken_ from '../AccessToken.js'
 import type * as AccountActions from '../actions/account.js'
+import * as BackendSessionActions from '../actions/backend/session.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Api from '../internal/Api.js'
 import * as BackendCookie from '../internal/BackendCookie.js'
@@ -274,6 +275,38 @@ export function backend(options: backend.Options) {
          */
         end: (parameters: backend.end.Parameters): Promise<void> =>
           sessions.end(parameters),
+        /**
+         * Exchanges the browser's session grant, the `__Secure-tempo-id-grant` cookie that Tempo ID
+         * sets on its parent domain, for the user's tokens, and stores the session under a new
+         * session ID, as `save` does. Returns the ID and the session. No redirect and no Tempo ID
+         * page take part. The app needs backend sign-in, and the instance `clientSecret` or
+         * `clientAssertion`.
+         * @throws {Accounts.RequestError} With `invalid_session_grant` for a grant that does not
+         *   open, expired, or names an ended session, and `backend_sign_in_not_permitted` for an
+         *   app without backend sign-in. Sign the browser in through a redirect then. Also as
+         *   `Actions.backend.session.signIn` lists.
+         *
+         * @example
+         * ```ts
+         * const { id, session } = await accounts.backend.exchange({ grant })
+         * ```
+         */
+        async exchange(
+          parameters: backend.exchange.Parameters,
+        ): Promise<backend.exchange.ReturnType> {
+          const { grant, userIp } = parameters
+          const accessKey = SignIn.accessKey(context, parameters.accessKey)
+          const session = await BackendSessionActions.signIn(config, {
+            ...(accessKey ? { accessKey } : {}),
+            grant,
+            userIp,
+          })
+          const saved = await namespace.save({ session })
+          return {
+            id: saved.id,
+            session: BackendSessions.viewSession(session, saved.id),
+          }
+        },
         /**
          * Sends a request with the session's access token, as `Actions.fetch` does, after a refresh
          * if necessary. Returns `undefined` without a session, and for a SIWE session, which holds
@@ -1135,6 +1168,28 @@ export declare namespace backend {
 
   namespace end {
     type Parameters = BackendSessions.end.Options
+  }
+
+  namespace exchange {
+    type Parameters = {
+      /**
+       * The access key to request: what it may do, a function that returns it, or `false` for a
+       * sign-in without an access key. No page shows it, so it must fit the headless ceiling.
+       * Defaults to the instance's `accessKey`.
+       */
+      accessKey?: SignIn.AccessKeyOption
+      /** The value of the browser's `__Secure-tempo-id-grant` cookie. */
+      grant: string
+      /** The end user's IP address, which rate limits count in place of the server's. */
+      userIp?: string | undefined
+    }
+
+    type ReturnType = {
+      /** The new session ID, for the browser's session cookie. */
+      id: string
+      /** The stored session. */
+      session: Session.TempoId
+    }
   }
 
   namespace fetch {
