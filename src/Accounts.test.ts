@@ -3105,11 +3105,14 @@ describe('session.fetch', () => {
     await accounts.session.get()
 
     const statuses: number[] = []
-    for (const _ of [0, 1, 2])
-      statuses.push(
-        (await accounts.session.fetch({ url: 'https://api.example.com/notes' }))
-          .status,
-      )
+    for (const url of [
+      'https://api.example.com/notes',
+      'https://api.example.com/notes',
+      'https://api.example.com/notes',
+      // The refusals of another API still refresh the access token.
+      'https://other.example.com/files',
+    ])
+      statuses.push((await accounts.session.fetch({ url })).status)
 
     expect({ requests, statuses }).toMatchInlineSnapshot(`
       {
@@ -3119,8 +3122,12 @@ describe('session.fetch', () => {
           "GET /notes Bearer access-token-1",
           "GET /notes Bearer access-token-1",
           "GET /notes Bearer access-token-1",
+          "GET /files Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /files Bearer access-token-2",
         ],
         "statuses": [
+          401,
           401,
           401,
           401,

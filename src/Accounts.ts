@@ -1480,8 +1480,8 @@ export type Accounts<
        * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
        * body whose `error` is `invalid_token` refreshes them too. Examples are an access token
        * that expired at the API first, or a Tempo ID session that ended elsewhere. If the API refuses
-       * the new access token too, such as an API of another audience, later calls with that access
-       * token return the refusal with no refresh.
+       * the new access token too, such as an API of another audience, later calls to that API's
+       * origin with that access token return the refusal with no refresh.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
        * A stream body returns the first response after the refresh, so the next call sends the new
@@ -2407,9 +2407,10 @@ export function create<
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
-  // The SHA-256 digest of the access token that an API refused after the refresh of its own
-  // refusal, so `session.fetch` refreshes no more for that token. Absent before such a refusal.
-  let refusedDigest: string | undefined
+  // The SHA-256 digest of the access token that each API refused after the refresh of its own
+  // refusal, by origin, so `session.fetch` refreshes no more for that token at that API. Another
+  // API's refusal of the token still refreshes it.
+  const refused = new Map<string, string>()
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
@@ -3303,9 +3304,11 @@ export function create<
         const current = context.session.get()
         if (!current?.refreshToken) return response
         // An API that refused the token of a refresh refuses each token of the session, such as an
-        // API of another audience, so the call refreshes no more until the token changes.
+        // API of another audience, so the call refreshes no more for that API until the token
+        // changes.
+        const origin = originOf(parameters.url)
         const digest = Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
-        if (digest === refusedDigest) return response
+        if (refused.get(origin) === digest) return response
         if (current.accessToken === token) {
           // A refused refresh token ends the session, and the call returns the first response.
           const failed = await until(
@@ -3338,7 +3341,10 @@ export function create<
           nonces,
         })
         if (await until(Api.refusesToken(resent)))
-          refusedDigest = Hash.sha256(Bytes.fromString(renewed), { as: 'Hex' })
+          refused.set(
+            origin,
+            Hash.sha256(Bytes.fromString(renewed), { as: 'Hex' }),
+          )
         return resent
       },
       get: (parameters: Core.getSession.Parameters | Request = {}) => {
@@ -4154,6 +4160,24 @@ const reserved = new Set([
  * Returns the error of an aborted `signal`: its `reason`, or an `AbortError`. React Native's
  * `AbortSignal` holds no `reason`, and its `fetch` rejects an abort with an `AbortError` too.
  */
+/**
+ * The origin of a `session.fetch` URL, which keys the access tokens that each API refused. A
+ * relative URL resolves against the page. Outside a page, or for a malformed URL, the key is empty,
+ * as such a request throws before it reaches an API.
+ */
+function originOf(url: string | URL): string {
+  let base: string | undefined
+  try {
+    // `location`'s getter throws in Deno without `--location`.
+    base = globalThis.location?.href
+  } catch {}
+  try {
+    return new URL(url, base).origin
+  } catch {
+    return ''
+  }
+}
+
 function aborted(signal: AbortSignal): unknown {
   if (signal.reason !== undefined) return signal.reason
   const error = new Error('The operation was aborted.')
