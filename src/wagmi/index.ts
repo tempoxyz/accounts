@@ -53,7 +53,6 @@ import * as ClientId from '../internal/ClientId.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
 import * as InternalSession from '../internal/Session.js'
 import type * as SignIn from '../internal/SignIn.js'
-import * as Permissions from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import { pluginOptions, settings, viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
@@ -1563,22 +1562,20 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     }
 
     /**
-     * Renews the expired session of {@link renewable}, for the same account and limits, and returns
-     * the new session. Tempo ID refuses the renewal for another user. Without such a session, it
-     * sends no request. A failed renewal returns `undefined`, and wagmi stays disconnected.
+     * Renews the expired session of {@link renewable} and returns the new session. The renewal of
+     * `Core` names the expired access key's account, so Tempo ID refuses it for another user. It
+     * requests the same permissions for the same lifetime, and keeps that lifetime in the session.
+     * Without such a session, it sends no request. A failed renewal returns `undefined`.
      */
     async function renew(): Promise<Session.Any | undefined> {
       const accessKey = renewable()
-      if (!accessKey?.lifetime) return undefined
-      const result = await getInstance()
-        .authorize({
-          accessKey: {
-            ...Permissions.fromAccessKey(accessKey),
-            expiry: Math.floor(Date.now() / 1000) + accessKey.lifetime,
-          },
-          account: accessKey.account,
-        })
-        .catch(() => undefined)
+      if (!accessKey) return undefined
+      const Core = await import('../internal/Core.js').catch(() => undefined)
+      if (!Core) return undefined
+      const result = await Core.authorize(context!, {
+        account: accessKey.account,
+        renew: true,
+      }).catch(() => undefined)
       if (!result) return undefined
       const { upgradeAvailable: _, ...session } = result
       return session
