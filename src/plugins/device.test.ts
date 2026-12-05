@@ -454,6 +454,7 @@ describe('device', () => {
       request: Http.IncomingMessage
       response: Http.ServerResponse
     }[] = []
+    let issued = 0
     const server = Http.createServer((request, response) => {
       request.resume()
       if (request.url === '/device/code') {
@@ -469,6 +470,8 @@ describe('device', () => {
               'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
           }),
         )
+        // The client reads the code after this, so its expiry falls 2 seconds after this at the earliest.
+        issued = Date.now()
         return
       }
       polls.push({ request, response })
@@ -500,8 +503,16 @@ describe('device', () => {
         closed = true
       })
       controller.abort(new Error('Signed out.'))
-      // The code expires 2 seconds after its request, and the poll stays open past it.
-      await new Promise((resolve) => setTimeout(resolve, 2_500))
+      // The poll stays open past the expiry of the code, so each read until then finds it open.
+      await expect
+        .poll(
+          () => {
+            if (closed || settled) return 'ended'
+            return Date.now() - issued > 2_250 ? 'expired' : 'waiting'
+          },
+          { interval: 50, timeout: 5_000 },
+        )
+        .not.toBe('waiting')
 
       expect({ closed, settled }).toMatchInlineSnapshot(`
         {
