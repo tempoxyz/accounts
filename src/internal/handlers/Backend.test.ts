@@ -2854,7 +2854,7 @@ describe('authenticate', () => {
     `)
   })
 
-  test("exchanges the browser's session grant before the redirect, and redirects after its refusal, a sign-out, or a duplicate grant", async () => {
+  test("exchanges the browser's session grant before the redirect, and redirects after its refusal, a sign-out, or a duplicate grant, and waits on a checked silent page", async () => {
     const forms: string[] = []
     const server = Http.createServer((request, response) => {
       let body = ''
@@ -2887,7 +2887,7 @@ describe('authenticate', () => {
       url: `http://127.0.0.1:${port}`,
     })
 
-    const [refused, signedOut, duplicated] = await Promise.all([
+    const [refused, signedOut, duplicated, checked] = await Promise.all([
       accounts.handler.authenticate(
         new Request(page, {
           headers: { ...navigate, cookie: '__Secure-tempo-id-grant=sealed' },
@@ -2912,19 +2912,30 @@ describe('authenticate', () => {
           },
         }),
       ),
+      // A refused silent check marks the browser, and its silent pages exchange no grant until then.
+      accounts.handler.authenticate(
+        new Request(page, {
+          headers: {
+            ...navigate,
+            cookie: '__Secure-tempo-id-grant=late; __Host-tempo-id.checked=1',
+          },
+        }),
+        { mode: 'silent' },
+      ),
     ])
 
     expect(
-      [refused, signedOut, duplicated].map(
-        (result) =>
-          result.type === 'response' &&
-          `${result.response.status} ${new URL(result.response.headers.get('location')!).pathname}`,
+      [refused, signedOut, duplicated, checked].map((result) =>
+        result.type === 'response'
+          ? `${result.response.status} ${new URL(result.response.headers.get('location')!).pathname}`
+          : result.type,
       ),
     ).toMatchInlineSnapshot(`
       [
         "302 /oauth2/authorize",
         "302 /oauth2/authorize",
         "302 /oauth2/authorize",
+        "signedOut",
       ]
     `)
     expect(forms).toMatchInlineSnapshot(`

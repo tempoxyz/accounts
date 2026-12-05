@@ -443,8 +443,12 @@ export function create(options: create.Options): create.ReturnType {
 
     // A browser with Tempo ID's session grant signs in on this request, with no redirect. A refusal,
     // such as a grant of an ended session, falls back to the redirect.
+    // A silent page that a refused check marked waits for the mark's end, as its own check does.
+    const throttled =
+      mode === 'silent' &&
+      BackendCookie.get(request, { name: BackendCookie.names.checked, scope })
     const grant =
-      navigation(request) && !signedOut(request, { scope })
+      navigation(request) && !signedOut(request, { scope }) && !throttled
         ? grantOf(request)
         : undefined
     if (grant) {
@@ -1443,7 +1447,7 @@ export function create(options: create.Options): create.ReturnType {
  * | Request | `required` | `silent` |
  * | --- | --- | --- |
  * | The cookie names a live session | `session` | `session` |
- * | A navigation without a session, with Tempo ID's session grant (`__Secure-tempo-id-grant`) | `session`, with `headers` that set the app's cookie | The same, without an access key |
+ * | A navigation without a session, with Tempo ID's session grant (`__Secure-tempo-id-grant`) | `session`, with `headers` that set the app's cookie | The same, without an access key, unless a refused check marked the browser in the last hour |
  * | A navigation with a live session of Tempo ID, after the browser switched Tempo ID sessions | `response`: a 302 to Tempo ID with `prompt=none` | The same |
  * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
