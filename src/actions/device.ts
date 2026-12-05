@@ -167,7 +167,11 @@ export async function authorize<
             signal?.removeEventListener('abort', abort)
             resolve()
           },
-          Math.min(interval * backoff * 1000, deadline - Date.now()),
+          Math.min(
+            interval * backoff * 1000,
+            deadline - Date.now(),
+            2 ** 31 - 1,
+          ),
         )
         signal?.addEventListener('abort', abort, { once: true })
       })
@@ -178,9 +182,10 @@ export async function authorize<
       // A poll without a response by the code's expiry ends then, since no later poll redeems the
       // code. So a stalled connection never holds the wait past the expiry.
       const expiry = new AbortController()
+      // A delay past 2³¹ - 1 ms fires at once, so a later expiry ends a stalled poll in steps.
       const timer = setTimeout(
         () => expiry.abort(),
-        Math.max(0, deadline - Date.now()),
+        Math.min(Math.max(0, deadline - Date.now()), 2 ** 31 - 1),
       )
       // Only a fetch that rejects is a poll without a response. A fault before it, such as in the
       // client assertion or the DPoP proof, rejects the poll at once.
@@ -199,15 +204,13 @@ export async function authorize<
           // A failure after an approval keeps its error, so the caller still empties the session.
           if (error instanceof RequestError && error.signedIn) throw error
           if (signal?.aborted) throw aborted()
-          // The code expired while the poll waited, so the wait ends with `expired_token`.
-          if (expiry.signal.aborted) {
-            failure = error
-            return undefined
-          }
-          // A rate limit, a server error, or a request without a response doubles the wait until a
-          // poll is answered, since the code stays valid.
+          // A refusal keeps its error, also at the code's expiry.
           if (!transient(error)) throw error
           failure = error
+          // The code expired while the poll waited, so the wait ends with `expired_token`.
+          if (expiry.signal.aborted) return undefined
+          // A rate limit, a server error, or a request without a response doubles the wait until a
+          // poll is answered, since the code stays valid.
           backoff *= 2
           return undefined
         })
