@@ -618,27 +618,27 @@ function answered(auth: Config, options: answered.Options = {}): Config {
   const { signal } = options
   return {
     ...auth,
-    fetch: (async (input, init) => {
+    fetch: ((input, init) => {
       const controller = signal ? new AbortController() : undefined
+      // A fetch that throws at once, such as at a fault in its own setup, keeps its error.
+      const response = (auth.fetch ?? fetch)(
+        input,
+        controller ? { ...init, signal: controller.signal } : init,
+      )
       const abort = () => controller?.abort()
       if (signal?.aborted) abort()
       signal?.addEventListener('abort', abort, { once: true })
-      try {
-        return await (auth.fetch ?? fetch)(
-          input,
-          controller ? { ...init, signal: controller.signal } : init,
-        )
-      } catch (error) {
-        throw new RequestError({
-          cause: error,
-          code: 'server_error',
-          message:
-            'The poll received no response. Check the connection, and poll again.',
-          status: 0,
+      return response
+        .catch((error: unknown) => {
+          throw new RequestError({
+            cause: error,
+            code: 'server_error',
+            message:
+              'The poll received no response. Check the connection, and poll again.',
+            status: 0,
+          })
         })
-      } finally {
-        signal?.removeEventListener('abort', abort)
-      }
+        .finally(() => signal?.removeEventListener('abort', abort))
     }) satisfies typeof fetch,
   }
 }
