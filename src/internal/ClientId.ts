@@ -14,6 +14,15 @@ export function cli(clientId: string) {
 }
 
 /**
+ * Returns the message of the refusal of a headless authorization for the third-party `clientId`,
+ * which names the sign-in that the client uses in its place.
+ */
+export function refusal(clientId: string) {
+  // A CLI has no browser window or redirect URI, so it signs in through the device grant.
+  return `Headless authorization refused: the client ID names a third-party app, which signs in only on an approval page. Sign in with ${cli(clientId) ? '`device.signIn`' : '`dialog.signIn` or `redirect.signIn`'}.`
+}
+
+/**
  * Returns whether `clientId` names a third-party app, which Tempo ID grants no first-party route:
  * an origin, a metadata document's URL, a registrar's `app_` ID, or a CLI's `cli:` name.
  */

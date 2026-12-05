@@ -537,6 +537,67 @@ describe('authorize', () => {
     )
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
+
+  test('keeps the status of a third-party app, signed out or signed in, when it rejects with `rejected`', async () => {
+    const memory = Store.memory()
+    await memory.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const statuses: Record<string, string[]> = { signedIn: [], signedOut: [] }
+    const instances = {
+      signedIn: Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      }),
+      signedOut: Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      }),
+    }
+    for (const [key, accounts] of Object.entries(instances)) {
+      await accounts.session.get()
+      accounts.session.status.subscribe((status) => {
+        statuses[key]!.push(status.status)
+      })
+    }
+
+    const reasons = await Promise.all(
+      Object.values(instances).map((accounts) =>
+        accounts.authorize().then(
+          () => undefined,
+          (error: Accounts.RequestError) => error.reason,
+        ),
+      ),
+    )
+
+    expect({ reasons, statuses }).toMatchInlineSnapshot(`
+      {
+        "reasons": [
+          "rejected",
+          "rejected",
+        ],
+        "statuses": {
+          "signedIn": [],
+          "signedOut": [],
+        },
+      }
+    `)
+  })
 })
 
 describe('connection.get', () => {

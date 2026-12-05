@@ -868,7 +868,7 @@ export type Accounts<
      *   - `invalid_origin`: The request came from an origin other than the redirect URI's.
      *   - `rejected`: Tempo ID refused the app or its request, or the user holds no Tempo Account
      *     and the app's first realm creates none. A third-party client ID, such as an origin,
-     *     rejects with status 400 before any authorization request. Sign in with `dialog.signIn`
+     *     rejects with status 400 before any authorization request, and `session.status` stays. Sign in with `dialog.signIn`
      *     or `redirect.signIn`, or from a `cli:` client ID with `device.signIn`.
      *   - `webauthn_required`: A passkey owns the Tempo Account, and the call has no `passkey`,
      *     the passkey's relying party does not cover the page, or the ceremony failed, with its
@@ -2676,8 +2676,20 @@ export function create<
         })
       },
     },
-    authorize: (parameters?: Core.authorize.Parameters) =>
-      session.read(() =>
+    authorize: async (parameters?: Core.authorize.Parameters) => {
+      // Tempo ID refuses the headless authorization of a third-party app, so the call rejects
+      // before the authorization starts, and `session.status` shows no `pending`. The load
+      // settles a status that no read settled yet.
+      if (ClientId.thirdParty(config.clientId)) {
+        await context.session.load()
+        throw new RequestError({
+          code: 'invalid_request',
+          message: ClientId.refusal(config.clientId),
+          reason: 'rejected',
+          status: 400,
+        })
+      }
+      return await session.read(() =>
         // Enter the authorization synchronously before loading `Core`, so `session.settled()` and
         // `session.status` observe it at once.
         context.session.authorize(async () => {
@@ -2694,7 +2706,8 @@ export function create<
           if (result instanceof RequestError) throw result
           return result
         }),
-      ),
+      )
+    },
     chain: { get: chain.get, subscribe: chain.subscribe },
     config,
     connection: {
