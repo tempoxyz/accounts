@@ -278,7 +278,9 @@ export function redirect(options: redirect.Options = {}) {
          *   default.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending. With `open`, a sign-out that completed while `open` was
-         *   pending throws before the redemption of the code, so Tempo ID issues no tokens.
+         *   pending throws before the redemption of the code, so Tempo ID issues no tokens. After
+         *   a sign-out with `everywhere`, the sign-in logs out again first, since the browser can hold
+         *   a new Tempo ID session. A logout that fails throws its `Accounts.RequestError`.
          * @throws {TypeError} Without `open`, outside a page, such as in Node or React Native,
          *   before any request or store write. Pass `open`.
          * @throws {Store.InvalidFileError} With `open`, before `open`, when the `Store.file`
@@ -538,8 +540,9 @@ export function redirect(options: redirect.Options = {}) {
           const callback = await open(url, { redirectUri: pending.redirectUri })
           if (!callback) return undefined
           // A sign-out that completed while `open` was pending ended the session, so the sign-in
-          // redeems no code. A redemption only issues tokens that the commit then revokes.
-          if (change.overtaken()) throw new SupersededError()
+          // redeems no code. A redemption only issues tokens that the commit then revokes. The browser
+          // can hold a new Tempo ID session, so after a sign-out with `everywhere`, the check logs out again.
+          await change.check()
           const result = await (async () => {
             const returned = Callback.url(callback)
             // `open` resolves with any URL that the browser returns, so the code of a URL outside
