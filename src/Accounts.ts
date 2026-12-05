@@ -2680,19 +2680,20 @@ export function create<
       // Tempo ID refuses the headless authorization of a third-party app, so the call rejects
       // before the authorization starts, and `session.status` shows no `pending`. The load
       // settles a status that no read settled yet. An instance or a session for a resource sends
-      // no authorization, and `Core.runAuthorize` returns its held session. An expired session
-      // keeps `pending` and stays in the store, so the authorization renews it, and refuses the
-      // renewal of an access key without a signer with `missing_key`.
+      // no authorization, and `Core.runAuthorize` returns its held session. The load keeps an
+      // expired session, also one that expired after an earlier load, so the authorization renews
+      // it, and refuses the renewal of an access key without a signer with `missing_key`.
       if (
         ClientId.thirdParty(config.clientId) &&
         [config.resource ?? []].flat().length === 0
       ) {
-        const held = await session.load({ expired: 'keep' })
-        const lapsed = !held && session.status.get().status === 'pending'
+        await session.load({ expired: 'keep' })
+        const current = session.get()
+        const renews = current !== undefined && Session.expired(current)
         const scoped =
-          held?.accessToken !== undefined &&
-          Api.grant(config, held.accessToken).resource !== undefined
-        if (!lapsed && !scoped)
+          current?.accessToken !== undefined &&
+          Api.grant(config, current.accessToken).resource !== undefined
+        if (!renews && !scoped)
           throw new RequestError({
             code: 'invalid_request',
             message: ClientId.refusal(config.clientId),
