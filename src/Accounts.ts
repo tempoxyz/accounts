@@ -2815,6 +2815,21 @@ export function create<
         context.challenge() === undefined
           ? context.session.change()
           : undefined
+      // The session's account and access key belong to the instance's chain. A held account opens
+      // the page with no read, so a popup still opens within the gesture.
+      const own = () => {
+        const held = context.session.get()
+        const chainId = chainOf()
+        if (chainId !== chain.get()) return undefined
+        // A parked access key of another chain can act for another account, so only the access
+        // key of the payment's chain names one.
+        return (
+          held?.account?.address ??
+          [held?.accessKey, ...(held?.accessKeys ?? [])].find(
+            (entry) => entry && Number(entry.chainId) === chainId,
+          )?.account
+        )
+      }
       // Only the account's owner signs a challenge, on the page, so no plugin sends the payment. The
       // page picks the account, with no read, so a popup still opens within the gesture.
       if (parameters.challenge !== undefined) {
@@ -2830,6 +2845,12 @@ export function create<
               {
                 ...parameters,
                 chainId,
+                loginHint:
+                  parameters.loginHint ??
+                  loginHintOf(context.session.get(), {
+                    named: parameters.account,
+                    own: own(),
+                  }),
                 memo,
               },
               reserved,
@@ -2988,21 +3009,6 @@ export function create<
             status: 0,
           })
         return key.account
-      }
-      // The session's account and access key belong to the instance's chain. A held account opens
-      // the page with no read, so a popup still opens within the gesture.
-      const own = () => {
-        const held = context.session.get()
-        const chainId = chainOf()
-        if (chainId !== chain.get()) return undefined
-        // A parked access key of another chain can act for another account, so only the access
-        // key of the payment's chain names one.
-        return (
-          held?.account?.address ??
-          [held?.accessKey, ...(held?.accessKeys ?? [])].find(
-            (entry) => entry && Number(entry.chainId) === chainId,
-          )?.account
-        )
       }
       // A plugin's challenge, such as the `siwe` plugin's, signs the user in to the app with a
       // payment that names no account, while the instance holds no session and the call names none,
