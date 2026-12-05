@@ -7,8 +7,6 @@ import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
-import * as Http from 'node:http'
-import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64 } from 'ox'
@@ -1013,16 +1011,9 @@ describe('redirect', () => {
   })
 
   test('redeems no code of a sign-in that a sign-out overtook while open was pending', async () => {
+    // Port 9 refuses each connection, so the sign-out completes offline, and a redemption fails.
+    const url = 'http://127.0.0.1:9'
     const requests: string[] = []
-    // Tempo ID answers each revocation, and refuses each code exchange.
-    const server = Http.createServer((request, response) => {
-      requests.push(`${request.method} ${request.url}`)
-      if (request.url === '/oauth2/revoke') return response.writeHead(200).end()
-      response.writeHead(400, { 'content-type': 'application/json' })
-      response.end('{"error":"invalid_grant"}')
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const store = Store.file(Path.join(directory, 'session.json'))
     await store.setItem(`tempo-id:session:["${url}","example-mobile",42431]`, {
@@ -1039,11 +1030,16 @@ describe('redirect', () => {
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'example-mobile',
+      fetch: (input, init) => {
+        requests.push(new URL(new Request(input, init).url).pathname)
+        return fetch(input, init)
+      },
       plugins: [
         redirect({
-          // The user signs out in the app while the system browser shows the sign-in.
+          // The user signs out in the app while the system browser shows the sign-in. The offline
+          // sign-out ends the session, keeps the refresh token to revoke later, and throws.
           async open(sent) {
-            await accounts.signOut()
+            await accounts.signOut().catch(() => undefined)
             const state = new URL(sent).searchParams.get('state')
             return `com.example.app:/callback?code=code&state=${state}`
           },
@@ -1058,14 +1054,13 @@ describe('redirect', () => {
     const error = await accounts.redirect
       .signIn({ accessKey: false })
       .catch((error: unknown) => error)
-    server.close()
 
     expect((error as Error).name).toMatchInlineSnapshot(
       `"Accounts.SupersededError"`,
     )
     expect(requests).toMatchInlineSnapshot(`
       [
-        "POST /oauth2/revoke",
+        "/oauth2/revoke",
       ]
     `)
   })
