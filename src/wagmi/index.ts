@@ -1699,15 +1699,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           // Without a session, wagmi keeps the ended session's account, so its next `disconnect`
           // revokes the refresh token. A session that a sign-in set during the sign-out stays.
           const held = context!.session.get()
+          const stale = machines.stale(disconnects.getSnapshot())
           disconnects.send({ type: held ? 'signOut.finish' : 'signOut.fail' })
-          if (held) disconnects.send({ type: 'connection.start' })
+          if (held && stale) disconnects.send({ type: 'connection.start' })
           throw error
         }
+        const stale = machines.stale(disconnects.getSnapshot())
         disconnects.send({ type: 'signOut.finish' })
         // A sign-in that commits during the sign-out holds a new session, which stays connected.
-        if (context!.session.get())
-          disconnects.send({ type: 'connection.start' })
-        else endConnection()
+        if (context!.session.get()) {
+          if (stale) disconnects.send({ type: 'connection.start' })
+        } else endConnection()
       },
       getAccounts,
       getChainId,
@@ -1948,23 +1950,25 @@ export namespace machines {
    * The machine of a connector's `disconnect` calls, and of wagmi's connection of the connector in
    * this context. `connected` holds while wagmi holds the connection here, from a `connect`, a
    * `reconnect`, or a sign-in of the instance. The session's subscriber ends wagmi's connection at an
-   * empty session only outside `signingOut`. In `signingOut`, `disconnect` ends it once its sign-out
-   * settles. A sign-out that rejects without a session leaves wagmi connected in `held`, so wagmi's
-   * next `disconnect` revokes the refresh token. The next sign-out or sign-in of the instance ends
-   * `held`. At the expiry of the session's access keys, `expired` ends wagmi's connection once. The
-   * read that empties the expired session, a failed renewal, or another end of the session outside
-   * `disconnect`, such as another tab's sign-out, moves it to `lapsed`. In both states, the next
-   * session connects wagmi again, also one that another tab saved, since this connector held wagmi's
-   * connection here. Another change of the session ends them.
+   * empty session only outside a sign-out. In `signingOut` and `clearing`, `disconnect` ends it once
+   * its sign-out settles. A failed sign-out from `signingOut` leaves wagmi connected in `held`, so
+   * wagmi's next `disconnect` revokes the refresh token. An addressed session moves `held` back to
+   * `connected`, and a sign-out or an unaddressed session moves it to `idle`. A failed sign-out from
+   * `clearing` returns to `idle`, since wagmi held no connection. At the expiry of the session's
+   * access keys, `expired` ends wagmi's connection once. The read that empties the expired session,
+   * a failed renewal, or another end of the session outside `disconnect` moves it to `lapsed`. In
+   * both states, the next session connects wagmi again, since this connector held wagmi's connection
+   * here. Another change of the session ends them.
    *
-   * | State        | wagmi's connection                                            | Tag         |
-   * | ------------ | ------------------------------------------------------------- | ----------- |
-   * | `idle`       | Holds no connection of this connector                         |             |
-   * | `connected`  | Follows the instance's session                                |             |
-   * | `signingOut` | Holds the account of the session that the sign-out ended      | `stale`     |
-   * | `held`       | Holds the account of the session that a failed sign-out ended | `stale`     |
-   * | `expired`    | Ended at the expiry of the session's access keys              | `resumable` |
-   * | `lapsed`     | Ended with the session, outside `disconnect`                  | `resumable` |
+   * | State        | wagmi's connection                                            | Tag                   |
+   * | ------------ | ------------------------------------------------------------- | --------------------- |
+   * | `idle`       | Holds no connection of this connector                         |                       |
+   * | `connected`  | Follows the instance's session                                |                       |
+   * | `clearing`   | Holds no connection while `disconnect` signs out              | `signingOut`          |
+   * | `signingOut` | Holds the account of the session that the sign-out ended      | `signingOut`, `stale` |
+   * | `held`       | Holds the account of the session that a failed sign-out ended | `stale`               |
+   * | `expired`    | Ended at the expiry of the session's access keys              | `resumable`           |
+   * | `lapsed`     | Ended with the session, outside `disconnect`                  | `resumable`           |
    */
   export const disconnect = setup({
     actions: {
@@ -1996,6 +2000,21 @@ export namespace machines {
     id: 'disconnect',
     initial: 'idle',
     states: {
+      clearing: {
+        on: {
+          'connection.start': { target: 'signingOut' },
+          'signOut.fail': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.finish': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.start': { actions: 'start' },
+        },
+        tags: ['signingOut'],
+      },
       connected: {
         on: {
           'session.end': { target: 'lapsed' },
@@ -2009,14 +2028,17 @@ export namespace machines {
           'connection.start': { target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
           'session.clear': { target: 'lapsed' },
-          'signOut.start': { actions: 'start', target: 'signingOut' },
+          'signOut.start': { actions: 'start', target: 'clearing' },
         },
         tags: ['resumable'],
       },
       held: {
         on: {
           'connection.start': { target: 'connected' },
-          'session.change': { target: 'idle' },
+          'session.change': [
+            { guard: 'addressed', target: 'connected' },
+            { target: 'idle' },
+          ],
           'signOut.start': { actions: 'start', target: 'signingOut' },
         },
         tags: ['stale'],
@@ -2024,14 +2046,14 @@ export namespace machines {
       idle: {
         on: {
           'connection.start': { target: 'connected' },
-          'signOut.start': { actions: 'start', target: 'signingOut' },
+          'signOut.start': { actions: 'start', target: 'clearing' },
         },
       },
       lapsed: {
         on: {
           'connection.start': { target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
-          'signOut.start': { actions: 'start', target: 'signingOut' },
+          'signOut.start': { actions: 'start', target: 'clearing' },
         },
         tags: ['resumable'],
       },
@@ -2047,7 +2069,7 @@ export namespace machines {
           ],
           'signOut.start': { actions: 'start' },
         },
-        tags: ['stale'],
+        tags: ['signingOut', 'stale'],
       },
     },
   })
@@ -2126,7 +2148,7 @@ export namespace machines {
 
   /** Returns whether a sign-out of `disconnect` runs, so wagmi's connection waits for it to settle. */
   export function signingOut(snapshot: disconnect.Snapshot) {
-    return snapshot.matches('signingOut')
+    return snapshot.hasTag('signingOut')
   }
 
   /** Returns whether wagmi can hold the account of a session that `disconnect` ended. */
