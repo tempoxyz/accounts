@@ -454,7 +454,7 @@ describe('device', () => {
       request: Http.IncomingMessage
       response: Http.ServerResponse
     }[] = []
-    let issued = 0
+    let polled = 0
     const server = Http.createServer((request, response) => {
       request.resume()
       if (request.url === '/device/code') {
@@ -470,10 +470,11 @@ describe('device', () => {
               'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
           }),
         )
-        // The client reads the code after this, so its expiry falls 2 seconds after this at the earliest.
-        issued = Date.now()
         return
       }
+      // The client sends the first poll 1 second after its wait starts, and the code expires 2
+      // seconds after the start, so the expiry falls within 1 second after this poll arrives.
+      polled ||= Date.now()
       polls.push({ request, response })
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -508,7 +509,7 @@ describe('device', () => {
         .poll(
           () => {
             if (closed || settled) return 'ended'
-            return Date.now() - issued > 2_250 ? 'expired' : 'waiting'
+            return Date.now() - polled > 1_250 ? 'expired' : 'waiting'
           },
           { interval: 50, timeout: 5_000 },
         )
