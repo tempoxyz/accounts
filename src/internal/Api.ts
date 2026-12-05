@@ -621,7 +621,8 @@ export function expired(token: string) {
  * Returns whether the response refuses its request's access token: status 401, with a
  * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1). Without a readable
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
- * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`. The read takes a clone, so
+ * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`, and so does a JSON-RPC
+ * error whose `data.reason` is `invalid_token`, as the relay route answers. The read takes a clone, so
  * the caller still reads the body. A body larger than 64 KiB, or one that does not end in 2 seconds,
  * does not refuse the access token, so a slow body never holds the caller.
  */
@@ -636,10 +637,15 @@ export async function refusesToken(response: Response) {
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
   const body = await readBody(response)
+  if (typeof body !== 'object' || body === null) return false
+  const { error } = body as { error?: unknown }
+  if (error === 'invalid_token') return true
+  // The relay route answers a JSON-RPC error, which names the refusal in `data.reason`.
   return (
-    typeof body === 'object' &&
-    body !== null &&
-    (body as { error?: unknown }).error === 'invalid_token'
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { data?: { reason?: unknown } | null }).data?.reason ===
+      'invalid_token'
   )
 }
 
