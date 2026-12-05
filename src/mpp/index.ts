@@ -1081,7 +1081,12 @@ export function mpp(options: mpp.Options = {}) {
         const verify = async (options: {
           signal?: AbortSignal | undefined
         }) => {
-          if (AccessKey.expired(accessKey)) throw expired(context.session.get())
+          // Only the store read and the sign-out check below tell whether the session still holds,
+          // so an expired access key throws `Accounts.AccessKeyRequiredError` only after them.
+          if (AccessKey.expired(accessKey)) {
+            const error = expired(context.session.get())
+            if (error instanceof Accounts.SignedOutError) throw error
+          }
           if (reads)
             await Retry.abortable(
               context.session.reload().catch(() => undefined),
@@ -3269,15 +3274,22 @@ function rethrow(error: unknown): never {
 /**
  * Returns the error that a subscription's dialog threw, such as `Accounts.RequestError` for a denial,
  * in place of Viem's `UnknownRpcError`, which wraps it in the transport. Returns the
- * `Accounts.SignedOutError` of the charge account's check in place of Viem's error of the action that
- * signs, such as `TransactionExecutionError` in push mode. Returns any other error as it is.
+ * `Accounts.SignedOutError` or `Accounts.AccessKeyRequiredError` of the charge account's check in
+ * place of Viem's error of the action that signs, such as `TransactionExecutionError` in push mode.
+ * Returns any other error as it is.
  */
 function refusal(error: unknown) {
   if (!(error instanceof BaseError)) return error
-  const signedOut = error.walk(
-    (cause) => cause instanceof Accounts.SignedOutError,
+  const checked = error.walk(
+    (cause) =>
+      cause instanceof Accounts.AccessKeyRequiredError ||
+      cause instanceof Accounts.SignedOutError,
   )
-  if (signedOut instanceof Accounts.SignedOutError) return signedOut
+  if (
+    checked instanceof Accounts.AccessKeyRequiredError ||
+    checked instanceof Accounts.SignedOutError
+  )
+    return checked
   const wrapped = error.walk((cause) => cause instanceof UnknownRpcError)
   if (!(wrapped instanceof UnknownRpcError)) return error
   if (wrapped.cause instanceof Error && !(wrapped.cause instanceof BaseError))

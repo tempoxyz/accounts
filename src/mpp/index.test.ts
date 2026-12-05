@@ -1143,6 +1143,128 @@ describe('mpp', () => {
     `)
   })
 
+  test('refuses a charge with Accounts.SignedOutError, before the access key signs, once its access key on the chain expires and the same user signs in again during the request', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const store = Store.memory()
+    const gate = Promise.withResolvers<void>()
+    const endpoint = server({ hold: gate.promise })
+    const accounts = instance({ fetch: endpoint.fetch, store })
+    const stored = session({ expiry: 2, owner })
+    await store.setItem(name, { state: { session: stored }, version: 0 })
+    await accounts.session.get()
+
+    // The endpoint answers the first request only once the access key expired, and the same user
+    // signed in again with an access key on another chain.
+    const pending = accounts
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+    await expect
+      .poll(() => AccessKey.expired(stored.accessKey!), { timeout: 4_000 })
+      .toBe(true)
+    await accounts.signOut()
+    await accounts.renew.commit(
+      Session.from({
+        ...session({ expiry: -60, owner }),
+        accessKeys: [
+          session({ chainId: 4217, expiry: 3600, owner }).accessKey!,
+        ],
+      }),
+    )
+    gate.resolve()
+    const error = await pending
+
+    expect({ credentials: endpoint.credentials, error }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test("rejects a charge in `push` mode with Accounts.AccessKeyRequiredError, before the access key signs, once its access key on the chain expires during the charge's preparation, while an access key on another chain holds", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const stored = Session.from({
+      ...session({ expiry: 2, owner }),
+      accessKeys: [session({ chainId: 4217, expiry: 3600, owner }).accessKey!],
+    })
+    const events: string[] = []
+    // The node answers the fill of the charge only once the access key expired.
+    const transport = custom({
+      async request(request: { method: string; params?: unknown }) {
+        if (request.method === 'eth_sendRawTransactionSync') {
+          events.push('broadcast')
+          throw new Error('The node refused the transaction.')
+        }
+        if (request.method === 'eth_chainId') return '0xa5bf'
+        if (request.method !== 'eth_fillTransaction')
+          throw new Error(`The node does not answer ${request.method}.`)
+        await expect
+          .poll(() => AccessKey.expired(stored.accessKey!), { timeout: 4_000 })
+          .toBe(true)
+        events.push('fill')
+        const [tx] = request.params as [Record<string, unknown>]
+        return {
+          tx: {
+            ...tx,
+            gas: '0x30d40',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x3b9aca00',
+            nonce: '0x0',
+          },
+        }
+      },
+    })
+    const store = Store.memory()
+    const accounts = instance({ store, transport })
+    await store.setItem(name, { state: { session: stored }, version: 0 })
+    await accounts.session.get()
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'charge',
+      realm: 'mcp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    // The tool answers each call without a credential with a charge of 0.01.
+    const client = {
+      callTool: (params: { _meta?: Record<string, unknown> | undefined }) => {
+        if (params._meta?.['org.paymentauth/credential'] !== undefined) {
+          events.push('paid call')
+          return Promise.resolve({ content: [] })
+        }
+        events.push('payment required')
+        return Promise.reject(
+          Object.assign(new Error('Payment Required'), {
+            code: -32042,
+            data: { challenges: [challenge] },
+          }),
+        )
+      },
+    }
+
+    const error = await accounts
+      .mpp({ mode: 'push' })
+      .mcp(client)
+      .callTool({ arguments: {}, name: 'fortune' })
+      .catch((error: unknown) => error)
+
+    expect({ error: (error as Error).name, events }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.AccessKeyRequiredError",
+        "events": [
+          "payment required",
+          "fill",
+        ],
+      }
+    `)
+  })
+
   test("signs a charge with a guest session's key pair, and refuses it with Accounts.SignedOutError once a sign-out during the request ends the session", async () => {
     const store = Store.memory()
     const endpoint = server()
