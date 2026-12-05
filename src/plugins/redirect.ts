@@ -542,7 +542,9 @@ export function redirect(options: redirect.Options = {}) {
           // A sign-out that completed while `open` was pending ended the session, so the sign-in
           // redeems no code. A redemption only issues tokens that the commit then revokes. The browser
           // can hold a new Tempo ID session, so after a sign-out with `everywhere`, the check logs out again.
-          await change.check()
+          // Only a callback that would redeem a code runs the check: a refusal, such as a silent
+          // sign-in's `login_required`, or a guest selection leaves no new session to log out of.
+          if (redeems(callback, pending)) await change.check()
           const result = await (async () => {
             const returned = Callback.url(callback)
             // `open` resolves with any URL that the browser returns, so the code of a URL outside
@@ -737,6 +739,26 @@ const silentInterval = 60 * 60 * 1000
  * milliseconds: a minute.
  */
 const silentRetryInterval = 60 * 1000
+
+/**
+ * Returns whether `callback` would redeem a code of `pending`: a URL within its redirect URI, with
+ * its `state`, and without a denial or a guest selection. Returns `false` for any callback that the
+ * redemption refuses before it sends a request.
+ */
+function redeems(
+  callback: string,
+  pending: { redirectUri: string; state: string },
+) {
+  try {
+    Callback.checkRedirectUri(callback, { redirectUri: pending.redirectUri })
+    const url = Callback.url(callback)
+    Callback.checkState(url, { state: pending.state })
+    if (Callback.error(url, { redirectUri: pending.redirectUri })) return false
+    return url.searchParams.getAll('code').at(-1) !== undefined
+  } catch {
+    return false
+  }
+}
 
 /**
  * Marks the start of a silent sign-in of the app of `config` in `sessionStorage`, and returns

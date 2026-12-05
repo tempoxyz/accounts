@@ -1010,13 +1010,23 @@ describe('redirect', () => {
     `)
   })
 
-  test('redeems no code of a sign-in that a sign-out overtook while open was pending, and logs out again after one with everywhere', async () => {
+  test('redeems no code of a sign-in that a sign-out overtook while open was pending, and logs out again after one with everywhere only for a code', async () => {
     // Port 9 refuses each connection, so the sign-out completes offline, and a redemption fails.
     const url = 'http://127.0.0.1:9'
-    const results: Record<string, { error: string; requests: string[] }> = {}
-    for (const [name, options] of Object.entries({
-      everywhere: { everywhere: true },
-      local: {},
+    const results: Record<string, { result: string; requests: string[] }> = {}
+    for (const [name, { options, query, silent }] of Object.entries({
+      everywhere: {
+        options: { everywhere: true },
+        query: 'code=code',
+        silent: false,
+      },
+      // A browser without a Tempo ID session refuses a silent sign-in, which leaves no session to log out of.
+      everywhereRefused: {
+        options: { everywhere: true },
+        query: 'error=login_required',
+        silent: true,
+      },
+      local: { options: {}, query: 'code=code', silent: false },
     })) {
       const requests: string[] = []
       const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
@@ -1049,7 +1059,7 @@ describe('redirect', () => {
             async open(sent) {
               await accounts.signOut(options).catch(() => undefined)
               const state = new URL(sent).searchParams.get('state')
-              return `com.example.app:/callback?code=code&state=${state}`
+              return `com.example.app:/callback?${query}&state=${state}`
             },
           }),
         ],
@@ -1059,27 +1069,39 @@ describe('redirect', () => {
       })
       await accounts.session.get()
 
-      const error = await accounts.redirect
-        .signIn({ accessKey: false })
-        .catch((error: unknown) => error)
-      results[name] = { error: (error as Error).name, requests }
+      const result = await accounts.redirect
+        .signIn(
+          silent ? { accessKey: false, prompt: 'none' } : { accessKey: false },
+        )
+        .then(
+          (session) => String(session),
+          (error: unknown) => (error as Error).name,
+        )
+      results[name] = { requests, result }
     }
 
     expect(results).toMatchInlineSnapshot(`
       {
         "everywhere": {
-          "error": "Accounts.RequestError",
           "requests": [
             "/oauth2/revoke",
             "/v1/auth/logout",
             "/v1/auth/logout",
           ],
+          "result": "Accounts.RequestError",
+        },
+        "everywhereRefused": {
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+          ],
+          "result": "undefined",
         },
         "local": {
-          "error": "Accounts.SupersededError",
           "requests": [
             "/oauth2/revoke",
           ],
+          "result": "Accounts.SupersededError",
         },
       }
     `)
