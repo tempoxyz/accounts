@@ -918,6 +918,18 @@ describe('machines.refusal', () => {
     expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
   })
 
+  test('keeps the refusal of a token, when a later check of that token finds none', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: first, type: 'check.refused' })
+    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, type: 'check.ended' })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"refused"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
+  })
+
   test('records nothing for a check that found no refusal', () => {
     const actor = createActor(machines.refusal).start()
 

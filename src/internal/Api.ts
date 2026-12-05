@@ -8,6 +8,7 @@ import {
   assertEvent,
   assign,
   createActor,
+  not,
   type SnapshotFrom,
   setup,
 } from 'xstate'
@@ -1200,7 +1201,8 @@ export namespace machines {
    * `session.fetch` refreshes no more for that API until the token changes. The check of a refusal
    * reads the body after the call returns, so a success of the API with its token, or a check of
    * another token, ends it unrecorded. Checks of one token run together, and any of them that finds
-   * the refusal records it.
+   * the refusal records it. A check of a refused token, such as of a call that shared the refresh,
+   * keeps the refusal.
    *
    * | State      | A refusal of the token                         |
    * | ---------- | ---------------------------------------------- |
@@ -1282,7 +1284,11 @@ export namespace machines {
       },
       refused: {
         on: {
-          'check.start': { actions: 'start', target: 'checking' },
+          'check.start': {
+            actions: 'start',
+            guard: not('token'),
+            target: 'checking',
+          },
           'token.accepted': {
             actions: 'clear',
             guard: 'token',
