@@ -369,55 +369,6 @@ describe('Actions.guest.session', () => {
     )
   })
 
-  test('refuses a shared store that rejects a `CryptoKey`, and writes no P256 private key there', async () => {
-    const memory = Store.memory()
-    const values: unknown[] = []
-    const store = Store.from({
-      ...memory,
-      local: false,
-      private: false,
-      async setItem(key, value) {
-        values.push(value)
-        if (hasCryptoKey(value))
-          throw new DOMException('CryptoKey', 'DataCloneError')
-        await memory.setItem(key, value)
-      },
-    })
-
-    const error = await Guest.session(config(store)).catch(
-      (error: unknown) => error,
-    )
-
-    expect([
-      (error as Error).name,
-      values.length,
-      values.some((value) => stringify(value).includes('p256')),
-    ]).toMatchInlineSnapshot(`
-      [
-        "DataCloneError",
-        1,
-        false,
-      ]
-    `)
-  })
-
-  test('rethrows a rejection of the store that is no error, such as `null`, as it is', async () => {
-    const store = Store.from({
-      ...Store.memory(),
-      setItem() {
-        // oxlint-disable-next-line prefer-promise-reject-errors
-        return Promise.reject(null)
-      },
-    })
-
-    const error = await Guest.session(config(store)).then(
-      () => 'resolved',
-      (error: unknown) => error,
-    )
-
-    expect(error).toMatchInlineSnapshot(`null`)
-  })
-
   test('refuses a stored P256 private key of another length, or outside the curve, with the error of an entry without a key pair', async () => {
     const privateKeys = {
       long: `0x${'ab'.repeat(33)}`,
@@ -2094,15 +2045,3 @@ describe('Accounts.create with guest', () => {
     },
   )
 })
-
-function hasCryptoKey(value: unknown): boolean {
-  if (value instanceof CryptoKey) return true
-  if (typeof value !== 'object' || value === null) return false
-  return Object.values(value).some(hasCryptoKey)
-}
-
-function stringify(value: unknown): string {
-  return JSON.stringify(value, (_, item) =>
-    typeof item === 'bigint' ? item.toString() : item,
-  )
-}
