@@ -2576,21 +2576,68 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 transport: options.transport,
               })
             : Promise.resolve(0n)
+        // A failed balance read falls back to 0n only for a single direct TIP-20 transfer or MPP
+        // payment whose refusal names required, where required + allowed is the exact minimum
+        // balance. Batches and arbitrary contract calls can spend the token before reverting, so
+        // required alone can sit below the account's balance.
+        const fallback = (() => {
+          if (
+            failure.kind !== 'balance' ||
+            !failure.token ||
+            failure.required === undefined
+          )
+            return false
+          if (parameters === undefined) return true
+          const needed = parseUnits(failure.required, 6)
+          if (
+            named &&
+            Address.isEqual(named.token, failure.token) &&
+            named.amount === needed
+          )
+            return true
+          if (typeof parameters !== 'object' || parameters === null)
+            return false
+          const call = parameters as {
+            address?: unknown
+            amount?: unknown
+            calls?: unknown
+            data?: unknown
+            from?: unknown
+            functionName?: unknown
+            to?: unknown
+            token?: unknown
+          }
+          return (
+            call.address === undefined &&
+            call.calls === undefined &&
+            call.data === undefined &&
+            call.from === undefined &&
+            call.functionName === undefined &&
+            typeof call.amount === 'bigint' &&
+            call.amount === needed &&
+            typeof call.to === 'string' &&
+            typeof call.token === 'string' &&
+            Address.validate(call.token, { strict: false }) &&
+            Address.isEqual(call.token, failure.token)
+          )
+        })()
         const needs =
           failure.kind === 'balance' &&
           failure.amount !== undefined &&
           failure.token
-            ? Promise.all([read(failure.token), allowance]).then(
-                ([balance, allowed]) => {
-                  const total =
-                    balance + parseUnits(failure.amount!, 6) + allowed
-                  const required =
-                    failure.required === undefined
-                      ? 0n
-                      : parseUnits(failure.required, 6) + allowed
-                  return total > required ? total : required
-                },
-              )
+            ? Promise.all([
+                fallback
+                  ? read(failure.token).catch(() => 0n)
+                  : read(failure.token),
+                allowance,
+              ]).then(([balance, allowed]) => {
+                const total = balance + parseUnits(failure.amount!, 6) + allowed
+                const required =
+                  failure.required === undefined
+                    ? 0n
+                    : parseUnits(failure.required, 6) + allowed
+                return total > required ? total : required
+              })
             : undefined
         needs?.catch(() => undefined)
         // A new access key resolves a spent limit and a missing access key at once, and a second
