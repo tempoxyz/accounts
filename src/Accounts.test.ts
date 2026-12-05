@@ -656,6 +656,53 @@ describe('authorize', () => {
       ]
     `)
   })
+
+  test('rejects a third-party renewal of an access key that the session holds no signer of with `missing_key`', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const store = Store.memory()
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 42431,
+              keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+              lifetime: 3600,
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const reason = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect(reason).toMatchInlineSnapshot(`"missing_key"`)
+  })
 })
 
 describe('connection.get', () => {
