@@ -173,7 +173,8 @@ export function fromKeyPair(
  * secret, so the server binds its tokens to the same DPoP key after each restart. The private key
  * is non-extractable, and the DPoP key holds only the public members of the JWK.
  *
- * @throws {TypeError} When `jwk` is no P-256 private key. The message names no member of `jwk`.
+ * @throws {TypeError} When `jwk` is no P-256 private key, or its public members belong to another key
+ * pair. The message names no member of `jwk`.
  *
  * @example
  * ```ts
@@ -184,19 +185,39 @@ export function fromKeyPair(
  */
 export async function fromJwk(jwk: JsonWebKey): Promise<Dpop> {
   const { crv, d, kty, x, y } = jwk
-  if (kty !== 'EC' || crv !== 'P-256' || !d || !x || !y)
-    throw new TypeError(
-      'Invalid DPoP key: the JWK is no P-256 private key. Pass the private JWK of an ECDSA P-256 key pair.',
-    )
-  // An import of only these members drops any other member, such as `key_ops`, that refuses `sign`.
-  const privateKey = await crypto.subtle.importKey(
-    'jwk',
-    { crv, d, kty, x, y },
-    { name: 'ECDSA', namedCurve: 'P-256' },
-    false,
-    ['sign'],
+  const error = new TypeError(
+    'Invalid DPoP key: the JWK is no P-256 private key. Pass the private JWK of an ECDSA P-256 key pair.',
   )
-  return from({ jwk: { crv, kty, x, y }, privateKey })
+  if (
+    kty !== 'EC' ||
+    crv !== 'P-256' ||
+    typeof d !== 'string' ||
+    typeof x !== 'string' ||
+    typeof y !== 'string'
+  )
+    throw error
+
+  const algorithm = { hash: 'SHA-256', name: 'ECDSA', namedCurve: 'P-256' }
+  const data = crypto.getRandomValues(new Uint8Array(32))
+  const verified = await (async () => {
+    // An import of only these members drops any other member, such as `key_ops`, that refuses `sign`.
+    const [privateKey, publicKey] = await Promise.all([
+      crypto.subtle.importKey('jwk', { crv, d, kty, x, y }, algorithm, false, [
+        'sign',
+      ]),
+      crypto.subtle.importKey('jwk', { crv, kty, x, y }, algorithm, false, [
+        'verify',
+      ]),
+    ])
+    // WebCrypto imports a `d` beside the `x` and `y` of another key pair, whose proofs then fail.
+    const signature = await crypto.subtle.sign(algorithm, privateKey, data)
+    if (!(await crypto.subtle.verify(algorithm, publicKey, signature, data)))
+      return undefined
+    return privateKey
+  })().catch(() => undefined)
+  if (!verified) throw error
+
+  return from({ jwk: { crv, kty, x, y }, privateKey: verified })
 }
 
 /**

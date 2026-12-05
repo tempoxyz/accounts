@@ -136,4 +136,35 @@ describe('Dpop.fromJwk', () => {
       `"TypeError: Invalid DPoP key: the JWK is no P-256 private key. Pass the private JWK of an ECDSA P-256 key pair."`,
     )
   })
+
+  test('throws the same TypeError for a JWK whose coordinates are no point of the curve', async () => {
+    const created = await Dpop.create({ extractable: true })
+    const jwk = await crypto.subtle.exportKey('jwk', created.privateKey)
+
+    const error = await Dpop.fromJwk({ ...jwk, x: 'AAAA', y: 'AAAA' }).catch(
+      (error: Error) => `${error.name}: ${error.message}`,
+    )
+
+    expect(error).toMatchInlineSnapshot(
+      `"TypeError: Invalid DPoP key: the JWK is no P-256 private key. Pass the private JWK of an ECDSA P-256 key pair."`,
+    )
+  })
+
+  test('throws the same TypeError for a JWK whose public members belong to another key pair', async () => {
+    const [created, other] = await Promise.all([
+      Dpop.create({ extractable: true }),
+      Dpop.create(),
+    ])
+    const jwk = await crypto.subtle.exportKey('jwk', created.privateKey)
+
+    const error = await Dpop.fromJwk({
+      ...jwk,
+      x: other.jwk.x,
+      y: other.jwk.y,
+    }).catch((error: Error) => `${error.name}: ${error.message}`)
+
+    expect(error).toMatchInlineSnapshot(
+      `"TypeError: Invalid DPoP key: the JWK is no P-256 private key. Pass the private JWK of an ECDSA P-256 key pair."`,
+    )
+  })
 })
