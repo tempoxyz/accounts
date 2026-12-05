@@ -1622,7 +1622,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         )
           return { other: latest }
         const next = Session.from({ ...latest, account })
-        await context!.session.change({ update: true }).commit(next)
+        await context!.session
+          .change({ locked: true, update: true })
+          .commit(next)
         return { session: next }
       })
       return 'other' in result ? withAccount(result.other) : result.session

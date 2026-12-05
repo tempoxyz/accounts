@@ -16,6 +16,8 @@ import * as InternalSession from './Session.js'
  * the refresh token while the call waited for the lock, and its access token holds. If a sign-out
  * in this instance empties the session while the call reads the store, the call sends no request
  * and returns the instance's session.
+ * If the session's access keys expire while the refresh runs, the session empties for renewal, the
+ * new refresh token is revoked, and the call returns `undefined`.
  */
 export function refresh(
   context: Plugin.Context,
@@ -67,7 +69,7 @@ export function refresh(
     const adopted = current !== loaded
     if (margin !== undefined && current.expiresAt - margin > Date.now()) {
       await context.session
-        .change({ stored: adopted, update: true })
+        .change({ locked: true, stored: adopted, update: true })
         .commit(current)
       return context.session.get()
     }
@@ -87,7 +89,7 @@ export function refresh(
       })
     ) {
       await context.session
-        .change({ stored: adopted, update: true })
+        .change({ locked: true, stored: adopted, update: true })
         .commit(current)
       return context.session.get()
     }
@@ -95,6 +97,7 @@ export function refresh(
     // after the read of the rotations. The change then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation.
     const change = context.session.change({
+      locked: true,
       rotations:
         refreshToken === loaded?.refreshToken
           ? Promise.resolve(rotations)
@@ -374,7 +377,7 @@ export function refresh(
       idToken: tokens.idToken ?? current.idToken,
     }
     return change.commit(session).then(
-      () => session,
+      () => context.session.get(),
       (error: unknown) => {
         if (error instanceof SupersededError) return context.session.get()
         throw error
