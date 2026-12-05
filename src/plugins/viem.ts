@@ -860,6 +860,25 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
       async function hold(name: string) {
+        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
+        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
+        // authorization before either lands, and drops the second transaction, whose send then
+        // waits until it times out. So the hold also takes the store's lock of the registration,
+        // which ends with the hold. A failed lock holds nothing, as without a lock.
+        const shared = store()
+        const release =
+          shared?.lock && !shared.local
+            ? await new Promise<() => void>((resolve) => {
+                let end = () => {}
+                const ended = new Promise<void>((resolve) => {
+                  end = resolve
+                })
+                shared.lock!(`${name}:hold`, async () => {
+                  resolve(end)
+                  await ended
+                }).catch(() => resolve(() => {}))
+              })
+            : undefined
         const actor =
           filling.get(name) ??
           createActor(machines.hold, { clock: unrefClock }).start()
@@ -877,6 +896,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         actor.send({ type: 'fill.start' })
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
+        // Each state of a hold ends at a timer, so the store's lock ends within the hold's limits.
+        if (release) void waitFor(actor, machines.free).then(release, release)
         return {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>
