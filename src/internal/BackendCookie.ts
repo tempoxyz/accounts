@@ -112,7 +112,15 @@ export function logins(cookie: string) {
   return cookie
     .split(';')
     .map((part) => {
-      const entry = part.replace(/^[ \t]+|[ \t]+$/g, '')
+      // A linear scan, since a regular expression that trims both ends runs in quadratic time on a
+      // long run of whitespace inside the entry.
+      let start = 0
+      let end = part.length
+      while (start < end && (part[start] === ' ' || part[start] === '\t'))
+        start++
+      while (end > start && (part[end - 1] === ' ' || part[end - 1] === '\t'))
+        end--
+      const entry = part.slice(start, end)
       const index = entry.indexOf('=')
       return {
         name: index === -1 ? entry : entry.slice(0, index),

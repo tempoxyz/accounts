@@ -214,6 +214,28 @@ describe('Login.redirect', () => {
     expect(Login.redirect(request, { url })).toMatchInlineSnapshot(`undefined`)
   })
 
+  test('reads a cookie header with a long run of whitespace inside an entry in linear time', () => {
+    // A trim with a regular expression takes seconds on this header, past the test's timeout.
+    const cookie = `a${' '.repeat(200_000)}b=c`
+    const start = performance.now()
+
+    const response = Login.redirect(
+      new Request('https://wallet.tempo.xyz/activity', {
+        headers: { ...navigation, cookie },
+      }),
+    )
+
+    expect({
+      fast: performance.now() - start < 1_000,
+      status: response?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "fast": true,
+        "status": 302,
+      }
+    `)
+  })
+
   test('redirects a request to the account hint domain itself', () => {
     const request = new Request('https://example.co.uk/activity', {
       headers: navigation,
