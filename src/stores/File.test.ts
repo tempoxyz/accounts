@@ -533,8 +533,9 @@ describe('Store.file', () => {
   test('behavior: a process that exits after another process took its lock over leaves that lock in place', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
-    // The hold of the process never settles, and another process takes its lock over. A third
-    // process creates a lock whenever the path of the lock is free, as a waiter does.
+    // The hold of the process never settles, and another process takes its lock over. The process
+    // then exits. A lock that the exit moved aside, even for a moment, would let a waiter of a third
+    // process create its own lock meanwhile, and moving it changes its status change time.
     const output = await Esbuild.build({
       bundle: true,
       format: 'esm',
@@ -542,7 +543,7 @@ describe('Store.file', () => {
       platform: 'node',
       stdin: {
         contents: [
-          "import Fs from 'node:fs'",
+          "import * as Fs from 'node:fs'",
           "import * as File from './File.ts'",
           `const store = File.create(${JSON.stringify(path)})`,
           `const directory = ${JSON.stringify(directory)}`,
@@ -552,27 +553,28 @@ describe('Store.file', () => {
           "const lock = directory + '/' + Fs.readdirSync(directory).find((name) => name.endsWith('.lock'))",
           'Fs.rmSync(lock)',
           "Fs.writeFileSync(lock, 'successor', { flag: 'wx' })",
-          'const rename = Fs.renameSync',
-          'Fs.renameSync = (from, to) => {',
-          '  rename(from, to)',
-          "  if (from === lock) Fs.writeFileSync(lock, 'third', { flag: 'wx' })",
-          '}',
+          'const { ctimeNs, ino } = Fs.statSync(lock, { bigint: true })',
+          'console.log(JSON.stringify({ ctimeNs: String(ctimeNs), ino: String(ino) }))',
         ].join('\n'),
         loader: 'ts',
         resolveDir: import.meta.dirname,
       },
       write: false,
     })
-    await new Promise<void>((resolve, reject) => {
+    const before = await new Promise<string>((resolve, reject) => {
       const child = ChildProcess.spawn(process.execPath, [
         '--input-type=module',
       ])
       let stderr = ''
+      let stdout = ''
       child.stderr.on('data', (chunk: Buffer) => {
         stderr += chunk.toString()
       })
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString()
+      })
       child.on('close', (code) => {
-        if (code === 0) resolve()
+        if (code === 0) resolve(stdout.trim())
         else reject(new Error(stderr))
       })
       child.stdin.end(output.outputFiles[0]!.text)
@@ -580,13 +582,25 @@ describe('Store.file', () => {
     const locks = await Promise.all(
       (await Fs.readdir(directory))
         .filter((name) => name.endsWith('.lock'))
-        .map((name) => Fs.readFile(Path.join(directory, name), 'utf8')),
+        .map(async (name) => {
+          const lock = Path.join(directory, name)
+          const { ctimeNs, ino } = await Fs.stat(lock, { bigint: true })
+          return {
+            content: await Fs.readFile(lock, 'utf8'),
+            untouched:
+              JSON.stringify({ ctimeNs: String(ctimeNs), ino: String(ino) }) ===
+              before,
+          }
+        }),
     )
     await Fs.rm(directory, { force: true, recursive: true })
-    // The lock of the other process stayed, so the third process never created one.
+    // The lock of the other process stayed in place, and the exit never moved it.
     expect(locks).toMatchInlineSnapshot(`
       [
-        "successor",
+        {
+          "content": "successor",
+          "untouched": true,
+        },
       ]
     `)
   })
