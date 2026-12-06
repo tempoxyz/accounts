@@ -26,6 +26,7 @@ import * as Tokens from 'viem/tokens'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import {
   createActor,
+  fromCallback,
   fromPromise,
   getNextSnapshot,
   initialTransition,
@@ -287,6 +288,40 @@ describe('viem', () => {
     expect({ before, after: log(accounts) }).toMatchInlineSnapshot(`
       {
         "after": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+        ],
+        "before": [
+          "a:lock",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('takes the lock of a registration once for two fills of one instance, whose second waits for the hold in memory', async () => {
+    const { accounts, hold } = await stalled()
+    const release = await hold()
+
+    const sent = [
+      accounts.viem.sendTransactionSync(transaction),
+      accounts.viem.sendTransactionSync(transaction),
+    ]
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const before = [...log(accounts)]
+    await release()
+    await Promise.all(sent)
+
+    expect({ before, after: log(accounts) }).toMatchInlineSnapshot(`
+      {
+        "after": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
           "a:lock",
           "a:locked",
           "a:fill:authorization",
@@ -2966,6 +3001,69 @@ describe('machines.hold', () => {
     `)
   })
 
+  test('waits on a shared store for its lock, until it holds it, the longest hold of another process, or a registration', () => {
+    const [initial] = initialTransition(machines.hold, { shared: true })
+
+    const locking = step(initial, { type: 'fill.start' })
+
+    expect({
+      locking: [locking.value, locking.context.holds],
+      registered: step(locking, { type: 'registered' }).value,
+      taken: step(locking, { type: 'lock.taken' }).value,
+      timedOut: step(locking, expiries.locking).value,
+      // A lock that the wait takes after its expiry changes no later state.
+      late: step(locking, expiries.locking, { type: 'lock.taken' }).value,
+    }).toMatchInlineSnapshot(`
+      {
+        "late": "filling",
+        "locking": [
+          "locking",
+          1,
+        ],
+        "registered": "free",
+        "taken": "filling",
+        "timedOut": "filling",
+      }
+    `)
+  })
+
+  test('takes the lock of the store at the start of a hold, and ends it with the hold', () => {
+    const events: string[] = []
+    const actor = createActor(
+      machines.hold.provide({
+        actors: {
+          lock: fromCallback((args) => {
+            events.push('lock')
+            args.sendBack({ type: 'lock.taken' })
+            return () => events.push('release')
+          }),
+        },
+      }),
+      { input: { shared: true } },
+    ).start()
+
+    actor.send({ type: 'fill.start' })
+    const held = [actor.getSnapshot().value, ...events]
+    actor.send({ hold: 1, type: 'fill.done' })
+    actor.send({ type: 'registered' })
+
+    expect({ events, held, value: actor.getSnapshot().value })
+      .toMatchInlineSnapshot(`
+        {
+          "events": [
+            "lock",
+            "release",
+          ],
+          "held": [
+            "filling",
+            "lock",
+          ],
+          "value": "free",
+        }
+      `)
+    actor.stop()
+  })
+
   test('starts one waiting fill at a time when the hold ends', async () => {
     const actor = createActor(machines.hold).start()
     actor.send({ type: 'fill.start' })
@@ -2997,9 +3095,10 @@ describe('machines.hold', () => {
   })
 
   test('reaches every state along its shortest paths, and handles every event type', () => {
-    const snapshots = getShortestPaths(machines.hold, traversal).map(
-      (path) => path.state,
-    )
+    const snapshots = getShortestPaths(machines.hold, {
+      ...traversal,
+      input: { shared: true },
+    }).map((path) => path.state)
 
     const reached = new Set(snapshots.map((snapshot) => snapshot.value))
     const handled = new Set(
@@ -3016,6 +3115,7 @@ describe('machines.hold', () => {
         "filled",
         "filling",
         "free",
+        "locking",
         "sending",
       ]
     `)
@@ -3026,6 +3126,7 @@ describe('machines.hold', () => {
   const expiries = {
     filled: { type: 'xstate.after.signLimit.hold.filled' },
     filling: { type: 'xstate.after.turnLimit.hold.filling' },
+    locking: { type: 'xstate.after.holdLimit.hold.locking' },
     sending: { type: 'xstate.after.turnLimit.hold.sending' },
   } as const
 
@@ -3066,6 +3167,8 @@ describe('machines.hold', () => {
         : [],
     'fill.start': (snapshot) =>
       snapshot.matches('free') ? [{ type: 'fill.start' }] : [],
+    'lock.taken': (snapshot) =>
+      snapshot.matches('locking') ? [{ type: 'lock.taken' }] : [],
     registered: (snapshot) =>
       snapshot.matches('free') ? [] : [{ type: 'registered' }],
     'transaction.failed': (snapshot) =>
@@ -3079,6 +3182,8 @@ describe('machines.hold', () => {
       snapshot.matches('filled')
         ? [{ hold: snapshot.context.holds, type: 'transaction.signed' }]
         : [],
+    'xstate.after.holdLimit.hold.locking': (snapshot) =>
+      snapshot.matches('locking') ? [expiries.locking] : [],
     'xstate.after.signLimit.hold.filled': (snapshot) =>
       snapshot.matches('filled') ? [expiries.filled] : [],
     'xstate.after.turnLimit.hold.filling': (snapshot) =>

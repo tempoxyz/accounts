@@ -475,6 +475,46 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const controller = new AbortController()
+    const store = Postgres.create({
+      async query(text, values) {
+        const result = await database.query(text, [...values])
+        // The waiter gives up while its attempt, which takes the lock, is in flight.
+        if (
+          values[0] === 'session:lock' &&
+          text.startsWith('with updated') &&
+          result.rows.length > 0
+        )
+          controller.abort(new Error('gave up'))
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!(
+      'session',
+      () => {
+        ran = true
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    ).catch((error: Error) => error.message)
+    const { rows } = await database.query(
+      `select key from tempo_id_store where key = 'session:lock'`,
+    )
+
+    expect({ error, lock: rows.length, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "gave up",
+        "lock": 0,
+        "ran": false,
+      }
+    `)
+  })
+
   test('behavior: a replica that waits for the lock of another replica sends one query per attempt', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

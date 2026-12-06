@@ -35,9 +35,13 @@ import {
   assertEvent,
   assign,
   createActor,
+  type EventObject,
+  fromCallback,
   fromPromise,
   type SnapshotFrom,
   setup,
+  spawnChild,
+  stopChild,
   waitFor,
 } from 'xstate'
 import type * as AccessToken from '../AccessToken.js'
@@ -860,81 +864,45 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
       async function hold(name: string) {
+        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
+        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
+        // authorization before either lands, and drops the second transaction, whose send then
+        // waits until it times out. So the hold of an instance on a shared store also takes the
+        // store's lock of the registration, which ends with the hold.
+        const shared = store()
+        const locks = shared?.lock && !shared.local ? shared : undefined
         const actor =
           filling.get(name) ??
-          createActor(machines.hold, { clock: unrefClock }).start()
+          createActor(
+            locks
+              ? machines.hold.provide({
+                  actors: { lock: machines.locked(locks, `${name}:hold`) },
+                })
+              : machines.hold,
+            { clock: unrefClock, input: { shared: !!locks } },
+          ).start()
         // The oldest hold goes first, so a long-running backend holds a bounded set.
         if (!filling.has(name) && filling.size >= registeredLimit)
           filling.delete(filling.keys().next().value!)
         filling.set(name, actor)
-        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
-        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
-        // authorization before either lands, and drops the second transaction, whose send then
-        // waits until it times out. So the hold also takes the store's lock of the registration,
-        // which ends with the hold.
-        const shared = store()
-        const locks = shared?.lock && !shared.local ? shared.lock : undefined
-        for (;;) {
-          // Waiting fills of this instance wait for its hold in memory, and the first takes it, so
-          // only a fill that finds the hold free waits for the store's lock. The hold's own timer
-          // keeps no process alive, so the timeout of the wait does, and the hold expires before
-          // it ends.
-          while (!machines.free(actor.getSnapshot()))
-            await waitFor(actor, machines.free, { timeout: turnLimit }).catch(
-              () => undefined,
-            )
-          const release = locks ? await lock(locks, `${name}:hold`) : undefined
-          // Another fill of this instance took the hold during the wait for the lock, so the fill
-          // waits for it again.
-          if (!machines.free(actor.getSnapshot())) {
-            release?.()
-            continue
-          }
-          actor.send({ type: 'fill.start' })
-          // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
-          const { holds } = actor.getSnapshot().context
-          // Each state of a hold ends at a timer, so the store's lock ends within the hold's limits.
-          if (release) void waitFor(actor, machines.free).then(release, release)
-          return {
-            hold: holds,
-            settle: (type: 'fill.done' | 'fill.refused') =>
-              actor.send({ hold: holds, type }),
-          }
+        // Waiting fills of this instance wait for its hold in memory, also while the hold waits for
+        // the store's lock, so one fill at a time takes the store's lock. The hold's own timer keeps
+        // no process alive, so the timeout of the wait does, and the hold expires before it ends.
+        while (!machines.free(actor.getSnapshot()))
+          await waitFor(actor, machines.free, { timeout: turnLimit }).catch(
+            () => undefined,
+          )
+        actor.send({ type: 'fill.start' })
+        // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
+        const { holds } = actor.getSnapshot().context
+        // The hold waits for the store's lock for at most `holdLimit`, the longest hold of another
+        // process, and the wait of the store keeps the process alive.
+        await waitFor(actor, (snapshot) => !snapshot.matches('locking'))
+        return {
+          hold: holds,
+          settle: (type: 'fill.done' | 'fill.refused') =>
+            actor.send({ hold: holds, type }),
         }
-      }
-
-      /**
-       * Takes the store's lock `key` with `locks`, and returns the function that ends it. The wait
-       * lasts at most {@link holdLimit}, the longest hold of another process, which ends its lock by
-       * then. So a lock that a stopped process never ends delays a fill by at most that. At its end,
-       * the wait aborts, so the store polls no more and keeps no process alive. A lock taken after
-       * the wait ended, or a failed lock, holds nothing, as without a lock.
-       */
-      function lock(locks: NonNullable<Store['lock']>, key: string) {
-        return new Promise<() => void>((resolve) => {
-          let end = () => {}
-          const ended = new Promise<void>((resolve) => {
-            end = resolve
-          })
-          const controller = new AbortController()
-          const timer = setTimeout(() => {
-            end()
-            controller.abort()
-            resolve(() => {})
-          }, holdLimit)
-          locks(
-            key,
-            async () => {
-              clearTimeout(timer)
-              resolve(end)
-              await ended
-            },
-            { signal: controller.signal },
-          ).catch(() => {
-            clearTimeout(timer)
-            resolve(() => {})
-          })
-        })
       }
 
       /**
@@ -4522,16 +4490,31 @@ export namespace machines {
    * | State     | The registration                                                              |
    * | --------- | ----------------------------------------------------------------------------- |
    * | `free`    | Held by no transaction, so the next fill that carries it starts               |
+   * | `locking` | Taken by a fill that waits for the store's lock, for at most {@link holdLimit} |
    * | `filling` | Carried by a fill in flight                                                    |
    * | `filled`  | Carried by a filled transaction, for {@link signLimit} until its signature     |
    * | `sending` | Carried by a signed transaction, until its receipt or its failure              |
    */
   export const hold = setup({
     actions: {
+      /** Starts `lock`, which takes the store's lock of the registration for the hold. */
+      lock: spawnChild('lock', { id: 'lock' }),
+      /** Stops `lock`, which ends the store's lock of the registration, or its wait for it. */
+      release: stopChild('lock'),
       /** Counts the hold that a fill takes. */
       take: assign((args) => ({ holds: args.context.holds + 1 })),
     },
-    delays: { signLimit, turnLimit },
+    actors: {
+      /**
+       * Takes the store's lock of the registration, and sends `lock.taken` once it holds it. An
+       * instance on a shared store provides it with {@link locked}. Without a store, the hold
+       * waits for no lock.
+       */
+      lock: fromCallback<EventObject>((args) => {
+        args.sendBack({ type: 'lock.taken' })
+      }),
+    },
+    delays: { holdLimit, signLimit, turnLimit },
     guards: {
       /** Whether the fill or the transaction of the event took the current hold. */
       current: (args) => {
@@ -4543,13 +4526,16 @@ export namespace machines {
         ])
         return args.event.hold === args.context.holds
       },
+      /** Whether the hold also takes the store's lock of the registration. */
+      shared: (args) => args.context.shared,
     },
     types: {
       context: {} as hold.Context,
       events: {} as hold.Event,
+      input: {} as hold.Input | undefined,
     },
   }).createMachine({
-    context: { holds: 0 },
+    context: (args) => ({ holds: 0, shared: args.input?.shared ?? false }),
     id: 'hold',
     initial: 'free',
     states: {
@@ -4569,7 +4555,24 @@ export namespace machines {
         },
       },
       free: {
-        on: { 'fill.start': { actions: 'take', target: 'filling' } },
+        entry: 'release',
+        on: {
+          'fill.start': [
+            { actions: 'take', guard: 'shared', target: 'locking' },
+            { actions: 'take', target: 'filling' },
+          ],
+        },
+      },
+      locking: {
+        // A lock that a stopped process never ends delays the fill by at most `holdLimit`, by which
+        // the hold of a live process ended. The fill then starts without it, and `lock` still
+        // takes it until the hold ends.
+        after: { holdLimit: { target: 'filling' } },
+        entry: 'lock',
+        on: {
+          'lock.taken': { target: 'filling' },
+          registered: { target: 'free' },
+        },
       },
       sending: {
         after: { turnLimit: { target: 'free' } },
@@ -4586,6 +4589,14 @@ export namespace machines {
     type Context = {
       /** The count of holds that fills took, which names the current hold. */
       holds: number
+      /** Whether each hold also takes the store's lock of the registration. */
+      shared: boolean
+    }
+
+    /** The input of the machine. */
+    type Input = {
+      /** Whether each hold also takes the store's lock of the registration. Defaults to `false`. */
+      shared?: boolean | undefined
     }
 
     /** An event of a hold. */
@@ -4605,6 +4616,10 @@ export namespace machines {
       | {
           /** A fill that carries the authorization started. */
           type: 'fill.start'
+        }
+      | {
+          /** The hold holds the store's lock of the registration. */
+          type: 'lock.taken'
         }
       | {
           /** The chain registered the access key. */
@@ -4628,6 +4643,42 @@ export namespace machines {
 
     /** A snapshot of the machine. */
     type Snapshot = SnapshotFrom<typeof hold>
+  }
+
+  /**
+   * Returns the actor that takes the lock `key` of `store` for a hold, and sends `lock.taken` once
+   * it holds it. Its stop ends the lock, or aborts the wait for it, so the store polls no more. A
+   * failed lock sends `lock.taken` too, so the fill starts without it, as on a store without
+   * `lock`.
+   */
+  export function locked(store: Store, key: string) {
+    return fromCallback<EventObject>((args) => {
+      const controller = new AbortController()
+      let end = () => {}
+      const ended = new Promise<void>((resolve) => {
+        end = resolve
+      })
+      const take = () => {
+        if (!controller.signal.aborted) args.sendBack({ type: 'lock.taken' })
+      }
+      // The store's method runs with the store as `this`, and a synchronous throw rejects.
+      Promise.resolve()
+        .then(() =>
+          store.lock!(
+            key,
+            async () => {
+              take()
+              await ended
+            },
+            { signal: controller.signal },
+          ),
+        )
+        .catch(take)
+      return () => {
+        end()
+        controller.abort()
+      }
+    })
   }
 
   /** Returns whether no transaction holds the registration, so a fill that carries it starts. */

@@ -619,6 +619,48 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    const controller = new AbortController()
+    const store = Redis.create({
+      async sendCommand(args) {
+        const result = await client.call(...(args as [string, ...string[]]))
+        // The waiter gives up while its attempt, which takes the lock, is in flight.
+        if (args[0] === 'SET' && args[1] === 'key:lock' && result === 'OK')
+          controller.abort(new Error('gave up'))
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!(
+      'key',
+      () => {
+        ran = true
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    ).catch((error: Error) => error.message)
+    const lock = await client.get('key:lock')
+    client.disconnect()
+    await container.stop()
+
+    expect({ error, lock, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "gave up",
+        "lock": null,
+        "ran": false,
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a hold that runs past the lease keeps the lock', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

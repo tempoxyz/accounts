@@ -191,6 +191,17 @@ export function create(
           if (taken.rows.length > 0) break
           await new Promise((resolve) => setTimeout(resolve, 10))
         }
+        // An attempt in flight at the abort can still take the lock, which then goes back at once, so
+        // a waiter that gave up runs no fn and holds no lock.
+        if (options?.signal?.aborted) {
+          await client
+            .query(
+              `delete from ${table} where key = $1 and value::json->>'token' = $2`,
+              [name, token],
+            )
+            .catch(() => undefined)
+          options.signal.throwIfAborted()
+        }
         // A hold that runs longer than the lease, such as a slow refresh, renews it, so no other replica
         // takes the lock and sends the same refresh token. The renewals follow those of `Store.redis`.
         // Each renewal caps the lease at the deadline of the hold, and extends only a live lease, both

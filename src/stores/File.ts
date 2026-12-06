@@ -378,6 +378,12 @@ async function locked<value>(
     if (acquired) {
       const owned = async () =>
         (await Fs.readFile(lock, 'utf8').catch(() => undefined)) === token
+      // An attempt in flight at the abort can still take the lock, which then goes back at once, so
+      // a waiter that gave up runs no fn and holds no lock.
+      if (options.signal?.aborted) {
+        if (await owned()) await Fs.rm(lock, { force: true })
+        options.signal.throwIfAborted()
+      }
       // A hold that renews its lock, such as a refresh, can outlast `staleLock`. Its lock's age
       // restarts while the hold runs, for at most `lease`, so no other process takes over a live
       // hold, and a stalled or crashed hold releases the lock to the next process.
@@ -395,6 +401,9 @@ async function locked<value>(
               .catch(() => undefined)
           }, staleLock / 4)
         : undefined
+      // The renewal keeps no process alive, such as a CLI whose last fill was never signed, so the
+      // process exits once `fn` waits on nothing else.
+      ;(renewal as { unref?: () => void } | undefined)?.unref?.()
       try {
         return await fn(async () => {
           if (!(await owned())) throw new LockLostError()
