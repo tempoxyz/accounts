@@ -1370,8 +1370,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * refresh, or for a token that another DPoP key binds, the request carries none. If the route
        * refuses the access token with an `invalid_token` challenge, such as where its clock reads the
        * token as expired, the tokens refresh once and the request goes again, as `session.fetch` sends it.
-       * A page reads the challenge of a route at another origin only if the route lists
-       * `WWW-Authenticate` in `Access-Control-Expose-Headers`.
+       * At another origin, the page reads the refusal from the JSON-RPC body of the relay route,
+       * also where the route does not list `WWW-Authenticate` in `Access-Control-Expose-Headers`.
        */
       async function relayFetch(
         input: string | URL | Request,
@@ -3510,8 +3510,8 @@ export declare namespace viem {
      * and a fixed `session`'s client, send none. Without a token, such as while signed out or after
      * a failed refresh, a request carries none. If the route refuses the token with a 401 whose
      * `WWW-Authenticate` names `invalid_token`, the tokens refresh once and the request goes
-     * again, as `session.fetch` sends it. A route at another origin must list `WWW-Authenticate`
-     * in `Access-Control-Expose-Headers`, or the page cannot read the challenge. In the object form
+     * again, as `session.fetch` sends it. At another origin, the page reads the refusal from the route's
+     * JSON-RPC body, also without `WWW-Authenticate` in `Access-Control-Expose-Headers`. In the object form
      * of the plugin, it applies to the
      * same chain as `transport`, and other chains pay their own fees. A call's `transport` override
      * sends without it. Absent, each transaction pays its own fees, unless `transport` sponsors
