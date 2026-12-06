@@ -4244,6 +4244,47 @@ describe('session.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('returns the session of another instance on the store that authorizes, at `reauthorize` where no authorization runs', async () => {
+    const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'cli:mercator',
+        plugins: [local()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().local.create()
+    await store.removeItem(name)
+    const authorizing = create()
+    const restoring = create()
+    const gate = Promise.withResolvers<void>()
+
+    // The first instance, such as another tab, holds its authorization until the gate opens.
+    const authorized = authorizing.session.get({
+      reauthorize: async () => {
+        await gate.promise
+        return await authorizing.local.signIn()
+      },
+    })
+    await expect
+      .poll(async () =>
+        (await navigator.locks.query()).held?.map((lock) => lock.name),
+      )
+      .toContain(`${name}:authorize`)
+    const restored = restoring.session.get({ reauthorize: true })
+    gate.resolve()
+    const [a, b] = await Promise.all([authorized, restored])
+
+    expect(b?.accessKey?.keyAuthorization).toEqual(
+      a?.accessKey?.keyAuthorization,
+    )
+    expect(restoring.session.status.get().status).toMatchInlineSnapshot(
+      `"signedIn"`,
+    )
+  })
+
   test('authorizes once for two instances on one store that restore together, and the later one returns the earlier one’s session', async () => {
     const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
     const store = Store.memory()
