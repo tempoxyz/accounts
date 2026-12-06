@@ -1508,7 +1508,10 @@ export type Accounts<
        * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
        * refreshes the tokens once. Without a readable challenge that holds an `error`, a JSON
        * body whose `error` is `invalid_token` refreshes them too. Examples are an access token
-       * that expired at the API first, or a Tempo ID session that ended elsewhere.
+       * that expired at the API first, or a Tempo ID session that ended elsewhere. If the API refuses
+       * the new access token too, such as an API of another audience, later calls to that URL's
+       * origin and path with that access token return the refusal with no refresh, until the API
+       * accepts the token.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
        * A stream body returns the first response after the refresh, so the next call sends the new
@@ -2468,6 +2471,10 @@ export function create<
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
+  // The access token that each API refused after the refresh of its own refusal, by origin and
+  // path, so `session.fetch` refreshes no more for that token at that API. Another API's refusal of
+  // the token still refreshes it, and the API's success with it clears it.
+  const refused = Api.refusals()
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
@@ -3521,20 +3528,42 @@ export function create<
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
         const subject = Session.subject(initial.session)
+        // A relative URL resolves against the page once, so the request, its resend and the key of
+        // its API name one URL, also when the page changes its path during the call.
+        const request = { ...parameters, url: pinned(parameters.url) }
+        const key = apiOf(request.url)
         const response = await Actions.fetch(config, {
-          ...parameters,
+          ...request,
           accessToken: token,
           nonces,
         })
         // An abort during the read of a slow body rejects at once, as the waits above do.
-        if (!(await until(Api.refusesToken(response)))) return response
+        if (!(await until(Api.refusesToken(response)))) {
+          // An API that accepts the token now refreshes again at its next refusal of it, and a check
+          // of an earlier refusal that ends after this success records nothing. Only a success
+          // counts as acceptance, since an outage such as a 503 says nothing of the token.
+          if (response.ok && reached(response, key))
+            refused.accepted(key, token)
+          return response
+        }
 
         // The API refused a live access token. A slow device clock or a Tempo ID session that ended
         // elsewhere causes this. One refresh separates the two cases, as `account.get` does.
         // If another call replaced the refused token already, the request sends its token.
         const current = context.session.get()
         if (!current?.refreshToken) return response
+        // Whether this call's refresh supplied the resend's token. A token that a refresh beside
+        // the call supplied never records a refusal, so a later refusal of it still refreshes, and
+        // a session that ended in between signs out.
+        let refreshed = false
+        // Whether this call sent its own refresh, rather than waiting for the refresh beside it.
+        let own = false
         if (current.accessToken === token) {
+          // An API that refused the token of a refresh refuses each token of the session, such as
+          // an API of another audience, so the call refreshes no more for that API until the token
+          // changes. A response that followed a redirect came from another API, so it refreshes.
+          if (reached(response, key) && refused.refuses(key, token))
+            return response
           // A refused refresh token ends the session, and the call returns the first response. The
           // refresh beside the request replaces the refused token too, so the call waits for it,
           // and a failed one sends no second refresh. A refresh beside it that replaced no token,
@@ -3559,9 +3588,12 @@ export function create<
                     .catch(() => undefined)
                   if (!stored?.accessToken || stored.accessToken === token)
                     return true
-                  return Api.unbound(config, { accessToken: stored.accessToken })
+                  return Api.unbound(config, {
+                    accessToken: stored.accessToken,
+                  })
                 }
               }
+              own = true
               return refresh().then(
                 () => false,
                 () => true,
@@ -3569,10 +3601,11 @@ export function create<
             })(),
           )
           if (failed) return response
+          refreshed = own
         }
         // A stream body reads once, so the call returns the first response. The refresh still ran,
         // so the next call sends the new token, and a refused refresh token ends the session.
-        if (!Api.resendable(parameters.init?.body)) return response
+        if (!Api.resendable(request.init?.body)) return response
         // The resend takes the token of the session that the subject and audience checks read, so a
         // sign-in of another user or for another resource during the call never authenticates the
         // request.
@@ -3586,11 +3619,43 @@ export function create<
         )
           return response
         await response.body?.cancel()
-        return Actions.fetch(config, {
-          ...parameters,
+        // The check of this call's own refresh starts before the resend, so a success of the API with
+        // the token while the resend waits ends it unrecorded. A token that another call replaced
+        // during the cancel starts no check, so it never replaces the record of the newer token.
+        const finish =
+          refreshed && context.session.get()?.accessToken === renewed
+            ? refused.check(key, renewed)
+            : undefined
+        const resent = await Actions.fetch(config, {
+          ...request,
           accessToken: renewed,
           nonces,
+        }).catch((error) => {
+          finish?.(false)
+          throw error
         })
+        // A success of the resend is the API's acceptance of the token, as for the first response.
+        if (resent.ok && reached(resent, key)) refused.accepted(key, renewed)
+        // A resend that followed a redirect names the refusal of another API, so only the API of the
+        // URL records it, and a resend whose token another call replaced records nothing, so it never
+        // replaces the record of the new token. The check clones the body before the call returns and
+        // reads the clone after, so a slow body never delays the response. A late check records
+        // nothing once another call replaced its token, or the API accepted it.
+        if (
+          !finish ||
+          resent.status !== 401 ||
+          !reached(resent, key) ||
+          context.session.get()?.accessToken !== renewed
+        ) {
+          finish?.(false)
+          return resent
+        }
+        void Api.refusesToken(resent).then(
+          (refuses) =>
+            finish(refuses && context.session.get()?.accessToken === renewed),
+          () => finish(false),
+        )
+        return resent
       },
       get: (parameters: Core.getSession.Parameters | Request = {}) => {
         if (parameters instanceof Request)
@@ -4511,6 +4576,73 @@ const reserved = new Set([
   'signOut',
   'switchChain',
 ])
+
+/**
+ * The origin and path of a `session.fetch` URL, which key the access tokens that each API refused.
+ * A relative or malformed URL resolves against the page. Outside a page, such a URL keys as empty, as
+ * its request throws before it reaches an API.
+ */
+function apiOf(url: string | URL): string {
+  // One origin can serve APIs of several audiences on its paths, so the path keys them apart.
+  const key = (parsed: URL) => `${parsed.origin}${parsed.pathname}`
+  // As the fetch action reads it, a URL with a scheme parses alone, so a URL such as
+  // `https:api.example.com` names its own host, not the page's. As the URL parser does, the check
+  // drops every tab and newline, and skips leading C0 controls and spaces.
+  const text = String(url).replace(/[\t\n\r]/g, '')
+  let index = 0
+  while (text.charCodeAt(index) <= 0x20) index++
+  const page = () => {
+    try {
+      // The getter of `location` throws in Deno without `--location`.
+      return globalThis.location?.href
+    } catch {
+      return undefined
+    }
+  }
+  try {
+    if (/^[a-z][a-z\d+.-]*:/i.test(text.slice(index))) return key(new URL(url))
+  } catch {
+    // A malformed URL with a scheme resolves against the page, as the fetch action resolves it.
+  }
+  try {
+    return key(new URL(url, page()))
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Returns whether `response` came from the API of `key`, and not from a redirect to another URL.
+ * React Native's fetch never sets `redirected`, so the URL of the response, when it has one, names
+ * the API too.
+ */
+function reached(response: Response, key: string): boolean {
+  if (response.redirected) return false
+  return !response.url || apiOf(response.url) === key
+}
+
+/**
+ * Returns `url` resolved as the fetch action resolves it: a URL with a scheme alone, and a relative
+ * URL against the page. Outside a page, or when it does not resolve, returns `url` for the fetch
+ * action to read.
+ */
+function pinned(url: string | URL): string | URL {
+  const text = String(url).replace(/[\t\n\r]/g, '')
+  let index = 0
+  while (text.charCodeAt(index) <= 0x20) index++
+  try {
+    if (/^[a-z][a-z\d+.-]*:/i.test(text.slice(index))) return new URL(url).href
+  } catch {
+    // A malformed URL with a scheme resolves against the page, as the fetch action resolves it.
+  }
+  try {
+    // The getter of `location` throws in Deno without `--location`.
+    const base = globalThis.location?.href
+    return base === undefined ? url : new URL(url, base).href
+  } catch {
+    return url
+  }
+}
 
 /**
  * Returns the error of an aborted `signal`: its `reason`, or an `AbortError`. React Native's

@@ -4430,6 +4430,1151 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('refreshes once per access token, and returns the refusal, when the API refuses the access token of the refresh too', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(`${request.method} ${pathname}`)
+          return Promise.resolve(
+            Response.json({
+              access_token: `access-token-${refreshes}`,
+              expires_in: 300,
+              refresh_token: `refresh-token-${refreshes}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.get('authorization')}`,
+        )
+        // The API refuses each token of the app, such as an API that names another audience.
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const statuses: number[] = []
+    for (const url of [
+      'https://api.example.com/notes',
+      'https://api.example.com/notes',
+      'https://api.example.com/notes',
+      // The refusals of another API still refresh the access token.
+      'https://other.example.com/files',
+    ])
+      statuses.push((await accounts.session.fetch({ url })).status)
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes Bearer access-token",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "GET /files Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /files Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          401,
+          401,
+          401,
+        ],
+      }
+    `)
+  })
+
+  test('refreshes again when the API refuses an access token that it accepted after its refusal', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    // The API refuses, then accepts, the tokens in this order, such as an API whose verifier
+    // changed its audience and back.
+    const accepts = [false, false, true, false, true]
+    let refreshes = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(`${request.method} ${pathname}`)
+          return Promise.resolve(
+            Response.json({
+              access_token: `access-token-${refreshes}`,
+              expires_in: 300,
+              refresh_token: `refresh-token-${refreshes}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.get('authorization')}`,
+        )
+        if (accepts.shift())
+          return Promise.resolve(Response.json({ notes: [] }))
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const statuses: number[] = []
+    for (const _ of [0, 1, 2])
+      statuses.push(
+        (await accounts.session.fetch({ url: 'https://api.example.com/notes' }))
+          .status,
+      )
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes Bearer access-token",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
+  test('keeps the refusal of an access token when the API fails without refusing it', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    // The API refuses the tokens, with an outage between its refusals that says nothing of them.
+    const replies = ['refuse', 'refuse', 'fail', 'refuse']
+    let refreshes = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(`${request.method} ${pathname}`)
+          return Promise.resolve(
+            Response.json({
+              access_token: `access-token-${refreshes}`,
+              expires_in: 300,
+              refresh_token: `refresh-token-${refreshes}`,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          `${request.method} ${pathname} ${request.headers.get('authorization')}`,
+        )
+        if (replies.shift() === 'fail')
+          return Promise.resolve(new Response(null, { status: 503 }))
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const statuses: number[] = []
+    for (const _ of [0, 1, 2])
+      statuses.push(
+        (await accounts.session.fetch({ url: 'https://api.example.com/notes' }))
+          .status,
+      )
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes Bearer access-token",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+        ],
+        "statuses": [
+          401,
+          503,
+          401,
+        ],
+      }
+    `)
+  })
+
+  test('refreshes again when the resend of a call that shared the refresh accepts the access token', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    let calls = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(request.method + ' ' + pathname)
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token-' + refreshes,
+              expires_in: 300,
+              refresh_token: 'refresh-token-' + refreshes,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          request.method +
+            ' ' +
+            pathname +
+            ' ' +
+            request.headers.get('authorization'),
+        )
+        // The resend of the second call is the one success.
+        if (++calls === 4) return Promise.resolve(Response.json({ notes: [] }))
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const url = 'https://api.example.com/notes'
+    const statuses = (
+      await Promise.all([
+        accounts.session.fetch({ url }),
+        accounts.session.fetch({ url }),
+      ])
+    ).map((response) => response.status)
+    statuses.push((await accounts.session.fetch({ url })).status)
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes Bearer access-token",
+          "GET /notes Bearer access-token",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          200,
+          401,
+        ],
+      }
+    `)
+  })
+
+  test('records no refusal of a resend that returns after a success of its access token', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    // The resend of the first call returns its refusal after the second call's success.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const refusal = () =>
+      Response.json(
+        { error: 'invalid_token' },
+        {
+          headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+          status: 401,
+        },
+      )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(request.method + ' ' + pathname)
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token-' + refreshes,
+              expires_in: 300,
+              refresh_token: 'refresh-token-' + refreshes,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          request.method +
+            ' ' +
+            pathname +
+            ' ' +
+            request.headers.get('authorization'),
+        )
+        if (requests.length === 3) return released.then(refusal)
+        if (requests.length === 4)
+          return Promise.resolve(Response.json({ notes: [] }))
+        return Promise.resolve(refusal())
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const url = 'https://api.example.com/notes'
+    const first = accounts.session.fetch({ url })
+    await expect.poll(() => requests.length).toBe(3)
+    const statuses = [(await accounts.session.fetch({ url })).status]
+    release()
+    statuses.unshift((await first).status)
+    // The check of the first call's refusal reads its body in promise callbacks, which all run
+    // before the next task.
+    await new Promise((resolve) => setTimeout(resolve))
+    statuses.push((await accounts.session.fetch({ url })).status)
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes Bearer access-token",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          200,
+          401,
+        ],
+      }
+    `)
+  })
+
+  test('records no refusal of a response from another URL, when the fetch never sets redirected', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(request.method + ' ' + pathname)
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token-' + refreshes,
+              expires_in: 300,
+              refresh_token: 'refresh-token-' + refreshes,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          request.method +
+            ' ' +
+            pathname +
+            ' ' +
+            request.headers.get('authorization'),
+        )
+        // As React Native's fetch, the response of a redirect to another API names its URL, and never
+        // sets `redirected`.
+        const response = Response.json(
+          { error: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        )
+        Object.defineProperties(response, {
+          redirected: { value: undefined },
+          url: { value: 'https://auth.example.com/api' },
+        })
+        return Promise.resolve(response)
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const url = 'https://app.example.com/api'
+    const statuses = [(await accounts.session.fetch({ url })).status]
+    await new Promise((resolve) => setTimeout(resolve))
+    // The refusal came from another API, so a refusal of the API of the URL still refreshes.
+    statuses.push((await accounts.session.fetch({ url })).status)
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /api Bearer access-token",
+          "POST /oauth2/token",
+          "GET /api Bearer access-token-1",
+          "GET /api Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /api Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          401,
+        ],
+      }
+    `)
+  })
+
+  test('returns the first response of a stream body, when the app replaces the options of the call during the refresh', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    // The refresh waits, so the app replaces the options of the call in between.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let refreshing = false
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          requests.push(request.method + ' ' + pathname)
+          refreshing = true
+          await released
+          return Response.json({
+            access_token: 'access-token-1',
+            expires_in: 300,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          })
+        }
+        requests.push(
+          request.method +
+            ' ' +
+            pathname +
+            ' ' +
+            request.headers.get('authorization') +
+            ' ' +
+            (await request.text()),
+        )
+        return Response.json(
+          { error: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const parameters: Parameters<typeof accounts.session.fetch>[0] = {
+      init: {
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('stream'))
+            controller.close()
+          },
+        }),
+        duplex: 'half',
+        method: 'POST',
+      } as RequestInit,
+      url: 'https://app.example.com/api',
+    }
+    const pending = accounts.session.fetch(parameters)
+    await expect.poll(() => refreshing).toBe(true)
+    parameters.init = { body: 'text', method: 'POST' }
+    release()
+    const status = await pending.then(
+      (response) => response.status,
+      (error: Error) => error.name,
+    )
+
+    expect({ requests, status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /api Bearer access-token stream",
+          "POST /oauth2/token",
+        ],
+        "status": 401,
+      }
+    `)
+  })
+
+  test('keeps the refusal of a newer token, when a call resumes from the cancel of its first body after another call refreshed', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    // The cancel of the first response body waits, so another call refreshes in between.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let cancels = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(request.method + ' ' + pathname)
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token-' + refreshes,
+              expires_in: 300,
+              refresh_token: 'refresh-token-' + refreshes,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          request.method +
+            ' ' +
+            pathname +
+            ' ' +
+            request.headers.get('authorization'),
+        )
+        const headers = {
+          'content-type': 'application/json',
+          'www-authenticate': 'Bearer error="invalid_token"',
+        }
+        if (requests.length === 1)
+          return Promise.resolve(
+            new Response(
+              new ReadableStream({
+                cancel: () => {
+                  cancels++
+                  return released
+                },
+              }),
+              { headers, status: 401 },
+            ),
+          )
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'invalid_token' }), {
+            headers,
+            status: 401,
+          }),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const url = 'https://app.example.com/api'
+    const pending = accounts.session.fetch({ url })
+    await expect.poll(() => cancels).toBe(1)
+    // Another call refreshes, and the API refuses the token of its refresh.
+    const statuses = [(await accounts.session.fetch({ url })).status]
+    await new Promise((resolve) => setTimeout(resolve))
+    release()
+    statuses.push((await pending).status)
+    await new Promise((resolve) => setTimeout(resolve))
+    // The API refused the session's token after a refresh, so the call refreshes no more.
+    statuses.push((await accounts.session.fetch({ url })).status)
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /api Bearer access-token",
+          "POST /oauth2/token",
+          "GET /api Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /api Bearer access-token-2",
+          "GET /api Bearer access-token-1",
+          "GET /api Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          401,
+          401,
+        ],
+      }
+    `)
+  })
+
+  test('reads the refusal record of the URL that a relative request reached, when the page changes its path during the request', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    // The request of the relative URL returns its refusal after the page changed its path.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const page = { href: 'https://app.example.com/notes/' }
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      value: page,
+    })
+    try {
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+          const request = new Request(input, init)
+          const { pathname } = new URL(request.url)
+          if (pathname === '/oauth2/token') {
+            refreshes++
+            requests.push(request.method + ' ' + pathname)
+            return Promise.resolve(
+              Response.json({
+                access_token: 'access-token-' + refreshes,
+                expires_in: 300,
+                refresh_token: 'refresh-token-' + refreshes,
+                token_type: 'Bearer',
+              }),
+            )
+          }
+          requests.push(
+            request.method +
+              ' ' +
+              pathname +
+              ' ' +
+              request.headers.get('authorization'),
+          )
+          const refusal = () =>
+            Response.json(
+              { error: 'invalid_token' },
+              {
+                headers: {
+                  'www-authenticate': 'Bearer error="invalid_token"',
+                },
+                status: 401,
+              },
+            )
+          if (requests.length === 4) return released.then(refusal)
+          return Promise.resolve(refusal())
+        }) as typeof globalThis.fetch,
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      await store.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      // The API of another path refuses each token, and records its refusal of the token of the
+      // refresh.
+      const statuses = [
+        (
+          await accounts.session.fetch({
+            url: 'https://app.example.com/files/api',
+          })
+        ).status,
+      ]
+      await new Promise((resolve) => setTimeout(resolve))
+      const pending = accounts.session.fetch({ url: 'api' })
+      await expect.poll(() => requests.length).toBe(4)
+      page.href = 'https://app.example.com/files/'
+      release()
+      statuses.push((await pending).status)
+
+      expect({ requests, statuses }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "GET /files/api Bearer access-token",
+            "POST /oauth2/token",
+            "GET /files/api Bearer access-token-1",
+            "GET /notes/api Bearer access-token-1",
+            "POST /oauth2/token",
+            "GET /notes/api Bearer access-token-2",
+          ],
+          "statuses": [
+            401,
+            401,
+          ],
+        }
+      `)
+    } finally {
+      Reflect.deleteProperty(globalThis, 'location')
+    }
+  })
+
+  test('keeps the refusal of the current access token, when the resend of an earlier token returns its refusal after it', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    // The resend of the first call returns its refusal after the second call recorded one.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const refusal = () =>
+      Response.json(
+        { error: 'invalid_token' },
+        {
+          headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+          status: 401,
+        },
+      )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(request.method + ' ' + pathname)
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token-' + refreshes,
+              expires_in: 300,
+              refresh_token: 'refresh-token-' + refreshes,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          request.method +
+            ' ' +
+            pathname +
+            ' ' +
+            request.headers.get('authorization'),
+        )
+        if (requests.length === 3) return released.then(refusal)
+        return Promise.resolve(refusal())
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const url = 'https://api.example.com/notes'
+    const first = accounts.session.fetch({ url })
+    await expect.poll(() => requests.length).toBe(3)
+    const statuses = [(await accounts.session.fetch({ url })).status]
+    release()
+    statuses.unshift((await first).status)
+    statuses.push((await accounts.session.fetch({ url })).status)
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes Bearer access-token",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-2",
+          "GET /notes Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          401,
+          401,
+        ],
+      }
+    `)
+  })
+
+  test('refreshes again when the API accepts the access token before the check of its earlier refusal ends', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    // The body of the second refusal arrives after the API accepts the token.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let drained = false
+    const replies = ['refuse', 'slow', 'accept', 'refuse', 'accept']
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(request.method + ' ' + pathname)
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token-' + refreshes,
+              expires_in: 300,
+              refresh_token: 'refresh-token-' + refreshes,
+              token_type: 'Bearer',
+            }),
+          )
+        }
+        requests.push(
+          request.method +
+            ' ' +
+            pathname +
+            ' ' +
+            request.headers.get('authorization'),
+        )
+        const reply = replies.shift()
+        if (reply === 'accept')
+          return Promise.resolve(Response.json({ notes: [] }))
+        if (reply === 'slow') {
+          const encoder = new TextEncoder()
+          const chunks = [JSON.stringify({ error: 'invalid_token' })]
+          const body = new ReadableStream<Uint8Array>(
+            {
+              // The read past the last chunk closes the body. The check reads its end and records in
+              // promise callbacks, which all run before the next task marks the body drained.
+              async pull(controller) {
+                await released
+                const chunk = chunks.shift()
+                if (chunk) return controller.enqueue(encoder.encode(chunk))
+                controller.close()
+                setTimeout(() => {
+                  drained = true
+                })
+              },
+            },
+            { highWaterMark: 0 },
+          )
+          return Promise.resolve(
+            new Response(body, {
+              headers: { 'content-type': 'application/json' },
+              status: 401,
+            }),
+          )
+        }
+        return Promise.resolve(
+          Response.json(
+            { error: 'invalid_token' },
+            {
+              headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+              status: 401,
+            },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const statuses: number[] = []
+    const url = 'https://api.example.com/notes'
+    statuses.push((await accounts.session.fetch({ url })).status)
+    statuses.push((await accounts.session.fetch({ url })).status)
+    release()
+    await expect.poll(() => drained).toBe(true)
+    statuses.push((await accounts.session.fetch({ url })).status)
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes Bearer access-token",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
+  test('refreshes again when the API refuses an access token that a refresh beside the call supplied', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    let refreshes = 0
+    // The first call's refusal arrives after a call to another API refreshed the session.
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const refusal = () =>
+      Response.json(
+        { error: 'invalid_token' },
+        {
+          headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+          status: 401,
+        },
+      )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        if (pathname === '/oauth2/token') {
+          refreshes++
+          requests.push(request.method + ' ' + pathname)
+          return Response.json({
+            access_token: 'access-token-' + refreshes,
+            expires_in: 300,
+            refresh_token: 'refresh-token-' + refreshes,
+            token_type: 'Bearer',
+          })
+        }
+        const authorization = request.headers.get('authorization')
+        requests.push(request.method + ' ' + pathname + ' ' + authorization)
+        if (pathname === '/other') {
+          if (authorization === 'Bearer access-token') return refusal()
+          release()
+          return Response.json({ other: [] })
+        }
+        if (authorization === 'Bearer access-token') {
+          await released
+          return refusal()
+        }
+        if (authorization === 'Bearer access-token-2')
+          return Response.json({ notes: [] })
+        return refusal()
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const url = 'https://api.example.com/notes'
+    const [notes, other] = await Promise.all([
+      accounts.session.fetch({ url }),
+      accounts.session.fetch({ url: 'https://api.example.com/other' }),
+    ])
+    const statuses = [
+      notes.status,
+      other.status,
+      (await accounts.session.fetch({ url })).status,
+    ]
+
+    expect({ requests, statuses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /notes Bearer access-token",
+          "GET /other Bearer access-token",
+          "POST /oauth2/token",
+          "GET /other Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "GET /notes Bearer access-token-1",
+          "POST /oauth2/token",
+          "GET /notes Bearer access-token-2",
+        ],
+        "statuses": [
+          401,
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('refreshes once, and returns the refusal, when the API refuses the live access token of a request with a stream body', async () => {
     const store = Store.memory()
     const name =
