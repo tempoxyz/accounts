@@ -137,8 +137,9 @@ export function create(storage: create.Storage): create.ReturnType {
         // The lock below awaits `put`, so its rejection reaches the caller.
         put.catch(() => {})
         await alarms('alarm', async () => {
-          const read = storage.getAlarm()
-          // The lock of the key waits for `put` to settle, also when the read of the alarm fails.
+          // The lock of the key waits for `put` to settle, also when the read of the alarm fails or
+          // throws.
+          const read = (async () => storage.getAlarm())()
           read.catch(() => {})
           await put
           const alarm = await read
