@@ -485,8 +485,26 @@ export function mpp(options: mpp.Options = {}) {
       // discarded manager holds none.
       let ends = 0
       // The DPoP nonce of each origin of `identity.scope` that refused a proof with
-      // `use_dpop_nonce` (RFC 9449 §9), so each later proof to it holds the nonce.
+      // `use_dpop_nonce` (RFC 9449 §9), so each later proof to it holds the current nonce.
       const nonces = new Map<string, string>()
+      // After a `use_dpop_nonce` refusal, each `DPoP-Nonce` header of the API names the nonce of
+      // the next proof (RFC 9449 §8.2), also on a success, as `session.fetch` reads it.
+      const fetch_identity = scope
+        ? async (input: RequestInfo | URL, init?: RequestInit) => {
+            const response = await (fetch ?? globalThis.fetch)(input, init)
+            const request = input instanceof Request ? input : undefined
+            const headers = new Headers(init?.headers ?? request?.headers)
+            const next = response.headers.get('dpop-nonce')
+            if (!next || !headers.has('dpop')) return response
+            const { origin } = new URL(
+              request?.url ?? String(input),
+              globalThis.location?.href,
+            )
+            if (nonces.has(origin) || Api.dpopNonce(response))
+              nonces.set(origin, next)
+            return response
+          }
+        : fetch
       instance.session.subscribe((next, before) => {
         if (!before || !Session.same(next, before)) ends++
         // A sign-out keeps the guest key pair, so another start of the guest session holds the same
@@ -1048,7 +1066,7 @@ export function mpp(options: mpp.Options = {}) {
             address: undefined,
             chainId,
             fees: [],
-            fetch,
+            fetch: fetch_identity,
             getClient,
             identity,
             landed: registrations.landed,
@@ -1220,7 +1238,7 @@ export function mpp(options: mpp.Options = {}) {
               address: account.address,
               chainId,
               fees,
-              fetch,
+              fetch: fetch_identity,
               getClient: getClient_payer,
               identity,
               landed: registrations.landed,
@@ -1262,7 +1280,7 @@ export function mpp(options: mpp.Options = {}) {
             address: account.address,
             chainId,
             fees,
-            fetch,
+            fetch: fetch_identity,
             getClient: getClient_payer,
             identity,
             landed: registrations.landed,
@@ -1686,7 +1704,8 @@ export declare namespace mpp {
      * live access token with `invalid_token`, as `session.fetch` reads it, the tokens refresh once,
      * and an unpaid request goes again with the new access token. If an endpoint refuses a DPoP
      * proof with `use_dpop_nonce`, an unpaid request goes again once with the nonce of its
-     * `DPoP-Nonce` header, and each later proof to the origin holds it. A paid request to an endpoint
+     * `DPoP-Nonce` header. Each later proof to the origin holds the nonce of its last `DPoP-Nonce`
+     * header. A paid request to an endpoint
      * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
      * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
      * identity.

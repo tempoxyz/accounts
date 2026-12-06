@@ -13,7 +13,7 @@ import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Address, Base64, type Hex, Secp256k1 } from 'ox'
+import { Address, Base64, Bytes, Hash, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress } from 'ox/tempo'
 import {
   createClient,
@@ -2453,7 +2453,7 @@ describe('mpp', () => {
     `)
   })
 
-  test('sends a request to an origin of `identity.scope` once more with the nonce of a `use_dpop_nonce` refusal of a DPoP token, and holds the nonce for the next request', async () => {
+  test('sends a request to an origin of `identity.scope` once more with the nonce of a `use_dpop_nonce` refusal of a DPoP token, and sends the nonce of each later `DPoP-Nonce` header in the next proof', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.
     const accessToken = [
@@ -2474,29 +2474,10 @@ describe('mpp', () => {
       state: { session: { ...session({ expiry: 3600 }), accessToken } },
       version: 0,
     })
-    const requests: unknown[] = []
+    const api = nonceApi()
     const accounts = instance({
       dpop,
-      // The API accepts only a proof with the nonce of its last response (RFC 9449 §9).
-      fetch: async (input, init) => {
-        const request = new Request(input, init)
-        const proof = request.headers.get('dpop') ?? ''
-        const { nonce } = JSON.parse(
-          Base64.toString(proof.split('.')[1] ?? ''),
-        ) as { nonce?: string | undefined }
-        requests.push({ body: await request.text(), nonce })
-        if (nonce === 'nonce-1') return new Response('free')
-        return Response.json(
-          { error: 'use_dpop_nonce' },
-          {
-            headers: {
-              'dpop-nonce': 'nonce-1',
-              'www-authenticate': 'DPoP error="use_dpop_nonce"',
-            },
-            status: 401,
-          },
-        )
-      },
+      fetch: api.fetch,
       identity: { scope: ['https://api.example.com'] },
       store,
     })
@@ -2508,7 +2489,7 @@ describe('mpp', () => {
     const second = await accounts.mpp().fetch('https://api.example.com/notes')
 
     expect({
-      requests,
+      requests: api.requests,
       statuses: [first.status, second.status],
     }).toMatchInlineSnapshot(`
       {
@@ -2516,14 +2497,17 @@ describe('mpp', () => {
           {
             "body": "note",
             "nonce": undefined,
+            "verified": true,
           },
           {
             "body": "note",
             "nonce": "nonce-1",
+            "verified": true,
           },
           {
             "body": "",
-            "nonce": "nonce-1",
+            "nonce": "nonce-2",
+            "verified": true,
           },
         ],
         "statuses": [
@@ -2919,6 +2903,104 @@ function instance(
  * carries a credential. Nothing listens at its chain's URL, so it refuses each credential, after the
  * access key signed it.
  */
+/**
+ * Returns an API that verifies each DPoP proof and its DPoP token (RFC 9449 §7.1), and requires a
+ * nonce (§9). Each response names the nonce of the next proof in `DPoP-Nonce`, so the nonce
+ * rotates at each request. `requests` records the body and the proof's nonce of each request, and
+ * whether its proof verified.
+ */
+function nonceApi() {
+  let count = 0
+  let current: string | undefined
+  const requests: {
+    body: string
+    nonce: string | undefined
+    verified: boolean
+  }[] = []
+
+  async function verify(request: Request) {
+    const proof = request.headers.get('dpop')
+    const [scheme, accessToken] = (
+      request.headers.get('authorization') ?? ''
+    ).split(' ')
+    if (!proof || scheme !== 'DPoP' || !accessToken) return undefined
+    const [header = '', payload = '', signature = ''] = proof.split('.')
+    const { alg, jwk, typ } = JSON.parse(Base64.toString(header)) as {
+      alg: string
+      jwk: JsonWebKey
+      typ: string
+    }
+    const claims = JSON.parse(Base64.toString(payload)) as {
+      ath?: string | undefined
+      htm?: string | undefined
+      htu?: string | undefined
+      nonce?: string | undefined
+    }
+    const token = JSON.parse(
+      Base64.toString(accessToken.split('.')[1] ?? ''),
+    ) as { cnf?: { jkt?: string | undefined } | undefined }
+    const key = await crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify'],
+    )
+    const signed = await crypto.subtle.verify(
+      { hash: 'SHA-256', name: 'ECDSA' },
+      key,
+      new Uint8Array(Base64.toBytes(signature)),
+      new Uint8Array(Bytes.fromString(`${header}.${payload}`)),
+    )
+    const digest = (value: string) =>
+      Base64.fromBytes(Hash.sha256(Bytes.fromString(value)), {
+        pad: false,
+        url: true,
+      })
+    // The thumbprint of an EC key hashes its required members in this order (RFC 7638 §3.2).
+    const { crv, kty, x, y } = jwk
+    const url = new URL(request.url)
+    if (
+      alg !== 'ES256' ||
+      typ !== 'dpop+jwt' ||
+      !signed ||
+      claims.ath !== digest(accessToken) ||
+      claims.htm !== request.method ||
+      claims.htu !== `${url.origin}${url.pathname}` ||
+      token.cnf?.jkt !== digest(JSON.stringify({ crv, kty, x, y }))
+    )
+      return undefined
+    return { nonce: claims.nonce }
+  }
+
+  async function fetch(input: RequestInfo | URL, init?: RequestInit) {
+    const request = new Request(input, init)
+    const proof = await verify(request)
+    requests.push({
+      body: await request.text(),
+      nonce: proof?.nonce,
+      verified: proof !== undefined,
+    })
+    const accepted = current !== undefined && proof?.nonce === current
+    current = `nonce-${++count}`
+    if (accepted)
+      return new Response('free', { headers: { 'dpop-nonce': current } })
+    const error = proof ? 'use_dpop_nonce' : 'invalid_dpop_proof'
+    return Response.json(
+      { error },
+      {
+        headers: {
+          'dpop-nonce': current,
+          'www-authenticate': `DPoP error="${error}"`,
+        },
+        status: 401,
+      },
+    )
+  }
+
+  return { fetch, requests }
+}
+
 function server(
   options: {
     /** The amount of the charge, in the units of its token. Defaults to `'0'`, a proof. */
