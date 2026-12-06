@@ -1803,6 +1803,189 @@ describe('tempoId', () => {
       }
     `)
   }, 10_000)
+
+  test('loads only the stored chain on `getChainId` and `eth_chainId`, and throws `UserRejectedRequestError` from `connect` with `chainId` on a denied restore', async () => {
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const memory = Store.memory()
+    await memory.setItem(`${key}:chain`, tempoModerato.id)
+    const reads: string[] = []
+    const store = Store.from({
+      async getItem(name) {
+        reads.push(name === key ? 'session' : name.slice(key.length))
+        return memory.getItem(name)
+      },
+      removeItem: (name) => memory.removeItem(name),
+      setItem: (name, value, options) => memory.setItem(name, value, options),
+    })
+    let restores = 0
+    const config = createConfig({
+      chains: [tempo, tempoModerato],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            Plugin.from({
+              hooks: {
+                restore() {
+                  restores += 1
+                  if (restores > 1) return Promise.resolve()
+                  return Promise.reject(
+                    new Accounts.RequestError({
+                      code: 'access_denied',
+                      message: 'User denied access',
+                      status: 0,
+                    }),
+                  )
+                },
+              },
+              id: 'callback',
+            }),
+          ],
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: {
+        [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+        [tempoModerato.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+      },
+    })
+    const connector = config.connectors[0]!
+    const provider = await connector.getProvider()
+
+    const chainId = await connector
+      .getChainId()
+      .catch((error: Error) => error.name)
+    const rpcChainId = await provider.request({ method: 'eth_chainId' })
+    const readsBeforeConnect = [...reads]
+    const restoresBeforeConnect = restores
+    const denied = await connect(config, {
+      chainId: tempo.id,
+      connector,
+    }).catch((error: Error & { cause?: unknown; code?: unknown }) => ({
+      cause:
+        error.cause instanceof Accounts.RequestError ? error.cause.code : null,
+      code: error.code ?? null,
+      name: error.name,
+    }))
+
+    expect({
+      chainAfter: await connector.getChainId(),
+      chainId,
+      denied,
+      readsBeforeConnect,
+      restores,
+      restoresBeforeConnect,
+      rpcChainId,
+      status: getConnection(config).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "chainAfter": 42431,
+        "chainId": 42431,
+        "denied": {
+          "cause": "access_denied",
+          "code": 4001,
+          "name": "UserRejectedRequestError",
+        },
+        "readsBeforeConnect": [
+          ":chain",
+        ],
+        "restores": 1,
+        "restoresBeforeConnect": 0,
+        "rpcChainId": "0xa5bf",
+        "status": "disconnected",
+      }
+    `)
+  })
+
+  test('returns no accounts from `eth_accounts` and `getAccounts` on a denied restore, and still rejects on a server error', async () => {
+    const makeConfig = (error: Accounts.RequestError) => {
+      let restores = 0
+      return createConfig({
+        chains: [tempo, tempoModerato],
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              Plugin.from({
+                hooks: {
+                  restore() {
+                    restores += 1
+                    if (restores > 1) return Promise.resolve()
+                    return Promise.reject(error)
+                  },
+                },
+                id: 'callback',
+              }),
+            ],
+            store: Store.memory(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: {
+          [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+          [tempoModerato.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+        },
+      })
+    }
+    const denied = () =>
+      new Accounts.RequestError({
+        code: 'access_denied',
+        message: 'User denied access',
+        status: 0,
+      })
+    const failed = () =>
+      new Accounts.RequestError({
+        code: 'server_error',
+        message: 'Temporary failure',
+        status: 500,
+      })
+
+    const providerConnector = makeConfig(denied()).connectors[0]!
+    const provider = await providerConnector.getProvider()
+    await provider.request({ method: 'eth_chainId' })
+    const rpcDenied = await provider.request({ method: 'eth_accounts' })
+
+    const accountsConnector = makeConfig(denied()).connectors[0]!
+    const getAccountsDenied = await accountsConnector.getAccounts()
+
+    const failedProvider =
+      await makeConfig(failed()).connectors[0]!.getProvider()
+    const rpcFailed = await failedProvider
+      .request({ method: 'eth_accounts' })
+      .catch((error: Error & { code?: unknown }) => ({
+        code: error.code ?? null,
+        name: error.name,
+      }))
+
+    const getAccountsFailed = await makeConfig(failed())
+      .connectors[0]!.getAccounts()
+      .catch((error: Error & { code?: unknown }) => ({
+        code: error.code ?? null,
+        name: error.name,
+      }))
+
+    expect({
+      getAccountsDenied,
+      getAccountsFailed,
+      rpcDenied,
+      rpcFailed,
+    }).toMatchInlineSnapshot(`
+      {
+        "getAccountsDenied": [],
+        "getAccountsFailed": {
+          "code": "server_error",
+          "name": "Accounts.RequestError",
+        },
+        "rpcDenied": [],
+        "rpcFailed": {
+          "code": "server_error",
+          "name": "Accounts.RequestError",
+        },
+      }
+    `)
+  })
 })
 
 describe('wagmi', () => {
@@ -1909,6 +2092,76 @@ describe('wagmi', () => {
         "relay(), wagmi()": "ContractFunctionExecutionError",
         "viem(), wagmi()": "ContractFunctionExecutionError",
         "wagmi()": "ContractFunctionExecutionError",
+      }
+    `)
+  })
+
+  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit is sent with `device`', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const token = '0x20c0000000000000000000000000000000000000' as const
+    const accessKey = createAccessKey({
+      chainId: 1337,
+      limits: [{ limit: 1_000_000n, token }],
+      owner,
+    })
+    const cases = {
+      'device(), viem(), wagmi()': [
+        device({ onCode: () => {} }),
+        viem(),
+        wagmi(),
+      ],
+      'device(), wagmi()': [device({ onCode: () => {} }), wagmi()],
+      'wagmi()': [wagmi()],
+    } as const
+
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, plugins]) => {
+        const store = Store.memory()
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",1337]',
+          {
+            state: {
+              session: Session.from({
+                accessKey,
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const accounts = Accounts.create({
+          chain: 1337,
+          clientId: 'cli:acme-example',
+          plugins,
+          store,
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.session.get()
+
+        const error = await accounts
+          .pay({
+            amount: '20',
+            to: '0x0000000000000000000000000000000000000001',
+            token,
+          })
+          .then(
+            () => undefined,
+            (caught: Error) => caught,
+          )
+        return [name, error?.name] as const
+      }),
+    )
+
+    // Outside a page, `pay` rejects locally with `PageRequiredError` when `device` is not wired
+    // into the default `viem` plugin, and sends the transfer (failing on the unreachable node)
+    // once `extend` registers `device`.
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "device(), viem(), wagmi()": "ContractFunctionExecutionError",
+        "device(), wagmi()": "ContractFunctionExecutionError",
+        "wagmi()": "Actions.account.PageRequiredError",
       }
     `)
   })
@@ -2578,12 +2831,17 @@ async function sessionStore(
 }
 
 /** Returns an access key on `chainId` that `owner` authorized, with its private key. */
-function createAccessKey(options: { chainId: number; owner: `0x${string}` }) {
+function createAccessKey(options: {
+  chainId: number
+  limits?: KeyAuthorization.TokenLimit[] | undefined
+  owner: `0x${string}`
+}) {
   const privateKey = Secp256k1.randomPrivateKey()
   const authorization = KeyAuthorization.from({
     address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
     chainId: BigInt(options.chainId),
     expiry: Math.floor(Date.now() / 1000) + 3600,
+    ...(options.limits ? { limits: options.limits } : {}),
     type: 'secp256k1',
   })
   const signature = Secp256k1.sign({

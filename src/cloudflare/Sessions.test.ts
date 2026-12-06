@@ -303,6 +303,42 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: restores no session for a cookie or an `id` that is no session ID, without reaching an object', async () => {
+    const result = await run([
+      'const results = []',
+      "for (const id of ['a b', 'eyJhbGciOiJFUzI1NiJ9.e30.c2ln']) {",
+      '  const page = new Request("https://app.example.com/", { headers: { cookie: `__Host-tempo-id.sid=${id}` } })',
+      '  names.length = 0',
+      '  const restored = await accounts.session.get(page)',
+      "  const route = await accounts.handler.fetch(new Request('https://app.example.com/api/auth/session', page))",
+      '  await accounts.backend.get({ id })',
+      "  await accounts.backend.fetch({ id, url: 'https://api.example.com/' })",
+      '  await accounts.backend.end({ id })',
+      '  results.push({ objects: names.length, restored: restored ?? null, route: await route.json() })',
+      '}',
+      'return Response.json(results)',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        {
+          "objects": 0,
+          "restored": null,
+          "route": {
+            "session": null,
+          },
+        },
+        {
+          "objects": 0,
+          "restored": null,
+          "route": {
+            "session": null,
+          },
+        },
+      ]
+    `)
+  })
+
   test('behavior: rejects a sign-in of an access key that the object refuses with the class of its error, as without Durable Objects', async () => {
     const result = await run([
       "const permissions = await import('../Permissions.ts')",
