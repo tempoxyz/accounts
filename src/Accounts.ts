@@ -1662,7 +1662,7 @@ export type Accounts<
        * The first `subscribe` before any read loads the saved session, after the code that
        * subscribes, so the status leaves `pending` with no other call. A `session.get` in that code
        * reads first. The load runs no restore hook, so an instance with a plugin that restores, such
-       * as `redirect`, loads nothing at a subscription, and its status leaves `pending` at the
+       * as `redirect` without `open`, loads nothing at a subscription, and its status leaves `pending` at the
        * page's `session.get`. If the store rejects the read, or the saved session's access key
        * expired, the status stays `pending`.
        *
