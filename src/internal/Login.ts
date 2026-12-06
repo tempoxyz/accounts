@@ -51,7 +51,10 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   const mode = request.headers.get('sec-fetch-mode')
   if (mode !== null && mode !== 'navigate') return undefined
   // A browser without fetch metadata, such as Safari before 16.4, marks a page request by `Accept`.
-  if (mode === null && !request.headers.get('accept')?.includes('text/html'))
+  if (
+    mode === null &&
+    !request.headers.get('accept')?.toLowerCase().includes('text/html')
+  )
     return undefined
   const names = (request.headers.get('cookie') ?? '')
     .split(';')

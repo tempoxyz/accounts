@@ -37,7 +37,7 @@ describe('Login.redirect', () => {
       navigation: status(navigation, { cookie: 'theme=dark' }),
       navigationWithoutCookies: status(navigation),
       noMetadataApi: status({ accept: 'application/json' }),
-      noMetadataPage: status({ accept: 'text/html,application/xhtml+xml' }),
+      noMetadataPage: status({ accept: 'Text/HTML,application/xhtml+xml' }),
       post: status(navigation, { method: 'POST' }),
       presence: status(navigation, { cookie: 'tempo-id-signed-in=x' }),
       suffixOfPresence: status(navigation, {
