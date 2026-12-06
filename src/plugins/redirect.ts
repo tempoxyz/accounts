@@ -513,7 +513,7 @@ export function redirect(options: redirect.Options = {}) {
           // shows that another instance's sign-in since removed it. A failed read shows neither. A
           // store without `update`, or one that other processes share, such as `Store.redis` on a
           // cluster, can drop a newer flag at a removal. Only a `local` store with `update`, such as
-          // the device's secure store, shows the removal of this flag.
+          // `Store.memory` or the device's secure store, shows the removal of this flag.
           const read =
             flag !== undefined &&
             'value' in flag &&
