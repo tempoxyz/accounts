@@ -107,6 +107,9 @@ const approvalLifetime = 5 * 60 * 1000
 /** The address that a sign-in's message names when the account that signs it is not known yet. */
 const unknownAddress = '0x0000000000000000000000000000000000000000'
 
+/** The first bytes of a keychain envelope: V1's and V2's. */
+const keychainTypes = ['0x03', '0x04']
+
 /** The most wrappers of a signature: one of ERC-6492 and one of ERC-8010. */
 const wrapperLimit = 2
 
@@ -394,7 +397,7 @@ function server(options: siwe.Options) {
        *
        * | Signature | Decided by | Requests |
        * | --- | --- | --- |
-       * | The zero address's, an access key's, one that is no hex string of whole bytes, or one in a wrapper that does not parse or in more than two wrappers | Refused | None |
+       * | The zero address's, an access key's (also one whose keychain envelope does not parse), one that is no hex string of whole bytes, or one in a wrapper that does not parse or in more than two wrappers | Refused | None |
        * | A configurable account's, also in a wrapper | The chain's signature verifier, for the current configuration | 1 |
        * | Any other without a wrapper, such as a root key's | Viem's `verifyMessage` | 1, or 2 for a passkey of an upgraded account |
        * | Any other in a wrapper | Viem's `verifyMessage`, and the account's config commitment, which refuses each | 1 beside those of Viem, in the same round |
@@ -426,6 +429,10 @@ function server(options: siwe.Options) {
         if (!unwrapped || preAuthorized(unwrapped)) return false
         const envelope = envelopeOf(unwrapped)
         if (envelope?.type === 'keychain') return false
+        // The chain parses some keychain envelopes that ox does not, such as one whose WebAuthn
+        // client data ends with JSON whitespace, so a keychain type that does not parse is refused.
+        if (!envelope && keychainTypes.includes(Hex.slice(unwrapped, 0, 1)))
+          return false
 
         const client = getClient(chainId)
         // No WebAuthn envelope exceeds its limit. A Tempo chain's `verifyHash` would parse a larger

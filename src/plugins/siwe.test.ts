@@ -15,6 +15,8 @@ import {
   hexToBytes,
   http,
   keccak256,
+  pad,
+  stringToHex,
   type Transport,
 } from 'viem'
 import { generatePrivateKey, privateKeyToAccount, sign } from 'viem/accounts'
@@ -737,6 +739,55 @@ describe('siwe.complete', () => {
           "bytes": "signer",
           "odd number of digits": "signer",
           "upper case prefix": "signer",
+        },
+        "sent": [],
+      }
+    `)
+  })
+
+  test("refuses an access key's keychain envelope that does not parse before any request", async () => {
+    // The chain answers each call with `true`, as an account's code that accepts any signature.
+    const { sent, transport } = node({ answer: () => one })
+    const { accounts } = instance({ transport })
+    const account = privateKeyToAccount(generatePrivateKey())
+    const attempt = async (typeId: '0x03' | '0x04', clientDataJSON: string) => {
+      const { id, message } = await start(accounts)
+      // A WebAuthn signature whose client data ends with JSON whitespace, which the chain parses.
+      const inner = concat([
+        '0x02',
+        pad('0x', { size: 37 }),
+        stringToHex(clientDataJSON),
+        pad('0x01', { size: 32 }),
+        pad('0x01', { size: 32 }),
+        pad('0x01', { size: 32 }),
+        pad('0x01', { size: 32 }),
+      ])
+      return accounts.siwe
+        .complete({
+          address: account.address,
+          id,
+          message,
+          signature: concat([typeId, account.address, inner]),
+        })
+        .then(reason, reason)
+    }
+    const clientDataJSON = '{"type":"webauthn.get","challenge":"x"}'
+
+    const results = {
+      'v1 with a trailing space': await attempt('0x03', `${clientDataJSON} `),
+      'v2 with a trailing newline': await attempt(
+        '0x04',
+        `${clientDataJSON}\n`,
+      ),
+      'v2 with a trailing space': await attempt('0x04', `${clientDataJSON} `),
+    }
+
+    expect({ results, sent }).toMatchInlineSnapshot(`
+      {
+        "results": {
+          "v1 with a trailing space": "signer",
+          "v2 with a trailing newline": "signer",
+          "v2 with a trailing space": "signer",
         },
         "sent": [],
       }
