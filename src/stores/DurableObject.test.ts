@@ -201,6 +201,55 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('perf: setItem writes the value and its expiry in one round, and sets the alarm in a second', async () => {
+    const { result } = await run([
+      'const storage = this.ctx.storage',
+      // A round starts when a call starts while no other call runs.
+      'let running = 0',
+      'let rounds = 0',
+      'const count = (fn) => (...args) => {',
+      '  if (running === 0) rounds++',
+      '  running++',
+      '  return fn(...args).finally(() => running--)',
+      '}',
+      'const counted = DurableObjectStore.create({',
+      '  delete: count((keys) => storage.delete(keys)),',
+      '  get: count((key) => storage.get(key)),',
+      '  getAlarm: count(() => storage.getAlarm()),',
+      '  list: count((options) => storage.list(options)),',
+      '  put: count((key, value) => storage.put(key, value)),',
+      '  setAlarm: count((time) => storage.setAlarm(time)),',
+      '})',
+      'const expiresAt = Date.now() + 3_600_000',
+      "await counted.setItem('a', 'expiring', { expiresAt })",
+      'const expiring = rounds',
+      'rounds = 0',
+      "await counted.setItem('a', 'kept')",
+      'const kept = rounds',
+      'const keys = [...(await storage.list()).keys()]',
+      'return Response.json({',
+      '  alarm: (await storage.getAlarm()) === expiresAt,',
+      "  value: await counted.getItem('a'),",
+      '  keys,',
+      '  rounds: { expiring, kept },',
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+        "keys": [
+          "value:a",
+        ],
+        "rounds": {
+          "expiring": 2,
+          "kept": 1,
+        },
+        "value": "kept",
+      }
+    `)
+  }, 30_000)
+
   test('behavior: alarm deletes every expired entry in one call to the storage, and keeps the alarm of the live one', async () => {
     const { result } = await run([
       'const deletes = []',

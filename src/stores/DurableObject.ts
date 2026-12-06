@@ -34,12 +34,6 @@ import type * as Store from '../Store.js'
  * ```
  */
 export function create(storage: create.Storage): create.ReturnType {
-  /** Sets the alarm to `expiresAt`, unless an earlier one is set. */
-  async function schedule(expiresAt: number) {
-    const alarm = await storage.getAlarm()
-    if (alarm === null || expiresAt < alarm) await storage.setAlarm(expiresAt)
-  }
-
   // Runs the `takeItem` calls of each key one at a time.
   const takes = Lock.create()
 
@@ -112,16 +106,26 @@ export function create(storage: create.Storage): create.ReturnType {
     },
     async setItem(key, value, options = {}) {
       const { expiresAt } = options
-      await storage.put(`${valuePrefix}${key}`, {
-        expiresAt,
-        value,
-      } satisfies Expiry.Entry<unknown>)
+      // The value and its expiry are written with no await between them, so the object's storage
+      // commits both at once, and the alarm deletes no value by an expiry of an earlier write. The
+      // read of the alarm needs neither write, so it runs beside them.
+      const writes = [
+        storage.put(`${valuePrefix}${key}`, {
+          expiresAt,
+          value,
+        } satisfies Expiry.Entry<unknown>),
+        expiresAt === undefined
+          ? storage.delete([`${expiryPrefix}${key}`])
+          : storage.put(`${expiryPrefix}${key}`, expiresAt),
+      ]
       if (expiresAt === undefined) {
-        await storage.delete([`${expiryPrefix}${key}`])
+        await Promise.all(writes)
         return
       }
-      await storage.put(`${expiryPrefix}${key}`, expiresAt)
-      await schedule(expiresAt)
+
+      const [alarm] = await Promise.all([storage.getAlarm(), ...writes])
+      // An earlier alarm stays, since it sets the next alarm when it runs.
+      if (alarm === null || expiresAt < alarm) await storage.setAlarm(expiresAt)
     },
     // The object is the only writer of its storage, and `takes` runs the calls of a key one at a
     // time, so of concurrent calls, also of several requests, only one reads the value.
