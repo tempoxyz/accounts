@@ -345,11 +345,9 @@ export function sessions<env>(
         url: string
       }>,
     ) {
-      return Rpc.wrap(async () => {
-        const session = await (await this.#sessions(options)).complete(options)
-        await this.#tag(options, session, session.sid)
-        return Rpc.toWire(session)
-      })
+      return Rpc.wrap(async () =>
+        Rpc.toWire(await (await this.#sessions(options)).complete(options)),
+      )
     }
 
     discard(
@@ -370,11 +368,7 @@ export function sessions<env>(
         sid: string
       }>,
     ) {
-      // The object drops the tag of the ended session too, which a session without an expiry would
-      // keep. The logout drops its entries itself.
-      return Rpc.wrap(async () => {
-        await this.#end(options)
-      })
+      return Rpc.wrap(async () => (await this.#unchecked(options)).end(options))
     }
 
     get(options: sessions.Call<{ id: string }>) {
@@ -423,19 +417,13 @@ export function sessions<env>(
         tag?: string | undefined
       }>,
     ) {
-      return Rpc.wrap(async () => {
-        const session: BackendSessions.save.Options['session'] = Rpc.fromWire(
-          options.session,
-        )
-        const saved = await (
-          await this.#sessions(options)
-        ).save({
+      return Rpc.wrap(async () =>
+        (await this.#sessions(options)).save({
           id: options.id,
-          session,
-        })
-        await this.#tag(options, session, saved.sid)
-        return saved
-      })
+          session: Rpc.fromWire(options.session),
+          tag: options.tag,
+        }),
+      )
     }
 
     setItem(options: {
@@ -488,9 +476,9 @@ export function sessions<env>(
               'Invalid configuration: a sealed sign-in started with another Tempo ID or scope than the configuration of the sessions. Set the same `url` and `scope` in both, or remove `secret`.',
             status: 400,
           })
-        const session = await (await this.#sessions(options)).complete(options)
-        await this.#tag(options, session, session.sid)
-        return Rpc.toWire(session)
+        return Rpc.toWire(
+          await (await this.#sessions(options)).complete(options),
+        )
       })
     }
 
@@ -540,57 +528,30 @@ export function sessions<env>(
 
     /**
      * Ends the session, and returns its `sid` with the tag of its entry in the index of the `sid`,
-     * so the Worker removes only that entry. The tag is read before the deletion, so a session that
-     * a sign-in saves under the ID after the deletion writes another tag, and its entry stays.
-     * Without a tag, as for a session that an earlier release saved, the object returns nothing,
-     * and the entry stays until a logout token of the `sid` drops it.
+     * which the stored session keeps, so the Worker removes only that entry. The tag is read with
+     * the session that the end deletes, after a save or a callback in progress, so a session that
+     * a sign-in saves under the ID later holds another tag, and its entry stays. Without a tag, as
+     * for a session that an earlier release saved, the object returns nothing, and the entry stays
+     * until a logout token of the `sid` drops it.
      */
     async #end(
       options: sessions.Call<{
         id: string
         issuedAt?: number | undefined
         revoke?: boolean | undefined
-        sid?: string | undefined
       }>,
     ): Promise<sessions.end.ReturnType> {
-      const { id, issuedAt, revoke, sid } = options
-      const key = tagKey(id)
-      const tag = await this.#store.getItem(key)
+      const { id, issuedAt, revoke } = options
       const ended = await (
         await this.#unchecked(options)
       ).end_unlink({
         id,
         issuedAt,
         ...(revoke === undefined ? {} : { revoke }),
-        ...(sid === undefined ? {} : { sid }),
       })
-      if (!ended || typeof tag !== 'string') return undefined
-      // A save after the deletion wrote the tag of its own entry, which stays.
-      if ((await this.#store.getItem(key)) === tag)
-        await this.#store.removeItem(key)
-      return { sid: ended.sid, tag }
-    }
-
-    /**
-     * Writes the tag that the Worker gives the session's entry in the index of its `sid`. The tag
-     * expires with the entry. A Worker of an earlier release sends no tag.
-     */
-    async #tag(
-      options: { id: string; tag?: string | undefined },
-      session: BackendSessions.expiresAt.Session,
-      sid: string | undefined,
-    ) {
-      if (options.tag === undefined || !sid) return
-      const expiresAt = BackendSessions.expiresAt(session)
-      // The session is stored, and a callback's code is spent, so a failed write keeps the sign-in.
-      // An `end` then finds no tag, and the entry stays until a logout token of the `sid` drops it.
-      await this.#store
-        .setItem(
-          tagKey(options.id),
-          options.tag,
-          expiresAt === undefined ? {} : { expiresAt },
-        )
-        .catch(() => undefined)
+      return ended?.tag === undefined
+        ? undefined
+        : { sid: ended.sid, tag: ended.tag }
     }
 
     /**
@@ -849,9 +810,4 @@ export declare namespace sessions {
       permissionsErrors?: boolean | undefined
     }
   }
-}
-
-/** The key of the tag of the entry of the session `id` in the index of its `sid`. */
-function tagKey(id: string) {
-  return `tempo-id:link:${id}`
 }

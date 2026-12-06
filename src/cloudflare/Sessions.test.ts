@@ -656,59 +656,25 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
-  test('behavior: a sign-out keeps the entry in an index object of an earlier release, whose unlink reads no tag', async () => {
-    const result = await run([
-      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
-      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
-      "const index = env.SESSIONS.getByName(JSON.stringify(['app', 'sid_1', 'sid']))",
-      'const entries = async () => ((await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []).length',
-      'const unlinks = []',
-      // An object of an earlier release has no unlinkTag, and its unlink drops each entry of the IDs.
-      'const earlier = (stub) => ({',
-      '  getItem: (options) => stub.getItem(options),',
-      '  link: (options) => stub.link(options),',
-      '  unlink: ({ tag, ...options }) => (unlinks.push(options.ids), stub.unlink(options)),',
-      "  unlinkTag: async () => { throw new TypeError('The RPC receiver does not implement the method') },",
-      '})',
-      'const legacy = Accounts.create({',
-      '  chain: 42431,',
-      "  clientId: 'app',",
-      "  clientSecret: 'secret',",
-      '  plugins: [backend({ sessions: Sessions.durableObject({',
-      "    getByName: (name) => JSON.parse(name)[2] === 'sid' ? earlier(env.SESSIONS.getByName(name)) : env.SESSIONS.getByName(name),",
-      '  }) })],',
-      "  redirectUri: 'https://app.example.com/callback',",
-      "  url: 'http://127.0.0.1:9',",
-      '})',
-      'const { id } = await legacy.backend.save({ session })',
-      'await legacy.backend.end({ id })',
-      'return Response.json({ entries: await entries(), unlinks: unlinks.length })',
-    ])
-
-    expect(result).toMatchInlineSnapshot(`
-      {
-        "entries": 1,
-        "unlinks": 0,
-      }
-    `)
-  })
-
-  test('behavior: a logout token of the sid leaves no tag of the session in its object', async () => {
+  test('behavior: an end that overlaps a save of the ID returns the tag of the session that it deletes, which no read returns', async () => {
     const result = await run([
       "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
       'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
       'const { id } = await accounts.backend.save({ session })',
+      'const read = await accounts.backend.get({ id })',
       "const object = env.SESSIONS.getByName(JSON.stringify(['app', id]))",
-      'const tag = async () => typeof (await object.getItem({ key: `tempo-id:link:${id}` })).value',
-      'const saved = await tag()',
-      "await object.endSid({ id, revoke: false, sid: 'sid_1' })",
-      'return Response.json({ ended: await tag(), saved })',
+      "await object.save({ id, session, tag: 'first' })",
+      "const [, ended] = await Promise.all([object.save({ id, session, tag: 'second' }), object.end({ id })])",
+      "return Response.json({ ended: ended.value, read: 'tag' in read })",
     ])
 
     expect(result).toMatchInlineSnapshot(`
       {
-        "ended": "undefined",
-        "saved": "string",
+        "ended": {
+          "sid": "sid_1",
+          "tag": "second",
+        },
+        "read": false,
       }
     `)
   })

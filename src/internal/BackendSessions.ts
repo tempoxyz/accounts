@@ -632,7 +632,7 @@ export function create(
         })
         // The ID token holds the user's personal data, so only its `sid` stays, for a logout token.
         // The access key rebuilds from `accessKey`.
-        const stored = toStored(authorization)
+        const stored = tagged(toStored(authorization), options.tag)
         await saved?.catch(() => undefined)
         // A refresh in progress can delete the session that it read, such as one whose access key
         // expired, so the callback's session waits for it. A later refresh reads this session.
@@ -804,7 +804,10 @@ export function create(
           // Without indexes of its own, the store keeps no index of the `sid`, so the caller that keeps
           // it elsewhere drops the ID, such as `Sessions.durableObject` in the object of the `sid`.
           if (!indexes && stored && 'sid' in stored && stored.sid)
-            return { sid: stored.sid }
+            return {
+              sid: stored.sid,
+              ...('tag' in stored && stored.tag ? { tag: stored.tag } : {}),
+            }
           return undefined
         })().finally(() => {
           ending.delete(id)
@@ -906,7 +909,9 @@ export function create(
         // The save revokes no replaced refresh token. Nothing holds that token any more, and Tempo ID
         // reads a second revocation of a token as reuse, which revokes the user's other sessions.
         const { session } = options
-        const stored = siwe(session) ? session : toStored(session)
+        const stored = siwe(session)
+          ? session
+          : tagged(toStored(session), options.tag)
         await store.setItem(sessionKey(id), stored, lifetime(stored))
         return 'sid' in stored ? stored.sid : undefined
       })().finally(() => {
@@ -1195,6 +1200,11 @@ export declare namespace complete {
      * Absent, the store holds it.
      */
     pending?: Pending.WithoutAccessKey | undefined
+    /**
+     * The tag of the session's entry in the index of its `sid`, which the stored session keeps and
+     * `end_unlink` returns, for a store without `indexes` that keeps the index elsewhere.
+     */
+    tag?: string | undefined
     /** The callback URL that Tempo ID redirected to. */
     url: string | URL
   }
@@ -1231,6 +1241,8 @@ export declare namespace end {
     | {
         /** The Tempo ID session that the session named. */
         sid: string
+        /** The tag that the save or the callback of the session stored with it. */
+        tag?: string | undefined
       }
     | undefined
 }
@@ -1299,6 +1311,8 @@ export declare namespace save {
     id?: string | undefined
     /** The session that a sign-in returned, or a SIWE session without its ID. */
     session: Session.TempoIdSession | Omit<SiweSession, 'id'>
+    /** The tag of the session's entry in the index of its `sid`, as for `complete`. */
+    tag?: string | undefined
   }
 
   type ReturnType = {
@@ -1413,6 +1427,17 @@ type StoredTempoId = Omit<BackendSession, 'account' | 'id' | 'method'> & {
    * refresh. Absent after a sign-in or a refresh at expiry.
    */
   renewed?: true | undefined
+  /**
+   * The tag of the session's entry in the index of its `sid`, which a store without `indexes`
+   * keeps elsewhere. A refresh keeps it, and the deletion of the session drops it. Absent without
+   * a `sid`, and in an entry of an earlier release.
+   */
+  tag?: string | undefined
+}
+
+/** Returns `stored` with `tag`, which only a session with a `sid` keeps. */
+function tagged(stored: StoredTempoId, tag: string | undefined): StoredTempoId {
+  return tag !== undefined && stored.sid ? { ...stored, tag } : stored
 }
 
 /** Returns whether `session` is a SIWE session, whose stored form is itself. */
@@ -1622,6 +1647,7 @@ function viewTempoId(stored: StoredTempoId, id: string): BackendSession {
     method: _,
     refreshToken: __,
     renewed: ___,
+    tag: ____,
     ...session
   } = stored
   return {
