@@ -47,8 +47,9 @@ import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
-import { RetryClosedError, settings, viem } from '../plugins/viem.js'
+import { attach, RetryClosedError, settings, viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
+import type * as Store from '../Store.js'
 
 /**
  * The Tempo Account holds less of a subscription's token than its first period costs, so no dialog
@@ -451,6 +452,14 @@ export function mpp(options: mpp.Options = {}) {
       const context = contexts.get(instance.config)!
       const held = (instance as unknown as { viem?: viem.Namespace }).viem
       const namespace = held ?? (viem().actions!(context) as viem.Namespace)
+      // Attach the instance's session and device hooks whether mpp built the namespace or another
+      // plugin (wagmi, relay) added a partial one without extending with the full instance.
+      const wire = (
+        namespace as unknown as {
+          [attach]?: (instance: Accounts.Accounts) => void
+        }
+      )[attach]
+      wire?.(instance)
       // The registrations of the viem plugin, which its store keeps, so a charge after an earlier
       // run's charge or transfer attaches no key authorization, which the chain refuses.
       const {
@@ -646,7 +655,7 @@ export function mpp(options: mpp.Options = {}) {
               // A payment without an account, such as one after a sign-out, shows no screen.
               if (!address) throw error
               try {
-                await retry.fix(failure, {
+                return await retry.fix(failure, {
                   address,
                   chainId,
                   error,
@@ -941,7 +950,7 @@ export function mpp(options: mpp.Options = {}) {
           // account, or starts again, in this tab or another process, as the access key's payer below
           // does.
           const started = ends
-          const reads = !messaged()
+          const reads = !messaged(instance.config.store)
           const ended = () =>
             ends !== started ||
             !Guest.active({ current: context.session.get(), started: guest })
@@ -1025,10 +1034,15 @@ export function mpp(options: mpp.Options = {}) {
           })
         }
         if (!current.accessKey) throw new Accounts.AccessKeyRequiredError()
-        // The chain refuses an expired access key, so the payer sends no request. A payment of the
-        // instance's session refuses it too, since `load` empties an expired session.
-        if (AccessKey.expired(current.accessKey))
-          throw new Accounts.SignedOutError()
+        // The chain refuses an expired access key, so the payer signs nothing with it. An instance's
+        // session whose every access key expired is signed out, since `load` empties it. A live
+        // access key on another chain keeps the session, which then needs an access key on this
+        // chain, as for `accounts.pay`. A fixed session pays only with its `accessKey`.
+        const expired = (session: Session.Any | undefined) =>
+          !overrides.session && session && !Session.expired(session)
+            ? new Accounts.AccessKeyRequiredError()
+            : new Accounts.SignedOutError()
+        if (AccessKey.expired(current.accessKey)) throw expired(guest)
         const { clientId, maxAmount, maxDeposit, mode } = settings
         const accessKey = AccessKey.from(current.accessKey)
         // The store read of the access key's registration runs beside the request, and the access
@@ -1041,9 +1055,10 @@ export function mpp(options: mpp.Options = {}) {
         // message to this one, so a charge of the instance's session reads the store before the
         // access key signs. A failed read, such as a store's timeout, keeps the held session, as
         // the core actions' reloads do. A browser's tabs receive each sign-out as a message, whose
-        // handler also runs the plugins' hooks, so a tab reads nothing.
+        // handler also runs the plugins' hooks, so a tab reads nothing. The instances on a `local`
+        // store with `connect`, such as `Store.durableObject`, receive it as a message too.
         const held = overrides.session ? undefined : context.session.get()
-        const reads = held !== undefined && !messaged()
+        const reads = held !== undefined && !messaged(instance.config.store)
         // A sign-out ends the payer for good, so a later sign-in of the same user does not resume
         // its access key for a request that started before the sign-out.
         const started = ends
@@ -1076,7 +1091,12 @@ export function mpp(options: mpp.Options = {}) {
         const verify = async (options: {
           signal?: AbortSignal | undefined
         }) => {
-          if (AccessKey.expired(accessKey)) throw new Accounts.SignedOutError()
+          // Only the store read and the sign-out check below tell whether the session still holds,
+          // so an expired access key throws `Accounts.AccessKeyRequiredError` only after them.
+          if (AccessKey.expired(accessKey)) {
+            const error = expired(context.session.get())
+            if (error instanceof Accounts.SignedOutError) throw error
+          }
           if (reads)
             await Retry.abortable(
               context.session.reload().catch(() => undefined),
@@ -1084,7 +1104,7 @@ export function mpp(options: mpp.Options = {}) {
             )
           if (ended()) throw new Accounts.SignedOutError()
           // The access key can also expire while the store read runs, such as a store's timeout.
-          if (AccessKey.expired(accessKey)) throw new Accounts.SignedOutError()
+          if (AccessKey.expired(accessKey)) throw expired(context.session.get())
           // Once the node refused a charge of the access key as revoked, a later challenge that only
           // the access key pays signs nothing and reads no chain. A payment page, a subscription's
           // dialog, or a retry that signs in for a new access key still pays it. The check runs
@@ -1127,8 +1147,9 @@ export function mpp(options: mpp.Options = {}) {
           check:
             signing.check ??
             (() => {
-              if (AccessKey.expired(accessKey) || ended())
-                throw new Accounts.SignedOutError()
+              if (ended()) throw new Accounts.SignedOutError()
+              if (AccessKey.expired(accessKey))
+                throw expired(context.session.get())
             }),
         })
         const { limits } = current.accessKey.keyAuthorization
@@ -1433,7 +1454,9 @@ export function mpp(options: mpp.Options = {}) {
        * Returns a session manager of the instance's session, which pays nothing once the session
        * ends, names another user or Tempo Account, or its access key expires. Its requests, streams,
        * and top-ups throw `Accounts.SignedOutError` before any request. Each one reads the store
-       * first outside a browser, so a sign-out of another instance on the store also ends the manager. A failed read
+       * first outside a browser, so a sign-out of another instance on the store also ends the manager. On a
+       * `local` store with `connect`, such as `Store.durableObject`, each sign-out arrives as a message, so
+       * it reads nothing. A failed read
        * keeps the instance's session. Its access key also refuses each signature after this
        * instance's sign-out, so a payment that a request started before it, such as a voucher that a
        * stream requests, signs nothing. A new access key of the same user, such as a limit's
@@ -1496,11 +1519,11 @@ export function mpp(options: mpp.Options = {}) {
         // message to this one, so each request reads the store first. A sign-out there empties
         // this instance's session, which ends the manager. A failed read, such as a store's
         // timeout, keeps the instance's session, as the core actions' reloads do. A browser's
-        // tabs receive each sign-out as a message, whose handler also runs the plugins' hooks, so
-        // a tab reads nothing.
+        // tabs, and the instances on a `local` store with `connect`, receive each sign-out as a
+        // message, whose handler also runs the plugins' hooks, so they read nothing.
         const checkStored = async () => {
           check()
-          if (messaged()) return
+          if (messaged(instance.config.store)) return
           if (fresh) {
             fresh = false
             return
@@ -1831,8 +1854,9 @@ export declare namespace mpp {
      * each charge offer on another chain, and pays the first offer on the access key's chain. A 402
      * response without such an offer rejects before the access key signs. Without a fixed
      * `session`, it loads the instance's stored session first, and, outside a browser, reads the
-     * store again before the access key signs a charge. A browser's tabs receive each sign-out as a
-     * message. If the session ends while the request waits for its 402 challenge, the access key
+     * store again before the access key signs a charge. A browser's tabs, and the instances on a
+     * `local` store with `connect`, such as `Store.durableObject`, receive each sign-out as a message, and
+     * read nothing. If the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs
      * out and signs the same user in again before this one reads the store, such as at the message
      * of the sign-out, the change counts as a renewal, as for `session`.
@@ -1849,15 +1873,18 @@ export declare namespace mpp {
      * `fetch` of a named `account` pays only a subscription, in a browser, for that account on the
      * instance's chain.
      *
-     * @throws {Accounts.SignedOutError} Without a session, or for a session whose access key
-     *   expired, before any request. Before the access key signs a charge, when the access key
-     *   expires while the request waits for its 402 challenge. Before the access key signs a
+     * @throws {Accounts.SignedOutError} Without a session, or for a session whose every access key
+     *   expired, before any request. Before the access key signs a charge, when the access key of a
+     *   fixed `session`, or the last access key of the session, expires while the request waits for
+     *   its 402 challenge. Before the access key signs a
      *   charge, when the instance, another tab of a browser, or another instance on the store, such
      *   as another process of a server, signed out or signed in another user or Tempo Account.
      *   Before the dialog opens, for a subscription challenge after the tab signed out or switched
      *   accounts.
-     * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For a charge
-     *   that the chain refuses, since it holds the access key revoked, with the chain's refusal as
+     * @throws {Accounts.AccessKeyRequiredError} For a session without an access key. For the
+     *   instance's session whose access key on the chain expired while another of its access keys
+     *   holds, before any request, or before the access key signs a charge if it expires while the
+     *   request waits for its 402 challenge. For a charge that the chain refuses, since it holds the access key revoked, with the chain's refusal as
      *   `cause`, after a retry of the `accessKey` kind, if one runs. If no such retry, payment page,
      *   or dialog pays it, a later charge of the same access key throws it at its challenge, before
      *   the access key signs or any read of the chain. In a browser,
@@ -1918,8 +1945,7 @@ export declare namespace mpp {
      * for no new access key, and shows no deposit page, so `retry` does not apply.
      *
      * @throws {Accounts.SignedOutError} As for `fetch`.
-     * @throws {Accounts.AccessKeyRequiredError} For a session without an access key, and for a
-     *   charge that the chain refuses, since it holds the access key revoked, as for `fetch`.
+     * @throws {Accounts.AccessKeyRequiredError} As for `fetch`.
      * @throws {LimitError} As for `fetch`.
      * @throws {MaxAmountError} For a charge that costs more than `maxAmount`.
      * @throws {MaxAmountInvalidError} For a `maxAmount` that is no decimal amount of 0 or more.
@@ -2119,13 +2145,14 @@ function paid(request: Request) {
 
 /**
  * Returns whether the instance's session receives the changes of the store's other contexts as
- * messages, as a browser's tabs do. A read of the store before the message would apply another
- * tab's sign-out without the plugins' hooks, which the message's handler runs.
+ * messages: in a browser's tabs, and on a `local` store with `connect`, such as `Store.durableObject`, which
+ * no other process reads. A read of the store before the message would apply another tab's
+ * sign-out without the plugins' hooks, which the message's handler runs.
  */
-function messaged() {
-  return (
-    typeof document !== 'undefined' && typeof BroadcastChannel !== 'undefined'
-  )
+function messaged(store: Store.Store | undefined) {
+  if (typeof document !== 'undefined')
+    return typeof BroadcastChannel !== 'undefined'
+  return store?.local === true && store.connect !== undefined
 }
 
 /**
@@ -3261,15 +3288,22 @@ function rethrow(error: unknown): never {
 /**
  * Returns the error that a subscription's dialog threw, such as `Accounts.RequestError` for a denial,
  * in place of Viem's `UnknownRpcError`, which wraps it in the transport. Returns the
- * `Accounts.SignedOutError` of the charge account's check in place of Viem's error of the action that
- * signs, such as `TransactionExecutionError` in push mode. Returns any other error as it is.
+ * `Accounts.SignedOutError` or `Accounts.AccessKeyRequiredError` of the charge account's check in
+ * place of Viem's error of the action that signs, such as `TransactionExecutionError` in push mode.
+ * Returns any other error as it is.
  */
 function refusal(error: unknown) {
   if (!(error instanceof BaseError)) return error
-  const signedOut = error.walk(
-    (cause) => cause instanceof Accounts.SignedOutError,
+  const checked = error.walk(
+    (cause) =>
+      cause instanceof Accounts.AccessKeyRequiredError ||
+      cause instanceof Accounts.SignedOutError,
   )
-  if (signedOut instanceof Accounts.SignedOutError) return signedOut
+  if (
+    checked instanceof Accounts.AccessKeyRequiredError ||
+    checked instanceof Accounts.SignedOutError
+  )
+    return checked
   const wrapped = error.walk((cause) => cause instanceof UnknownRpcError)
   if (!(wrapped instanceof UnknownRpcError)) return error
   if (wrapped.cause instanceof Error && !(wrapped.cause instanceof BaseError))

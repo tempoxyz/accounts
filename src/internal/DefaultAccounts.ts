@@ -43,8 +43,9 @@ export type Accounts<
  * An instance without a sign-in plugin (`backend`, `device`, `dialog`, `email`, `passkey`, or
  * `redirect`) receives the `dialog` plugin with its default options. Its code loads from a chunk
  * of its own on the first call of an action, so an app that names its sign-in plugins bundles none
- * of it. In a browser, the chunk loads as the instance is created on a page without a saved
- * session or with an expired one, and once the session ends. It then preloads the dialog's frame,
+ * of it. In a browser, the chunk loads after the page renders and any mount authorization settles
+ * on a page without a saved session or with an expired one, and once the session ends. It then
+ * preloads the dialog's frame,
  * as the `dialog` plugin's `preload` describes. A page that restores a live session, or renews an
  * expired one through an authorization in progress, loads none of the chunk before the session
  * ends or an action runs.

@@ -302,7 +302,8 @@ export function email(options: email.Options = {}) {
          *   response after the code verified does not arrive, `signedIn` is `true`, and the code is
          *   spent. Otherwise, the session does not change.
          * @throws {Error} Named `AbortError`, when the user closes the prompt of the passkey that
-         *   `link` names, or lets it time out. The code stays valid.
+         *   `link` names, or lets it time out, or when another passkey prompt of the page is
+         *   pending. The code stays valid.
          * @throws {Authentication.SignFailedError} From `ox/webauthn`, when that ceremony fails
          *   otherwise. The code stays valid.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
