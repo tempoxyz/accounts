@@ -88,6 +88,9 @@ const takes = new Set(['eth_sendRawTransaction', 'eth_sendRawTransactionSync'])
 
 /** The kind of each recognized error name. */
 const kinds = {
+  // The chain's clock passed the expiry of an access key that the transaction authorizes, such as
+  // on a device whose clock runs behind, so the device reads the access key as live.
+  ExpiryInPast: 'accessKey',
   InsufficientBalance: 'balance',
   InsufficientFeeTokenBalance: 'balance',
   KeyAlreadyRevoked: 'accessKey',

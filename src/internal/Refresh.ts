@@ -19,7 +19,7 @@ import * as InternalSession from './Session.js'
  * session while the call reads the store, the call sends no request and returns the instance's
  * session.
  */
-export function refresh(
+export async function refresh(
   context: Plugin.Context,
   options: refresh.Options = {},
 ): Promise<Session.Any | undefined> {
@@ -29,10 +29,11 @@ export function refresh(
     ? options.started.session
     : context.session.get()
   const startedAt = options.started ? options.started.at : Date.now()
+  let committed = false
 
   // One refresh runs at a time, also across a browser's tabs, and each reads the stored session
   // first, so it never sends a refresh token that another tab rotated.
-  return context.session.exclusive(async (hold) => {
+  const result = await context.session.exclusive(async (hold) => {
     const waited = Date.now() - startedAt
     // A change that is no update yields only to a sign-out that empties this instance's session at
     // once, as its own does. Another tab's sign-out waits for the lock that the refresh holds, so
@@ -71,8 +72,9 @@ export function refresh(
     const adopted = current !== loaded
     if (margin !== undefined && current.expiresAt - margin > Date.now()) {
       await context.session
-        .change({ stored: adopted, update: true })
+        .change({ hold, stored: adopted, update: true })
         .commit(current)
+      committed = true
       return context.session.get()
     }
     // Another refresh, such as one that started beside the refused request, saved tokens that
@@ -91,8 +93,9 @@ export function refresh(
       })
     ) {
       await context.session
-        .change({ stored: adopted, update: true })
+        .change({ hold, stored: adopted, update: true })
         .commit(current)
+      committed = true
       return context.session.get()
     }
     // A refresh or a sign-in that held the lock while this call waited saved tokens newer than the
@@ -111,14 +114,16 @@ export function refresh(
       })
     ) {
       await context.session
-        .change({ stored: adopted, update: true })
+        .change({ hold, stored: adopted, update: true })
         .commit(current)
+      committed = true
       return context.session.get()
     }
     // Another context saved other tokens during the reads, so its rotation can have completed
     // after the read of the rotations. The change then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation.
     const change = context.session.change({
+      hold,
       rotations:
         refreshToken === loaded?.refreshToken
           ? Promise.resolve(rotations)
@@ -399,13 +404,19 @@ export function refresh(
       idToken: tokens.idToken ?? current.idToken,
     }
     return change.commit(session).then(
-      () => session,
+      () => {
+        committed = true
+        return session
+      },
       (error: unknown) => {
         if (error instanceof SupersededError) return context.session.get()
         throw error
       },
     )
   })
+  // Deferred `onSignIn` hooks run after the lock releases and can sign out or switch the session.
+  // Re-read the live session so callers never receive credentials that a hook superseded.
+  return committed ? context.session.get() : result
 }
 
 export declare namespace refresh {
