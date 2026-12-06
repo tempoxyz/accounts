@@ -95,14 +95,24 @@ export function email(options: email.Options = {}) {
       // holds it too, so a later instance on the store, such as another tab, skips the chain.
       const unlisted = new Map<number, number>()
       const store = backend ? undefined : DefaultStore.get(config.store)
+      /**
+       * Adds the unexpired deadlines of `value`, a stored value of {@link unlistedKey}, to
+       * `unlisted`.
+       */
+      function hold(value: unknown) {
+        for (const [chain, deadline] of unlistedOf(value))
+          unlisted.set(chain, Math.max(unlisted.get(chain) ?? 0, deadline))
+      }
+      // The other instances on the store hear each refusal through the store's `connect`, so an
+      // instance that read the stored refusals before it sends no refused chain either. The
+      // returned function holds the listener while the instance lives.
+      const post = store?.connect?.(unlistedKey(config), hold)
       // The read of the stored refusals, shared by every sign-in. A failed read clears it, so the
       // next sign-in reads again.
       let loadingUnlisted: Promise<void> | undefined
       function loadUnlisted() {
         loadingUnlisted ??= (async () => {
-          const value = await store?.getItem(unlistedKey(config))
-          for (const [chain, deadline] of unlistedOf(value))
-            unlisted.set(chain, Math.max(unlisted.get(chain) ?? 0, deadline))
+          hold(await store?.getItem(unlistedKey(config)))
         })().catch(() => {
           loadingUnlisted = undefined
         })
@@ -182,8 +192,11 @@ export function email(options: email.Options = {}) {
          * Signs the user in with the emailed code, sets the instance's session, and returns it.
          * With an access key, the session holds it. On a browser page, the session holds the
          * user's Tempo Account from the sign-in's own response, with no request after it. A chain
-         * that Tempo ID does not list leaves the account out. After Tempo ID refuses the chain, a
-         * sign-in on it sends no chain for 10 minutes, also on a later instance on the same `store`.
+         * that Tempo ID does not list leaves the account out.
+         *
+         * After Tempo ID refuses the chain, a sign-in on it sends no chain for 10 minutes, also on
+         * another instance on the same `store`. An instance that read the store before hears the
+         * refusal through the store's `connect`, such as that of `Store.memory`.
          *
          * A new user of an app whose first account is a passkey holds no account to sign the access
          * key. On the page of an app with `tempo-id:sign`, Tempo ID then returns the passkey
@@ -383,8 +396,11 @@ export function email(options: email.Options = {}) {
               return { result, saved: undefined }
             const deadline = Date.now() + unlistedTtl
             unlisted.set(chain, deadline)
-            // The refusal only saves a request, so a failed write keeps the sign-in. The write runs
-            // beside the session's commit, since neither depends on the other.
+            // The refusal only saves a request, so a failed post or write keeps the sign-in. The
+            // write runs beside the session's commit, since neither depends on the other.
+            try {
+              post?.({ [chain]: deadline })
+            } catch {}
             const saved = saveUnlisted().catch(() => undefined)
             return { result, saved }
           })().catch(change.fail)
