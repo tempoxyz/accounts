@@ -365,9 +365,12 @@ function onExit() {
   process.once('exit', () => {
     for (const [token, lock] of held)
       try {
-        // The lock moves aside before its read, as in a takeover, so a lock that another process
-        // creates between the read and the removal stays. A lock that another process took over is
-        // that process's own, and goes back, unless a third process holds the lock already.
+        // A lock that another process took over is that process's own, so it stays in place, and no
+        // third process creates a lock while it is away.
+        if (Fs.readFileSync(lock, 'utf8') !== token) continue
+        // The lock moves aside before its removal, as in a takeover, so a lock that another process
+        // creates between the read and the removal stays. A lock that another process took over in
+        // between goes back, unless a third process holds the lock already.
         const moved = `${lock}.${crypto.randomUUID()}`
         Fs.renameSync(lock, moved)
         if (Fs.readFileSync(moved, 'utf8') !== token)
