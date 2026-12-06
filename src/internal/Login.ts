@@ -107,9 +107,17 @@ export function redirect(request: Request, options: redirect.Options = {}) {
     request.headers.get('sec-fetch-mode') !== 'navigate'
   )
     return undefined
-  // A page with a handoff's state may hold a pending session, which its authorization takes.
   const cookie = request.headers.get('cookie') ?? ''
-  if (hinted(cookie) || states(cookie).length > 0) return undefined
+  if (hinted(cookie)) return undefined
+  // Tempo ID's finish returns to the page from another origin, with a pending session that the
+  // page's authorization takes with its state. A typed URL or the app's own link starts a new
+  // handoff, so an unfinished or stale state never keeps a page signed out.
+  const fetched = request.headers.get('sec-fetch-site')
+  if (
+    (fetched === 'cross-site' || fetched === 'same-site') &&
+    states(cookie).length > 0
+  )
+    return undefined
 
   const returnTo = options.returnTo ?? request.url
   const site = sites[issuer.host]
@@ -177,18 +185,6 @@ export function header(url: string): Record<string, string> {
   if (!sites[host]) return {}
   const kept = states(read())
   return kept.length > 0 ? { [loginHeader]: kept.join('.') } : {}
-}
-
-/**
- * Deletes the page's own state cookies, after an authorization that found no session took none.
- * The next page request then starts a new handoff.
- */
-export function forget() {
-  for (const part of read().split(';')) {
-    const name = part.trim().split('=')[0] ?? ''
-    if (name.startsWith(`${BackendCookie.login}.`))
-      document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
-  }
 }
 
 /** Returns `document.cookie`, or an empty string where reading it throws, such as a sandboxed frame. */

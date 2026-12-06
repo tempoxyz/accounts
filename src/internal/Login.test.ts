@@ -91,10 +91,15 @@ describe('Login.redirect', () => {
       returnTo: 'https://dashboard.tempo.xyz/',
     })
     const port = Login.redirect(request, { url: 'https://id.tempo.xyz:8443' })
-    // A page with a state may hold a pending session, which its authorization takes.
-    const pending = Login.redirect(
-      new Request(request, { headers: { ...navigation, cookie: pair } }),
-    )
+    // Tempo ID's finish returns from another site to a page with a state, whose authorization takes
+    // the pending session. A typed URL with the same state, such as from another tab's unfinished
+    // sign-in, starts a new handoff.
+    const pending = (site: string) =>
+      Login.redirect(
+        new Request(request, {
+          headers: { ...navigation, cookie: pair, 'sec-fetch-site': site },
+        }),
+      )?.status
 
     expect({
       attributes,
@@ -110,7 +115,11 @@ describe('Login.redirect', () => {
         cookie: other?.headers.get('set-cookie'),
         location: other?.headers.get('location'),
       },
-      pending: pending?.status,
+      pending: {
+        crossSite: pending('cross-site'),
+        none: pending('none'),
+        sameOrigin: pending('same-origin'),
+      },
       port: port?.headers.get('location'),
       // The page's script reads the slots for its authorization.
       states: Login.states(`a=b; ${pair}; __Host-tempo-id-login.1=short`).map(
@@ -134,7 +143,11 @@ describe('Login.redirect', () => {
           "cookie": null,
           "location": "https://id.tempo.xyz/i/session/handoff?return_to=https%3A%2F%2Fdashboard.tempo.xyz%2F",
         },
-        "pending": undefined,
+        "pending": {
+          "crossSite": undefined,
+          "none": 302,
+          "sameOrigin": 302,
+        },
         "port": "https://id.tempo.xyz:8443/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity%3Ftab%3D1",
         "states": [
           "<state>",
