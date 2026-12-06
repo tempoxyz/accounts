@@ -139,6 +139,8 @@ export async function authorize<
     },
     passkey: options.passkey ?? false,
   })
+  // The browser holds a live session now, so the page's handoff states go.
+  if (response.ok && typeof document !== 'undefined') Login.forget()
   // A session that the authorization took from a handoff's finish can continue on Tempo ID first,
   // such as at a new user's wallet step. The page leaves, so the call never settles.
   // Only a page of Tempo ID's own origin continues it.
@@ -146,9 +148,10 @@ export async function authorize<
     const value = response.headers.get(Login.continueHeader)
     if (!value || typeof location === 'undefined') return undefined
     try {
-      const url = new URL(value, auth.url)
-      return url.protocol === 'https:' &&
-        url.origin === new URL(auth.url).origin
+      // The issuer that answered, since the app can change `auth.url` during the request.
+      const issuer = new URL(response.url || auth.url)
+      const url = new URL(value, issuer)
+      return url.protocol === 'https:' && url.origin === issuer.origin
         ? url.href
         : undefined
     } catch {

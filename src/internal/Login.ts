@@ -113,7 +113,9 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   // page's authorization takes with its state. A typed URL or the app's own link starts a new
   // handoff, so an unfinished or stale state never keeps a page signed out.
   // Only a Tempo ID with a site takes the state, as `header` sends it to no other.
-  const site = sites[issuer.host]
+  const site = Object.hasOwn(sites, issuer.host)
+    ? sites[issuer.host]
+    : undefined
   const fetched = request.headers.get('sec-fetch-site')
   if (
     site &&
@@ -184,9 +186,22 @@ export function header(url: string): Record<string, string> {
       return ''
     }
   })()
-  if (!sites[host]) return {}
+  if (!Object.hasOwn(sites, host)) return {}
   const kept = states(read())
   return kept.length > 0 ? { [loginHeader]: kept.join('.') } : {}
+}
+
+/**
+ * Deletes the page's own state cookies after an authorization that Tempo ID answered with tokens.
+ * The browser then holds a live session, which Tempo ID keeps over any other pending one, so no
+ * state of another tab's handoff still matters.
+ */
+export function forget() {
+  for (const part of read().split(';')) {
+    const name = part.trim().split('=')[0] ?? ''
+    if (name.startsWith(`${BackendCookie.login}.`))
+      document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
+  }
 }
 
 /** Returns `document.cookie`, or an empty string where reading it throws, such as a sandboxed frame. */
