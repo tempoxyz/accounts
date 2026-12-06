@@ -543,7 +543,11 @@ export function sessions<env>(
         return {
           jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
           scope: auth.scope,
-          sessions: BackendSessions.create(auth, { store: this.#store }),
+          // Each index lives in its own object, so `end` in a session object has none to update.
+          sessions: BackendSessions.create(auth, {
+            indexes: false,
+            store: this.#store,
+          }),
           url: auth.url,
         }
       })().catch((error: unknown) => {

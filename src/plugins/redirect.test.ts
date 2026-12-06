@@ -1068,6 +1068,103 @@ describe('redirect', () => {
     `)
   })
 
+  test('redeems no code of a sign-in that a sign-out overtook while open was pending, and logs out again after one with everywhere only for a code', async () => {
+    // Port 9 refuses each connection, so the sign-out completes offline, and a redemption fails.
+    const url = 'http://127.0.0.1:9'
+    const results: Record<string, { result: string; requests: string[] }> = {}
+    for (const [name, { options, query, silent }] of Object.entries({
+      everywhere: {
+        options: { everywhere: true },
+        query: 'code=code',
+        silent: false,
+      },
+      // A browser without a Tempo ID session refuses a silent sign-in, which leaves no session to log out of.
+      everywhereRefused: {
+        options: { everywhere: true },
+        query: 'error=login_required',
+        silent: true,
+      },
+      local: { options: {}, query: 'code=code', silent: false },
+    })) {
+      const requests: string[] = []
+      const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+      const store = Store.file(Path.join(directory, 'session.json'))
+      await store.setItem(
+        `tempo-id:session:["${url}","example-mobile",42431]`,
+        {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          requests.push(new URL(new Request(input, init).url).pathname)
+          return fetch(input, init)
+        },
+        plugins: [
+          redirect({
+            // The user signs out in the app while the system browser shows the sign-in. The offline
+            // sign-out ends the session, keeps the refresh token to revoke later, and throws.
+            async open(sent) {
+              await accounts.signOut(options).catch(() => undefined)
+              const state = new URL(sent).searchParams.get('state')
+              return `com.example.app:/callback?${query}&state=${state}`
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      const result = await accounts.redirect
+        .signIn(
+          silent ? { accessKey: false, prompt: 'none' } : { accessKey: false },
+        )
+        .then(
+          (session) => String(session),
+          (error: unknown) => (error as Error).name,
+        )
+      results[name] = { requests, result }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "everywhere": {
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+            "/v1/auth/logout",
+          ],
+          "result": "Accounts.RequestError",
+        },
+        "everywhereRefused": {
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+          ],
+          "result": "undefined",
+        },
+        "local": {
+          "requests": [
+            "/oauth2/revoke",
+          ],
+          "result": "Accounts.SupersededError",
+        },
+      }
+    `)
+  })
+
   test('refuses a callback of open outside the redirect URI before it redeems its code', async () => {
     const refusals: Record<string, unknown> = {}
     for (const [name, callback] of Object.entries({

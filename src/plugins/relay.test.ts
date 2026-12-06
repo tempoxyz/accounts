@@ -6,15 +6,18 @@
  */
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { Base64, Bytes, Hash, Secp256k1 } from 'ox'
-import { SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
+import { KeyAuthorization, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
 import { custom } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
-import { Relay } from 'viem/tempo'
+import { Account, Relay } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as AccessToken from '../AccessToken.js'
 import * as Accounts from '../Accounts.js'
 import * as Api from '../internal/Api.js'
 import * as Dpop from '../internal/Dpop.js'
+import * as Session from '../Session.js'
+import * as Store from '../Store.js'
+import { device } from './device.js'
 import { relay } from './relay.js'
 import { viem } from './viem.js'
 
@@ -144,6 +147,91 @@ describe('relay', () => {
         "message": "Sponsor unavailable: the request to the Tempo API failed. Retry later.",
         "reason": "temporarily_unavailable",
         "status": 503,
+      }
+    `)
+  })
+
+  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit is sent with `device`', async () => {
+    const root = Account.fromSecp256k1(generatePrivateKey())
+    const privateKey = generatePrivateKey()
+    const key = Account.fromSecp256k1(privateKey, { access: root })
+    const token = '0x20c0000000000000000000000000000000000000' as const
+    const signed = await root.signKeyAuthorization(
+      { accessKeyAddress: key.accessKeyAddress, keyType: key.keyType },
+      {
+        chainId: 1337n,
+        expiry: Math.floor(Date.now() / 1000) + 3_600,
+        limits: [{ limit: 1_000_000n, token }],
+      },
+    )
+    const accessKey = {
+      account: root.address,
+      chainId: 1337,
+      keyAuthorization: KeyAuthorization.toRpc(signed),
+      privateKey,
+      type: 'secp256k1' as const,
+    }
+    const cases = {
+      'device(), relay()': [
+        device({ onCode: () => {} }),
+        relay({ apiKey: 'test', verify: false }),
+      ],
+      'device(), viem(), relay()': [
+        device({ onCode: () => {} }),
+        viem(),
+        relay({ apiKey: 'test', verify: false }),
+      ],
+      'relay()': [relay({ apiKey: 'test', verify: false })],
+    } as const
+
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, plugins]) => {
+        const store = Store.memory()
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",1337]',
+          {
+            state: {
+              session: Session.from({
+                accessKey,
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const accounts = Accounts.create({
+          chain: 1337,
+          clientId: 'cli:acme-example',
+          plugins,
+          store,
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.session.get()
+
+        const error = await accounts
+          .pay({
+            amount: '20',
+            to: '0x0000000000000000000000000000000000000001',
+            token,
+          })
+          .then(
+            () => undefined,
+            (caught: Error) => caught,
+          )
+        return [name, error?.name] as const
+      }),
+    )
+
+    // Outside a page, `pay` rejects locally with `PageRequiredError` when `device` is not wired
+    // into the default `viem` plugin, and sends the transfer (failing on the unreachable node)
+    // once `extend` registers `device`.
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "device(), relay()": "ContractFunctionExecutionError",
+        "device(), viem(), relay()": "ContractFunctionExecutionError",
+        "relay()": "Actions.account.PageRequiredError",
       }
     `)
   })
