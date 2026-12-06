@@ -320,6 +320,11 @@ export type Context = {
      * reads its saved session, and while a sign-in runs.
      */
     status: Status
+    /**
+     * Deletes the stored signed-out mark, as a sign-in does, for a sign-in that leaves the page,
+     * such as `redirect.login`. The instance keeps its own copy until the page leaves. Never rejects.
+     */
+    unmark: () => Promise<void>
   }
 }
 

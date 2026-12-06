@@ -2381,6 +2381,7 @@ export function create<
       settled: session.settled,
       signedOut: session.signedOut,
       status: session.status,
+      unmark: session.unmark,
     },
   }
 
@@ -3379,11 +3380,11 @@ export function create<
               return await context.session.load()
             }
 
-            const fn = (() => {
-              if (typeof reauthorize === 'function')
-                return () => session.delegate(reauthorize)
+            // The instance's own authorization, with the parameters of `reauthorize`. With `keep`, a
+            // refusal for a missing Tempo ID session keeps the held session.
+            const authorizeWith = (keep: boolean) => {
               const authorizeParameters =
-                reauthorize === true ? {} : reauthorize
+                typeof reauthorize === 'object' ? reauthorize : {}
               return async () => {
                 // A third-party app signs in only on an approval page, so the visitor stays signed
                 // out, and the page shows its sign-in.
@@ -3415,6 +3416,7 @@ export function create<
                 const authorized = await Core.runAuthorize(context, {
                   ...authorizeParameters,
                   change,
+                  keep,
                   renew:
                     accessKey_option === undefined && merged.account !== false,
                 }).catch((error: unknown) => {
@@ -3429,7 +3431,11 @@ export function create<
                 const { upgradeAvailable: _, ...next } = authorized
                 return next
               }
-            })()
+            }
+            const fn =
+              typeof reauthorize === 'function'
+                ? () => session.delegate(reauthorize)
+                : authorizeWith(false)
 
             // A sign-out without `everywhere`, in this instance or in another tab, stops the
             // authorization, so a signed-out instance holds no authorization, and its status stays
@@ -3457,14 +3463,17 @@ export function create<
               const loaded = await context.session.load()
               if (loaded) {
                 if (!handoff) return loaded
-                // A stale state, whose sign-in Tempo ID no longer holds, keeps the saved session,
-                // since an authorization that sends a state and finds no session empties none. A
-                // sign-out or another sign-in that overtakes the authorization still wins, so the
-                // fallback reads the current session, not the one loaded before.
-                const next = await fn().catch((error: unknown) => {
-                  if (error instanceof SupersededError) throw error
-                  return undefined
-                })
+                // The instance's own authorization takes the handoff's session, also for a function
+                // `reauthorize`, whose refusal could not keep the saved session. A stale state, whose
+                // sign-in Tempo ID no longer holds, keeps the saved session. A sign-out or another
+                // sign-in that overtakes the authorization still wins, so the fallback reads the
+                // current session, not the one loaded before.
+                const next = await authorizeWith(true)().catch(
+                  (error: unknown) => {
+                    if (error instanceof SupersededError) throw error
+                    return undefined
+                  },
+                )
                 return next ?? (await context.session.load())
               }
               // The mark is read after the restore, so a sign-out during a slow hook still applies.

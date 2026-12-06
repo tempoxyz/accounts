@@ -11,7 +11,6 @@ import * as Actions from './Actions.js'
 import { RequestError, SupersededError } from '../Accounts.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
-import * as Login from './Login.js'
 import * as Permissions from '../Permissions.js'
 import type * as Plugin from '../Plugin.js'
 import * as Request from './Request.js'
@@ -91,6 +90,11 @@ export declare namespace authorize {
      */
     change?: SessionChange | undefined
     /**
+     * Whether a refusal for a missing Tempo ID session keeps the held session, as for the restore
+     * over a saved session with a stale handoff state. Defaults to `false`.
+     */
+    keep?: boolean | undefined
+    /**
      * Whether the renewal of an expired access key that the sign-in named requests that access
      * key's permissions again, for the same lifetime, when the call names no `accessKey` and no other
      * `account`. `true` on an instance without `accessKey`. Defaults to `false`.
@@ -152,9 +156,6 @@ export async function runAuthorize(
   // The authorization reads the browser's Tempo ID session, which a sign-in that completes first
   // replaces, so that sign-in overtakes it.
   const change = parameters.change ?? context.session.change({ restore: true })
-  // Whether the authorization sends a handoff state of the page, read as its request reads it. A
-  // Tempo ID without a site receives no state, so its refusal ends the held session as before.
-  const stated = Object.keys(Login.header(config.url)).length > 0
   // The renewal of an access key that the sign-in named requests its permissions again, for the
   // same lifetime, so the session keeps an access key. It names the expired access key's account,
   // so Tempo ID refuses it for another user, and a renewal for another account requests none.
@@ -241,10 +242,9 @@ export async function runAuthorize(
       })
   if (result instanceof RequestError) return result
   if (!result) {
-    // An authorization that sent a handoff state found that state stale, not the held session
-    // ended, so the held session stays. A page that returns from a handoff authorizes over a saved
-    // session for the state alone.
-    if (held && stated) return undefined
+    // A restore that authorizes over a saved session for a handoff state alone found that state
+    // stale, which ends no session, so the held session stays.
+    if (parameters.keep && held) return undefined
     // Another tab's sign-in that the store holds stays, so the empty result clears only this
     // instance's earlier session. An overtaken change commits nothing, so it adopts nothing either,
     // which a sign-out in progress would then keep.

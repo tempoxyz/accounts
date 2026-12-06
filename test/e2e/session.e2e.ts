@@ -809,6 +809,9 @@ test.describe('useSession', () => {
       await Playwright.run(page, { name: 'Sign out' })
 
       await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(await page.evaluate(() => document.cookie)).not.toContain(
+        '__Host-tempo-id-login.',
+      )
     })
 
     await test.step('requests no token at the next page load', async () => {

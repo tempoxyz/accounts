@@ -2372,6 +2372,7 @@ export function create(options: create.Options): create.ReturnType {
       })
       return () => subscription.unsubscribe()
     },
+    unmark: () => mark(false),
   }
 
   /** Ends the session: at once in this instance, then at Tempo ID under the refresh lock. */
@@ -2882,6 +2883,11 @@ export declare namespace create {
         previous: Session.Any | undefined,
       ) => void,
     ) => () => void
+    /**
+     * Deletes the stored signed-out mark, as a sign-in does, for a sign-in that leaves the page,
+     * such as `redirect.login`. The instance's own copy stays until the page leaves.
+     */
+    unmark: () => Promise<void>
   }
 }
 

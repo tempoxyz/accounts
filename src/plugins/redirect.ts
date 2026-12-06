@@ -172,12 +172,14 @@ export function redirect(options: redirect.Options = {}) {
           throw new TypeError(
             'Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with `redirect.signIn` and `open`.',
           )
-        window.location.replace(
-          Login.url({
-            returnTo: request?.returnTo ?? window.location.href,
-            url: context.config.url,
-          }),
-        )
+        const url = Login.url({
+          returnTo: request?.returnTo ?? window.location.href,
+          url: context.config.url,
+        })
+        // The page returns with no state of its own host, so a signed-out mark of an earlier
+        // sign-out of the app would keep it signed out. The call is a sign-in, so the mark goes
+        // first. The write never rejects.
+        void context.session.unmark().then(() => window.location.replace(url))
         return undefined
       }
 

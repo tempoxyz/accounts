@@ -499,6 +499,35 @@ test.describe('redirect', () => {
     })
   })
 
+  test('returns signed in from `redirect.login` after a sign-out of the app alone', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    const start = `${url}?reauthorize=1`
+    await page.goto(start)
+    await Playwright.start(page, { name: 'Leave for the sign-in page' })
+    await page.waitForURL(`${TempoId.url}/login?**`)
+    await Playwright.signIn(page, { code, email })
+    await expect(page.locator('#status')).toHaveText('signedIn')
+    await Playwright.run(page, { name: 'Sign out' })
+    await expect(page.locator('#status')).toHaveText('signedOut')
+
+    await test.step('leaves again, and returns signed in through the browser’s Tempo ID session', async () => {
+      const returned = page.waitForRequest(
+        (request) =>
+          request.isNavigationRequest() && request.url().startsWith(url),
+      )
+      await Playwright.start(page, { name: 'Leave for the sign-in page' })
+
+      expect((await returned).url()).toBe(start)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      await capture('signed in again')
+    })
+  })
+
   test('drops a code that the page did not request', async ({
     capture,
     page,
