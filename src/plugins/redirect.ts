@@ -161,7 +161,9 @@ export function redirect(options: redirect.Options = {}) {
       ): Response | undefined {
         // The handoff sends no authorization request, so it reads the instance's own configuration,
         // whose `url` follows later changes, not the copy with `par`.
-        if (request instanceof Request)
+        // A request of another Fetch implementation or realm fails `instanceof Request`, so its shape
+        // decides. The options hold neither field.
+        if (request && 'headers' in request && 'url' in request)
           return Login.redirect(request, {
             ...options,
             url: context.config.url,

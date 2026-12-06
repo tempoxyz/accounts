@@ -28,6 +28,9 @@ const stateLifetime = 60 * 60
 /** The number of state cookies that a page's host holds at most. */
 const stateSlots = 8
 
+/** The exact name of each state cookie, one for each slot. */
+const slotName = new RegExp(`^${BackendCookie.login}\\.[0-${stateSlots - 1}]$`)
+
 /**
  * The response header that names the page on Tempo ID where a session that the authorization took
  * continues, such as a new user's wallet step. The page navigates there.
@@ -185,12 +188,10 @@ export function header(url: string): Record<string, string> {
 export function forget(url: string, options: forget.Options) {
   const { sent } = options
   if (!sited(url) || sent.length === 0) return
-  for (const part of read().split(';')) {
-    const [name = '', value = ''] = part.trim().split('=')
+  for (const { name, value } of entries(read()))
     // A state that `redirect` set during the request stays, for its own handoff.
-    if (name.startsWith(`${BackendCookie.login}.`) && sent.includes(value))
+    if (slotted(name) && sent.includes(value))
       document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
-  }
 }
 
 export declare namespace forget {
@@ -226,12 +227,29 @@ export function read() {
  * An authorization from the page sends them in {@link loginHeader}.
  */
 export function states(cookie: string) {
-  return cookie
-    .split(';')
-    .map((part) => part.trim())
-    .filter((part) => part.startsWith(`${BackendCookie.login}.`))
-    .map((part) => part.slice(part.indexOf('=') + 1))
-    .filter((value) => /^[\w-]{43}$/.test(value))
+  return entries(cookie)
+    .filter((entry) => slotted(entry.name) && /^[\w-]{43}$/.test(entry.value))
+    .map((entry) => entry.value)
+}
+
+/**
+ * Returns the name and value of each entry of a cookie string. Only the ASCII whitespace of the
+ * cookie syntax separates entries, so a name with other leading characters, such as U+00A0, never
+ * reads as a host-only cookie's.
+ */
+function entries(cookie: string) {
+  return cookie.split(';').map((part) => {
+    const entry = part.replace(/^[ \t]+|[ \t]+$/g, '')
+    const index = entry.indexOf('=')
+    return index === -1
+      ? { name: entry, value: '' }
+      : { name: entry.slice(0, index), value: entry.slice(index + 1) }
+  })
+}
+
+/** Returns whether `name` is exactly the name of one of the state cookie's slots. */
+function slotted(name: string) {
+  return slotName.test(name)
 }
 
 /**

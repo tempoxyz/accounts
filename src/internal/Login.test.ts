@@ -133,10 +133,11 @@ describe('Login.redirect', () => {
       },
       port: port?.headers.get('location'),
       portPending,
-      // The page's script reads the slots for its authorization.
-      states: Login.states(`a=b; ${pair}; __Host-tempo-id-login.1=short`).map(
-        (value) => (value === state ? '<state>' : value),
-      ),
+      // The page's script reads the slots for its authorization. Only the exact names of the
+      // eight slots count, not a lookalike with a leading U+00A0 or a ninth slot.
+      states: Login.states(
+        `a=b; ${pair}; __Host-tempo-id-login.1=short; \u00a0${pair}; ${pair.replace(/\.\d=/, '.8=')}`,
+      ).map((value) => (value === state ? '<state>' : value)),
       status: first?.status,
     }).toMatchInlineSnapshot(`
       {

@@ -49,7 +49,16 @@ describe('redirect', () => {
       }
     })()
 
+    // A request of another Fetch implementation passes no `instanceof Request` check.
+    const foreign = request()
+    const shaped = accounts.redirect.login({
+      headers: foreign.headers,
+      method: foreign.method,
+      url: foreign.url,
+    } as Request)
+
     expect({
+      foreign: shaped?.status,
       hinted: accounts.redirect.login(request('tempo-id-signed-in=1')),
       location: `${location.origin}${location.pathname}`,
       page,
@@ -57,6 +66,7 @@ describe('redirect', () => {
       status: response?.status,
     }).toMatchInlineSnapshot(`
       {
+        "foreign": 302,
         "hinted": undefined,
         "location": "https://tempo.com/login",
         "page": "TypeError: Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with \`redirect.signIn\` and \`open\`.",
