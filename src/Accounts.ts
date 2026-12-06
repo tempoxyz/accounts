@@ -30,6 +30,7 @@ import type * as Connections from './internal/Connections.js'
 import * as Handler from './internal/Handler.js'
 import type { Dpop } from './internal/Dpop.js'
 import * as Api from './internal/Api.js'
+import * as BackendCookie from './internal/BackendCookie.js'
 import * as Callback from './internal/Callback.js'
 import * as Chains from './internal/Chains.js'
 import * as ClientId from './internal/ClientId.js'
@@ -3446,10 +3447,24 @@ export function create<
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
               await restore(() => session.delegate(runRestore))
+              // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
+              // the authorization takes that sign-in's session. So it runs over a saved session and
+              // the sign-out mark, or each load of the page would start the sign-in again.
+              const handoff = (() => {
+                try {
+                  return BackendCookie.logins(document.cookie).length > 0
+                } catch {
+                  return false
+                }
+              })()
               const loaded = await context.session.load()
-              if (loaded) return loaded
+              if (loaded) {
+                if (!handoff) return loaded
+                // A stale state, whose sign-in Tempo ID no longer holds, keeps the saved session.
+                return (await fn().catch(() => undefined)) ?? loaded
+              }
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
-              if (await session.signedOut()) return undefined
+              if (!handoff && (await session.signedOut())) return undefined
               return await fn()
             })
           })

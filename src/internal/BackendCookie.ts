@@ -97,6 +97,33 @@ export declare namespace readsHints {
  */
 export const login = '__Host-tempo-id-login'
 
+/** The number of state cookies of {@link login} that a page's host holds at most. */
+export const loginSlots = 8
+
+/** The exact name of each state cookie of {@link login}, one for each slot. */
+const loginName = new RegExp(`^${login}\\.[0-${loginSlots - 1}]$`)
+
+/**
+ * Returns the state cookies of {@link login} in a cookie string, such as `document.cookie`, with a
+ * well-formed state. Only the ASCII whitespace of the cookie syntax separates entries, so a name with
+ * other leading characters, such as U+00A0, never reads as a host-only cookie's.
+ */
+export function logins(cookie: string) {
+  return cookie
+    .split(';')
+    .map((part) => {
+      const entry = part.replace(/^[ \t]+|[ \t]+$/g, '')
+      const index = entry.indexOf('=')
+      return {
+        name: index === -1 ? entry : entry.slice(0, index),
+        value: index === -1 ? '' : entry.slice(index + 1),
+      }
+    })
+    .filter(
+      (entry) => loginName.test(entry.name) && /^[\w-]{43}$/.test(entry.value),
+    )
+}
+
 /**
  * The session grant that Tempo ID sets on its account hint domain beside the presence mark. It seals
  * the browser's Tempo ID session, and only Tempo ID opens it. A first-party app's server exchanges it
