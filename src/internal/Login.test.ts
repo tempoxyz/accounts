@@ -66,55 +66,57 @@ describe('Login.redirect', () => {
     `)
   })
 
-  test("returns an uncached redirect to the site's sign-in page, with the digest of a new state in a cookie on Tempo ID's account hint domain", () => {
-    const now = Math.floor(Date.now() / 1000)
-    const fresh = `${'a'.repeat(43)}~${now - 60}`
-    const expired = `${'b'.repeat(43)}~${now - 60 * 60}`
+  test("returns an uncached redirect to the site's sign-in page, with a new state in a cookie of its own for the handoff's finish", () => {
     const request = new Request('https://wallet.tempo.xyz/activity?tab=1', {
-      headers: {
-        ...navigation,
-        cookie: `theme=dark; __Secure-tempo-id-handoff=${fresh}.${expired}.bad`,
-      },
+      headers: navigation,
     })
 
-    const response = Login.redirect(request)
-    const location = new URL(response?.headers.get('location') ?? '')
-    const [pair = '', ...attributes] = (
-      response?.headers.get('set-cookie') ?? ''
-    ).split('; ')
-    const states = pair.slice(pair.indexOf('=') + 1).split('.')
-    const state = states.at(-1)?.split('~')[0] ?? ''
+    const first = Login.redirect(request)
+    const second = Login.redirect(request)
+    const read = (response: Response | undefined) => {
+      const location = new URL(response?.headers.get('location') ?? '')
+      const [pair = '', ...attributes] = (
+        response?.headers.get('set-cookie') ?? ''
+      ).split('; ')
+      const name = pair.slice(0, pair.indexOf('='))
+      const state = pair.slice(pair.indexOf('=') + 1).split('~')[0] ?? ''
+      const digest = Crypto.createHash('sha256').update(state).digest('hex')
+      return {
+        attributes,
+        cacheControl: response?.headers.get('cache-control'),
+        digest: location.searchParams.get('handoff') === digest,
+        location: `${location.origin}${location.pathname}?return_to=${location.searchParams.get('return_to')}`,
+        name: name === `__Secure-tempo-id-handoff.${digest.slice(0, 16)}`,
+        state: /^[\w-]{43}$/.test(state),
+        status: response?.status,
+      }
+    }
 
     expect({
-      attributes,
-      cacheControl: response?.headers.get('cache-control'),
-      digest:
-        location.searchParams.get('handoff') ===
-        Crypto.createHash('sha256').update(state).digest('hex'),
-      kept: states.slice(0, -1).map((entry) => entry === fresh),
-      location: `${location.origin}${location.pathname}?return_to=${location.searchParams.get('return_to')}`,
-      name: pair.slice(0, pair.indexOf('=')),
-      state: /^[\w-]{43}$/.test(state),
-      status: response?.status,
+      // A concurrent request, such as another tab's, sets a cookie of another name.
+      distinct:
+        first?.headers.get('set-cookie')?.split('=')[0] !==
+        second?.headers.get('set-cookie')?.split('=')[0],
+      first: read(first),
     }).toMatchInlineSnapshot(`
       {
-        "attributes": [
-          "Domain=tempo.xyz",
-          "Path=/",
-          "Max-Age=3600",
-          "HttpOnly",
-          "Secure",
-          "SameSite=Lax",
-        ],
-        "cacheControl": "no-store",
-        "digest": true,
-        "kept": [
-          true,
-        ],
-        "location": "https://tempo.com/login?return_to=https://wallet.tempo.xyz/activity?tab=1",
-        "name": "__Secure-tempo-id-handoff",
-        "state": true,
-        "status": 302,
+        "distinct": true,
+        "first": {
+          "attributes": [
+            "Domain=tempo.xyz",
+            "Path=/i/session/handoff/finish",
+            "Max-Age=3600",
+            "HttpOnly",
+            "Secure",
+            "SameSite=Lax",
+          ],
+          "cacheControl": "no-store",
+          "digest": true,
+          "location": "https://tempo.com/login?return_to=https://wallet.tempo.xyz/activity?tab=1",
+          "name": true,
+          "state": true,
+          "status": 302,
+        },
       }
     `)
   })
