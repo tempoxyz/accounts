@@ -2,13 +2,13 @@
  * The sign-in of a first-party app's page on Tempo ID's site, such as `wallet.tempo.xyz` for
  * `id.tempo.xyz`. A signed-out page leaves for the site proxy's sign-in page, such as
  * `tempo.com/login`, with the state of a session handoff. After the sign-in, Tempo ID returns to the
- * page with its session and its hint cookies, so the page authorizes through the session with no code
- * to redeem.
+ * page, which authorizes through the session with no code to redeem.
  *
- * A server starts the handoff itself: it keeps the state in a cookie on Tempo ID's account hint domain,
- * which the handoff's finish on Tempo ID's origin reads. So the browser loads the site's sign-in page
- * with no redirect through Tempo ID. A page's script starts at Tempo ID's handoff instead, which sets
- * the state on its own origin. Tempo ID returns only to a page of an enabled first-party app's origin.
+ * A server starts the handoff itself: it keeps the state in a cookie on the page's own host, and sends
+ * its digest to the sign-in page. So the browser loads the site's sign-in page with no redirect
+ * through Tempo ID. Tempo ID's finish keeps the session pending, and the page's authorization sends
+ * the state to take it. A page's script starts at Tempo ID's handoff instead, which sets the state on
+ * its own origin. Tempo ID returns only to a page of an enabled first-party app's origin.
  * The module imports only cookie names and hashing, so a server's entry adds no code of the instance.
  * @module
  */
