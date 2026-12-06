@@ -92,7 +92,8 @@ export declare namespace readsHints {
 /**
  * The name prefix of the state cookies of the session handoffs that a first-party app's server starts
  * with `Login.redirect`, on Tempo ID's account hint domain. Each cookie holds one state as
- * `<state>~<issued at, in seconds>`, under `<prefix>.<first 16 hex digits of the state's digest>`.
+ * `<state>~<issued at, in seconds>`, under `<prefix>.<slot>`, one of eight slots that the state's
+ * digest picks.
  * Tempo ID's handoff finish reads them beside its own state cookie.
  */
 export const handoff = '__Secure-tempo-id-handoff'

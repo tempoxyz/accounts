@@ -26,6 +26,9 @@ const sites: Readonly<Record<string, string>> = {
 /** Seconds that a handoff's state lasts, as Tempo ID's own state does. */
 const stateLifetime = 60 * 60
 
+/** The number of state cookies that a browser holds at most. */
+const stateSlots = 8
+
 /** The path of Tempo ID's handoff finish, the only path that receives a state cookie. */
 const finishPath = '/i/session/handoff/finish'
 
@@ -58,8 +61,8 @@ export function hinted(cookie: string) {
  * Returns a `302` response to Tempo ID's sign-in for a page request without Tempo ID's hint cookies,
  * and `undefined` for any other request. For a Tempo ID with a site proxy, such as `id.tempo.xyz`,
  * the response goes straight to the site's sign-in page and sets a state cookie of the handoff,
- * `__Secure-tempo-id-handoff.<digest prefix>`, on Tempo ID's account hint domain, for the handoff's
- * finish only. Any host under that domain can set such a cookie, so only Tempo's own hosts belong
+ * `__Secure-tempo-id-handoff.<slot>`, on Tempo ID's account hint domain, for the handoff's finish
+ * only. A browser holds at most eight such cookies. Any host under that domain can set such a cookie, so only Tempo's own hosts belong
  * under it. A server returns it in place of a signed-out page, so the
  * browser loads no page that only leaves. The hint cookies, `tempo-id-signed-in` and
  * `tempo-id-account`, mark a browser with a Tempo ID session, and Tempo ID sets them on its account
@@ -110,8 +113,9 @@ export function redirect(request: Request, options: redirect.Options = {}) {
       status: 302,
     })
 
-  // Each state has a cookie of its own, named by its digest, so concurrent sign-ins, such as one
-  // per tab, never overwrite another's. Only the handoff's finish receives the cookies.
+  // Each state takes one of a few cookie slots, picked by its digest, so concurrent sign-ins, such
+  // as one per tab, rarely overwrite another's, and the cookies stay bounded. Only the handoff's
+  // finish receives them. A finish without its state starts the sign-in again.
   const now = Math.floor(Date.now() / 1000)
   const state = Base64.fromBytes(crypto.getRandomValues(new Uint8Array(32)), {
     pad: false,
@@ -127,7 +131,7 @@ export function redirect(request: Request, options: redirect.Options = {}) {
     headers: {
       'cache-control': 'no-store',
       location: location.href,
-      'set-cookie': `${BackendCookie.handoff}.${digest.slice(0, 16)}=${state}~${now}; Domain=${domain}; Path=${finishPath}; Max-Age=${stateLifetime}; HttpOnly; Secure; SameSite=Lax`,
+      'set-cookie': `${BackendCookie.handoff}.${Number.parseInt(digest.slice(0, 2), 16) % stateSlots}=${state}~${now}; Domain=${domain}; Path=${finishPath}; Max-Age=${stateLifetime}; HttpOnly; Secure; SameSite=Lax`,
     },
     status: 302,
   })

@@ -66,13 +66,18 @@ describe('Login.redirect', () => {
     `)
   })
 
-  test("returns an uncached redirect to the site's sign-in page, with a new state in a cookie of its own for the handoff's finish", () => {
+  test("returns an uncached redirect to the site's sign-in page, with a new state in one of eight cookie slots for the handoff's finish", () => {
     const request = new Request('https://wallet.tempo.xyz/activity?tab=1', {
       headers: navigation,
     })
 
     const first = Login.redirect(request)
-    const second = Login.redirect(request)
+    const names = new Set(
+      Array.from(
+        { length: 256 },
+        () => Login.redirect(request)?.headers.get('set-cookie')?.split('=')[0],
+      ),
+    )
     const read = (response: Response | undefined) => {
       const location = new URL(response?.headers.get('location') ?? '')
       const [pair = '', ...attributes] = (
@@ -86,21 +91,20 @@ describe('Login.redirect', () => {
         cacheControl: response?.headers.get('cache-control'),
         digest: location.searchParams.get('handoff') === digest,
         location: `${location.origin}${location.pathname}?return_to=${location.searchParams.get('return_to')}`,
-        name: name === `__Secure-tempo-id-handoff.${digest.slice(0, 16)}`,
+        name:
+          name ===
+          `__Secure-tempo-id-handoff.${Number.parseInt(digest.slice(0, 2), 16) % 8}`,
         state: /^[\w-]{43}$/.test(state),
         status: response?.status,
       }
     }
 
     expect({
-      // A concurrent request, such as another tab's, sets a cookie of another name.
-      distinct:
-        first?.headers.get('set-cookie')?.split('=')[0] !==
-        second?.headers.get('set-cookie')?.split('=')[0],
+      // Requests, such as one per tab, spread over eight slots, so the cookies stay bounded.
+      names: names.size,
       first: read(first),
     }).toMatchInlineSnapshot(`
       {
-        "distinct": true,
         "first": {
           "attributes": [
             "Domain=tempo.xyz",
@@ -117,6 +121,7 @@ describe('Login.redirect', () => {
           "state": true,
           "status": 302,
         },
+        "names": 8,
       }
     `)
   })
