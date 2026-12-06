@@ -430,6 +430,32 @@ If the browser signs in to Tempo ID as another user, the app follows on the next
 
 Another user's session replaces the app's. On a page that requires an access key, both sessions end, and the next sign-in requests the access key. The same user keeps the app's session, with its access keys, as does a check that Tempo ID refuses. An app on another site receives no cookie, so no check runs.
 
+### Sign in with the session grant
+
+A [first-party app](https://github.com/tempoxyz/id/blob/main/docs/apps.md#first-party-apps) on Tempo ID's parent domain, such as `tempo.xyz`, signs a browser in with no redirect. Tempo ID sets the `__Secure-tempo-id-grant` cookie there while the browser holds a session, and only Tempo ID opens it. With `sessionGrant: true`, at a navigation without a session, <SourceLink name="authenticate" path="src/Accounts.ts">`handler.authenticate`</SourceLink> exchanges it with the [session grant](https://github.com/tempoxyz/id/blob/main/docs/backend-sign-in.md#session-grant), in either mode.
+
+The result is `session`, with `headers` that set the app's session cookie. The page renders signed in on the first request, and the app appends `headers` to its response. Without them, each navigation exchanges the grant again. A refused exchange, such as for an ended session, falls back to the redirect. After a sign-out from the app, no exchange runs until the next sign-in.
+
+The app needs backend sign-in, and the instance needs `clientSecret` or `clientAssertion`. A `required` page's `accessKey` must fit the [headless ceiling](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#headless-and-page-flows), since no page shows it. A `silent` page requests no access key. Pass the end user's address as `userIp`, so Tempo ID counts each user's exchanges in place of the app's. <SourceLink name="backend.exchange" path="src/plugins/backend.ts">`backend.exchange`</SourceLink> runs the same exchange in a route of the app's own.
+
+```ts [server.ts]
+app.use('*', async (c, next) => {
+  // [!code hl:start]
+  const result = await accounts.handler.authenticate(c.req.raw, {
+    sessionGrant: true,
+    userIp: c.req.header('cf-connecting-ip'),
+  })
+  // [!code hl:end]
+  if (result.type === 'response') return result.response
+  await next()
+  // [!code hl:start]
+  if (result.type === 'session' && result.headers)
+    for (const [name, value] of result.headers)
+      c.res.headers.append(name, value)
+  // [!code hl:end]
+})
+```
+
 ### Seal sign-ins in a cookie
 
 With `secret`, the plugin seals each redirect sign-in without an access key into its pending cookie, with AES-256-GCM. The start then writes nothing to the store. The callback passes the sign-in to the sessions, which redeem the code with their own client credentials. With `Sessions.durableObject`, the object's configuration holds them.

@@ -153,6 +153,181 @@ test.describe('redirect', () => {
     })
   })
 
+  test('rolls back the silent sign-in throttle when the start refuses a store in memory before leaving the page', async ({
+    capture,
+    page,
+  }) => {
+    const navigations: string[] = []
+    page.on('request', (request) => {
+      if (
+        request.isNavigationRequest() &&
+        request.url().startsWith(TempoId.url)
+      )
+        navigations.push(new URL(request.url()).pathname)
+    })
+    await page.goto(url)
+    await page.evaluate(() =>
+      sessionStorage.setItem('tempo-id-test:store', 'memory'),
+    )
+    await page.reload()
+
+    await test.step('refuses the silent sign-in before leaving the page', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Sign in silently' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: {
+          code: 'invalid_request',
+          name: 'Accounts.RequestError',
+          status: 0,
+        },
+      })
+      expect(page.url()).toBe(url)
+      expect(navigations).toEqual([])
+      await capture('refused')
+    })
+
+    await test.step('tries silently once the tab switches back to the default store', async () => {
+      await page.evaluate(() =>
+        sessionStorage.removeItem('tempo-id-test:store'),
+      )
+      await page.reload()
+      await Playwright.start(page, { name: 'Sign in silently' })
+
+      await page.waitForURL(`${url}?*`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(page.locator('#failure')).toHaveCount(0)
+      expect(page.url()).toBe(url)
+      expect(navigations).toEqual(['/oauth2/authorize'])
+      await capture('signed out')
+    })
+  })
+
+  test('throttles a silent sign-in after a failed pushed authorization request', async ({
+    capture,
+    errors,
+    page,
+  }) => {
+    let parRequests = 0
+    await page.goto(url)
+    await page.evaluate(() => sessionStorage.setItem('tempo-id-test:par', '1'))
+    await page.reload()
+    await page.route(`${TempoId.url}/oauth2/par`, (route) => {
+      if (route.request().method() !== 'POST') return route.continue()
+      parRequests += 1
+      return route.fulfill({
+        headers: {
+          'access-control-allow-credentials': 'true',
+          'access-control-allow-origin': new URL(url).origin,
+        },
+        json: {
+          error: 'server_error',
+          error_description: 'temporarily unavailable',
+        },
+        status: 503,
+      })
+    })
+
+    await test.step('rejects when the pushed authorization request fails', async () => {
+      expect(
+        await Playwright.run(page, { name: 'Sign in silently' }),
+      ).toMatchObject({
+        state: 'rejected',
+        value: {
+          code: 'server_error',
+          name: 'Accounts.RequestError',
+          status: 503,
+        },
+      })
+      expect(parRequests).toBe(1)
+      expect(page.url()).toBe(url)
+      expect(errors.splice(0)).toEqual([
+        expect.stringContaining('status of 503'),
+      ])
+      await capture('par failed')
+    })
+
+    await test.step('sends no second pushed request from the same tab within the retry window', async () => {
+      const outcome = await Playwright.run(page, { name: 'Sign in silently' })
+
+      expect(outcome).toEqual({ state: 'fulfilled', value: null })
+      expect(parRequests).toBe(1)
+      expect(page.url()).toBe(url)
+      await capture('throttled')
+    })
+  })
+
+  test('marks the silent sign-in throttle at the issuer that the request goes to when the app changes url during the start', async ({
+    capture,
+    page,
+  }) => {
+    const navigations: string[] = []
+    page.on('request', (request) => {
+      if (request.isNavigationRequest() && !request.url().startsWith(url))
+        navigations.push(request.url())
+    })
+    await page.goto(url)
+
+    await test.step('leaves for the Tempo ID of the mark, and returns signed out', async () => {
+      await Playwright.start(page, {
+        name: 'Sign in silently, then move Tempo ID',
+      })
+
+      await page.waitForURL(`${url}?*`)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(page.locator('#failure')).toHaveCount(0)
+      expect(page.url()).toBe(url)
+      expect(
+        navigations.map((navigation) => new URL(navigation).origin),
+      ).toEqual([new URL(TempoId.url).origin])
+      await capture('signed out')
+    })
+
+    await test.step('holds the mark only at that Tempo ID', async () => {
+      const keys = await page.evaluate(() =>
+        Object.keys(sessionStorage).filter((key) =>
+          key.startsWith('tempo-id:silent:'),
+        ),
+      )
+
+      expect(
+        keys.map((key) => JSON.parse(key.slice('tempo-id:silent:'.length))[0]),
+      ).toEqual([new URL(TempoId.url).origin])
+      await capture('marked')
+    })
+  })
+
+  test('sends the redirect URI that the app sets while a silent sign-in reads the store', async ({
+    capture,
+    page,
+  }) => {
+    const authorizations: URL[] = []
+    await page.goto(url)
+    await page.route(
+      (requested) =>
+        requested.href.startsWith(`${TempoId.url}/oauth2/authorize?`),
+      (route) => {
+        authorizations.push(new URL(route.request().url()))
+        return route.abort()
+      },
+    )
+
+    await test.step('leaves for Tempo ID with the changed redirect URI', async () => {
+      await Playwright.start(page, {
+        name: 'Sign in silently, then change the redirect URI',
+      })
+
+      await expect.poll(() => authorizations.length).toBe(1)
+      expect(
+        authorizations.map((authorization) => [
+          authorization.searchParams.get('prompt'),
+          authorization.searchParams.get('redirect_uri'),
+        ]),
+      ).toEqual([['none', `${url}?moved=1`]])
+      await capture('authorization')
+    })
+  })
+
   test('surfaces login_required at the return of an interactive redirect, even with another silent ticket in sessionStorage', async ({
     capture,
     page,
@@ -719,6 +894,60 @@ test.describe('redirect', () => {
       await expect(page.locator('#status')).toHaveText('signedOut')
       await expect(page.locator('#failure')).toHaveCount(0)
       await capture('signed out')
+    })
+  })
+
+  test('requests the code of the redirect at the click, beside the reads of a store over a network', async ({
+    capture,
+    page,
+  }) => {
+    // Each command of the page's Redis takes 200 ms in each direction, as on a network.
+    await page.addInitScript(() => {
+      sessionStorage.setItem('tempo-id-test:store', 'redis')
+      document.addEventListener(
+        'click',
+        () => {
+          ;(globalThis as { clicked?: number }).clicked ??= performance.now()
+        },
+        { capture: true },
+      )
+    })
+    await page.goto(`${url}?accessKey=false`)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    // The time from the click to the first request of the redirect's code, in milliseconds.
+    const elapsed = () =>
+      page.evaluate(() => {
+        const [first] = performance
+          .getEntriesByType('resource')
+          .filter((entry) => /\/redirect-[\w-]+\.js$/.test(entry.name))
+        const { clicked } = globalThis as { clicked?: number }
+        return first && clicked !== undefined ? first.startTime - clicked : null
+      })
+
+    await test.step('requests the code before the reads of the store answer', async () => {
+      // The page loads no code of the redirect before the click, so the click starts the request.
+      const before = await page.evaluate(
+        () =>
+          performance
+            .getEntriesByType('resource')
+            .filter((entry) => /\/redirect-[\w-]+\.js$/.test(entry.name))
+            .length,
+      )
+      await Playwright.start(page, { name: 'Sign in' })
+      // The page leaves for Tempo ID after the reads, so the poll keeps the one read it takes.
+      let measured: number | null = null
+      await expect
+        .poll(async () => {
+          measured = await elapsed()
+          return measured
+        })
+        .not.toBeNull()
+
+      expect(before).toBe(0)
+      expect(measured).toBeGreaterThanOrEqual(0)
+      expect(measured).toBeLessThan(200)
+      await page.waitForURL(`${TempoId.url}/**`)
+      await capture('Tempo ID')
     })
   })
 
