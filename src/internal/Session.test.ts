@@ -6,6 +6,8 @@
  */
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
+import * as Esbuild from 'esbuild'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Fs from 'node:fs/promises'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
@@ -3177,6 +3179,113 @@ describe('create', () => {
       }
     `)
   })
+
+  test('restores and expires a session with an access key in a runtime without `WeakRef`', async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'browser',
+      stdin: {
+        contents: [
+          "import { DurableObject } from 'cloudflare:workers'",
+          "import * as Session from '../Session.ts'",
+          "import * as DurableObjectStore from '../stores/DurableObject.ts'",
+          "import { create } from './Session.ts'",
+          'export class STORE extends DurableObject {',
+          '  store = DurableObjectStore.create(this.ctx.storage)',
+          '  alarm() { return this.store.alarm() }',
+          '  async fetch(request) {',
+          "    if (new URL(request.url).pathname === '/read') return Response.json(this.read())",
+          '    const store = this.store',
+          '    const name = \'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",42431]\'',
+          '    const now = Date.now()',
+          '    const ousd = "0x20c0000000000000000000006a37DA5C996874BE"',
+          '    const make = (expirySeconds) => Session.from({',
+          '      accessKey: {',
+          "        account: '0x1111111111111111111111111111111111111111',",
+          '        chainId: 42431,',
+          '        keyAuthorization: {',
+          "          address: '0x2222222222222222222222222222222222222222',",
+          "          chainId: '0xa5bf',",
+          "          expiry: '0x' + expirySeconds.toString(16),",
+          "          keyId: '0x2222222222222222222222222222222222222222',",
+          "          keyType: 'secp256k1',",
+          '          limits: [{ limit: "0x5f5e100", token: ousd }],',
+          "          signature: { r: '0x1', s: '0x2', type: 'secp256k1', yParity: '0x0' },",
+          '        },',
+          '        lifetime: 86400,',
+          "        privateKey: '0x0000000000000000000000000000000000000000000000000000000000000001',",
+          '      },',
+          "      accessToken: 'access-token',",
+          '      expiresAt: now + 3_600_000,',
+          "      refreshToken: 'refresh-token',",
+          "      user: { email: 'user@example.com', id: 'user_1' },",
+          '    })',
+          '    await store.setItem(name, { state: { session: make(Math.floor(now / 1000) + 86_400) }, version: 0 })',
+          '    const restored = create({ chainId: () => 42431, enabled: true, name, signOut: () => Promise.resolve(), store })',
+          '    const live = await restored.load()',
+          '    const restoredStatus = restored.status.get().status',
+          '    await restored.signOut()',
+          '    const signedOutStatus = restored.status.get().status',
+          '    await store.setItem(name, { state: { session: make(Math.ceil((Date.now() + 1_200) / 1000)) }, version: 0 })',
+          '    const expiring = create({ chainId: () => 42431, enabled: true, name, signOut: () => Promise.resolve(), store })',
+          '    await expiring.load()',
+          '    const beforeExpiry = expiring.status.get().status',
+          '    this.read = () => ({ afterExpiry: expiring.status.get().status })',
+          '    return Response.json({',
+          '      beforeExpiry,',
+          '      restoredStatus,',
+          '      signedOutStatus,',
+          '      user: live?.user?.email,',
+          '      weakRef: typeof WeakRef,',
+          '    })',
+          '  }',
+          '}',
+          'export default {',
+          "  fetch: (request, env) => env.STORE.get(env.STORE.idFromName('store')).fetch(request),",
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const miniflare = new Miniflare(
+      convertV4MiniflareOptions({
+        compatibilityDate: '2025-01-01',
+        compatibilityFlags: ['nodejs_compat'],
+        durableObjects: { STORE: { className: 'STORE', useSQLite: true } },
+        modules: true,
+        script: output.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => miniflare.dispose())
+
+    const response = await miniflare.dispatchFetch('http://localhost/')
+    const result = (await response.json()) as unknown
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "beforeExpiry": "signedIn",
+        "restoredStatus": "signedIn",
+        "signedOutStatus": "signedOut",
+        "user": "user@example.com",
+        "weakRef": "undefined",
+      }
+    `)
+
+    await expect
+      .poll(
+        async () =>
+          (await (
+            await miniflare.dispatchFetch('http://localhost/read')
+          ).json()) as unknown,
+        { timeout: 5_000 },
+      )
+      .toEqual({ afterExpiry: 'signedOut' })
+  }, 30_000)
 })
 
 describe('toChain', () => {
