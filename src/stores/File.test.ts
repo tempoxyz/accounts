@@ -11,6 +11,8 @@ import * as Path from 'node:path'
 import { WebCryptoP256 } from 'ox'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as CliStore from '../internal/CliStore.js'
+import * as Node from '../internal/Node.js'
 import * as Session from '../Session.js'
 import * as File from './File.js'
 
@@ -568,6 +570,80 @@ describe('Store.file', () => {
     ).toMatchInlineSnapshot(`[]`)
   })
 
+  test('behavior: a relative path under a working directory whose name is not UTF-8 throws, and writes no file', async () => {
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    // The working directory is the byte 0xff, which decodes as U+FFFD, beside a folder that U+FFFD names.
+    const bad = Buffer.concat([
+      Buffer.from(`${directory}/`),
+      Buffer.from([0xff]),
+    ])
+    await Fs.mkdir(bad)
+    await Fs.mkdir(Path.join(directory, '\uFFFD'))
+    await Fs.symlink(bad, Path.join(directory, 'link'))
+    const cwd = process.cwd()
+    process.chdir(Path.join(directory, 'link'))
+    const error = (() => {
+      try {
+        File.create('store.json')
+        return undefined
+      } catch (error) {
+        return error
+      } finally {
+        process.chdir(cwd)
+      }
+    })()
+    const files = {
+      bad: await Fs.readdir(bad),
+      other: await Fs.readdir(Path.join(directory, '\uFFFD')),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(error).toBeInstanceOf(File.WorkingDirectoryError)
+    expect((error as Error).message).toMatchInlineSnapshot(
+      `"Relative path: store.json needs an absolute path, since the name of the working directory is not UTF-8."`,
+    )
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "bad": [],
+        "other": [],
+      }
+    `)
+  })
+
+  test('behavior: a relative path names the file of the working directory at creation, also after the program changes it', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const cwd = process.cwd()
+    process.chdir(directory)
+    const store = File.create('store.json')
+    await store.setItem('session', 'session-1')
+
+    process.chdir(other)
+    const value = await store.getItem('session')
+    await store.setItem('chain', 'chain-1')
+    process.chdir(cwd)
+    const files = {
+      directory: await Fs.readdir(directory),
+      other: await Fs.readdir(other),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+    await Fs.rm(other, { force: true, recursive: true })
+
+    expect({ files, value }).toMatchInlineSnapshot(`
+      {
+        "files": {
+          "directory": [
+            "store.json",
+          ],
+          "other": [],
+        },
+        "value": "session-1",
+      }
+    `)
+  })
+
   test('behavior: a sign-out of one instance empties the session of the other instances in the process on the file, of one store or of another store of its path', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
@@ -792,5 +868,394 @@ describe('Store.file', () => {
     expect(error).toMatchInlineSnapshot(`undefined`)
 
     await Fs.rm(directory, { force: true, recursive: true })
+  })
+
+  test('behavior: lock removes the lock file of a `~/` path under a relative `HOME` after its hold changes the working directory', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const before = process.env.HOME
+    const cwd = process.cwd()
+    process.chdir(directory)
+    process.env.HOME = 'home'
+    try {
+      const store = File.create('~/store.json')
+      await store.lock!('session', () => {
+        process.chdir(other)
+        return Promise.resolve()
+      })
+    } finally {
+      process.chdir(cwd)
+      if (before === undefined) delete process.env.HOME
+      else process.env.HOME = before
+    }
+    const names = await Fs.readdir(Path.join(directory, 'home'))
+    await Fs.rm(directory, { force: true, recursive: true })
+    await Fs.rm(other, { force: true, recursive: true })
+
+    expect(
+      names.filter((name) => name.endsWith('.lock')),
+    ).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('behavior: the store of a `cli:` instance under a relative `TEMPO_HOME` keeps the file of its creation after the CLI changes the working directory', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const before = process.env.TEMPO_HOME
+    const cwd = process.cwd()
+    process.chdir(directory)
+    process.env.TEMPO_HOME = '.tempo'
+    try {
+      const store = CliStore.get('cli:acme-deploy')!
+      process.chdir(other)
+      await store.setItem('session', 'session-1')
+    } finally {
+      process.chdir(cwd)
+      if (before === undefined) delete process.env.TEMPO_HOME
+      else process.env.TEMPO_HOME = before
+    }
+    const files = {
+      directory: (await Fs.readdir(directory, { recursive: true })).sort(),
+      other: (await Fs.readdir(other, { recursive: true })).sort(),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+    await Fs.rm(other, { force: true, recursive: true })
+
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "directory": [
+          ".tempo",
+          ".tempo/id",
+          ".tempo/id/store.json",
+        ],
+        "other": [],
+      }
+    `)
+  })
+
+  test('behavior: the store of a `cli:` instance under a relative `TEMPO_HOME` and a working directory whose name is not UTF-8 fails each call, also after the CLI changes the working directory', async () => {
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    // The working directory is the byte 0xff, which decodes as U+FFFD, beside a folder that U+FFFD names.
+    const bad = Buffer.concat([
+      Buffer.from(`${directory}/`),
+      Buffer.from([0xff]),
+    ])
+    await Fs.mkdir(bad)
+    await Fs.mkdir(Path.join(directory, '\uFFFD'))
+    await Fs.symlink(bad, Path.join(directory, 'link'))
+    const before = process.env.TEMPO_HOME
+    const cwd = process.cwd()
+    process.chdir(Path.join(directory, 'link'))
+    process.env.TEMPO_HOME = '.tempo'
+    const error = await (async () => {
+      try {
+        const store = CliStore.get('cli:acme-deploy')!
+        process.chdir(other)
+        await store.setItem('session', 'session-1')
+        return undefined
+      } catch (error) {
+        return error
+      } finally {
+        process.chdir(cwd)
+        if (before === undefined) delete process.env.TEMPO_HOME
+        else process.env.TEMPO_HOME = before
+      }
+    })()
+    const files = {
+      bad: await Fs.readdir(bad),
+      other: await Fs.readdir(other),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+    await Fs.rm(other, { force: true, recursive: true })
+
+    expect(error).toBeInstanceOf(File.WorkingDirectoryError)
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "bad": [],
+        "other": [],
+      }
+    `)
+  })
+
+  test('behavior: a path keeps its `..` after a symlink, so the OS follows the symlink first', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.mkdir(Path.join(directory, 'q', 'sub'), { recursive: true })
+    await Fs.symlink(
+      Path.join(directory, 'q', 'sub'),
+      Path.join(directory, 'p', 'link'),
+    )
+    const store = File.create(`${directory}/p/link/../store.json`)
+    await store.setItem('session', 'session-1')
+    const files = {
+      p: (await Fs.readdir(Path.join(directory, 'p'))).sort(),
+      q: (await Fs.readdir(Path.join(directory, 'q'))).sort(),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "p": [
+          "link",
+        ],
+        "q": [
+          "store.json",
+          "sub",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: a `~/` path folds its `..` in the home directory, as before, also after a symlink', async () => {
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    await Fs.mkdir(Path.join(directory, 'home'))
+    await Fs.mkdir(Path.join(directory, 'q', 'sub'), { recursive: true })
+    await Fs.symlink(
+      Path.join(directory, 'q', 'sub'),
+      Path.join(directory, 'home', 'link'),
+    )
+    const before = process.env.HOME
+    process.env.HOME = Path.join(directory, 'home')
+    try {
+      await File.create('~/link/../store.json').setItem('session', 'session-1')
+    } finally {
+      if (before === undefined) delete process.env.HOME
+      else process.env.HOME = before
+    }
+    const files = {
+      home: (await Fs.readdir(Path.join(directory, 'home'))).sort(),
+      q: (await Fs.readdir(Path.join(directory, 'q'))).sort(),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(files).toMatchInlineSnapshot(`
+      {
+        "home": [
+          "link",
+          "store.json",
+        ],
+        "q": [
+          "sub",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: the connection key of a path through a folder whose name is not UTF-8 names no other folder', async () => {
+    const node = { Os, Path }
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    // A folder whose name is the byte 0xff, which decodes as U+FFFD, beside a folder that U+FFFD names.
+    await Fs.mkdir(
+      Buffer.concat([Buffer.from(`${directory}/`), Buffer.from([0xff])]),
+    )
+    await Fs.mkdir(Path.join(directory, '\uFFFD'))
+    await Fs.mkdir(Path.join(directory, 'other'))
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.symlink(
+      Buffer.concat([Buffer.from(`${directory}/`), Buffer.from([0xff])]),
+      Path.join(directory, 'p', 'bad'),
+    )
+    await Fs.symlink(
+      Path.join(directory, 'other'),
+      Path.join(directory, '\uFFFD', 'x'),
+    )
+    const key = (path: string) => Node.resolve(`${directory}/${path}`, node)
+    const other = key('p/bad/x/store.json') === key('other/store.json')
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(other).toBe(false)
+  })
+
+  test('behavior: a `..` after a symlink to a folder whose name is not UTF-8 keys the parent of its target', async () => {
+    const node = { Os, Path }
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    // `p/bad` links to `q/<0xff>`, so `p/bad/..` is `q` for the OS.
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.mkdir(Path.join(directory, 'q'))
+    await Fs.mkdir(
+      Buffer.concat([Buffer.from(`${directory}/q/`), Buffer.from([0xff])]),
+    )
+    await Fs.symlink(
+      Buffer.concat([Buffer.from(`${directory}/q/`), Buffer.from([0xff])]),
+      Path.join(directory, 'p', 'bad'),
+    )
+    const key = (path: string) => Node.resolve(`${directory}/${path}`, node)
+    const keys = {
+      q: key('p/bad/../store.json') === key('q/store.json'),
+      p: key('p/bad/../store.json') === key('p/store.json'),
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(keys).toMatchInlineSnapshot(`
+      {
+        "p": false,
+        "q": true,
+      }
+    `)
+  })
+
+  test('behavior: a `~/` path with a second separator stays in the home directory', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const before = process.env.HOME
+    process.env.HOME = directory
+    try {
+      const store = File.create('~//store.json')
+      await store.setItem('session', 'session-1')
+      expect(await store.getItem('session')).toBe('session-1')
+    } finally {
+      if (before === undefined) delete process.env.HOME
+      else process.env.HOME = before
+    }
+    const names = await Fs.readdir(directory)
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(names).toMatchInlineSnapshot(`
+      [
+        "store.json",
+      ]
+    `)
+  })
+
+  test('behavior: a Windows path with a drive and no separator resolves against the working directory of its drive', () => {
+    const path = Node.absolute('C:store.json', { Os, Path: Path.win32 })
+
+    expect({
+      drives: path.split('C:').length - 1,
+      file: path.endsWith('\\store.json'),
+    }).toMatchInlineSnapshot(`
+      {
+        "drives": 1,
+        "file": true,
+      }
+    `)
+  })
+
+  test('behavior: a write removes a stale temporary file of a path with a `..` after a symlink', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.mkdir(Path.join(directory, 'q', 'sub'), { recursive: true })
+    await Fs.symlink(
+      Path.join(directory, 'q', 'sub'),
+      Path.join(directory, 'p', 'link'),
+    )
+    const temporary = Path.join(
+      directory,
+      'q',
+      `store.json.${crypto.randomUUID()}.tmp`,
+    )
+    await Fs.writeFile(temporary, '{}')
+    await Fs.utimes(temporary, new Date(0), new Date(0))
+    const store = File.create(`${directory}/p/link/../store.json`)
+    await store.setItem('session', 'session-1')
+    const names = (await Fs.readdir(Path.join(directory, 'q'))).sort()
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect(names).toMatchInlineSnapshot(`
+      [
+        "store.json",
+        "sub",
+      ]
+    `)
+  })
+
+  test("behavior: the connection key of a path names the file that the OS opens, after an ordinary folder's `..` and a symlink's, also before a write creates a folder of the path, and keeps the name of a symlinked file, which a write replaces", async () => {
+    const node = { Os, Path }
+    const directory = await Fs.realpath(
+      await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    await Fs.mkdir(Path.join(directory, 'p'))
+    await Fs.mkdir(Path.join(directory, 'q', 'sub'), { recursive: true })
+    await Fs.symlink(
+      Path.join(directory, 'q', 'sub'),
+      Path.join(directory, 'p', 'link'),
+    )
+    const key = (path: string) => Node.resolve(`${directory}/${path}`, node)
+    const keys = {
+      dot: key('p//./store.json') === key('p/store.json'),
+      folder: key('p/../store.json') === key('store.json'),
+      link: key('p/link/../store.json') === key('q/store.json'),
+      linked: key('p/link/store.json') === key('q/sub/store.json'),
+      missing: key('p/new/../store.json') === key('p/store.json'),
+    }
+    // A write creates the missing folder, so the key of a symlink after its `..` stays the same.
+    const created = key('p/new/../link/store.json')
+    await File.create(`${directory}/p/new/../link/store.json`).setItem(
+      'session',
+      'session-1',
+    )
+    const mkdir = {
+      created: (await Fs.stat(Path.join(directory, 'p', 'new'))).isDirectory(),
+      same: key('p/new/../link/store.json') === created,
+      target: created === key('q/sub/store.json'),
+    }
+    // A write renames a new file over a symlinked file, so the key of the file stays its own.
+    await Fs.writeFile(Path.join(directory, 'q', 'target.json'), '{}')
+    await Fs.symlink(
+      Path.join(directory, 'q', 'target.json'),
+      Path.join(directory, 'p', 'store.json'),
+    )
+    const before = key('p/store.json')
+    await File.create(`${directory}/p/store.json`).setItem(
+      'session',
+      'session-1',
+    )
+    const file = {
+      replaced: !(
+        await Fs.lstat(Path.join(directory, 'p', 'store.json'))
+      ).isSymbolicLink(),
+      same: key('p/store.json') === before,
+    }
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect({ ...keys, file, mkdir }).toMatchInlineSnapshot(`
+      {
+        "dot": true,
+        "file": {
+          "replaced": true,
+          "same": true,
+        },
+        "folder": true,
+        "link": true,
+        "linked": true,
+        "missing": true,
+        "mkdir": {
+          "created": true,
+          "same": true,
+          "target": true,
+        },
+      }
+    `)
+  })
+
+  test('behavior: on Windows, the connection key of a path folds its `..` and names its root with `\\` for each spelling', () => {
+    const node = { Os, Path: Path.win32 }
+
+    expect({
+      drive:
+        Node.resolve('C:/x/store.json', node) ===
+        Node.resolve('C:\\x\\store.json', node),
+      parent:
+        Node.resolve('C:\\a\\..\\store.json', node) ===
+        Node.resolve('C:\\store.json', node),
+      unc: Node.resolve('//server/share/store.json', node),
+      uncDoubled:
+        Node.resolve('//server//share/store.json', node) ===
+        Node.resolve('//server/share/store.json', node),
+    }).toMatchInlineSnapshot(`
+      {
+        "drive": true,
+        "parent": true,
+        "unc": "\\\\server\\share\\store.json",
+        "uncDoubled": true,
+      }
+    `)
   })
 })
