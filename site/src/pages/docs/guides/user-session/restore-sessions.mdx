@@ -234,7 +234,7 @@ export const accounts = Accounts.create({ chain: 'testnet' })
 
 <SourceLink name="getSession.reauthorize" path="src/internal/Core.ts">`reauthorize: true`</SourceLink> renews a missing or expired session from the browser's Tempo ID session, with no prompt. The call returns `undefined` if only an interactive sign-in can renew it, so the page shows its sign-in.
 
-Outside a browser, some instances receive `undefined` with no request. A CLI without <SourceLink name="Config.redirectUri" path="src/Accounts.ts">`redirectUri`</SourceLink> signs in again with the device grant. A native app whose `redirectUri` has a custom scheme signs in again in an authentication sheet.
+Some instances receive `undefined` with no request, and their status stays `signedOut`. A third-party app signs in again on an approval page. A CLI without <SourceLink name="Config.redirectUri" path="src/Accounts.ts">`redirectUri`</SourceLink> signs in again with the device grant. A native app whose `redirectUri` has a custom scheme signs in again in an authentication sheet.
 
 :::code-group
 

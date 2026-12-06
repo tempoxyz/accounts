@@ -4200,6 +4200,50 @@ describe('session.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('keeps the status `signedOut`, with no `pending` and no request, at `reauthorize` where no authorization runs, such as for a third-party client ID or outside a page', async () => {
+    const requests: string[] = []
+    const create = (options: { clientId: string; redirectUri?: string }) =>
+      Accounts.create({
+        chain: 42431,
+        fetch: (input, init) => {
+          requests.push(String(input))
+          return globalThis.fetch(input, init)
+        },
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+        ...options,
+      })
+    const instances = {
+      native: create({
+        clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+        redirectUri: 'myapp://callback',
+      }),
+      noPage: create({ clientId: 'https://app.example.com' }),
+      thirdParty: create({ clientId: 'http://localhost:5190' }),
+    }
+    const statuses: Record<string, string[]> = {}
+    for (const [name, accounts] of Object.entries(instances)) {
+      await accounts.session.get()
+      statuses[name] = []
+      accounts.session.status.subscribe((status) =>
+        statuses[name]!.push(status.status),
+      )
+    }
+
+    // A page that shows its sign-in renders no restore screen for a call that sends no request.
+    for (const accounts of Object.values(instances))
+      await accounts.session.get({ reauthorize: true })
+
+    expect(statuses).toMatchInlineSnapshot(`
+      {
+        "native": [],
+        "noPage": [],
+        "thirdParty": [],
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test('authorizes once for two instances on one store that restore together, and the later one returns the earlier one’s session', async () => {
     const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
     const store = Store.memory()
