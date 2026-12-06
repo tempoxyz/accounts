@@ -11,6 +11,7 @@ import * as Actions from './Actions.js'
 import { RequestError, SupersededError } from '../Accounts.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as Login from './Login.js'
 import * as Permissions from '../Permissions.js'
 import type * as Plugin from '../Plugin.js'
 import * as Request from './Request.js'
@@ -151,6 +152,8 @@ export async function runAuthorize(
   // The authorization reads the browser's Tempo ID session, which a sign-in that completes first
   // replaces, so that sign-in overtakes it.
   const change = parameters.change ?? context.session.change({ restore: true })
+  // Whether the authorization sends a handoff state of the page, which it reads before the request.
+  const stated = Login.states(Login.read()).length > 0
   // The renewal of an access key that the sign-in named requests its permissions again, for the
   // same lifetime, so the session keeps an access key. It names the expired access key's account,
   // so Tempo ID refuses it for another user, and a renewal for another account requests none.
@@ -237,6 +240,10 @@ export async function runAuthorize(
       })
   if (result instanceof RequestError) return result
   if (!result) {
+    // An authorization that sent a handoff state found that state stale, not the held session
+    // ended, so the held session stays. A page that returns from a handoff authorizes over a saved
+    // session for the state alone.
+    if (held && stated) return undefined
     // Another tab's sign-in that the store holds stays, so the empty result clears only this
     // instance's earlier session. An overtaken change commits nothing, so it adopts nothing either,
     // which a sign-out in progress would then keep.

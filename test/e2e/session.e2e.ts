@@ -12,12 +12,16 @@ import * as Chain from '../Chain.js'
 import * as Playwright from '../Playwright.js'
 import { expect, test } from '../Playwright.js'
 import * as TempoId from '../TempoId.js'
+import * as Web from '../Web.js'
 
 /** The URL of the dialog page. */
 const url = `${Apps.web.url}${Apps.web.paths.dialog}`
 
 /** The URL of the dialog page whose `useSession` authorizes nothing at a mount. */
 const passive = `${url}?reauthorize=0`
+
+/** A state cookie of a handoff to Tempo ID's sign-in, whose sign-in Tempo ID holds no record of. */
+const handoffCookie = `__Host-tempo-id-login.0=${'a'.repeat(43)}; Path=/; Secure; SameSite=Lax`
 
 /** The URL of Tempo ID's token endpoint. */
 const tokenUrl = `${TempoId.url}/oauth2/token`
@@ -784,6 +788,69 @@ test.describe('useSession', () => {
       await expect(page.locator('#history')).toHaveText('pending signedOut')
       expect(requests).toEqual([])
       await capture('reloaded')
+    })
+  })
+
+  test('stays signed out at a page load after a sign-out of the app alone that a handoff state preceded', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+
+    await test.step('signs out of the app alone over a handoff state', async () => {
+      await page.evaluate((cookie) => {
+        document.cookie = cookie
+      }, handoffCookie)
+      await Playwright.run(page, { name: 'Sign out' })
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+    })
+
+    await test.step('requests no token at the next page load', async () => {
+      const requests = grants(page)
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedOut')
+      expect(requests).toEqual([])
+      await capture('reloaded')
+    })
+  })
+
+  test('keeps the saved session at a page load whose stale handoff state finds no Tempo ID session', async ({
+    capture,
+    code,
+    context,
+    email,
+    errors,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+
+    await test.step('loads with a stale handoff state after the Tempo ID session ends', async () => {
+      await context.clearCookies({ domain: new URL(TempoId.url).hostname })
+      await page.evaluate((cookie) => {
+        document.cookie = cookie
+      }, handoffCookie)
+      const refused = page.waitForResponse(`${TempoId.url}/v1/authorize`)
+      await page.reload()
+
+      expect((await refused).status()).toBe(401)
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      expect(errors.splice(0)).toEqual([Web.consoleErrors[401]])
+      await capture('stale handoff state')
+    })
+
+    await test.step('keeps the session in the store for the next page load', async () => {
+      await context.clearCookies({ name: /^__Host-tempo-id-login\./ })
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
+      await expect(page.locator('#email')).toHaveText(email)
+      await capture('kept')
     })
   })
 

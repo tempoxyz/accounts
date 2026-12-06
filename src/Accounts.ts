@@ -3460,7 +3460,8 @@ export function create<
               const loaded = await context.session.load()
               if (loaded) {
                 if (!handoff) return loaded
-                // A stale state, whose sign-in Tempo ID no longer holds, keeps the saved session.
+                // A stale state, whose sign-in Tempo ID no longer holds, keeps the saved session,
+                // since an authorization that sends a state and finds no session empties none.
                 return (await fn().catch(() => undefined)) ?? loaded
               }
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
@@ -3739,6 +3740,11 @@ export function create<
     if (options.everywhere && ClientId.thirdParty(config.clientId))
       throw new EverywhereNotAllowedError()
     discardPay()
+    // A handoff state from before the sign-out belongs to no later sign-in, so no restore
+    // authorizes it over the signed-out mark.
+    const cookie = typeof document === 'undefined' ? '' : document.cookie
+    for (const { name } of BackendCookie.logins(cookie))
+      document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
     const before = (async () => {
