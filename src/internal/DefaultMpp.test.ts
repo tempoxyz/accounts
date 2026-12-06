@@ -3,26 +3,14 @@
  * `accounts/mpp` in its worker, so its first load is still pending while the session changes.
  * @module
  */
-import * as Http from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
-import { afterEach, describe, expect, test } from 'vite-plus/test'
+import { describe, expect, test } from 'vite-plus/test'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as DefaultAccounts from './DefaultAccounts.js'
-
-const servers: Http.Server[] = []
-
-afterEach(async () => {
-  await Promise.all(
-    servers
-      .splice(0)
-      .map((server) => new Promise((resolve) => server.close(resolve))),
-  )
-})
 
 /** Returns a session of `id` whose access key spends any token on Tempo testnet. */
 async function signedIn(id: string) {
@@ -49,14 +37,6 @@ async function signedIn(id: string) {
 
 describe('DefaultMpp', () => {
   test('sends no request of a fetch or MCP call that started before a sign-out and another sign-in during the first load', async () => {
-    const requests: string[] = []
-    const server = Http.createServer((request, response) => {
-      requests.push(request.url ?? '')
-      response.end('ok')
-    })
-    servers.push(server)
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const { port } = server.address() as AddressInfo
     const accounts = DefaultAccounts.create({
       chain: 42431,
       clientId: 'example',
@@ -82,7 +62,8 @@ describe('DefaultMpp', () => {
       },
     }
 
-    const fetched = accounts.fetch(`http://127.0.0.1:${port}/paid`).then(
+    // Nothing listens at the discard port, so a sent request rejects with a network error.
+    const fetched = accounts.fetch('http://127.0.0.1:9/paid').then(
       () => 'sent',
       (error: Error) => error.name,
     )
@@ -100,14 +81,12 @@ describe('DefaultMpp', () => {
     expect({
       called: await called,
       fetched: await fetched,
-      requests,
       session: (await accounts.session.get())?.user?.id,
       tools,
     }).toMatchInlineSnapshot(`
       {
         "called": "Accounts.SignedOutError",
         "fetched": "Accounts.SignedOutError",
-        "requests": [],
         "session": "user_2",
         "tools": [],
       }
