@@ -315,10 +315,11 @@ export async function refresh(
             throw late
           firstSentAt ??= Date.now()
           attemptDispatched = true
-          // Every attempt waits until one deadline after the first, so a slow answer still arrives,
-          // and an attempt that the deadline aborts leaves no time for a resend.
-          const timeoutStart = Math.min(firstSentAt, openedAt ?? firstSentAt)
-          return timeoutStart + Api.refreshTimeout - Date.now()
+          // Every attempt waits until one deadline after the first fetch, so a slow answer still
+          // arrives, and an attempt that the deadline aborts leaves no time for a resend. The
+          // deadline starts at the fetch, so a slow write of the pending rotation takes no time from
+          // the first answer.
+          return firstSentAt + Api.refreshTimeout - Date.now()
         },
       })
     }
