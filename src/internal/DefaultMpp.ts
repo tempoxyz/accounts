@@ -70,15 +70,19 @@ export function plugin(): Mpp {
         // A call holds the instance's session that it started with, as a session manager does. The
         // loaded payer reads the session only after the import, so a sign-out, and a sign-in of
         // another user, during the first load would otherwise pay the call with the later session.
-        // A fixed session or a named account pays without the instance's session.
+        // The instance reads its stored session first, so a call before that read holds it too. A
+        // fixed session or a named account pays without the instance's session.
         const call = async () => {
-          const held =
-            overrides?.session || overrides?.account
-              ? undefined
-              : context.session.get()
+          const own = !overrides?.session && !overrides?.account
+          if (own) await context.session.load()
+          const held = own ? context.session.get() : undefined
+          const keyId = held?.accessKey?.keyAuthorization.keyId
           const started = ends
           const payer = await get()
-          if (held && ends !== started) throw new Accounts.SignedOutError()
+          const active =
+            context.session.get()?.accessKey?.keyAuthorization.keyId
+          if (held && (ends !== started || active !== keyId))
+            throw new Accounts.SignedOutError()
           return payer
         }
         return {
