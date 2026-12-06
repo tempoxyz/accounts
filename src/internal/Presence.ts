@@ -10,17 +10,28 @@ import type { Config } from '../Accounts.js'
 import * as BackendCookie from './BackendCookie.js'
 
 /**
+ * The host of Tempo's Tempo ID. Its account hint domain, `tempo.xyz`, takes cookies. The parent of
+ * another Tempo ID's host can be a public suffix, such as `vercel.app`, which takes none.
+ */
+const tempo = 'id.tempo.xyz'
+
+/**
  * Returns what the page reads of the browser's Tempo ID session: `present` with a hint cookie,
  * `absent` without one, and `undefined` where the page cannot read the hint cookies. Those are a page
- * outside a browser, a page outside Tempo ID's account hint domain, and a page or a Tempo ID on `http:`,
- * since Tempo ID sets the cookies with `Secure`.
+ * outside a browser, a page outside Tempo ID's account hint domain, a page or a Tempo ID on `http:`
+ * (Tempo ID sets the cookies with `Secure`), and a page whose cookies throw on read, such as a
+ * sandboxed frame. It also returns `undefined` with `hint: false`.
  */
-export function read(auth: Config): 'absent' | 'present' | undefined {
+export function read(
+  auth: Config,
+  options: read.Options = {},
+): 'absent' | 'present' | undefined {
   if (typeof document === 'undefined' || typeof location === 'undefined')
     return undefined
   const issuer = URL.parse(auth.url)
   if (
     !issuer ||
+    !(options.hint ?? issuer.hostname === tempo) ||
     issuer.protocol !== 'https:' ||
     location.protocol !== 'https:' ||
     !BackendCookie.readsHints({
@@ -30,10 +41,28 @@ export function read(auth: Config): 'absent' | 'present' | undefined {
   )
     return undefined
 
-  const names = document.cookie
+  const cookie = (() => {
+    try {
+      return document.cookie
+    } catch {
+      return undefined
+    }
+  })()
+  if (cookie === undefined) return undefined
+  const names = cookie
     .split(';')
     .map((entry) => entry.slice(0, entry.indexOf('=')).trim())
   return BackendCookie.hints.some((name) => names.includes(name))
     ? 'present'
     : 'absent'
+}
+
+export declare namespace read {
+  type Options = {
+    /**
+     * Whether the page reads the hint cookies. Defaults to `true` for Tempo's Tempo ID at
+     * `id.tempo.xyz`, and `false` for another.
+     */
+    hint?: boolean | undefined
+  }
 }

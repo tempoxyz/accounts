@@ -68,8 +68,8 @@ export async function authorize<
   // holds a session. Without one, the call sends no request. With one, the authorization is the only
   // request. Elsewhere, the call checks the session first.
   const presence =
-    options.check === undefined && options.hint !== false
-      ? Presence.read(auth)
+    options.check === undefined
+      ? Presence.read(auth, { hint: options.hint })
       : undefined
   if (presence === 'absent') return undefined
   const check = options.check ?? presence !== 'present'
@@ -230,8 +230,8 @@ export declare namespace authorize {
      * `tempo-id-account`, in place of the check. Tempo ID sets them on its account hint domain, such
      * as `tempo.xyz`, while the browser holds a session. A page on `https:` under that domain then
      * sends the authorization alone with a hint cookie, and returns `undefined` with no request
-     * without one. A page outside that domain checks the session as before. Pass `false` for a Tempo ID that sets no hint cookies.
-     * Defaults to `true`.
+     * without one. A page outside that domain checks the session as before. Defaults to `true` for Tempo's Tempo ID at `id.tempo.xyz`,
+     * and `false` for another, whose parent domain can be a public suffix that takes no cookie.
      */
     hint?: boolean | undefined
     /**

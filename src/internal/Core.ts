@@ -73,7 +73,7 @@ export declare namespace authorize {
      * Whether a call without `check` and without a held or saved session reads Tempo ID's hint
      * cookies in place of the check. On a page under Tempo ID's account hint domain, such as
      * `wallet.tempo.xyz` for `id.tempo.xyz`, a browser without a hint cookie then sends no request.
-     * Pass `false` for a Tempo ID that sets no hint cookies. Defaults to `true`.
+     * Defaults to `true` for Tempo's Tempo ID at `id.tempo.xyz`, and `false` for another.
      */
     hint?: boolean | undefined
     /**

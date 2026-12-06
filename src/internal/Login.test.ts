@@ -96,6 +96,12 @@ describe('Login.redirect', () => {
 
   test.each([
     ['localhost', 'http://localhost:8787/activity', undefined],
+    ['a page on `http:`', 'http://wallet.tempo.xyz/activity', undefined],
+    [
+      'a Tempo ID on `http:`',
+      'https://wallet.example.org/activity',
+      'http://id.example.org',
+    ],
     [
       'a sibling under a public suffix',
       'https://wallet.other.co.uk/activity',
@@ -106,16 +112,11 @@ describe('Login.redirect', () => {
       'https://wallet.example.org/activity',
       'https://example.org',
     ],
-  ])(
-    'passes a request to a host outside the account hint domain: %s',
-    (_, page, url) => {
-      const request = new Request(page, { headers: navigation })
+  ])('passes a request that reads no hint cookie: %s', (_, page, url) => {
+    const request = new Request(page, { headers: navigation })
 
-      expect(Login.redirect(request, { url })).toMatchInlineSnapshot(
-        `undefined`,
-      )
-    },
-  )
+    expect(Login.redirect(request, { url })).toMatchInlineSnapshot(`undefined`)
+  })
 
   test('redirects a request to the account hint domain itself', () => {
     const request = new Request('https://example.co.uk/activity', {

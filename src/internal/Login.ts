@@ -21,7 +21,8 @@ const defaultUrl = 'https://id.tempo.xyz'
  * `tempo-id-account`, mark a browser with a Tempo ID session, and Tempo ID sets them on its account
  * hint domain, such as `tempo.xyz`. So only a server under that domain calls it.
  *
- * A request to a host on another site than Tempo ID's passes, since it carries no hint cookie. Only
+ * A request on `http:` or outside Tempo ID's account hint domain passes, since it carries no hint
+ * cookie. Call it only where that domain takes cookies, unlike a public suffix such as `vercel.app`. Only
  * a top-level `GET` of a document counts as a page request. A frame, a fetch, and a request that
  * a browser marks as another destination pass, so an app's dialog and a page's API calls never leave.
  * The response is never cached, since the next request of the same URL carries the hint cookies.
@@ -36,11 +37,13 @@ const defaultUrl = 'https://id.tempo.xyz'
 export function redirect(request: Request, options: redirect.Options = {}) {
   if (request.method !== 'GET') return undefined
   // A host on another site, such as `localhost`, reads no hint cookie, so each request would leave.
+  // Tempo ID sets the hint cookies with `Secure`, so a page on `http:` never receives them.
+  const page = new URL(request.url)
+  const issuer = new URL(options.url ?? defaultUrl)
   if (
-    !BackendCookie.readsHints({
-      host: new URL(request.url).hostname,
-      issuer: new URL(options.url ?? defaultUrl).hostname,
-    })
+    page.protocol !== 'https:' ||
+    issuer.protocol !== 'https:' ||
+    !BackendCookie.readsHints({ host: page.hostname, issuer: issuer.hostname })
   )
     return undefined
   const destination = request.headers.get('sec-fetch-dest')
