@@ -28,8 +28,10 @@ import { Account } from 'viem/tempo'
 import { Address, Base64, Bytes, Hash, Json, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import * as Accounts from './Accounts.js'
+import * as ClientAssertion from './internal/ClientAssertion.js'
 import * as DefaultAccounts from './internal/DefaultAccounts.js'
 import * as Dpop from './internal/Dpop.js'
+import * as Refresh from './internal/Refresh.js'
 import * as StoreValue from './internal/StoreValue.js'
 import * as Plugin from './Plugin.js'
 import * as Session from './Session.js'
@@ -537,6 +539,458 @@ describe('authorize', () => {
     )
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
+
+  test('keeps the status of a third-party app, signed out or signed in, when it rejects with `rejected`', async () => {
+    const memory = Store.memory()
+    await memory.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const statuses: Record<string, string[]> = { signedIn: [], signedOut: [] }
+    const instances = {
+      signedIn: Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store: memory,
+        url: 'http://127.0.0.1:9',
+      }),
+      signedOut: Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+      }),
+    }
+    for (const [key, accounts] of Object.entries(instances)) {
+      await accounts.session.get()
+      accounts.session.status.subscribe((status) => {
+        statuses[key]!.push(status.status)
+      })
+    }
+
+    const reasons = await Promise.all(
+      Object.values(instances).map((accounts) =>
+        accounts.authorize().then(
+          () => undefined,
+          (error: Accounts.RequestError) => error.reason,
+        ),
+      ),
+    )
+
+    expect({ reasons, statuses }).toMatchInlineSnapshot(`
+      {
+        "reasons": [
+          "rejected",
+          "rejected",
+        ],
+        "statuses": {
+          "signedIn": [],
+          "signedOut": [],
+        },
+      }
+    `)
+  })
+
+  test('returns the held session of a third-party app for a resource, from the instance or the token', async () => {
+    const payload = Base64.fromString(
+      JSON.stringify({
+        aud: 'https://mcp.example/mcp',
+        iss: 'http://127.0.0.1:9',
+      }),
+      { pad: false, url: true },
+    )
+    const tokens = {
+      instance: 'access-token',
+      token: `header.${payload}.signature`,
+    }
+    const resources = {
+      instance: 'https://mcp.example/mcp',
+      token: undefined,
+    }
+
+    const results = await Promise.all(
+      (['instance', 'token'] as const).map(async (key) => {
+        const accounts = Accounts.create({
+          chain: 42431,
+          clientId: 'https://app.example.com',
+          plugins: [
+            Plugin.from({
+              actions: (context) => ({
+                commit: (session: Session.Any) =>
+                  context.session.change().commit(session),
+              }),
+              id: 'test',
+            }),
+          ],
+          resource: resources[key],
+          store: Store.memory(),
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.test.commit(
+          Session.from({
+            accessToken: tokens[key],
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        )
+        return accounts.authorize().then(
+          (session) => session?.accessToken === tokens[key],
+          (error: Accounts.RequestError) => error.reason,
+        )
+      }),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        true,
+        true,
+      ]
+    `)
+  })
+
+  test('rejects a third-party renewal of an access key that the session holds no signer of with `missing_key`, expired before or after the load or read', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const create = async (expiry: number) => {
+      const store = Store.memory()
+      const keyAuthorization = await owner.signKeyAuthorization(
+        { address: accessKey.address, type: 'secp256k1' },
+        { chainId: 42431n, expiry },
+      )
+      await store.setItem(
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+        {
+          state: {
+            session: Session.from({
+              accessKey: {
+                account: owner.address,
+                chainId: 42431,
+                keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+                lifetime: 3600,
+              },
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      return Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    }
+    const before = await create(Math.floor(Date.now() / 1000) - 60)
+    const after = await create(Math.floor(Date.now() / 1000) + 2)
+    const read = await create(Math.floor(Date.now() / 1000) - 60)
+    // A read finds the session expired and keeps it as the renewing session.
+    await read.session.get()
+    // The session loads while its access key holds, and the access key then expires.
+    await after.session.get()
+    await expect
+      .poll(() => after.session.status.get().status, { timeout: 5_000 })
+      .toBe('signedOut')
+
+    const reasons = await Promise.all(
+      [before, after, read].map((accounts) =>
+        accounts.authorize().then(
+          () => undefined,
+          (error: Accounts.RequestError) => error.reason,
+        ),
+      ),
+    )
+
+    expect(reasons).toMatchInlineSnapshot(`
+      [
+        "missing_key",
+        "missing_key",
+        "missing_key",
+      ]
+    `)
+  })
+  test('returns the session for a resource that another context commits while it holds the authorization of a third-party app, which `session.settled` waits for', async () => {
+    const payload = Base64.fromString(
+      JSON.stringify({
+        aud: 'https://mcp.example/mcp',
+        iss: 'http://127.0.0.1:9',
+      }),
+      { pad: false, url: true },
+    )
+    const accessToken = `header.${payload}.signature`
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            settled: () => context.session.settled(),
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    // Another context, such as another tab, holds the authorization until it commits its session.
+    await new Promise<void>((resolve) => {
+      void navigator.locks.request(`${name}:authorize`, () => {
+        resolve()
+        return released
+      })
+    })
+
+    let settled = false
+    const result = accounts.authorize().then(
+      (session) => session?.accessToken === accessToken,
+      (error: Accounts.RequestError) => error.reason,
+    )
+    void result.finally(() => {
+      settled = true
+    })
+    // A plugin reads the session after the call, so it waits for the authorization.
+    const waited = accounts.test.settled()
+    await expect
+      .poll(
+        async () =>
+          settled ||
+          ((await navigator.locks.query()).pending ?? []).some(
+            (lock) => lock.name === `${name}:authorize`,
+          ),
+      )
+      .toBe(true)
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    release()
+
+    expect({ result: await result, waited: await waited })
+      .toMatchInlineSnapshot(`
+      {
+        "result": true,
+        "waited": true,
+      }
+    `)
+  })
+
+  test("settles the status that a restore's read left `pending` when a third-party authorize rejects with `rejected`", async () => {
+    const memory = Store.memory()
+    await memory.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]',
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            held: () => context.session.get() !== undefined,
+          }),
+          // A restore, such as a redirect's callback, runs after the read of the stored session,
+          // which sets no status.
+          hooks: { restore: () => released },
+          id: 'test',
+        }),
+      ],
+      store: memory,
+      url: 'http://127.0.0.1:9',
+    })
+    const restored = accounts.session.get()
+    await expect.poll(() => accounts.test.held()).toBe(true)
+
+    const reason = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+    const status = accounts.session.status.get().status
+    release()
+    await restored
+
+    expect({ reason, status }).toMatchInlineSnapshot(`
+      {
+        "reason": "rejected",
+        "status": "signedIn",
+      }
+    `)
+  })
+
+  test('returns the session for a resource that another context commits during a third-party authorize to a token read that overlaps it', async () => {
+    const payload = Base64.fromString(
+      JSON.stringify({
+        aud: 'https://mcp.example/mcp',
+        iss: 'http://127.0.0.1:9',
+      }),
+      { pad: false, url: true },
+    )
+    const accessToken = `header.${payload}.signature`
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    let release = () => {}
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    // Another context, such as another tab, holds the authorization until it commits its session.
+    await new Promise<void>((resolve) => {
+      void navigator.locks.request(`${name}:authorize`, () => {
+        resolve()
+        return released
+      })
+    })
+
+    const authorized = accounts.authorize().then(
+      (session) => session?.accessToken === accessToken,
+      (error: Accounts.RequestError) => error.reason,
+    )
+    const read = accounts.session.accessToken().then(
+      (token) => token === accessToken,
+      (error: Error) => error.name,
+    )
+    await expect
+      .poll(async () =>
+        ((await navigator.locks.query()).pending ?? []).some(
+          (lock) => lock.name === `${name}:authorize`,
+        ),
+      )
+      .toBe(true)
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken,
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    release()
+
+    expect({ authorized: await authorized, read: await read })
+      .toMatchInlineSnapshot(`
+        {
+          "authorized": true,
+          "read": true,
+        }
+      `)
+  })
+
+  test('reads the store once for a third-party renewal that a read kept as renewing', async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const memory = Store.memory()
+    let reads = 0
+    const store: Store.Store = {
+      ...memory,
+      getItem: (key) => {
+        if (key === name) reads++
+        return memory.getItem(key)
+      },
+    }
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+            lifetime: 3600,
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    // A read finds the session expired and keeps it as the renewing session.
+    await accounts.session.get()
+    reads = 0
+
+    const reason = await accounts.authorize().then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({ reads, reason }).toMatchInlineSnapshot(`
+      {
+        "reads": 1,
+        "reason": "missing_key",
+      }
+    `)
+  })
 })
 
 describe('connection.get', () => {
@@ -617,6 +1071,795 @@ describe('connection.get', () => {
       {
         "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
         "requests": [],
+      }
+    `)
+  })
+
+  test('refreshes once and retries with a fresh DPoP proof when Tempo ID refuses the live access token', async () => {
+    const dpop = await Dpop.create()
+    const jkt = Dpop.thumbprint(dpop)
+    const requests: string[] = []
+    let origin = ''
+    let first = ''
+    let second = ''
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      const url = `${parsed.origin}${parsed.pathname}`
+      const auth = String(request.headers.authorization ?? '')
+      const proof = String(request.headers.dpop ?? '')
+      const token = auth.startsWith('DPoP ') ? auth.slice(5) : undefined
+      jwtVerify(proof, EmbeddedJWK, { typ: 'dpop+jwt' })
+        .then(async ({ payload, protectedHeader }) => {
+          const expectedAth = token
+            ? Base64.fromBytes(Hash.sha256(Bytes.fromString(token)), {
+                pad: false,
+                url: true,
+              })
+            : undefined
+          const bound =
+            (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+            payload.htm === request.method &&
+            payload.htu === url &&
+            payload.ath === expectedAth
+          requests.push(
+            `${request.method} ${parsed.pathname} scheme=${auth.split(' ')[0] || 'none'} token=${token === second ? 'v2' : token === first ? 'v1' : 'none'} bound=${bound}`,
+          )
+          response.setHeader('content-type', 'application/json')
+          if (parsed.pathname === '/oauth2/token') {
+            response.writeHead(200)
+            return response.end(
+              JSON.stringify({
+                access_token: second,
+                expires_in: 300,
+                refresh_token: 'refresh-token-2',
+                token_type: 'DPoP',
+              }),
+            )
+          }
+          if (token === first) {
+            response.writeHead(401)
+            return response.end(
+              JSON.stringify({
+                error: 'invalid_token',
+                error_description: 'Invalid access token',
+                reason: 'invalid_token',
+              }),
+            )
+          }
+          response.writeHead(200)
+          response.end(
+            JSON.stringify({
+              accessKeys: [],
+              app: { clientId: 'https://app.example.com', name: 'Example' },
+            }),
+          )
+        })
+        .catch(() => {
+          requests.push(`${request.method} ${parsed.pathname} invalid proof`)
+          response.writeHead(401).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud: [origin], cnf: { jkt }, iss: origin, sub: 'user_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    first = jwt(1)
+    second = jwt(2)
+    const memory = Store.memory()
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    try {
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        dpop,
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: first,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      const connection = await accounts.connection.get()
+
+      expect({
+        app: connection.app.name,
+        requests,
+        token: (await accounts.session.get())?.accessToken === second,
+      }).toMatchInlineSnapshot(`
+        {
+          "app": "Example",
+          "requests": [
+            "GET /v1/connection scheme=DPoP token=v1 bound=true",
+            "POST /oauth2/token scheme=none token=none bound=true",
+            "GET /v1/connection scheme=DPoP token=v2 bound=true",
+          ],
+          "token": true,
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('throws SignedOutError and signs out when Tempo ID refuses both the access token and the refresh token', async () => {
+    const memory = Store.memory()
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      requests.push(`${request.method} ${parsed.pathname}`)
+      response.setHeader('content-type', 'application/json')
+      if (parsed.pathname === '/oauth2/token') {
+        response.writeHead(400)
+        return response.end(
+          JSON.stringify({
+            error: 'invalid_grant',
+            error_description: 'invalid refresh token',
+          }),
+        )
+      }
+      response.writeHead(401)
+      response.end(
+        JSON.stringify({
+          error: 'invalid_token',
+          error_description: 'Invalid access token',
+          reason: 'invalid_token',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    try {
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      const error = await accounts.connection
+        .get()
+        .catch((error: unknown) => error)
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+      )
+      expect({
+        requests,
+        status: accounts.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "GET /v1/connection",
+            "POST /oauth2/token",
+          ],
+          "status": "signedOut",
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('skips refresh and retry when Tempo ID refuses a resource-audience access token', async () => {
+    const memory = Store.memory()
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      requests.push(`${request.method} ${parsed.pathname}`)
+      response.writeHead(401, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          error: 'invalid_token',
+          error_description: 'Invalid access token',
+          reason: 'invalid_token',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    const resourceToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { aud: ['https://api.example.com'], iss: origin, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    try {
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: resourceToken,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      const error = await accounts.connection
+        .get()
+        .catch((error: unknown) => error)
+
+      expect({
+        reason:
+          error instanceof Accounts.RequestError ? error.reason : undefined,
+        requests,
+        status: accounts.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "reason": "invalid_token",
+          "requests": [
+            "GET /v1/connection",
+          ],
+          "status": "signedIn",
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('rejects without deadlocking when an afterSignIn hook read is refused during refresh', async () => {
+    const memory = Store.memory()
+    const requests: string[] = []
+    let origin = ''
+    let second = ''
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      requests.push(`${request.method} ${parsed.pathname}`)
+      response.setHeader('content-type', 'application/json')
+      if (parsed.pathname === '/oauth2/token') {
+        response.writeHead(200)
+        return response.end(
+          JSON.stringify({
+            access_token: second,
+            expires_in: 300,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      response.writeHead(401)
+      response.end(
+        JSON.stringify({
+          error: 'invalid_token',
+          error_description: 'Invalid access token',
+          reason: 'invalid_token',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud: [origin], iss: origin, sub: 'user_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const first = jwt(1)
+    second = jwt(2)
+    let hookError: unknown
+    let accounts!: ReturnType<typeof Accounts.create>
+    try {
+      accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          Plugin.from({
+            hooks: {
+              afterSignIn: async () => {
+                hookError = await accounts.connection
+                  .get()
+                  .catch((error: unknown) => error)
+              },
+            },
+            id: 'probe',
+          }),
+        ],
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: first,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      await accounts.session.refresh()
+
+      expect({
+        reason:
+          hookError instanceof Accounts.RequestError
+            ? hookError.reason
+            : undefined,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "reason": "invalid_token",
+          "requests": [
+            "POST /oauth2/token",
+            "GET /v1/connection",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('does not deadlock when an afterSignIn hook calls connection.get during a direct Refresh.refresh', async () => {
+    const memory = Store.memory()
+    const requests: string[] = []
+    let origin = ''
+    let second = ''
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url!, origin)
+      requests.push(`${request.method} ${url.pathname}`)
+      response.setHeader('content-type', 'application/json')
+      if (url.pathname === '/oauth2/token') {
+        response.writeHead(200)
+        return response.end(
+          JSON.stringify({
+            access_token: second,
+            expires_in: 300,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      response.writeHead(401)
+      response.end(
+        JSON.stringify({
+          error: 'invalid_token',
+          error_description: 'Invalid access token',
+          reason: 'invalid_token',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud: [origin], iss: origin, sub: 'user_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const first = jwt(1)
+    second = jwt(2)
+    let hookError: unknown
+    let pluginContext: Plugin.Context | undefined
+    let accounts!: ReturnType<typeof Accounts.create>
+    try {
+      accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          Plugin.from({
+            hooks: {
+              afterSignIn: async () => {
+                hookError = await accounts.connection
+                  .get()
+                  .catch((error: unknown) => error)
+              },
+            },
+            id: 'probe',
+            setup(context) {
+              pluginContext = context
+            },
+          }),
+        ],
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: first,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      await Refresh.refresh(pluginContext!)
+
+      expect({
+        reason:
+          hookError instanceof Accounts.RequestError
+            ? hookError.reason
+            : undefined,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "reason": "invalid_token",
+          "requests": [
+            "POST /oauth2/token",
+            "GET /v1/connection",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('retries across instances sharing a session lock when an afterSignIn hook calls connection.get on a second instance', async () => {
+    const backing = Store.memory()
+    const queues = new Map<string, Promise<void>>()
+    const shared = Store.from({
+      getItem: (key) => backing.getItem(key),
+      lock: async (key, fn) => {
+        const previous = queues.get(key) ?? Promise.resolve()
+        let release!: () => void
+        const next = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        const tail = previous.then(() => next)
+        queues.set(key, tail)
+        await previous
+        try {
+          return await fn()
+        } finally {
+          release()
+          if (queues.get(key) === tail) queues.delete(key)
+        }
+      },
+      removeItem: (key) => backing.removeItem(key),
+      setItem: (key, value, options) => backing.setItem(key, value, options),
+    })
+    const requests: string[] = []
+    let origin = ''
+    let first = ''
+    let second = ''
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url!, origin)
+      const auth = request.headers.authorization ?? ''
+      const token = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+      requests.push(
+        `${request.method} ${url.pathname} ${token === second ? 'v2' : token === first ? 'v1' : 'none'}`,
+      )
+      response.setHeader('content-type', 'application/json')
+      if (url.pathname === '/oauth2/token') {
+        response.writeHead(200)
+        return response.end(
+          JSON.stringify({
+            access_token: second,
+            expires_in: 300,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      if (token === first) {
+        response.writeHead(401)
+        return response.end(
+          JSON.stringify({
+            error: 'invalid_token',
+            error_description: 'Invalid access token',
+            reason: 'invalid_token',
+          }),
+        )
+      }
+      response.writeHead(200)
+      response.end(
+        JSON.stringify({
+          accessKeys: [],
+          app: { clientId: 'https://app.example.com', name: 'Example' },
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud: [origin], iss: origin, sub: 'user_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    first = jwt(1)
+    second = jwt(2)
+    try {
+      const secondInstance = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store: shared,
+        url: origin,
+      })
+      let hookResult:
+        | Awaited<ReturnType<typeof secondInstance.connection.get>>
+        | undefined
+      const firstInstance = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          Plugin.from({
+            hooks: {
+              afterSignIn: async () => {
+                hookResult = await secondInstance.connection.get()
+              },
+            },
+            id: 'probe',
+          }),
+        ],
+        store: shared,
+        url: origin,
+      })
+      await shared.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: first,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await Promise.all([
+        firstInstance.session.get(),
+        secondInstance.session.get(),
+      ])
+
+      await firstInstance.session.refresh()
+
+      expect({
+        app: hookResult?.app,
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "app": {
+            "clientId": "https://app.example.com",
+            "name": "Example",
+          },
+          "requests": [
+            "POST /oauth2/token none",
+            "GET /v1/connection v1",
+            "POST /oauth2/token none",
+            "GET /v1/connection v2",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+})
+
+describe('connection.disconnect', () => {
+  test('refreshes once and retries without revoking the refreshed token again when Tempo ID refuses the live access token', async () => {
+    const requests: string[] = []
+    let origin = ''
+    let first = ''
+    let second = ''
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      const auth = String(request.headers.authorization ?? '')
+      requests.push(
+        `${request.method} ${parsed.pathname} token=${auth.includes(second) ? 'v2' : auth.includes(first) ? 'v1' : 'none'}`,
+      )
+      response.setHeader('content-type', 'application/json')
+      if (parsed.pathname === '/oauth2/token') {
+        response.writeHead(200)
+        return response.end(
+          JSON.stringify({
+            access_token: second,
+            expires_in: 300,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      if (
+        parsed.pathname === '/v1/connection/disconnect' &&
+        auth === `Bearer ${first}`
+      ) {
+        response.writeHead(401)
+        return response.end(
+          JSON.stringify({
+            error: 'invalid_token',
+            error_description: 'Invalid access token',
+            reason: 'invalid_token',
+          }),
+        )
+      }
+      if (parsed.pathname === '/v1/connection/disconnect') {
+        response.writeHead(200)
+        return response.end(JSON.stringify({ remaining: [] }))
+      }
+      response.writeHead(200).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud: [origin], iss: origin, sub: 'user_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    first = jwt(1)
+    second = jwt(2)
+    const memory = Store.memory()
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    try {
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: first,
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      const result = await accounts.connection.disconnect()
+
+      expect({
+        remaining: result.remaining,
+        requests,
+        status: accounts.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "remaining": [],
+          "requests": [
+            "POST /v1/connection/disconnect token=v1",
+            "POST /oauth2/token token=none",
+            "POST /v1/connection/disconnect token=v2",
+          ],
+          "status": "signedOut",
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('rejects with SignedOutError when signed out even if a sign-in commits concurrently', async () => {
+    const memory = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+          }),
+          id: 'test',
+        }),
+      ],
+      store: memory,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const pending = accounts.connection
+      .disconnect()
+      .catch((error: unknown) => error)
+    await accounts.test.commit(
+      Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    )
+    const error = await pending
+
+    expect({
+      error,
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "status": "signedIn",
       }
     `)
   })
@@ -2853,6 +4096,143 @@ describe('pay', () => {
     `)
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
+
+  test('loads the stored chain selection alongside the stored session at a `pay.preload`, and reads nothing outside a page when `account` is given', async () => {
+    const name = 'tempo-id:session:["http://127.0.0.1:9","client_1",4217]'
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+      { access: owner },
+    )
+    const makeStore = async () => {
+      const memory = Store.memory()
+      await memory.setItem(`${name}:chain`, 42431)
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: owner.address,
+              chainId: 42431,
+              keyAuthorization: KeyAuthorization.toRpc(
+                await owner.signKeyAuthorization(accessKey, {
+                  chainId: 42431n,
+                  expiry: Math.floor(Date.now() / 1000) + 86_400,
+                }),
+              ),
+            },
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const reads: string[] = []
+      let inFlight = 0
+      const store = Store.from({
+        async getItem(key) {
+          reads.push(`${key.slice(name.length) || 'session'} ${inFlight}`)
+          inFlight++
+          try {
+            return await memory.getItem(key)
+          } finally {
+            inFlight--
+          }
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value) => memory.setItem(key, value),
+      })
+      return { reads, store }
+    }
+    const payment = {
+      amount: '1',
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    } as const
+    const requests: string[] = []
+    const recordedFetch: typeof fetch = (input, init) => {
+      requests.push(String(input))
+      return fetch(input, init)
+    }
+
+    const first = await makeStore()
+    const fromSession = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      fetch: recordedFetch,
+      store: first.store,
+      url: 'http://127.0.0.1:9',
+    })
+    await fromSession.pay.preload(payment)
+
+    const second = await makeStore()
+    const withAccount = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      fetch: recordedFetch,
+      store: second.store,
+      url: 'http://127.0.0.1:9',
+    })
+    await withAccount.pay.preload({
+      ...payment,
+      account: owner.address,
+    })
+
+    const third = await makeStore()
+    const withAccountAndChain = Accounts.create({
+      chain: 4217,
+      clientId: 'client_1',
+      fetch: recordedFetch,
+      store: third.store,
+      url: 'http://127.0.0.1:9',
+    })
+    await withAccountAndChain.pay.preload({
+      ...payment,
+      account: owner.address,
+      chainId: 42431,
+    })
+
+    expect({
+      fromSession: {
+        chainId: fromSession.chain.get(),
+        reads: first.reads,
+        status: fromSession.session.status.get().status,
+      },
+      requests,
+      withAccount: {
+        chainId: withAccount.chain.get(),
+        reads: second.reads,
+        status: withAccount.session.status.get().status,
+      },
+      withAccountAndChain: {
+        reads: third.reads,
+        status: withAccountAndChain.session.status.get().status,
+      },
+    }).toMatchInlineSnapshot(`
+      {
+        "fromSession": {
+          "chainId": 42431,
+          "reads": [
+            "session 0",
+            ":chain 1",
+          ],
+          "status": "signedIn",
+        },
+        "requests": [],
+        "withAccount": {
+          "chainId": 4217,
+          "reads": [],
+          "status": "pending",
+        },
+        "withAccountAndChain": {
+          "reads": [],
+          "status": "pending",
+        },
+      }
+    `)
+  })
 })
 
 describe('RequestError', () => {
@@ -2908,6 +4288,7 @@ describe('RequestError', () => {
       'invalid_redirect_uri',
       'invalid_resource',
       'invalid_scope',
+      'invalid_session_grant',
       'invalid_target',
       'invalid_token',
       'limit_exceeds_maximum',
@@ -4197,6 +5578,92 @@ describe('session.get', () => {
       `"signedOut"`,
     )
     expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('keeps the status `signedOut`, with no `pending` and no request, at `reauthorize` where no authorization runs, such as for a third-party client ID or outside a page', async () => {
+    const requests: string[] = []
+    const create = (options: { clientId: string; redirectUri?: string }) =>
+      Accounts.create({
+        chain: 42431,
+        fetch: (input, init) => {
+          requests.push(String(input))
+          return globalThis.fetch(input, init)
+        },
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+        ...options,
+      })
+    const instances = {
+      native: create({
+        clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+        redirectUri: 'myapp://callback',
+      }),
+      noPage: create({ clientId: '0b6e3f2a-9c4d-4e7b-8a1f-3d5c7e9b2a64' }),
+      thirdParty: create({ clientId: 'http://localhost:5190' }),
+    }
+    const statuses: Record<string, string[]> = {}
+    for (const [name, accounts] of Object.entries(instances)) {
+      await accounts.session.get()
+      statuses[name] = []
+      accounts.session.status.subscribe((status) =>
+        statuses[name]!.push(status.status),
+      )
+    }
+
+    // A page that shows its sign-in renders no restore screen for a call that sends no request.
+    for (const accounts of Object.values(instances))
+      await accounts.session.get({ reauthorize: true })
+
+    expect(statuses).toMatchInlineSnapshot(`
+      {
+        "native": [],
+        "noPage": [],
+        "thirdParty": [],
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('returns the session of another instance on the store that authorizes, at `reauthorize` where no authorization runs', async () => {
+    const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'cli:mercator',
+        plugins: [local()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().local.create()
+    await store.removeItem(name)
+    const authorizing = create()
+    const restoring = create()
+    const gate = Promise.withResolvers<void>()
+
+    // The first instance, such as another tab, holds its authorization until the gate opens. The
+    // second starts together with it, before the first requests its Web Lock.
+    const authorized = authorizing.session.get({
+      reauthorize: async () => {
+        await gate.promise
+        return await authorizing.local.signIn()
+      },
+    })
+    const restored = restoring.session.get({ reauthorize: true })
+    await expect
+      .poll(async () =>
+        (await navigator.locks.query()).pending?.map((lock) => lock.name),
+      )
+      .toContain(`${name}:authorize`)
+    gate.resolve()
+    const [a, b] = await Promise.all([authorized, restored])
+
+    expect(b?.accessKey?.keyAuthorization).toEqual(
+      a?.accessKey?.keyAuthorization,
+    )
+    expect(restoring.session.status.get().status).toMatchInlineSnapshot(
+      `"signedIn"`,
+    )
   })
 
   test('authorizes once for two instances on one store that restore together, and the later one returns the earlier one’s session', async () => {
@@ -6034,6 +7501,1462 @@ describe('session.refresh', () => {
     `)
   }, 20_000)
 
+  test('keeps the retries of two instances on one store that refresh one token during an outage within the replay window of its first send', async () => {
+    // Each send of the refresh token, in milliseconds since the epoch. The API answers none, as
+    // during an outage, after 100 milliseconds.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      setTimeout(() => {
+        response.writeHead(503, { 'content-type': 'application/json' })
+        response.end('{"error":"temporarily_unavailable"}')
+      }, 100)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const create = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://tabs.example.com',
+        store,
+        url,
+      })
+    const instances = [create(), create()]
+
+    // Both instances, such as two tabs, need the access token at once.
+    const errors = await Promise.all(
+      instances.map((accounts) =>
+        accounts.session
+          .accessToken()
+          .catch((error: Accounts.RequestError) => error.code),
+      ),
+    ).finally(() => server.close())
+
+    expect({
+      errors,
+      sends: sends.length,
+      withinWindow: sends.every((at) => at - sends[0]! <= 20_000),
+    }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "temporarily_unavailable",
+          "temporarily_unavailable",
+        ],
+        "sends": 7,
+        "withinWindow": true,
+      }
+    `)
+  }, 30_000)
+
+  test("keeps the session of an instance whose resend of a refused refresh token the replay window of another instance's unanswered sends blocks", async () => {
+    // Tempo ID answers none of the first instance's four sends, as during an outage. It refuses the
+    // second instance's send near the end of the replay window, while the first rotation can still
+    // return.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      if (sends.length <= 4)
+        return setTimeout(() => {
+          response.writeHead(503, { 'content-type': 'application/json' })
+          response.end('{"error":"temporarily_unavailable"}')
+        }, 100)
+      setTimeout(
+        () => {
+          response.writeHead(400, { 'content-type': 'application/json' })
+          response.end('{"error":"invalid_grant"}')
+        },
+        sends[0]! + 19_300 - Date.now(),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() - 1_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const create = () =>
+      Accounts.create({
+        chain: 1337,
+        clientId: 'https://tabs.example.com',
+        store,
+        url,
+      })
+    const instances = [create(), create()]
+
+    const errors = await Promise.all(
+      instances.map((accounts) =>
+        accounts.session
+          .accessToken()
+          .catch((error: Accounts.RequestError) => error.code),
+      ),
+    ).finally(() => server.close())
+
+    expect({
+      errors,
+      sends: sends.length,
+      statuses: instances.map(
+        (accounts) => accounts.session.status.get().status,
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "temporarily_unavailable",
+          "temporarily_unavailable",
+        ],
+        "sends": 5,
+        "statuses": [
+          "signedIn",
+          "signedIn",
+        ],
+      }
+    `)
+  }, 40_000)
+
+  test("gives a refresh its own replay window after another instance's refresh of the token reached no network", async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      setTimeout(() => {
+        response.writeHead(503, { 'content-type': 'application/json' })
+        response.end('{"error":"temporarily_unavailable"}')
+      }, 100)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // The first instance's client assertion fails, so its refresh sends nothing.
+    const first = Accounts.create({
+      clientAssertion: () =>
+        Promise.reject(new Error('The signer is unavailable.')),
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    const second = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await Promise.all([first.session.get(), second.session.get()])
+
+    await first.session.refresh().catch(() => undefined)
+    const rotations = (await store.getItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]:rotated`,
+    )) as readonly unknown[] | undefined
+    const error = await second.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      rotations,
+      sends: sends.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "rotations": undefined,
+        "sends": 4,
+      }
+    `)
+  }, 60_000)
+
+  test("gives a refresh its own replay window after Tempo ID refused another instance's refresh of the token with a client error", async () => {
+    // Tempo ID refuses the first instance's client, and then answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      if (sends.length === 1) {
+        response.writeHead(401, { 'content-type': 'application/json' })
+        return response.end('{"error":"invalid_client"}')
+      }
+      setTimeout(() => {
+        response.writeHead(503, { 'content-type': 'application/json' })
+        response.end('{"error":"temporarily_unavailable"}')
+      }, 100)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const first = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    const second = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await Promise.all([first.session.get(), second.session.get()])
+
+    await first.session.refresh().catch(() => undefined)
+    const rotations = (await store.getItem(
+      `tempo-id:session:["${url}","https://tabs.example.com",1337]:rotated`,
+    )) as readonly { sentAt?: number | undefined; to?: string | undefined }[]
+    const error = await second.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      rotations: rotations.map((entry) => ({
+        sentAt: entry.sentAt !== undefined,
+        to: entry.to !== undefined,
+      })),
+      sends: sends.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "rotations": [
+          {
+            "sentAt": false,
+            "to": false,
+          },
+        ],
+        "sends": 5,
+      }
+    `)
+  }, 60_000)
+
+  test("sends no first attempt whose slow client assertion ends past the replay window of another instance's unanswered sends", async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Another instance sent the refresh token 19.5 seconds ago, and has no answer yet.
+    const sentAt = Date.now() - 19_500
+    await store.setItem(`${name}:rotated`, [
+      {
+        at: sentAt,
+        from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+        sentAt,
+      },
+    ])
+    // The client assertion ends after the replay window of the other instance's send.
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        await expect
+          .poll(() => Date.now() - sentAt, { interval: 50, timeout: 5_000 })
+          .toBeGreaterThan(20_000)
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      sends: sends.length,
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "sends": 0,
+        "status": "signedIn",
+      }
+    `)
+  })
+
+  test('starts the replay window that a refresh records at its first fetch, after a slow client assertion', async () => {
+    const store = Store.memory()
+    // When the client assertion ended, and the start of the replay window that the store holds at
+    // the first fetch. Tempo ID refuses the client.
+    let assertedAt: number | undefined
+    let sentAt: number | undefined
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      // The server answers after its read of the store, which the refresh's fetch waits for.
+      void store.getItem(`${name}:rotated`).then((rotations) => {
+        sentAt = (
+          rotations as readonly { sentAt?: number | undefined }[] | undefined
+        )?.[0]?.sentAt
+        response.writeHead(401, { 'content-type': 'application/json' })
+        response.end('{"error":"invalid_client"}')
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        const startedAt = Date.now()
+        await expect
+          .poll(() => Date.now() - startedAt, { interval: 50, timeout: 5_000 })
+          .toBeGreaterThan(500)
+        assertedAt = Date.now()
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      recordedAfterAssertion:
+        sentAt !== undefined &&
+        assertedAt !== undefined &&
+        sentAt >= assertedAt,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "invalid_client",
+        "recordedAfterAssertion": true,
+      }
+    `)
+  })
+
+  test("resends within the replay window that another host on a shared store recorded with a clock that runs behind this one's", async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    // Processes on several hosts share the store, such as a database.
+    const store = Store.from({ ...Store.memory(), local: false })
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Another host sent the refresh token 18.7 seconds ago, and has no answer yet. Its clock runs
+    // 800 milliseconds behind, so its record reads 19.5 seconds ago here.
+    const sentAt = Date.now() - 19_500
+    await store.setItem(`${name}:rotated`, [
+      {
+        at: sentAt,
+        from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+        sentAt,
+      },
+    ])
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      sends: sends.length,
+      status: accounts.session.status.get().status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "sends": 2,
+        "status": "signedIn",
+      }
+    `)
+  })
+
+  test("sends no first attempt of a token that the refresh adopts at its reload past the replay window of another instance's unanswered sends", async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const memory = Store.memory()
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() - 2_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Once the refresh reads the rotations, another instance saves its rotation of the token. It
+    // sent the new refresh token 19.5 seconds ago, and has no answer yet.
+    let rotate = false
+    const sentAt = Date.now() - 19_500
+    const store = Store.from({
+      ...memory,
+      async getItem(key) {
+        const value = await memory.getItem(key)
+        if (!rotate || key !== `${name}:rotated`) return value
+        rotate = false
+        await memory.setItem(name, {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token-2',
+              expiresAt: Date.now() - 1_000,
+              refreshToken: 'refresh-token-2',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        })
+        await memory.setItem(`${name}:rotated`, [
+          {
+            at: sentAt,
+            from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+            to: 'refresh-token-2',
+          },
+          {
+            at: sentAt,
+            from: Hash.sha256(Bytes.fromString('refresh-token-2'), {
+              as: 'Hex',
+            }),
+            sentAt,
+          },
+        ])
+        return value
+      },
+    })
+    // The client assertion ends after the replay window of the other instance's send.
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        await expect
+          .poll(() => Date.now() - sentAt, { interval: 50, timeout: 5_000 })
+          .toBeGreaterThan(20_000)
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+    rotate = true
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      sends: sends.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "temporarily_unavailable",
+        "sends": 0,
+      }
+    `)
+  }, 60_000)
+
+  test('keeps the rotation that another process completes during the client assertion, on a store without a lock', async () => {
+    // Tempo ID answers no send, as during an outage.
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, such as a database, without a lock.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    let rotated = false
+    const accounts = Accounts.create({
+      // Another process rotates the token while the first client assertion runs.
+      async clientAssertion() {
+        if (rotated) return 'client-assertion'
+        rotated = true
+        await store.setItem(`${name}:rotated`, [
+          {
+            at: Date.now(),
+            from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+            to: 'refresh-token-2',
+          },
+        ])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    const rotations = (await store.getItem(`${name}:rotated`)) as
+      | readonly { to?: string | undefined }[]
+      | undefined
+    expect(rotations?.map((entry) => entry.to)).toMatchInlineSnapshot(`
+      [
+        "refresh-token-2",
+      ]
+    `)
+  }, 60_000)
+
+  test('joins the replay window of a send that another process starts during the client assertion, on a store without a lock', async () => {
+    // Tempo ID answers no send, as during an outage.
+    let sends = 0
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends++
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, such as a database, without a lock.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Another process sent the token 19 seconds ago, and records it while the first client
+    // assertion runs. Its host's clock can run 1 second behind, so the window ends 21 seconds after.
+    const sentAt = Date.now() - 19_000
+    let recorded = false
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        if (recorded) return 'client-assertion'
+        recorded = true
+        await store.setItem(`${name}:rotated`, [
+          {
+            at: sentAt,
+            from: Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' }),
+            sentAt,
+          },
+        ])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    const rotations = (await store.getItem(`${name}:rotated`)) as
+      | readonly { sentAt?: number | undefined }[]
+      | undefined
+    expect({
+      sends,
+      sentAt: rotations?.[0]?.sentAt === sentAt,
+    }).toMatchInlineSnapshot(`
+      {
+        "sends": 2,
+        "sentAt": true,
+      }
+    `)
+  }, 60_000)
+
+  test('keeps the replay window that it joined when the rotations read again at the first fetch hold an expired window, on a store without a lock', async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, such as a database, without a lock.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // Another process sent the token 19 seconds ago. While the first client assertion runs, the
+    // store's record of that send reads as past its replay window, as after a slow assertion.
+    const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })
+    const sentAt = Date.now() - 19_000
+    await store.setItem(`${name}:rotated`, [{ at: sentAt, from, sentAt }])
+    let aged = false
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        if (aged) return 'client-assertion'
+        aged = true
+        const expired = Date.now() - 40_000
+        await store.setItem(`${name}:rotated`, [
+          { at: expired, from, sentAt: expired },
+        ])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    // The other host's clock can run 1 second behind, so the window ends 21 seconds after its send.
+    expect({
+      withinWindow: sends.every((at) => at - sentAt <= 21_000),
+    }).toMatchInlineSnapshot(`
+      {
+        "withinWindow": true,
+      }
+    `)
+  }, 60_000)
+
+  test('joins the replay window of a send that a process beside the holder of the own lock of the store starts during the client assertion', async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, whose own lock another process runs beside, as after its
+    // lock rejected or the lease of this holder lapsed.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      lock: (_key, fn) => fn(),
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })
+    // The other process sends the token 19 seconds before, and records it during the first client
+    // assertion. Its host's clock can run 1 second behind, so the window ends 21 seconds after.
+    const sentAt = Date.now() - 19_000
+    let recorded = false
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        if (recorded) return 'client-assertion'
+        recorded = true
+        await store.setItem(`${name}:rotated`, [{ at: sentAt, from, sentAt }])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    const rotations = (await store.getItem(`${name}:rotated`)) as
+      | readonly { sentAt?: number | undefined }[]
+      | undefined
+    expect({
+      sentAt: rotations?.[0]?.sentAt === sentAt,
+      withinWindow: sends.every((at) => at - sentAt <= 21_000),
+    }).toMatchInlineSnapshot(`
+      {
+        "sentAt": true,
+        "withinWindow": true,
+      }
+    `)
+  }, 60_000)
+
+  test('keeps the record of a newer pending send that the rotations read again at the first fetch hold, on a store without a lock', async () => {
+    // Tempo ID answers no send, as during an outage.
+    const sends: number[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sends.push(Date.now())
+      response.writeHead(503, { 'content-type': 'application/json' })
+      response.end('{"error":"temporarily_unavailable"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    // A store that other processes share, such as a database, without a lock.
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: memory.getItem,
+      removeItem: memory.removeItem,
+      setItem: memory.setItem,
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })
+    // Another process sent the token 19 seconds ago. During the first client assertion, a third
+    // process sends it again and records its newer send.
+    const sentAt = Date.now() - 19_000
+    await store.setItem(`${name}:rotated`, [{ at: sentAt, from, sentAt }])
+    let newer: number | undefined
+    const accounts = Accounts.create({
+      async clientAssertion() {
+        if (newer !== undefined) return 'client-assertion'
+        newer = Date.now()
+        await store.setItem(`${name}:rotated`, [
+          { at: newer, from, sentAt: newer },
+        ])
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    await accounts.session
+      .refresh()
+      .catch(() => undefined)
+      .finally(() => server.close())
+
+    const rotations = (await store.getItem(`${name}:rotated`)) as
+      | readonly { sentAt?: number | undefined }[]
+      | undefined
+    expect({
+      sentAt: rotations?.[0]?.sentAt === newer,
+      withinWindow: sends.every((at) => at - sentAt <= 21_000),
+    }).toMatchInlineSnapshot(`
+      {
+        "sentAt": true,
+        "withinWindow": true,
+      }
+    `)
+  }, 60_000)
+
+  test('does not retry when the pending rotation write rejects with TypeError, and sends no request', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      requests.push(request.url ?? '')
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    const memory = Store.memory()
+    let rotationWrites = 0
+    const store = Store.from({
+      ...memory,
+      async setItem(key, value, options) {
+        if (key === `${name}:rotated`) {
+          rotationWrites++
+          if (rotationWrites === 1) throw new TypeError('store write failed')
+        }
+        return memory.setItem(key, value, options)
+      },
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: unknown) =>
+        error instanceof TypeError ? error.message : String(error),
+      )
+      .finally(() => server.close())
+
+    expect({
+      error,
+      requests,
+      rotationWrites,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "store write failed",
+        "requests": [],
+        "rotationWrites": 1,
+      }
+    `)
+  })
+
+  test('preserves a concurrent completed rotation when clearing a client-refused refresh on a shared store with update', async () => {
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.writeHead(401, { 'content-type': 'application/json' })
+      response.end('{"error":"invalid_client"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })
+    const backing = new Map<string, { value: unknown; version: number }>()
+    let updateCalls = 0
+    let injected = false
+    const store = Store.from({
+      getItem(key) {
+        return Promise.resolve(backing.get(key)?.value)
+      },
+      removeItem(key) {
+        backing.delete(key)
+        return Promise.resolve()
+      },
+      setItem(key, value) {
+        const current = backing.get(key)
+        backing.set(key, { value, version: (current?.version ?? 0) + 1 })
+        return Promise.resolve()
+      },
+      update(key, fn) {
+        updateCalls++
+        const call = updateCalls
+        while (true) {
+          const snapshot = backing.get(key)
+          const expectedVersion = snapshot?.version ?? 0
+          const next = fn(snapshot?.value)
+          // On the second update (unsent cleanup), another process commits a completed rotation
+          // between the read and the conditional write.
+          if (key === `${name}:rotated` && call === 2 && !injected) {
+            injected = true
+            backing.set(key, {
+              value: [{ at: Date.now(), from, to: 'refresh-token-2' }],
+              version: expectedVersion + 1,
+            })
+          }
+          const current = backing.get(key)
+          if ((current?.version ?? 0) !== expectedVersion) continue
+          if (next.value === undefined) backing.delete(key)
+          else
+            backing.set(key, {
+              value: next.value,
+              version: expectedVersion + 1,
+            })
+          return Promise.resolve(next.result)
+        }
+      },
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    const rotations = (await store.getItem(`${name}:rotated`)) as
+      | readonly { sentAt?: number | undefined; to?: string | undefined }[]
+      | undefined
+    expect({
+      error,
+      injected,
+      rotations: rotations?.map((entry) => ({
+        sentAt: entry.sentAt !== undefined,
+        to: entry.to,
+      })),
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "invalid_client",
+        "injected": true,
+        "rotations": [
+          {
+            "sentAt": false,
+            "to": "refresh-token-2",
+          },
+        ],
+      }
+    `)
+  })
+
+  test('skips clearing the replay window on an unserialized shared store without update', async () => {
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.writeHead(401, { 'content-type': 'application/json' })
+      response.end('{"error":"invalid_client"}')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    const memory = Store.memory()
+    let rotationWrites = 0
+    const store = Store.from({
+      getItem: memory.getItem,
+      removeItem: memory.removeItem,
+      setItem(key, value, options) {
+        if (key === `${name}:rotated`) rotationWrites++
+        return memory.setItem(key, value, options)
+      },
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+      .finally(() => server.close())
+
+    expect({
+      error,
+      rotationWrites,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "invalid_client",
+        "rotationWrites": 1,
+      }
+    `)
+  })
+
+  test('does not rewrite another refresh newer replay window when its own joined window passed, so the owner clears it', async () => {
+    let releaseSecond: (() => void) | undefined
+    let secondArrived: (() => void) | undefined
+    const secondAtServer = new Promise<void>((resolve) => {
+      secondArrived = resolve
+    })
+    let requests = 0
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      requests++
+      secondArrived?.()
+      void new Promise<void>((resolve) => {
+        releaseSecond = resolve
+      }).then(() => {
+        response.writeHead(401, { 'content-type': 'application/json' })
+        response.end('{"error":"invalid_client"}')
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const firstName = `tempo-id:session:["${url}","https://first.example.com",1337]`
+    const secondName = `tempo-id:session:["${url}","https://second.example.com",1337]`
+    const from = Hash.sha256(Bytes.fromString('refresh-token'), { as: 'Hex' })
+    const backing = new Map<string, { value: unknown; version: number }>()
+    let pauseFirstUpdate = false
+    let firstInUpdate: (() => void) | undefined
+    const firstAtUpdate = new Promise<void>((resolve) => {
+      firstInUpdate = resolve
+    })
+    let releaseFirstUpdate: (() => void) | undefined
+    // Two separate processes share one backing store without a shared Web Lock. Giving each
+    // instance its own client ID keeps their in-process Web Locks separate while both read and
+    // write the same backing keys.
+    const view = (prefix: string) => {
+      const mapKey = (key: string) =>
+        key.startsWith(prefix) ? `shared${key.slice(prefix.length)}` : key
+      return Store.from({
+        getItem(key) {
+          return Promise.resolve(backing.get(mapKey(key))?.value)
+        },
+        removeItem(key) {
+          backing.delete(mapKey(key))
+          return Promise.resolve()
+        },
+        setItem(key, value) {
+          const mapped = mapKey(key)
+          const current = backing.get(mapped)
+          backing.set(mapped, { value, version: (current?.version ?? 0) + 1 })
+          return Promise.resolve()
+        },
+        async update(key, fn) {
+          const mapped = mapKey(key)
+          // Pause the first refresh inside update so its joined window expires after entering
+          // prepare while the second refresh opens its newer pending entry.
+          if (mapped === 'shared:rotated' && pauseFirstUpdate) {
+            pauseFirstUpdate = false
+            firstInUpdate?.()
+            await new Promise<void>((resolve) => {
+              releaseFirstUpdate = resolve
+            })
+          }
+          while (true) {
+            const snapshot = backing.get(mapped)
+            const expectedVersion = snapshot?.version ?? 0
+            const next = fn(snapshot?.value)
+            const current = backing.get(mapped)
+            if ((current?.version ?? 0) !== expectedVersion) continue
+            if (next.value === undefined) backing.delete(mapped)
+            else
+              backing.set(mapped, {
+                value: next.value,
+                version: expectedVersion + 1,
+              })
+            return next.result
+          }
+        },
+      })
+    }
+    const firstStore = view(firstName)
+    const secondStore = view(secondName)
+    await firstStore.setItem(firstName, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    // An earlier host sent the token 20.5 seconds ago. On a shared store with 1 second of clock
+    // skew, its window expires 500 milliseconds from now.
+    const oldSentAt = Date.now() - 20_500
+    await firstStore.setItem(`${firstName}:rotated`, [
+      { at: oldSentAt, from, sentAt: oldSentAt },
+    ])
+    let releaseFirstAssertion: (() => void) | undefined
+    let firstInAssertion: (() => void) | undefined
+    const firstWaiting = new Promise<void>((resolve) => {
+      firstInAssertion = resolve
+    })
+    const first = Accounts.create({
+      async clientAssertion() {
+        firstInAssertion?.()
+        await new Promise<void>((resolve) => {
+          releaseFirstAssertion = resolve
+        })
+        return 'client-assertion'
+      },
+      chain: 1337,
+      clientId: 'https://first.example.com',
+      store: firstStore,
+      url,
+    })
+    const second = Accounts.create({
+      chain: 1337,
+      clientId: 'https://second.example.com',
+      store: secondStore,
+      url,
+    })
+    await Promise.all([first.session.get(), second.session.get()])
+
+    // First refresh reads the old window and blocks in clientAssertion.
+    pauseFirstUpdate = true
+    const firstRefresh = first.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+    await firstWaiting
+    // Release clientAssertion while the old window is still live so first enters prepare's update
+    // and pauses before join runs.
+    releaseFirstAssertion?.()
+    await firstAtUpdate
+    // Wait until the old window expires past replayWindow + replaySkew.
+    await expect
+      .poll(() => Date.now() - oldSentAt, { interval: 50, timeout: 5_000 })
+      .toBeGreaterThan(21_100)
+    // Second refresh starts after the old window expired, opens a fresh replay window, and pauses
+    // at the server.
+    const secondRefresh = second.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+    await secondAtServer
+    // First refresh resumes inside prepare's update, sees the second refresh's newer entry, and
+    // aborts without rewriting it.
+    releaseFirstUpdate?.()
+    const firstError = await firstRefresh
+    // Server refuses the second refresh with invalid_client; the second refresh clears its own
+    // untouched window.
+    releaseSecond?.()
+    const secondError = await secondRefresh
+    server.close()
+
+    const rotations = (await firstStore.getItem(`${firstName}:rotated`)) as
+      | readonly { sentAt?: number | undefined; to?: string | undefined }[]
+      | undefined
+    expect({
+      firstError,
+      requests,
+      rotations: rotations?.map((entry) => ({
+        sentAt: entry.sentAt !== undefined,
+        to: entry.to !== undefined,
+      })),
+      secondError,
+    }).toMatchInlineSnapshot(`
+      {
+        "firstError": "temporarily_unavailable",
+        "requests": 1,
+        "rotations": [
+          {
+            "sentAt": false,
+            "to": false,
+          },
+        ],
+        "secondError": "invalid_client",
+      }
+    `)
+  })
+
+  test('re-signs client assertion and DPoP proof and preserves token lifetime after a slow pending rotation write', async () => {
+    let receivedAssertion: string | undefined
+    let receivedDpop: string | undefined
+    let serverReceivedAt: number | undefined
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.setEncoding('utf8')
+      request.on('data', (chunk: string) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        serverReceivedAt = Date.now()
+        const parameters = new URLSearchParams(body)
+        receivedAssertion = parameters.get('client_assertion') ?? undefined
+        receivedDpop =
+          typeof request.headers.dpop === 'string'
+            ? request.headers.dpop
+            : undefined
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token-2',
+            expires_in: 60,
+            refresh_token: 'refresh-token-2',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${url}","https://tabs.example.com",1337]`
+    const memory = Store.memory()
+    let writeFinishedAt: number | undefined
+    let slowed = false
+    const store = Store.from({
+      ...memory,
+      async setItem(key, value, options) {
+        if (key === `${name}:rotated` && !slowed) {
+          slowed = true
+          const startedAt = Date.now()
+          await expect
+            .poll(() => Date.now() - startedAt, {
+              interval: 50,
+              timeout: 5_000,
+            })
+            .toBeGreaterThan(1_100)
+          writeFinishedAt = Date.now()
+        }
+        return memory.setItem(key, value, options)
+      },
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const pair = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify'],
+    )
+    const privateKey = await crypto.subtle.exportKey('jwk', pair.privateKey)
+    const signer = ClientAssertion.fromPrivateKey({
+      expiresIn: 60,
+      privateKey,
+    })
+    const signedAssertions: string[] = []
+    const dpop = await Dpop.create()
+    const accounts = Accounts.create({
+      async clientAssertion(context) {
+        const jwt = await signer(context)
+        signedAssertions.push(jwt)
+        return jwt
+      },
+      chain: 1337,
+      clientId: 'https://tabs.example.com',
+      dpop,
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const refreshed = await accounts.session
+      .refresh()
+      .finally(() => server.close())
+
+    const decodePayload = (jwt: string) =>
+      JSON.parse(Base64.toString(jwt.split('.')[1]!)) as {
+        iat: number
+        jti: string
+      }
+    const firstClaims = decodePayload(signedAssertions[0]!)
+    const sentClaims = decodePayload(receivedAssertion!)
+    const dpopClaims = decodePayload(receivedDpop!)
+    expect({
+      freshAssertion:
+        signedAssertions.length === 2 &&
+        receivedAssertion === signedAssertions[1] &&
+        sentClaims.jti !== firstClaims.jti &&
+        sentClaims.iat >= Math.floor(writeFinishedAt! / 1000),
+      freshDpop: dpopClaims.iat >= Math.floor(writeFinishedAt! / 1000) - 60,
+      lifetimePreserved:
+        refreshed!.expiresAt >= serverReceivedAt! + 59_000 &&
+        refreshed!.expiresAt <= serverReceivedAt! + 61_000,
+    }).toMatchInlineSnapshot(`
+      {
+        "freshAssertion": true,
+        "freshDpop": true,
+        "lifetimePreserved": true,
+      }
+    `)
+  })
+
   test('revokes the session of a sign-out on `Store.file` in a runtime without Web Locks, whose folder refuses the lock file', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
@@ -6316,6 +9239,100 @@ describe('session.refresh', () => {
       ]
     `)
     expect(await stored()).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('returns no superseded credentials when a deferred afterSignIn hook signs out during refresh', async () => {
+    const requests: string[] = []
+    let origin = ''
+    let first = ''
+    let second = ''
+    const server = Http.createServer((request, response) => {
+      const url = new URL(request.url!, origin)
+      requests.push(`${request.method} ${url.pathname}`)
+      response.setHeader('content-type', 'application/json')
+      if (url.pathname === '/oauth2/token') {
+        response.writeHead(200)
+        return response.end(
+          JSON.stringify({
+            access_token: second,
+            expires_in: 300,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      response.writeHead(200)
+      response.end(JSON.stringify({ ok: true }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    const name = `tempo-id:session:["${origin}","https://app.example.com",42431]`
+    const jwt = (version: number) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud: [origin], iss: origin, sub: 'user_1', version },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    first = jwt(1)
+    second = jwt(2)
+    try {
+      const memory = Store.memory()
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          Plugin.from({
+            hooks: {
+              afterSignIn: async () => {
+                await accounts.signOut()
+              },
+            },
+            id: 'sign-out',
+          }),
+        ],
+        store: memory,
+        url: origin,
+      })
+      await memory.setItem(name, {
+        state: {
+          session: Session.from({
+            accessToken: first,
+            expiresAt: Date.now() + 1_000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      await accounts.session.get()
+
+      const error = await accounts.session
+        .fetch({ url: `${origin}/protected` })
+        .catch((error: unknown) => error)
+
+      expect({
+        requests,
+        session: await accounts.session.get(),
+        signedOut: error instanceof Accounts.SignedOutError,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/token",
+            "POST /oauth2/revoke",
+          ],
+          "session": undefined,
+          "signedOut": true,
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 })
 
@@ -8496,6 +11513,55 @@ describe('switchChain', () => {
     expect(error).toMatchInlineSnapshot(
       `[Error: Invalid plugin ID: switchChain is a member of every instance. Give the plugin another \`id\`.]`,
     )
+  })
+
+  test('keeps the switched chain and moved session when an afterSignIn hook throws', async () => {
+    const store = Store.memory()
+    const [mainnet, moderato] = await Promise.all([
+      createAccessKey(4217),
+      createAccessKey(42431),
+    ])
+    await save(store, {
+      accessKey: mainnet,
+      accessKeys: [mainnet, moderato],
+    })
+    let hookCalls = 0
+    const accounts = Accounts.create({
+      ...options,
+      chains: [4217, 42431],
+      plugins: [
+        Plugin.from({
+          hooks: {
+            afterSignIn: () => {
+              hookCalls += 1
+              throw new Error('afterSignIn failed')
+            },
+          },
+          id: 'failing',
+        }),
+      ],
+      store,
+    })
+
+    await accounts.session.get()
+    await accounts.switchChain({ chainId: 42431 })
+
+    expect({
+      chain: accounts.chain.get(),
+      chains: chains(await accounts.session.get()),
+      hookCalls,
+    }).toMatchInlineSnapshot(`
+      {
+        "chain": 42431,
+        "chains": {
+          "accessKey": 42431,
+          "accessKeys": [
+            4217,
+          ],
+        },
+        "hookCalls": 1,
+      }
+    `)
   })
 })
 

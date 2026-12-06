@@ -7,6 +7,7 @@ import { PGlite } from '@electric-sql/pglite'
 import * as ChildProcess from 'node:child_process'
 import * as Events from 'node:events'
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
@@ -385,5 +386,131 @@ describe('device', () => {
       `[Accounts.RequestError: The poll received no response. Check the connection, and poll again.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
+  })
+
+  test('fundGuest rejects with the reason of signal, for an abort while the body of the code response stalls', async () => {
+    // The server sends the headers of a response, and never its body.
+    const sockets: Net.Socket[] = []
+    const server = Net.createServer((socket) => {
+      sockets.push(socket)
+      socket.once('data', () =>
+        socket.write(
+          'HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{',
+        ),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} })],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+    const controller = new AbortController()
+
+    try {
+      const fund = accounts.device
+        .fundGuest({
+          chainId: 42431,
+          funding: { amount: '5', token: 'ousd' },
+          guest: 'guest-request',
+          signal: controller.signal,
+        })
+        .catch((error: unknown) => error)
+      await expect.poll(() => sockets.length).toBe(1)
+      await expect.poll(() => sockets[0]?.bytesWritten ?? 0).toBeGreaterThan(0)
+      controller.abort(new Error('Timed out.'))
+      const error = await fund
+
+      expect(error).toMatchInlineSnapshot(`[Error: Timed out.]`)
+    } finally {
+      for (const socket of sockets) socket.destroy()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
+  test('fundGuest rejects at once with the reason of signal while onCode stalls, and removes its abort listener', async () => {
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(200, { 'Content-Type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            expires_in: 600,
+            interval: 5,
+            user_code: 'ABCD-EFGH',
+            verification_uri: 'https://id.tempo.xyz/device',
+            verification_uri_complete:
+              'https://id.tempo.xyz/device?user_code=ABCD-EFGH',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const codes: device.Code[] = []
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({
+          onCode: async (code) => {
+            codes.push(code)
+            await gate
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+    const controller = new AbortController()
+
+    try {
+      let settledBeforeRelease = false
+      const fund = accounts.device
+        .fundGuest({
+          chainId: 42431,
+          funding: { amount: '5', token: 'ousd' },
+          guest: 'guest-request',
+          signal: controller.signal,
+        })
+        .then(
+          () => {
+            settledBeforeRelease = true
+            return 'resolved'
+          },
+          (error: unknown) => {
+            settledBeforeRelease = true
+            return error
+          },
+        )
+      await expect.poll(() => codes.length).toBe(1)
+      controller.abort(new Error('Timed out.'))
+      await new Promise((resolve) => setImmediate(resolve))
+      const settled = settledBeforeRelease
+      release()
+      const result = await fund
+
+      expect({
+        listeners: Events.getEventListeners(controller.signal, 'abort').length,
+        result,
+        settled,
+      }).toMatchInlineSnapshot(`
+        {
+          "listeners": 0,
+          "result": [Error: Timed out.],
+          "settled": true,
+        }
+      `)
+    } finally {
+      release()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })

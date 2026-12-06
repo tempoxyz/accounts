@@ -6,6 +6,8 @@
  */
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
+import * as Esbuild from 'esbuild'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Fs from 'node:fs/promises'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
@@ -125,9 +127,16 @@ describe('machines.session', () => {
 
       // A logout in progress is a run of a sign-out in progress, and a run never ends below zero.
       const inconsistent = snapshots.filter((snapshot) => {
-        const { deferred, loaded, logouts, reads, signingOut } =
-          snapshot.context
-        if (reads < 0) return true
+        const {
+          deferred,
+          exclusives,
+          loaded,
+          logouts,
+          reads,
+          signInHooks,
+          signingOut,
+        } = snapshot.context
+        if (reads < 0 || exclusives < 0 || signInHooks < 0) return true
         if (deferred && (loaded || reads === 0)) return true
         if (logouts.running < 0) return true
         if (logouts.running > logouts.started) return true
@@ -175,6 +184,36 @@ describe('machines.session', () => {
       expect(resumed).toEqual([1])
       expect(actor.getSnapshot().context.deferred).toBe(false)
       expect(machines.hydrates(actor.getSnapshot())).toBe(false)
+    })
+
+    test('blocks a nested refresh only while both an exclusive lock run and sign-in hooks run', () => {
+      const actor = createActor(machines.session).start()
+      const blocked = () => machines.refreshBlocked(actor.getSnapshot())
+
+      expect(blocked()).toBe(false)
+
+      // An exclusive run without sign-in hooks does not block.
+      actor.send({ type: 'exclusive.start' })
+      expect(blocked()).toBe(false)
+
+      // Overlapping sign-in hooks during an exclusive run block a nested refresh.
+      actor.send({ type: 'signInHooks.start' })
+      expect(blocked()).toBe(true)
+
+      // A second overlapping exclusive run keeps the block until every run settles.
+      actor.send({ type: 'exclusive.start' })
+      actor.send({ type: 'exclusive.end' })
+      expect(blocked()).toBe(true)
+      actor.send({ type: 'exclusive.end' })
+      expect(blocked()).toBe(false)
+
+      // Sign-in hooks alone do not block.
+      actor.send({ type: 'exclusive.start' })
+      expect(blocked()).toBe(true)
+      actor.send({ type: 'signInHooks.end' })
+      expect(blocked()).toBe(false)
+      actor.send({ type: 'exclusive.end' })
+      expect(blocked()).toBe(false)
     })
 
     test('reads the store for the kept expired session once while authorizations run, until another one starts, a change, or the last one ends', () => {
@@ -427,6 +466,49 @@ describe('machines.session', () => {
           false,
           false,
           true,
+        ]
+      `)
+    })
+
+    test("reads no idle while an authorization's `before` runs, keeping the status, and through its authorization", () => {
+      const actor = createActor(machines.session).start()
+      actor.send({ type: 'load' })
+      const seen: [boolean, string][] = []
+      const push = () =>
+        seen.push([
+          machines.idle(actor.getSnapshot()),
+          machines.status(actor.getSnapshot()).status,
+        ])
+
+      actor.send({ type: 'preflight.start' })
+      push()
+      actor.send({ type: 'authorize.start' })
+      actor.send({ type: 'preflight.end' })
+      push()
+      actor.send({ type: 'authorize.end' })
+      push()
+      actor.send({ type: 'preflight.start' })
+      actor.send({ type: 'preflight.end' })
+      push()
+
+      expect(seen).toMatchInlineSnapshot(`
+        [
+          [
+            false,
+            "signedOut",
+          ],
+          [
+            false,
+            "pending",
+          ],
+          [
+            true,
+            "signedOut",
+          ],
+          [
+            true,
+            "signedOut",
+          ],
         ]
       `)
     })
@@ -2707,6 +2789,68 @@ describe('machines.session', () => {
     `)
   })
 
+  describe('replayStart', () => {
+    const from = '0xdigest'
+    const cases = [
+      ['no rotation', undefined, true, undefined],
+      [
+        'a rotation of an earlier version, without a start',
+        { at: 0, from },
+        true,
+        undefined,
+      ],
+      [
+        'a completed rotation',
+        { at: 0, from, to: 'refresh-token-1' },
+        true,
+        undefined,
+      ],
+      [
+        'a start within the window, on one clock',
+        { at: 0, from, sentAt: 10_000 },
+        true,
+        10_000,
+      ],
+      [
+        'a start past the window, on one clock',
+        { at: 0, from, sentAt: 9_000 },
+        true,
+        undefined,
+      ],
+      [
+        "a start that another host's clock, behind this one, ages past the window",
+        { at: 0, from, sentAt: 9_000 },
+        false,
+        10_000,
+      ],
+      [
+        "a start past the window by more than another host's clock can run behind",
+        { at: 0, from, sentAt: 8_000 },
+        false,
+        undefined,
+      ],
+      [
+        "a start that another host's clock, ahead of this one, sets after the read",
+        { at: 0, from, sentAt: 90_000 },
+        false,
+        30_000,
+      ],
+      [
+        'a non-finite start',
+        { at: 0, from, sentAt: Number.NaN },
+        false,
+        undefined,
+      ],
+    ] as const
+
+    for (const [name, entry, shared, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.replayStart({ entry, now: 30_000, shared })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('endsOnReload', () => {
     const cases = [
       ["another context's sign-out", renewed, undefined, undefined, true],
@@ -2904,6 +3048,17 @@ describe('machines.session', () => {
       snapshot.context.delegations < snapshot.context.authorizations
         ? [{ type: 'delegate.start' }]
         : [],
+    // An exclusive lock run ends only after it starts.
+    'exclusive.end': (snapshot) =>
+      snapshot.context.exclusives > 0 ? [{ type: 'exclusive.end' }] : [],
+    // Exclusive runs overlap sign-in hooks while signed in without authorizations or sign-outs.
+    'exclusive.start': (snapshot) =>
+      !snapshot.matches('signedIn') ||
+      snapshot.context.authorizations > 0 ||
+      snapshot.context.exclusives > 0 ||
+      snapshot.context.signingOut
+        ? []
+        : [{ type: 'exclusive.start' }],
     hydrate: () => [
       { expired: true, session: expired, type: 'hydrate' },
       { expired: false, session: renewed, type: 'hydrate' },
@@ -2925,6 +3080,12 @@ describe('machines.session', () => {
     // A logout in a run can have an unknown outcome, and an overtaken sign-in's starts after a
     // sign-out, in any state.
     'logout.unknown': () => [{ type: 'logout.unknown' }],
+    // An authorization's `before` ends only after it starts, with a refusal or once its
+    // authorization started.
+    'preflight.end': (snapshot) =>
+      snapshot.context.preflights > 0 ? [{ type: 'preflight.end' }] : [],
+    'preflight.start': (snapshot) =>
+      snapshot.context.preflights === 0 ? [{ type: 'preflight.start' }] : [],
     // A read ends only after it starts.
     'read.end': (snapshot) =>
       snapshot.context.reads > 0 ? [{ type: 'read.end' }] : [],
@@ -2954,6 +3115,17 @@ describe('machines.session', () => {
       { session: undefined, type: 'set' },
       { renewing: expired, session: undefined, type: 'set' },
     ],
+    // A sign-in hook run ends only after it starts.
+    'signInHooks.end': (snapshot) =>
+      snapshot.context.signInHooks > 0 ? [{ type: 'signInHooks.end' }] : [],
+    // Sign-in hooks run while signed in without authorizations or sign-outs, one at a time in the graph.
+    'signInHooks.start': (snapshot) =>
+      !snapshot.matches('signedIn') ||
+      snapshot.context.authorizations > 0 ||
+      snapshot.context.signInHooks > 0 ||
+      snapshot.context.signingOut
+        ? []
+        : [{ type: 'signInHooks.start' }],
     // A run empties the session once, after it starts.
     signOut: (snapshot) =>
       (snapshot.context.signingOut?.pending ?? 0) > 0
@@ -3010,52 +3182,69 @@ describe('machines.session', () => {
   const traversal = {
     events: (
       snapshot: machines.session.Snapshot,
-    ): readonly machines.session.Event[] => [
-      ...events.adopt(snapshot),
-      ...events['authorize.end'](snapshot),
-      ...events['authorize.start'](snapshot),
-      ...events['change.commit'](snapshot),
-      ...events['change.refuse'](snapshot),
-      ...events['delegate.end'](snapshot),
-      ...events['delegate.start'](snapshot),
-      ...events.hydrate(snapshot),
-      ...events['hydrate.defer'](snapshot),
-      ...events['lapsed.checked'](snapshot),
-      ...events.load(snapshot),
-      ...events['logout.remote'](snapshot),
-      ...events['logout.succeed'](snapshot),
-      ...events['logout.unknown'](snapshot),
-      ...events['read.end'](snapshot),
-      ...events['read.start'](snapshot),
-      ...events['refusal.end'](snapshot),
-      ...events['refusal.start'](snapshot),
-      ...events['renewing.move'](snapshot),
-      ...events.save(snapshot),
-      ...events.set(snapshot),
-      ...events.signOut(snapshot),
-      ...events['signOut.empty'](snapshot),
-      ...events['signOut.finish'](snapshot),
-      ...events['signOut.join'](snapshot),
-      ...events['signOut.reject'](snapshot),
-      ...events['signOut.remote'](snapshot),
-      ...events['signOut.start'](snapshot),
-      ...(snapshot.matches('signedIn') ? [expiry] : []),
-    ],
+    ): readonly machines.session.Event[] =>
+      // During an authorization's `before`, which changes no value of `select`, the traversal
+      // explores only its end and its authorization's start, so the graph stays finite and small.
+      snapshot.context.preflights > 0
+        ? [
+            ...events['authorize.start'](snapshot),
+            ...events['preflight.end'](snapshot),
+          ]
+        : [
+            ...events.adopt(snapshot),
+            ...events['authorize.end'](snapshot),
+            ...events['authorize.start'](snapshot),
+            ...events['change.commit'](snapshot),
+            ...events['change.refuse'](snapshot),
+            ...events['delegate.end'](snapshot),
+            ...events['delegate.start'](snapshot),
+            ...events['exclusive.end'](snapshot),
+            ...events['exclusive.start'](snapshot),
+            ...events.hydrate(snapshot),
+            ...events['hydrate.defer'](snapshot),
+            ...events['lapsed.checked'](snapshot),
+            ...events.load(snapshot),
+            ...events['logout.remote'](snapshot),
+            ...events['logout.succeed'](snapshot),
+            ...events['logout.unknown'](snapshot),
+            ...events['preflight.end'](snapshot),
+            ...events['preflight.start'](snapshot),
+            ...events['read.end'](snapshot),
+            ...events['read.start'](snapshot),
+            ...events['refusal.end'](snapshot),
+            ...events['refusal.start'](snapshot),
+            ...events['renewing.move'](snapshot),
+            ...events.save(snapshot),
+            ...events.set(snapshot),
+            ...events['signInHooks.end'](snapshot),
+            ...events['signInHooks.start'](snapshot),
+            ...events.signOut(snapshot),
+            ...events['signOut.empty'](snapshot),
+            ...events['signOut.finish'](snapshot),
+            ...events['signOut.join'](snapshot),
+            ...events['signOut.reject'](snapshot),
+            ...events['signOut.remote'](snapshot),
+            ...events['signOut.start'](snapshot),
+            ...(snapshot.matches('signedIn') ? [expiry] : []),
+          ],
     serializeState: (snapshot: machines.session.Snapshot) => {
       const {
         authorizations,
         checked,
         deferred,
         delegations,
+        exclusives,
         expired,
         loaded,
         logouts,
         marked,
+        preflights,
         reads,
         refusing,
         renewing,
         session,
         signedOut,
+        signInHooks,
         signingOut,
         version,
       } = snapshot.context
@@ -3065,15 +3254,22 @@ describe('machines.session', () => {
         checked === version,
         deferred,
         delegations,
+        snapshot.matches('signedIn') && authorizations === 0 && !signingOut
+          ? exclusives > 0
+          : false,
         session !== undefined && session === expired,
         loaded,
         logouts.running,
         marked,
+        preflights,
         !loaded ? reads : 0,
         refusing.length > 0,
         renewing?.refreshToken,
         session?.refreshToken,
         signedOut === version,
+        snapshot.matches('signedIn') && authorizations === 0 && !signingOut
+          ? signInHooks > 0
+          : false,
         signingOut,
       ])
     },
@@ -4470,6 +4666,113 @@ describe('create', () => {
       }
     `)
   })
+
+  test('restores and expires a session with an access key in a runtime without `WeakRef`', async () => {
+    const output = await Esbuild.build({
+      bundle: true,
+      conditions: ['workerd', 'worker', 'browser'],
+      external: ['cloudflare:workers'],
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'browser',
+      stdin: {
+        contents: [
+          "import { DurableObject } from 'cloudflare:workers'",
+          "import * as Session from '../Session.ts'",
+          "import * as DurableObjectStore from '../stores/DurableObject.ts'",
+          "import { create } from './Session.ts'",
+          'export class STORE extends DurableObject {',
+          '  store = DurableObjectStore.create(this.ctx.storage)',
+          '  alarm() { return this.store.alarm() }',
+          '  async fetch(request) {',
+          "    if (new URL(request.url).pathname === '/read') return Response.json(this.read())",
+          '    const store = this.store',
+          '    const name = \'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",42431]\'',
+          '    const now = Date.now()',
+          '    const ousd = "0x20c0000000000000000000006a37DA5C996874BE"',
+          '    const make = (expirySeconds) => Session.from({',
+          '      accessKey: {',
+          "        account: '0x1111111111111111111111111111111111111111',",
+          '        chainId: 42431,',
+          '        keyAuthorization: {',
+          "          address: '0x2222222222222222222222222222222222222222',",
+          "          chainId: '0xa5bf',",
+          "          expiry: '0x' + expirySeconds.toString(16),",
+          "          keyId: '0x2222222222222222222222222222222222222222',",
+          "          keyType: 'secp256k1',",
+          '          limits: [{ limit: "0x5f5e100", token: ousd }],',
+          "          signature: { r: '0x1', s: '0x2', type: 'secp256k1', yParity: '0x0' },",
+          '        },',
+          '        lifetime: 86400,',
+          "        privateKey: '0x0000000000000000000000000000000000000000000000000000000000000001',",
+          '      },',
+          "      accessToken: 'access-token',",
+          '      expiresAt: now + 3_600_000,',
+          "      refreshToken: 'refresh-token',",
+          "      user: { email: 'user@example.com', id: 'user_1' },",
+          '    })',
+          '    await store.setItem(name, { state: { session: make(Math.floor(now / 1000) + 86_400) }, version: 0 })',
+          '    const restored = create({ chainId: () => 42431, enabled: true, name, signOut: () => Promise.resolve(), store })',
+          '    const live = await restored.load()',
+          '    const restoredStatus = restored.status.get().status',
+          '    await restored.signOut()',
+          '    const signedOutStatus = restored.status.get().status',
+          '    await store.setItem(name, { state: { session: make(Math.ceil((Date.now() + 1_200) / 1000)) }, version: 0 })',
+          '    const expiring = create({ chainId: () => 42431, enabled: true, name, signOut: () => Promise.resolve(), store })',
+          '    await expiring.load()',
+          '    const beforeExpiry = expiring.status.get().status',
+          '    this.read = () => ({ afterExpiry: expiring.status.get().status })',
+          '    return Response.json({',
+          '      beforeExpiry,',
+          '      restoredStatus,',
+          '      signedOutStatus,',
+          '      user: live?.user?.email,',
+          '      weakRef: typeof WeakRef,',
+          '    })',
+          '  }',
+          '}',
+          'export default {',
+          "  fetch: (request, env) => env.STORE.get(env.STORE.idFromName('store')).fetch(request),",
+          '}',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const miniflare = new Miniflare(
+      convertV4MiniflareOptions({
+        compatibilityDate: '2025-01-01',
+        compatibilityFlags: ['nodejs_compat'],
+        durableObjects: { STORE: { className: 'STORE', useSQLite: true } },
+        modules: true,
+        script: output.outputFiles[0]!.text,
+      }),
+    )
+    onTestFinished(() => miniflare.dispose())
+
+    const response = await miniflare.dispatchFetch('http://localhost/')
+    const result = (await response.json()) as unknown
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "beforeExpiry": "signedIn",
+        "restoredStatus": "signedIn",
+        "signedOutStatus": "signedOut",
+        "user": "user@example.com",
+        "weakRef": "undefined",
+      }
+    `)
+
+    await expect
+      .poll(
+        async () =>
+          (await (
+            await miniflare.dispatchFetch('http://localhost/read')
+          ).json()) as unknown,
+        { timeout: 5_000 },
+      )
+      .toEqual({ afterExpiry: 'signedOut' })
+  }, 30_000)
 })
 
 describe('toChain', () => {
