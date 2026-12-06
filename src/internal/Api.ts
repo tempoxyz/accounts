@@ -267,6 +267,12 @@ export async function clientAuthentication(
   return {}
 }
 
+/**
+ * Milliseconds that a code exchange waits for its response and body, so a stalled request settles,
+ * and the callback's page leaves `pending`.
+ */
+export const exchangeTimeout = 10_000
+
 /** Milliseconds that a sign-out's logout waits for its response, so a stalled request settles. */
 export const logoutTimeout = 10_000
 
