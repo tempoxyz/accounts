@@ -338,7 +338,13 @@ export function sessions<env>(
       return this.#store.alarm()
     }
 
-    complete(options: sessions.Call<{ id: string; url: string }>) {
+    complete(
+      options: sessions.Call<{
+        id: string
+        tag?: string | undefined
+        url: string
+      }>,
+    ) {
       return Rpc.wrap(async () =>
         Rpc.toWire(await (await this.#sessions(options)).complete(options)),
       )
@@ -347,22 +353,11 @@ export function sessions<env>(
     discard(
       options: sessions.Call<{ id: string; issuedAt?: number | undefined }>,
     ) {
-      return Rpc.wrap(async () =>
-        (await this.#unchecked(options)).end({
-          id: options.id,
-          issuedAt: options.issuedAt,
-          revoke: false,
-        }),
-      )
+      return Rpc.wrap(() => this.#end({ ...options, revoke: false }))
     }
 
     end(options: sessions.Call<{ id: string; issuedAt?: number | undefined }>) {
-      return Rpc.wrap(async () =>
-        (await this.#unchecked(options)).end({
-          id: options.id,
-          issuedAt: options.issuedAt,
-        }),
-      )
+      return Rpc.wrap(() => this.#end(options))
     }
 
     endSid(
@@ -419,12 +414,14 @@ export function sessions<env>(
       options: sessions.Call<{
         id: string
         session: Rpc.Wire<BackendSessions.save.Options['session']>
+        tag?: string | undefined
       }>,
     ) {
       return Rpc.wrap(async () =>
         (await this.#sessions(options)).save({
           id: options.id,
           session: Rpc.fromWire(options.session),
+          tag: options.tag,
         }),
       )
     }
@@ -462,6 +459,7 @@ export function sessions<env>(
       options: sessions.Call<{
         id: string
         pending: Pending.WithoutAccessKey
+        tag?: string | undefined
         url: string
       }>,
     ) {
@@ -494,6 +492,18 @@ export function sessions<env>(
       )
     }
 
+    unlinkTag(
+      options: sessions.Call<{ id: string; sid: string; tag: string }>,
+    ) {
+      return Rpc.wrap(async () =>
+        (await this.#unchecked(options)).unlink({
+          ids: [options.id],
+          sid: options.sid,
+          tag: options.tag,
+        }),
+      )
+    }
+
     /**
      * Returns the sessions of the app that the object's name holds. Without a `url` of `config`,
      * the sessions use `tempoIdUrl`, the Tempo ID of the Worker's instance, and without a `scope`
@@ -514,6 +524,34 @@ export function sessions<env>(
           status: 400,
         })
       return sessions
+    }
+
+    /**
+     * Ends the session, and returns its `sid` with the tag of its entry in the index of the `sid`,
+     * which the stored session keeps, so the Worker removes only that entry. The tag is read with
+     * the session that the end deletes, after a save or a callback in progress, so a session that
+     * a sign-in saves under the ID later holds another tag, and its entry stays. Without a tag, as
+     * for a session that an earlier release saved, the object returns nothing, and the entry stays
+     * until a logout token of the `sid` drops it.
+     */
+    async #end(
+      options: sessions.Call<{
+        id: string
+        issuedAt?: number | undefined
+        revoke?: boolean | undefined
+      }>,
+    ): Promise<sessions.end.ReturnType> {
+      const { id, issuedAt, revoke } = options
+      const ended = await (
+        await this.#unchecked(options)
+      ).end_unlink({
+        id,
+        issuedAt,
+        ...(revoke === undefined ? {} : { revoke }),
+      })
+      return ended?.tag === undefined
+        ? undefined
+        : { sid: ended.sid, tag: ended.tag }
     }
 
     /**
@@ -580,23 +618,28 @@ export declare namespace sessions {
     complete: (
       options: Call<{
         id: string
+        /** The tag of the session's entry in the index of its `sid`, which `end` returns. */
+        tag?: string | undefined
         url: string
       }>,
     ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>
     /**
      * Deletes the session without a revocation, for a session that Tempo ID ended. With `issuedAt`,
-     * in milliseconds, a session whose tokens Tempo ID issued later stays.
+     * in milliseconds, a session whose tokens Tempo ID issued later stays. Returns the `sid` of the
+     * deleted session, whose object holds the index that names it, and the tag of its entry there.
+     * An object of an earlier release returns nothing.
      */
     discard: (
       options: Call<{ id: string; issuedAt?: number | undefined }>,
-    ) => Promise<Rpc.Result<void>>
+    ) => Promise<Rpc.Result<end.ReturnType>>
     /**
      * Revokes the session's refresh token, then deletes the session. With `issuedAt`, in
-     * milliseconds, a session whose tokens Tempo ID issued later stays.
+     * milliseconds, a session whose tokens Tempo ID issued later stays. Returns the `sid` of the
+     * deleted session, as `discard` does.
      */
     end: (
       options: Call<{ id: string; issuedAt?: number | undefined }>,
-    ) => Promise<Rpc.Result<void>>
+    ) => Promise<Rpc.Result<end.ReturnType>>
     /**
      * Ends the session as `end`, or as `discard` with `revoke: false`, only while it names `sid`,
      * so a session of another `sid` stays. An object of an earlier release lacks it, and reads only
@@ -657,6 +700,8 @@ export declare namespace sessions {
       options: Call<{
         id: string
         session: Rpc.Wire<BackendSessions.save.Options['session']>
+        /** The tag of the session's entry in the index of its `sid`, which `end` returns. */
+        tag?: string | undefined
       }>,
     ) => Promise<Rpc.Result<BackendSessions.save.ReturnType>>
     /**
@@ -680,6 +725,8 @@ export declare namespace sessions {
       options: Call<{
         id: string
         pending: Pending.WithoutAccessKey
+        /** The tag of the session's entry in the index of its `sid`, which `end` returns. */
+        tag?: string | undefined
         url: string
       }>,
     ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>
@@ -690,6 +737,14 @@ export declare namespace sessions {
     /** Removes the session IDs that ended from the index of a `sid`, in the object of the `sid`. */
     unlink: (
       options: Call<BackendSessions.unlink.Options>,
+    ) => Promise<Rpc.Result<void>>
+    /**
+     * Removes the entry of a session ID that holds `tag` from the index of a `sid`, in the object
+     * of the `sid`. An object of an earlier release lacks it, and its `unlink` reads no `tag`, so
+     * `end` calls this method instead, and keeps the entry when the call throws.
+     */
+    unlinkTag: (
+      options: Call<{ id: string; sid: string; tag: string }>,
     ) => Promise<Rpc.Result<void>>
   }
 
@@ -726,6 +781,21 @@ export declare namespace sessions {
     Accounts.create.Options,
     'clientAssertion' | 'clientSecret' | 'dpop' | 'fetch' | 'scope' | 'url'
   >
+
+  namespace end {
+    /**
+     * The `sid` of the session that `end` or `discard` deleted, and the tag of its entry in the
+     * index of the `sid`. Absent if the call deleted no session, or the object holds no tag.
+     */
+    type ReturnType =
+      | {
+          /** The Tempo ID session that the session named. */
+          sid: string
+          /** The tag that the Worker gave the session's entry at its save. */
+          tag: string
+        }
+      | undefined
+  }
 
   namespace start {
     /** The options of `start`, with the session ID. */

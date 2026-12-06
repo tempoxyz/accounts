@@ -115,7 +115,7 @@ export function create(
   const spent = new Map<string, number>()
   // The `end` call in progress for each session ID, which concurrent calls share, and for which no
   // refresh starts. `end` awaits a refresh that started before it, and revokes the token it stored.
-  const ending = new Map<string, Promise<void>>()
+  const ending = new Map<string, Promise<end.ReturnType>>()
   // The `sid` guard of each `end` in progress. A call with another guard reads the session again
   // once that call settles, since its own guard can decide otherwise.
   const endingSid = new Map<string, string | undefined>()
@@ -466,7 +466,7 @@ export function create(
     return next && view(next, id)
   }
 
-  return {
+  const sessions: create.ReturnType = {
     close(options) {
       const { sid } = options
       // A `link` of another process rewrites the index, so the close writes a key of its own, which
@@ -632,7 +632,7 @@ export function create(
         })
         // The ID token holds the user's personal data, so only its `sid` stays, for a logout token.
         // The access key rebuilds from `accessKey`.
-        const stored = toStored(authorization)
+        const stored = tagged(toStored(authorization), options.tag)
         await saved?.catch(() => undefined)
         // A refresh in progress can delete the session that it read, such as one whose access key
         // expired, so the callback's session waits for it. A later refresh reads this session.
@@ -660,9 +660,12 @@ export function create(
       completing.set(id, completed)
       return completed
     },
-    end(options) {
+    async end(options) {
+      await sessions.end_unlink(options)
+    },
+    end_unlink(options) {
       const { id } = options
-      const run = (): Promise<void> => {
+      const run = (): Promise<end.ReturnType> => {
         // Concurrent calls share one revocation, since a second revocation of a refresh token revokes
         // every refresh token of the app for the user. Only a call of the same `sid` guard shares it,
         // and stops its revocation.
@@ -798,6 +801,14 @@ export function create(
           // names `sid`, and `logout` drops its IDs itself. A failed deletion keeps the entry, so a
           // logout token still finds the session.
           if (sid && tag !== undefined) await unindex({ id, sid, tag })
+          // Without indexes of its own, the store keeps no index of the `sid`, so the caller that keeps
+          // it elsewhere drops the ID, such as `Sessions.durableObject` in the object of the `sid`.
+          if (!indexes && stored && 'sid' in stored && stored.sid)
+            return {
+              sid: stored.sid,
+              ...('tag' in stored && stored.tag ? { tag: stored.tag } : {}),
+            }
+          return undefined
         })().finally(() => {
           ending.delete(id)
           endingIssuedAt.delete(id)
@@ -846,7 +857,7 @@ export function create(
       const { id, sid } = options
       // Each `link` writes a tag of its own, so an `end` removes only the entry that it read before
       // the deletion, and never drops a same-ID replacement's entry.
-      const tag = crypto.randomUUID()
+      const tag = options.tag ?? crypto.randomUUID()
       // A closed index keeps the ID too, so a retry of the logout token finds it until its end
       // succeeds and `unlink` removes it.
       const linked = await updateIndex<link.ReturnType>(sid, (index) => ({
@@ -898,7 +909,9 @@ export function create(
         // The save revokes no replaced refresh token. Nothing holds that token any more, and Tempo ID
         // reads a second revocation of a token as reuse, which revokes the user's other sessions.
         const { session } = options
-        const stored = siwe(session) ? session : toStored(session)
+        const stored = siwe(session)
+          ? session
+          : tagged(toStored(session), options.tag)
         await store.setItem(sessionKey(id), stored, lifetime(stored))
         return 'sid' in stored ? stored.sid : undefined
       })().finally(() => {
@@ -915,10 +928,11 @@ export function create(
       return updateIndex(options.sid, (index) => ({
         index: {
           ...index,
-          entries: index.entries.filter(
-            (entry) =>
-              !ids.has(entry.id) ||
-              issuedAfter(entry.issuedAt, options.issuedAt),
+          entries: index.entries.filter((entry) =>
+            options.tag === undefined
+              ? !ids.has(entry.id) ||
+                issuedAfter(entry.issuedAt, options.issuedAt)
+              : !ids.has(entry.id) || entry.tag !== options.tag,
           ),
         },
         result: undefined,
@@ -977,6 +991,7 @@ export function create(
       return { id, ...(options.prompt ? { prompt: options.prompt } : {}), url }
     },
   }
+  return sessions
 }
 
 export declare namespace create {
@@ -1029,6 +1044,11 @@ export declare namespace create {
      * entry, and the end resolves.
      */
     end: (options: end.Options) => Promise<void>
+    /**
+     * Ends the session as `end` does, and returns the `sid` of the deleted session for a store
+     * without `indexes`, so the caller drops the session's ID from the index that it keeps elsewhere.
+     */
+    end_unlink: (options: end.Options) => Promise<end.ReturnType>
     /**
      * Sends a request with the session's access token, as `Actions.fetch` does, after a refresh if
      * necessary. Returns `undefined` without a session.
@@ -1143,6 +1163,11 @@ export declare namespace link {
     issuedAt?: number | undefined
     /** The Tempo ID session that signed the user in, as the ID token's `sid`. */
     sid: string
+    /**
+     * The tag of the entry, which an `unlink` with `tag` matches. A `link` again of the ID replaces
+     * it. Defaults to a random UUID.
+     */
+    tag?: string | undefined
   }
 }
 
@@ -1157,6 +1182,12 @@ export declare namespace unlink {
     issuedAt?: number | undefined
     /** The ended Tempo ID session, which a logout token names as `sid`. */
     sid: string
+    /**
+     * The tag that the `link` of the ended session wrote. Present, only an entry of `ids` that
+     * holds it goes, whatever its `issuedAt`, so a session that a `link` adds again under its ID
+     * stays.
+     */
+    tag?: string | undefined
   }
 }
 
@@ -1169,6 +1200,11 @@ export declare namespace complete {
      * Absent, the store holds it.
      */
     pending?: Pending.WithoutAccessKey | undefined
+    /**
+     * The tag of the session's entry in the index of its `sid`, which the stored session keeps and
+     * `end_unlink` returns, for a store without `indexes` that keeps the index elsewhere.
+     */
+    tag?: string | undefined
     /** The callback URL that Tempo ID redirected to. */
     url: string | URL
   }
@@ -1195,6 +1231,20 @@ export declare namespace end {
      */
     sid?: string | undefined
   }
+
+  /**
+   * The `sid` of the session that `end_unlink` deleted. Present only for a store without
+   * `indexes`, so the caller removes the session ID from the index of the `sid` that it keeps
+   * elsewhere. A logout token's `logout` drops the IDs of its `sid` itself.
+   */
+  type ReturnType =
+    | {
+        /** The Tempo ID session that the session named. */
+        sid: string
+        /** The tag that the save or the callback of the session stored with it. */
+        tag?: string | undefined
+      }
+    | undefined
 }
 
 export declare namespace fetch {
@@ -1261,6 +1311,8 @@ export declare namespace save {
     id?: string | undefined
     /** The session that a sign-in returned, or a SIWE session without its ID. */
     session: Session.TempoIdSession | Omit<SiweSession, 'id'>
+    /** The tag of the session's entry in the index of its `sid`, as for `complete`. */
+    tag?: string | undefined
   }
 
   type ReturnType = {
@@ -1375,6 +1427,17 @@ type StoredTempoId = Omit<BackendSession, 'account' | 'id' | 'method'> & {
    * refresh. Absent after a sign-in or a refresh at expiry.
    */
   renewed?: true | undefined
+  /**
+   * The tag of the session's entry in the index of its `sid`, which a store without `indexes`
+   * keeps elsewhere. A refresh keeps it, and the deletion of the session drops it. Absent without
+   * a `sid`, and in an entry of an earlier release.
+   */
+  tag?: string | undefined
+}
+
+/** Returns `stored` with `tag`, which only a session with a `sid` keeps. */
+function tagged(stored: StoredTempoId, tag: string | undefined): StoredTempoId {
+  return tag !== undefined && stored.sid ? { ...stored, tag } : stored
 }
 
 /** Returns whether `session` is a SIWE session, whose stored form is itself. */
@@ -1584,6 +1647,7 @@ function viewTempoId(stored: StoredTempoId, id: string): BackendSession {
     method: _,
     refreshToken: __,
     renewed: ___,
+    tag: ____,
     ...session
   } = stored
   return {
