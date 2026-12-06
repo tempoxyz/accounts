@@ -605,7 +605,14 @@ export function wagmi(options: wagmi.Options = {}) {
       return Object.defineProperties(
         Object.assign(members, { viem: client }),
         Object.getOwnPropertyDescriptors(
-          added.extend!({ viem: client } as never, context),
+          added.extend!(
+            Object.defineProperty(Object.create(instance), 'viem', {
+              configurable: true,
+              enumerable: true,
+              value: client,
+            }) as never,
+            context,
+          ),
         ),
       )
     },

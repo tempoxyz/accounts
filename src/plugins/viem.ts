@@ -349,7 +349,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
 
   /** Wires `instance`'s session and device hooks for relay auth and off-page retries. */
   function attachInstance(instance: Accounts.Accounts) {
-    // The `relay` plugin extends a partial instance without a session, whose route sends no fill.
     if (instance.session)
       sessions.set(instance.config, {
         accessToken: instance.session.accessToken,
@@ -1459,8 +1458,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       async function accessToken(session: Session.Any) {
         const read = sessions.get(config)?.accessToken
         const token = await (async () => {
-          // An instance that the `relay` plugin extends without a session refreshes through the
-          // context alone.
+          // An instance whose `viem` client ran without `extend` refreshes through the context
+          // alone.
           if (!read) return refreshed(session)
           if (Api.page() === undefined) return read()
           return read().catch(() => undefined)
