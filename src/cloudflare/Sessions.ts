@@ -30,12 +30,12 @@ const maxNameSize = 1024
  * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass.
  * `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the index of
  * its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
- * `discard`. `end` without `sid` then calls `unlink` on the object of the ended session's `sid`
+ * `discard`. `end` without `sid` then calls `unlinkTag` on the object of the ended session's `sid`
  * with the tag that the plugin gave both the session and its entry at the sign-in, so each sign-in again leaves no entry in
  * the index, and a session that a sign-in saves again under the ID keeps its own. Its `store` keeps
  * each entry in the object that the entry's key names, so every
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
- * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, and the
+ * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, `unlinkTag`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
  * error, so during a rollout such a sign-in reuses the browser's Tempo ID session, and a silent
  * sign-in of `handler.authenticate` may show Tempo ID's sign-in page. Deploy the object before a
@@ -150,11 +150,13 @@ export function durableObject(
           // The object of the `sid` drops the entry of the tag, so each sign-in again of the `sid`
           // leaves no entry. An entry that a sign-in links again under the ID holds another tag, and
           // stays. A failed write keeps the entry, which a logout token drops, and `end` still
-          // resolves. An object of an earlier release returns no tag.
-          if (ended)
+          // resolves. An object of an earlier release returns no tag. An index object of an earlier
+          // release lacks `unlinkTag`, and its `unlink` would drop the entry of any tag, so the call
+          // throws and the entry stays.
+          if (ended?.tag !== undefined)
             await index(ended.sid)
-              .unlink({
-                ids: [id],
+              .unlinkTag({
+                id,
                 jkt,
                 scope,
                 sid: ended.sid,

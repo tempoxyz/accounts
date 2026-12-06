@@ -504,6 +504,18 @@ export function sessions<env>(
       )
     }
 
+    unlinkTag(
+      options: sessions.Call<{ id: string; sid: string; tag: string }>,
+    ) {
+      return Rpc.wrap(async () =>
+        (await this.#unchecked(options)).unlink({
+          ids: [options.id],
+          sid: options.sid,
+          tag: options.tag,
+        }),
+      )
+    }
+
     /**
      * Returns the sessions of the app that the object's name holds. Without a `url` of `config`,
      * the sessions use `tempoIdUrl`, the Tempo ID of the Worker's instance, and without a `scope`
@@ -764,6 +776,14 @@ export declare namespace sessions {
     /** Removes the session IDs that ended from the index of a `sid`, in the object of the `sid`. */
     unlink: (
       options: Call<BackendSessions.unlink.Options>,
+    ) => Promise<Rpc.Result<void>>
+    /**
+     * Removes the entry of a session ID that holds `tag` from the index of a `sid`, in the object
+     * of the `sid`. An object of an earlier release lacks it, and its `unlink` reads no `tag`, so
+     * `end` calls this method instead, and keeps the entry when the call throws.
+     */
+    unlinkTag: (
+      options: Call<{ id: string; sid: string; tag: string }>,
     ) => Promise<Rpc.Result<void>>
   }
 
