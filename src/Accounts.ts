@@ -1566,9 +1566,11 @@ export type Accounts<
        * one call, so they send one authorization, and each returns its session. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
-       * One authorization spans the restore, so `session.status` is `pending` throughout, or
-       * `reauthorizing` with the expired session. The result holds no `upgradeAvailable`. A
-       * function can call `authorize` itself to read it.
+       * If an authorization runs, it spans the restore, so `session.status` is `pending`
+       * throughout, or `reauthorizing` with the expired session. If no authorization can run, as
+       * the next paragraph describes, the status keeps its value, such as `signedOut`. If another
+       * instance on the store authorizes then, such as another tab, the call waits for its session.
+       * The result holds no `upgradeAvailable`. A function can call `authorize` itself to read it.
        *
        * With `true` or an object, a refusal that only an interactive sign-in resolves
        * (`upgrade_required` or `webauthn_required`) returns `undefined`, so the page shows its
@@ -3558,14 +3560,46 @@ export function create<
                 await context.session.load().catch(() => undefined)
                 throw error
               })
+            // A third-party app signs in only on an approval page, so the visitor stays signed out,
+            // and the page shows its sign-in. Outside a browser without `redirectUri`, such as a CLI
+            // or a server, no page origin can serve as the redirect URI, so Tempo ID would refuse the
+            // authorization. The program signs in again, such as with the device grant. `Api.page`
+            // counts a `location` getter that throws, as in Deno without `--location`, as no page. A
+            // redirect URI without a web origin, such as `myapp://callback`, names a native app,
+            // whose headless authorization Tempo ID refuses without a client attestation, which the
+            // instance never sends. The app signs in again in an authentication sheet. The read then
+            // runs no authorization, so the status shows no `pending` that no request follows.
+            const unauthorized =
+              typeof reauthorize !== 'function' &&
+              (ClientId.thirdParty(context.config.clientId) ||
+                (Api.page() === undefined &&
+                  (context.config.redirectUri === undefined ||
+                    Callback.native(context.config.redirectUri))))
             // An authorization that runs now, such as `accounts.authorize` beside a sign-in, sets
             // the session that the read returns, so a read without a session waits for it, in place
             // of a second authorization.
-            if (!reauthorize) {
+            if (!reauthorize || unauthorized) {
               await restore()
               const loaded = await context.session.load()
-              if (loaded || !(await context.session.settled())) return loaded
-              return await context.session.load()
+              if (loaded) return loaded
+              if (await context.session.settled())
+                return await context.session.load()
+              // If another instance on the store authorizes, such as another tab, the read waits for
+              // its session in the authorization's Web Lock, as a read that authorizes does. The
+              // check follows the read of the store, as the lock's request does there. A signed-out
+              // instance waits for no other authorization, so its status stays `signedOut`.
+              if (
+                !unauthorized ||
+                (session.actor !== undefined &&
+                  InternalSession.machines.declined(
+                    session.actor.getSnapshot(),
+                  )) ||
+                !(await session.contended())
+              )
+                return undefined
+              return await context.session.authorize(() =>
+                context.session.load(),
+              )
             }
 
             const fn = (() => {
@@ -3574,23 +3608,6 @@ export function create<
               const authorizeParameters =
                 reauthorize === true ? {} : reauthorize
               return async () => {
-                // A third-party app signs in only on an approval page, so the visitor stays signed
-                // out, and the page shows its sign-in.
-                if (ClientId.thirdParty(context.config.clientId))
-                  return undefined
-                // Outside a browser without `redirectUri`, such as a CLI or a server, no page origin
-                // can serve as the redirect URI, so Tempo ID would refuse the authorization. The
-                // program signs in again, such as with the device grant. `Api.page` counts a
-                // `location` getter that throws, as in Deno without `--location`, as no page. A
-                // redirect URI without a web origin, such as `myapp://callback`, names a native app,
-                // whose headless authorization Tempo ID refuses without a client attestation, which
-                // the instance never sends. The app signs in again in an authentication sheet.
-                if (
-                  Api.page() === undefined &&
-                  (context.config.redirectUri === undefined ||
-                    Callback.native(context.config.redirectUri))
-                )
-                  return undefined
                 const change = context.session.change({ restore: true })
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'authorization' }),

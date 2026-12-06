@@ -5580,6 +5580,92 @@ describe('session.get', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('keeps the status `signedOut`, with no `pending` and no request, at `reauthorize` where no authorization runs, such as for a third-party client ID or outside a page', async () => {
+    const requests: string[] = []
+    const create = (options: { clientId: string; redirectUri?: string }) =>
+      Accounts.create({
+        chain: 42431,
+        fetch: (input, init) => {
+          requests.push(String(input))
+          return globalThis.fetch(input, init)
+        },
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
+        ...options,
+      })
+    const instances = {
+      native: create({
+        clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
+        redirectUri: 'myapp://callback',
+      }),
+      noPage: create({ clientId: '0b6e3f2a-9c4d-4e7b-8a1f-3d5c7e9b2a64' }),
+      thirdParty: create({ clientId: 'http://localhost:5190' }),
+    }
+    const statuses: Record<string, string[]> = {}
+    for (const [name, accounts] of Object.entries(instances)) {
+      await accounts.session.get()
+      statuses[name] = []
+      accounts.session.status.subscribe((status) =>
+        statuses[name]!.push(status.status),
+      )
+    }
+
+    // A page that shows its sign-in renders no restore screen for a call that sends no request.
+    for (const accounts of Object.values(instances))
+      await accounts.session.get({ reauthorize: true })
+
+    expect(statuses).toMatchInlineSnapshot(`
+      {
+        "native": [],
+        "noPage": [],
+        "thirdParty": [],
+      }
+    `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('returns the session of another instance on the store that authorizes, at `reauthorize` where no authorization runs', async () => {
+    const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 4217,
+        clientId: 'cli:mercator',
+        plugins: [local()],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    await create().local.create()
+    await store.removeItem(name)
+    const authorizing = create()
+    const restoring = create()
+    const gate = Promise.withResolvers<void>()
+
+    // The first instance, such as another tab, holds its authorization until the gate opens. The
+    // second starts together with it, before the first requests its Web Lock.
+    const authorized = authorizing.session.get({
+      reauthorize: async () => {
+        await gate.promise
+        return await authorizing.local.signIn()
+      },
+    })
+    const restored = restoring.session.get({ reauthorize: true })
+    await expect
+      .poll(async () =>
+        (await navigator.locks.query()).pending?.map((lock) => lock.name),
+      )
+      .toContain(`${name}:authorize`)
+    gate.resolve()
+    const [a, b] = await Promise.all([authorized, restored])
+
+    expect(b?.accessKey?.keyAuthorization).toEqual(
+      a?.accessKey?.keyAuthorization,
+    )
+    expect(restoring.session.status.get().status).toMatchInlineSnapshot(
+      `"signedIn"`,
+    )
+  })
+
   test('authorizes once for two instances on one store that restore together, and the later one returns the earlier one’s session', async () => {
     const name = 'tempo-id:session:["http://127.0.0.1:9","cli:mercator",4217]'
     const store = Store.memory()

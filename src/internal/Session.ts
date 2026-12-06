@@ -2593,6 +2593,15 @@ export function create(options: create.Options): create.ReturnType {
         actor.send({ type: 'read.end' })
       }
     },
+    async contended() {
+      const locks = (
+        globalThis.navigator as { locks?: LockManager } | undefined
+      )?.locks
+      if (!locks || !writes || authorizations.size > 0) return false
+      // A query that rejects counts as no other authorization, so the read goes on.
+      const { held = [] } = await locks.query().catch(() => ({ held: [] }))
+      return held.some((lock) => lock.name === `${name}:authorize`)
+    },
     refreshBlocked: () =>
       actor ? machines.refreshBlocked(actor.getSnapshot()) : false,
     reload,
@@ -3116,6 +3125,12 @@ export declare namespace create {
     ) => Promise<value>
     /** Begins a change to the session, or with `update`, a change of the current session's tokens. */
     change: (options?: ChangeOptions) => Change
+    /**
+     * Resolves whether another instance on the store holds the Web Lock of its authorization, such
+     * as another tab's restore. Resolves `false` without Web Locks, without a store, and while this
+     * instance authorizes. Never rejects.
+     */
+    contended: () => Promise<boolean>
     /**
      * Runs `fn`, a callback inside an authorization, such as a function `reauthorize` or a plugin's
      * `restore` hook. While it runs, `idle` waits for that authorization no more, so a call in `fn`
