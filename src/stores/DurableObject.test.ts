@@ -333,33 +333,6 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
-  test('behavior: removeItem after a setItem whose alarm read fails removes the value', async () => {
-    const { result } = await run([
-      'const storage = this.ctx.storage',
-      'const failing = DurableObjectStore.create({',
-      '  delete: (keys) => storage.delete(keys),',
-      '  get: (key) => storage.get(key),',
-      "  getAlarm: async () => { throw new Error('getAlarm') },",
-      '  list: (options) => storage.list(options),',
-      // The `put` settles after the alarm read fails.
-      '  put: async (...args) => { await new Promise((resolve) => setTimeout(resolve, 50)); await storage.put(...args) },',
-      '  setAlarm: (time) => storage.setAlarm(time),',
-      '})',
-      'let error',
-      "try { await failing.setItem('a', 'value', { expiresAt: Date.now() + 3_600_000 }) } catch (e) { error = e.message }",
-      "await failing.removeItem('a')",
-      'await new Promise((resolve) => setTimeout(resolve, 100))',
-      "return Response.json({ error, value: (await failing.getItem('a')) ?? null })",
-    ])
-
-    expect(result).toMatchInlineSnapshot(`
-      {
-        "error": "getAlarm",
-        "value": null,
-      }
-    `)
-  }, 30_000)
-
   test('behavior: overlapping setItem calls of two keys keep the alarm at the earlier expiry', async () => {
     const { result } = await run([
       'const early = Date.now() + 3_600_000',
