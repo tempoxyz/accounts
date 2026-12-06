@@ -331,7 +331,7 @@ const resent = Symbol('resent')
 
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
-  /** The IDs of the challenges whose signals the request recorded in the payer's `signals`. */
+  /** The IDs of the challenges whose signals the request recorded in the payer's `requests`. */
   challenges?: string[] | undefined
   /** The amount and token of the latest charge that the access key pays. Absent before one. */
   charge?: { amount: bigint; token: Address.Address } | undefined
@@ -2524,9 +2524,12 @@ function create(options: {
     return undefined
   }
 
-  // The signal of the request of each challenge in progress, by the challenge's ID, which
-  // `onChallenge` reads.
-  const signals = new Map<string, AbortSignal>()
+  // The request of each challenge in progress, by the challenge's ID, which `onChallenge` reads:
+  // its signal, and the credential of its charge once the access key creates one.
+  const requests = new Map<
+    string,
+    { credential?: Promise<string> | undefined; signal: AbortSignal }
+  >()
   const http = MppxTransport.http()
   const mppx = Mppx.create({
     ...(fetch ? { fetch } : {}),
@@ -2579,10 +2582,28 @@ function create(options: {
         : ([] as readonly ReturnType<typeof tempo.subscription>[]),
     ],
     // mppx passes no signal to `onChallenge`, so each request's signal comes from its event.
-    onChallenge: (challenge) => {
-      const signal = signals.get(challenge.id)
-      signals.delete(challenge.id)
-      return check(challenge, { signal })
+    onChallenge: async (challenge, { createCredential }) => {
+      const request = requests.get(challenge.id)
+      const paid = await check(challenge, { signal: request?.signal })
+      // A subscription's credential is the Tempo Account's own signature, which no access key signs.
+      if (
+        paid !== undefined ||
+        !request ||
+        !account ||
+        challenge.intent !== 'charge'
+      )
+        return paid
+      // mppx creates a charge's credential without the request's signal, and prepares its
+      // transaction, such as with RPC reads, before the access key signs it, and in `push` mode
+      // sends it. So the access key reads the signal before each signature and after it, and an
+      // abort during the preparation signs and sends nothing. The account is the request's own,
+      // so another request's abort refuses no signature. A retry of the same challenge reuses its
+      // credential, as mppx's own credential does.
+      const { signal } = request
+      request.credential ??= createCredential({
+        account: checked(account, { check: () => signal.throwIfAborted() }),
+      })
+      return request.credential
     },
     ...(orderChallenges !== undefined ? { orderChallenges } : {}),
     // The payer pays only through its own `fetch`, so the app's other requests stay unchanged.
@@ -2615,7 +2636,7 @@ function create(options: {
     // A selected offer's failure keeps its own error, so the request reads no other chain.
     if (call) call.offers = undefined
     if (call && signal) {
-      signals.set(payload.challenge.id, signal)
+      requests.set(payload.challenge.id, { signal })
       ;(call.challenges ??= []).push(payload.challenge.id)
     }
     if (!keyed || !call) return undefined
@@ -2931,6 +2952,9 @@ function create(options: {
         .fetch(input, tracked)
         .catch(async (error: unknown) => {
           if (!call.sent) call.end?.()
+          // Viem wraps the reason of an abort before a signature in its own error.
+          const signal = signalOf(input, init)
+          if (signal?.aborted && !call.sent) throw signal.reason
           throw (
             elsewhere(call) ??
             (await spent(error, { charge: call.charge, mark: marks })) ??
@@ -2938,8 +2962,9 @@ function create(options: {
           )
         })
         .finally(() => {
-          // A request that fails before `onChallenge` leaves its signal.
-          for (const id of call.challenges ?? []) signals.delete(id)
+          // The request of each challenge stays until the request settles, since a retry of the
+          // same challenge reuses its credential.
+          for (const id of call.challenges ?? []) requests.delete(id)
         })
       if (response.ok || !call.sent) {
         call.end?.()

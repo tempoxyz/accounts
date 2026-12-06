@@ -1105,6 +1105,67 @@ describe('mpp', () => {
     `)
   })
 
+  test("signs and sends no charge of a request in `push` mode once the request's signal aborts during the charge's preparation", async () => {
+    const controller = new AbortController()
+    const events: string[] = []
+    // The node aborts the request at the first read of the charge's preparation, and answers it.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string; params?: unknown }) {
+        if (request.method === 'eth_sendRawTransactionSync') {
+          events.push('broadcast')
+          throw new Error('The node refused the transaction.')
+        }
+        if (!controller.signal.aborted) {
+          events.push(`abort at ${request.method}`)
+          controller.abort(new Error('The request was cancelled.'))
+        }
+        if (request.method === 'eth_chainId') return '0xa5bf'
+        if (request.method !== 'eth_fillTransaction')
+          throw new Error(`The node does not answer ${request.method}.`)
+        const [tx] = request.params as [Record<string, unknown>]
+        return {
+          tx: {
+            ...tx,
+            gas: '0x30d40',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x3b9aca00',
+            nonce: '0x0',
+          },
+        }
+      },
+    })
+    const endpoint = server({ amount: '0.01' })
+    const store = Store.memory()
+    const accounts = instance({ fetch: endpoint.fetch, store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .mpp({ mode: 'push' })
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error,
+      events,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Error: The request was cancelled.],
+        "events": [
+          "abort at eth_fillTransaction",
+        ],
+      }
+    `)
+  })
+
   test('refuses each request of a session manager with Accounts.SignedOutError, before any request, once another instance on the store signs out', async () => {
     const store = Store.memory()
     const first = instance({ store })
