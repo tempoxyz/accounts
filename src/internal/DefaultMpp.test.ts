@@ -76,8 +76,8 @@ describe('DefaultMpp', () => {
     const replacement = await signedIn('user_2')
     const tools: string[] = []
     const client = {
-      callTool: (params: { name: string }) => {
-        tools.push(params.name)
+      callTool: (params: { name?: string | undefined }) => {
+        tools.push(params.name ?? '')
         return Promise.resolve({ content: [] })
       },
     }
@@ -88,8 +88,7 @@ describe('DefaultMpp', () => {
     )
     const called = accounts
       .mpp()
-      // biome-ignore lint/suspicious/noExplicitAny: a client that only records its calls.
-      .mcp(client as any)
+      .mcp(client)
       .callTool({ arguments: {}, name: 'paid' })
       .then(
         () => 'sent',
