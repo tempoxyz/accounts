@@ -421,8 +421,9 @@ describe('Store.file', () => {
         contents: [
           "import * as File from './File.ts'",
           `const store = File.create(${JSON.stringify(path)})`,
-          "void store.lock('key', () => new Promise(() => {}))",
-          'await new Promise((resolve) => setTimeout(resolve, 100))',
+          'const held = Promise.withResolvers()',
+          "void store.lock('key', () => { held.resolve(); return new Promise(() => {}) })",
+          'await held.promise',
           "console.log((await import('node:fs')).readdirSync(" +
             JSON.stringify(directory) +
             ").filter((name) => name.endsWith('.lock')).length)",
