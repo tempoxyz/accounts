@@ -470,6 +470,49 @@ describe('machines.session', () => {
       `)
     })
 
+    test("reads no idle while an authorization's `before` runs, keeping the status, and through its authorization", () => {
+      const actor = createActor(machines.session).start()
+      actor.send({ type: 'load' })
+      const seen: [boolean, string][] = []
+      const push = () =>
+        seen.push([
+          machines.idle(actor.getSnapshot()),
+          machines.status(actor.getSnapshot()).status,
+        ])
+
+      actor.send({ type: 'preflight.start' })
+      push()
+      actor.send({ type: 'authorize.start' })
+      actor.send({ type: 'preflight.end' })
+      push()
+      actor.send({ type: 'authorize.end' })
+      push()
+      actor.send({ type: 'preflight.start' })
+      actor.send({ type: 'preflight.end' })
+      push()
+
+      expect(seen).toMatchInlineSnapshot(`
+        [
+          [
+            false,
+            "signedOut",
+          ],
+          [
+            false,
+            "pending",
+          ],
+          [
+            true,
+            "signedOut",
+          ],
+          [
+            true,
+            "signedOut",
+          ],
+        ]
+      `)
+    })
+
     test('holds pending after a sign-out during a renewal, then signedOut when the authorization ends', () => {
       const actor = createActor(machines.session).start()
       actor.send({ type: 'authorize.start' })
@@ -2650,6 +2693,68 @@ describe('machines.session', () => {
     `)
   })
 
+  describe('replayStart', () => {
+    const from = '0xdigest'
+    const cases = [
+      ['no rotation', undefined, true, undefined],
+      [
+        'a rotation of an earlier version, without a start',
+        { at: 0, from },
+        true,
+        undefined,
+      ],
+      [
+        'a completed rotation',
+        { at: 0, from, to: 'refresh-token-1' },
+        true,
+        undefined,
+      ],
+      [
+        'a start within the window, on one clock',
+        { at: 0, from, sentAt: 10_000 },
+        true,
+        10_000,
+      ],
+      [
+        'a start past the window, on one clock',
+        { at: 0, from, sentAt: 9_000 },
+        true,
+        undefined,
+      ],
+      [
+        "a start that another host's clock, behind this one, ages past the window",
+        { at: 0, from, sentAt: 9_000 },
+        false,
+        10_000,
+      ],
+      [
+        "a start past the window by more than another host's clock can run behind",
+        { at: 0, from, sentAt: 8_000 },
+        false,
+        undefined,
+      ],
+      [
+        "a start that another host's clock, ahead of this one, sets after the read",
+        { at: 0, from, sentAt: 90_000 },
+        false,
+        30_000,
+      ],
+      [
+        'a non-finite start',
+        { at: 0, from, sentAt: Number.NaN },
+        false,
+        undefined,
+      ],
+    ] as const
+
+    for (const [name, entry, shared, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.replayStart({ entry, now: 30_000, shared })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('endsOnReload', () => {
     const cases = [
       ["another context's sign-out", renewed, undefined, undefined, true],
@@ -2879,6 +2984,12 @@ describe('machines.session', () => {
     // A logout in a run can have an unknown outcome, and an overtaken sign-in's starts after a
     // sign-out, in any state.
     'logout.unknown': () => [{ type: 'logout.unknown' }],
+    // An authorization's `before` ends only after it starts, with a refusal or once its
+    // authorization started.
+    'preflight.end': (snapshot) =>
+      snapshot.context.preflights > 0 ? [{ type: 'preflight.end' }] : [],
+    'preflight.start': (snapshot) =>
+      snapshot.context.preflights === 0 ? [{ type: 'preflight.start' }] : [],
     // A read ends only after it starts.
     'read.end': (snapshot) =>
       snapshot.context.reads > 0 ? [{ type: 'read.end' }] : [],
@@ -2975,41 +3086,51 @@ describe('machines.session', () => {
   const traversal = {
     events: (
       snapshot: machines.session.Snapshot,
-    ): readonly machines.session.Event[] => [
-      ...events.adopt(snapshot),
-      ...events['authorize.end'](snapshot),
-      ...events['authorize.start'](snapshot),
-      ...events['change.commit'](snapshot),
-      ...events['change.refuse'](snapshot),
-      ...events['delegate.end'](snapshot),
-      ...events['delegate.start'](snapshot),
-      ...events['exclusive.end'](snapshot),
-      ...events['exclusive.start'](snapshot),
-      ...events.hydrate(snapshot),
-      ...events['hydrate.defer'](snapshot),
-      ...events['lapsed.checked'](snapshot),
-      ...events.load(snapshot),
-      ...events['logout.remote'](snapshot),
-      ...events['logout.succeed'](snapshot),
-      ...events['logout.unknown'](snapshot),
-      ...events['read.end'](snapshot),
-      ...events['read.start'](snapshot),
-      ...events['refusal.end'](snapshot),
-      ...events['refusal.start'](snapshot),
-      ...events['renewing.move'](snapshot),
-      ...events.save(snapshot),
-      ...events.set(snapshot),
-      ...events['signInHooks.end'](snapshot),
-      ...events['signInHooks.start'](snapshot),
-      ...events.signOut(snapshot),
-      ...events['signOut.empty'](snapshot),
-      ...events['signOut.finish'](snapshot),
-      ...events['signOut.join'](snapshot),
-      ...events['signOut.reject'](snapshot),
-      ...events['signOut.remote'](snapshot),
-      ...events['signOut.start'](snapshot),
-      ...(snapshot.matches('signedIn') ? [expiry] : []),
-    ],
+    ): readonly machines.session.Event[] =>
+      // During an authorization's `before`, which changes no value of `select`, the traversal
+      // explores only its end and its authorization's start, so the graph stays finite and small.
+      snapshot.context.preflights > 0
+        ? [
+            ...events['authorize.start'](snapshot),
+            ...events['preflight.end'](snapshot),
+          ]
+        : [
+            ...events.adopt(snapshot),
+            ...events['authorize.end'](snapshot),
+            ...events['authorize.start'](snapshot),
+            ...events['change.commit'](snapshot),
+            ...events['change.refuse'](snapshot),
+            ...events['delegate.end'](snapshot),
+            ...events['delegate.start'](snapshot),
+            ...events['exclusive.end'](snapshot),
+            ...events['exclusive.start'](snapshot),
+            ...events.hydrate(snapshot),
+            ...events['hydrate.defer'](snapshot),
+            ...events['lapsed.checked'](snapshot),
+            ...events.load(snapshot),
+            ...events['logout.remote'](snapshot),
+            ...events['logout.succeed'](snapshot),
+            ...events['logout.unknown'](snapshot),
+            ...events['preflight.end'](snapshot),
+            ...events['preflight.start'](snapshot),
+            ...events['read.end'](snapshot),
+            ...events['read.start'](snapshot),
+            ...events['refusal.end'](snapshot),
+            ...events['refusal.start'](snapshot),
+            ...events['renewing.move'](snapshot),
+            ...events.save(snapshot),
+            ...events.set(snapshot),
+            ...events['signInHooks.end'](snapshot),
+            ...events['signInHooks.start'](snapshot),
+            ...events.signOut(snapshot),
+            ...events['signOut.empty'](snapshot),
+            ...events['signOut.finish'](snapshot),
+            ...events['signOut.join'](snapshot),
+            ...events['signOut.reject'](snapshot),
+            ...events['signOut.remote'](snapshot),
+            ...events['signOut.start'](snapshot),
+            ...(snapshot.matches('signedIn') ? [expiry] : []),
+          ],
     serializeState: (snapshot: machines.session.Snapshot) => {
       const {
         authorizations,
@@ -3021,6 +3142,7 @@ describe('machines.session', () => {
         loaded,
         logouts,
         marked,
+        preflights,
         reads,
         refusing,
         renewing,
@@ -3043,6 +3165,7 @@ describe('machines.session', () => {
         loaded,
         logouts.running,
         marked,
+        preflights,
         !loaded ? reads : 0,
         refusing.length > 0,
         renewing?.refreshToken,

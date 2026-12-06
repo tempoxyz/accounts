@@ -36,7 +36,8 @@ export class OnCodeRequiredError extends Error {
  * `poll` run the same grant across requests, such as on a backend, and set no session.
  *
  * The `viem` plugin's retry shows the code of its device grant through `onCode` too, for a
- * transaction above the balance or the limit of the access key.
+ * transaction above the balance or the limit of the access key. For a balance, the code's `funding`
+ * names the balance that the account must hold, so the app can ask for a deposit.
  *
  * The user approves the limits of the grant's access key, so they may exceed the headless
  * [ceiling](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#headless-ceiling).
@@ -144,6 +145,7 @@ export function device(options: device.Options = {}) {
             Promise.resolve(
               onCode({
                 expiresIn: grant.expiresIn,
+                funding: parameters.funding,
                 userCode: grant.userCode,
                 verificationUri: grant.verificationUri,
                 verificationUriComplete: grant.verificationUriComplete,
@@ -254,6 +256,7 @@ export function device(options: device.Options = {}) {
               }),
             )
             if (signal?.aborted) throw reason()
+            // A guest payment's hint is a shortfall, not a balance, so it stays out of `Code.funding`.
             await until(
               Promise.resolve(
                 onCode({
@@ -393,8 +396,9 @@ export function device(options: device.Options = {}) {
          *   the token response holds a key authorization that does not parse, such as of a newer
          *   signature type. The error quotes none of it. Update the package, then sign in again.
          * @throws {Accounts.RequestError} With `expired_token`, when the call polled until
-         *   `expiresIn` passed. If the last poll failed with a network error, a rate limit, or a
-         *   server error, `cause` holds that error. Request a new code.
+         *   `expiresIn` passed. A poll without a response by then ends at the expiry. If the last
+         *   poll failed with a network error, a rate limit, or a server error, `cause` holds that
+         *   error. Request a new code.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this
          *   sign-in was pending. A sign-out of the instance throws it once the sign-out completes,
          *   also while the code request or `onCode` is pending, and no poll follows. A sign-in that
@@ -614,6 +618,12 @@ export declare namespace device {
   type Code = {
     /** Seconds until the code expires. */
     expiresIn: number
+    /**
+     * The balance that the account must hold after the approval, not the shortfall, such as the
+     * balance that a transaction needs in the `viem` plugin's retry. Absent for a sign-in without
+     * `funding`, and for `fundGuest`, whose hint is the amount that the guest account lacks.
+     */
+    funding?: Funding.Funding | undefined
     /** The code that the user enters on the device page, such as `BCDF-GHJK`. */
     userCode: string
     /** The device page. */

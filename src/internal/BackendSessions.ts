@@ -92,7 +92,8 @@ export type Challenge = {
  * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
  * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
  * lands only over the index it read, so no session drops out either. Without either, instances that
- * share `store` can lose a `link` that runs at the same time as another write to the same index.
+ * share `store` can lose a `link` that runs at the same time as another write to the same index, so
+ * `end` writes no index there, and the ended session's entry stays until a logout token drops it.
  *
  * @example
  * ```ts
@@ -103,7 +104,7 @@ export function create(
   auth: Config,
   options: create.Options,
 ): create.ReturnType {
-  const { shared = false, store } = options
+  const { indexes = true, shared = false, store } = options
 
   // The `complete` call in progress for each session ID, so a second callback redeems no code, and
   // `end` awaits it before it deletes the session.
@@ -191,6 +192,27 @@ export function create(
     write: (index: Index) => { index: Index; result: result },
   ): Promise<result> {
     return queue(sid, () => rewriteIndex(sid, write))
+  }
+
+  /**
+   * Drops the ended session `id` from the index of `sid`, so the index holds only live sessions,
+   * also of a session without an expiry, while the entry still holds `tag`, the tag of the `link`
+   * that `end` read before the deletion. A session that another instance saved and linked under
+   * the ID after the deletion wrote another tag, or none on an earlier release, so its entry stays.
+   * The session is gone, so a failure resolves too: the entry stays until a logout token of the
+   * `sid` finds no session under it and drops it.
+   */
+  async function unindex(options: { id: string; sid: string; tag: string }) {
+    const { id, sid, tag } = options
+    await updateIndex(sid, (index) => ({
+      index: {
+        ...index,
+        entries: index.entries.filter(
+          (entry) => entry.id !== id || entry.tag !== tag,
+        ),
+      },
+      result: undefined,
+    })).catch(() => undefined)
   }
 
   /** Runs `write` on the index of `sid`, and returns its result. The caller holds the queue of `sid`. */
@@ -498,7 +520,11 @@ export function create(
             // Every entry returns, also one issued after the token, since saves of one ID can store
             // an earlier session than the entry's latest issue. `end` reads the stored session's own
             // issue, and keeps one that Tempo ID issued after the token.
-            result: index.entries,
+            result: index.entries.map(({ expiresAt, id, issuedAt }) => ({
+              ...(expiresAt === undefined ? {} : { expiresAt }),
+              id,
+              ...(issuedAt === undefined ? {} : { issuedAt }),
+            })),
           }
         })
       })
@@ -707,13 +733,43 @@ export function create(
                   entry.sid === stored.sid &&
                   !issuedAfter(storedIssuedAt, entry.issuedAt),
               )
-          if (
+          // Without `lock` or `update`, an index write lands over the index that it read, which drops
+          // a `link` of another process in between. Workers KV also refuses a second write of a key
+          // within a second, such as the `link` of the next sign-in of the `sid`. So the entry stays.
+          const sid =
+            indexes &&
+            (store.lock || store.update) &&
+            stored &&
+            'sid' in stored &&
+            stored.sid &&
+            options.sid === undefined
+              ? stored.sid
+              : undefined
+          // Read the entry's tag before the deletion, so a session that another instance saves and
+          // links under the ID after the deletion writes another tag, and `unindex` keeps it.
+          const readTag = () =>
+            sid
+              ? Promise.resolve()
+                  .then(() => store.getItem(indexKey(sid)))
+                  .then((value) => {
+                    const index = value as Index | null | undefined
+                    return Array.isArray(index?.entries)
+                      ? index.entries.find((entry) => entry.id === id)?.tag
+                      : undefined
+                  })
+                  .catch(() => undefined)
+              : Promise.resolve(undefined)
+          const token =
             refreshToken &&
             !unrevoked.has(id) &&
             !loggedOut &&
             !revoked.has(refreshToken)
-          )
-            await Api.revoke(auth, { refreshToken })
+              ? refreshToken
+              : undefined
+          const [, tag] = await Promise.all([
+            token ? Api.revoke(auth, { refreshToken: token }) : undefined,
+            readTag(),
+          ])
           // A second revocation of the token counts as a reuse. A failed deletion therefore writes an
           // ended marker in place of the session: no tokens, no access key, already expired, and dropped by
           // the store within `pendingLifetime`. A read or a retry finds nothing to send. Only when the
@@ -736,7 +792,12 @@ export function create(
               }
               throw error
             })
+          // The session is gone, so no call sends its refresh token again.
           if (refreshToken) revoked.delete(refreshToken)
+          // Once the session is gone, the index of its `sid` drops its ID. An end of a logout token
+          // names `sid`, and `logout` drops its IDs itself. A failed deletion keeps the entry, so a
+          // logout token still finds the session.
+          if (sid && tag !== undefined) await unindex({ id, sid, tag })
         })().finally(() => {
           ending.delete(id)
           endingIssuedAt.delete(id)
@@ -783,41 +844,23 @@ export function create(
     },
     async link(options) {
       const { id, sid } = options
-      const linked = await updateIndex<link.ReturnType>(sid, (index) => {
-        // Saves of one ID can link out of order, so the entry keeps the later expiry, and none
-        // beside a session without one.
-        const previous = index.entries.find((entry) => entry.id === id)
-        const expiresAt =
-          options.expiresAt === undefined ||
-          (previous && previous.expiresAt === undefined)
-            ? undefined
-            : Math.max(previous?.expiresAt ?? 0, options.expiresAt)
-        // The entry keeps the later issue too. A link without one drops it, so any logout token of
-        // the `sid` ends the session.
-        const issued =
-          options.issuedAt === undefined
-            ? undefined
-            : Math.max(previous?.issuedAt ?? 0, options.issuedAt)
-        // A closed index keeps the ID too, so a retry of the logout token finds it until its end
-        // succeeds and `unlink` removes it.
-        return {
-          index: {
-            ...index,
-            entries: [
-              ...index.entries.filter((entry) => entry.id !== id),
-              {
-                expiresAt,
-                id,
-                ...(issued === undefined ? {} : { issuedAt: issued }),
-              },
-            ],
-          },
-          result: {
-            closed:
-              !!index.closed && !issuedAfter(options.issuedAt, index.closedAt),
-          },
-        }
-      })
+      // Each `link` writes a tag of its own, so an `end` removes only the entry that it read before
+      // the deletion, and never drops a same-ID replacement's entry.
+      const tag = crypto.randomUUID()
+      // A closed index keeps the ID too, so a retry of the logout token finds it until its end
+      // succeeds and `unlink` removes it.
+      const linked = await updateIndex<link.ReturnType>(sid, (index) => ({
+        index: withEntry(index, {
+          expiresAt: options.expiresAt,
+          id,
+          issuedAt: options.issuedAt,
+          tag,
+        }),
+        result: {
+          closed:
+            !!index.closed && !issuedAfter(options.issuedAt, index.closedAt),
+        },
+      }))
       if (linked.closed) return linked
       // The read follows the write of the entry, so a `close` of another process that missed the
       // entry wrote its key first. An earlier release writes no issue of the token.
@@ -939,6 +982,12 @@ export function create(
 export declare namespace create {
   type Options = {
     /**
+     * Whether `store` holds the index of each Tempo ID session `sid`, from which `end` drops the
+     * session's ID if `store` has `lock` or `update`. Defaults to `true`. A Durable Object's
+     * session object passes `false`, since each index lives in another object.
+     */
+    indexes?: boolean | undefined
+    /**
      * Whether other processes can share `store` and refresh a session at the same time. If so, a
      * refresh that Tempo ID refuses with `invalid_grant` goes once more after one second, which
      * receives the other refresh's tokens. An overlapping refresh that takes longer still ends the
@@ -975,7 +1024,9 @@ export declare namespace create {
     /**
      * Revokes the session's refresh token at Tempo ID, then deletes the session. Throws
      * `Accounts.RequestError` and keeps the session if the revocation fails. With `revoke: false`,
-     * deletes the session without a request.
+     * deletes the session without a request. Without `sid`, then drops the session's ID from the
+     * index of its `sid` if `store` has `lock` or `update`. A failed write of the index keeps the
+     * entry, and the end resolves.
      */
     end: (options: end.Options) => Promise<void>
     /**
@@ -1628,6 +1679,12 @@ function logoutIssuedAtKey(sid: string) {
   return `tempo-id:logout-issued-at:${sid}`
 }
 
+/** An {@link Entry} as the index holds it, with a tag that each `link` replaces. */
+type StoredEntry = Entry & {
+  /** Identifies the `link` that wrote the entry, so an `end` removes only the entry it read. */
+  tag?: string | undefined
+}
+
 /**
  * The index of a Tempo ID session: each session ID that it signed in, with its expiry, and whether
  * a logout token closed it, as an earlier release stored it.
@@ -1644,7 +1701,7 @@ type Index = {
    * `link` finds the index open. Absent, as an earlier release stored it, the close ends with the index.
    */
   closedUntil?: number | undefined
-  entries: readonly Entry[]
+  entries: readonly StoredEntry[]
 }
 
 /**
@@ -1657,6 +1714,36 @@ function issuedAfter(
   closedAt: number | undefined,
 ) {
   return issuedAt !== undefined && closedAt !== undefined && issuedAt > closedAt
+}
+
+/**
+ * Returns `index` with the entry of the session `entry.id`. Saves of one ID can link out of order,
+ * so the entry keeps the later expiry, and none beside a session without one, and the later issue.
+ * An entry without an issue drops it, so any logout token of the `sid` ends the session.
+ */
+function withEntry(index: Index, entry: StoredEntry): Index {
+  const previous = index.entries.find((value) => value.id === entry.id)
+  const expiresAt =
+    entry.expiresAt === undefined ||
+    (previous && previous.expiresAt === undefined)
+      ? undefined
+      : Math.max(previous?.expiresAt ?? 0, entry.expiresAt)
+  const issued =
+    entry.issuedAt === undefined
+      ? undefined
+      : Math.max(previous?.issuedAt ?? 0, entry.issuedAt)
+  return {
+    ...index,
+    entries: [
+      ...index.entries.filter((value) => value.id !== entry.id),
+      {
+        expiresAt,
+        id: entry.id,
+        ...(issued === undefined ? {} : { issuedAt: issued }),
+        ...(entry.tag === undefined ? {} : { tag: entry.tag }),
+      },
+    ],
+  }
 }
 
 /** The key of a redirect in progress in the store. */
