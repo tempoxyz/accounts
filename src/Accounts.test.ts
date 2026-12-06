@@ -21,10 +21,12 @@ import {
   describe,
   expect,
   expectTypeOf,
+  onTestFinished,
   test,
 } from 'vite-plus/test'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
-import { Account } from 'viem/tempo'
+import { http } from 'viem'
+import { Account, Scopes } from 'viem/tempo'
 import { Address, Base64, Bytes, Hash, Json, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import * as Accounts from './Accounts.js'
@@ -3114,6 +3116,100 @@ describe('pay', () => {
       }
     `)
     expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
+  test("rejects a payment outside a page whose call the access key's scopes refuse with a PageRequiredError whose message names the scopes", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890124'
+    const accessKey = Account.fromSecp256k1(privateKey, { access: owner })
+    // The node refuses the fill of a call outside the access key's scopes, as a Tempo node does.
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk: Buffer) => (body += chunk))
+      request.on('end', () => {
+        const { id } = JSON.parse(body) as { id: number }
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({
+            error: {
+              code: 3,
+              data: '0x576b38b4',
+              message:
+                'execution reverted: Account keychain error: CallNotAllowed(CallNotAllowed)',
+            },
+            id,
+            jsonrpc: '2.0',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        viem({
+          transport: http(`http://127.0.0.1:${port}`, { retryCount: 0 }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    // The access key sends pathUSD only with a memo, as an MPP charge does.
+    const session = Session.from({
+      accessKey: {
+        account: owner.address,
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          await owner.signKeyAuthorization(accessKey, {
+            chainId: 1337n,
+            expiry: Math.floor(Date.now() / 1000) + 86_400,
+            limits: [
+              {
+                limit: 1_000_000n,
+                token: '0x20c0000000000000000000000000000000000000',
+              },
+            ],
+            scopes: [
+              Scopes.tip20(
+                '0x20c0000000000000000000000000000000000000',
+              ).transferWithMemo(),
+            ],
+          }),
+        ),
+        privateKey,
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '0.5',
+        session,
+        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    expect({ message: error?.message, name: error?.name })
+      .toMatchInlineSnapshot(`
+        {
+          "message": "No browser window: the payment page opens only from a page. Outside a page, the session's access key makes only the calls that its scopes allow, so this payment needs a sign-in for an access key whose scopes allow it.",
+          "name": "Actions.account.PageRequiredError",
+        }
+      `)
   })
 
   test("rejects a backend session's payment of a token that the chain does not list with invalid_field on `token`, rather than a sign-in, and sends no request", async () => {

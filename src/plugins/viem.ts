@@ -3749,6 +3749,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           throw new AccountActions.PageRequiredError({
             cause: error,
             payment: true,
+            // A refused call needs another scope, not a higher limit.
+            scopes: name !== 'CallNotAllowed',
           })
         }
       }
