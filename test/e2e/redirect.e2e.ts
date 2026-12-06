@@ -897,6 +897,60 @@ test.describe('redirect', () => {
     })
   })
 
+  test('requests the code of the redirect at the click, beside the reads of a store over a network', async ({
+    capture,
+    page,
+  }) => {
+    // Each command of the page's Redis takes 200 ms in each direction, as on a network.
+    await page.addInitScript(() => {
+      sessionStorage.setItem('tempo-id-test:store', 'redis')
+      document.addEventListener(
+        'click',
+        () => {
+          ;(globalThis as { clicked?: number }).clicked ??= performance.now()
+        },
+        { capture: true },
+      )
+    })
+    await page.goto(`${url}?accessKey=false`)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    // The time from the click to the first request of the redirect's code, in milliseconds.
+    const elapsed = () =>
+      page.evaluate(() => {
+        const [first] = performance
+          .getEntriesByType('resource')
+          .filter((entry) => /\/redirect-[\w-]+\.js$/.test(entry.name))
+        const { clicked } = globalThis as { clicked?: number }
+        return first && clicked !== undefined ? first.startTime - clicked : null
+      })
+
+    await test.step('requests the code before the reads of the store answer', async () => {
+      // The page loads no code of the redirect before the click, so the click starts the request.
+      const before = await page.evaluate(
+        () =>
+          performance
+            .getEntriesByType('resource')
+            .filter((entry) => /\/redirect-[\w-]+\.js$/.test(entry.name))
+            .length,
+      )
+      await Playwright.start(page, { name: 'Sign in' })
+      // The page leaves for Tempo ID after the reads, so the poll keeps the one read it takes.
+      let measured: number | null = null
+      await expect
+        .poll(async () => {
+          measured = await elapsed()
+          return measured
+        })
+        .not.toBeNull()
+
+      expect(before).toBe(0)
+      expect(measured).toBeGreaterThanOrEqual(0)
+      expect(measured).toBeLessThan(200)
+      await page.waitForURL(`${TempoId.url}/**`)
+      await capture('Tempo ID')
+    })
+  })
+
   test('prefetches the assets of Tempo ID’s sign-in page once', async ({
     capture,
     page,
