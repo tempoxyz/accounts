@@ -920,8 +920,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         actor.send({ type: 'fill.start' })
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
-        // The hold waits for the store's lock for at most `holdLimit`, the longest hold of another
-        // process, and the wait of the store keeps the process alive.
+        // The hold waits for the store's lock until it holds it, and the wait of the store keeps the
+        // process alive. The store ends the lock of a stopped process, and its wait times out.
         await waitFor(actor, (snapshot) => !snapshot.matches('locking'))
         return {
           hold: holds,
@@ -4054,12 +4054,6 @@ const sendLimit = 30_000
  */
 const signLimit = 1_000
 
-/**
- * The longest hold of a registration, in milliseconds: its fill, the wait for its signature, and its
- * send, each at their limits. Another process ends the store's lock of a hold by then.
- */
-const holdLimit = 2 * turnLimit + signLimit
-
 /** The turn of a payment whose transaction carries the authorization of a registration. */
 type Turn = {
   /** Settles once the payment ends its turn. */
@@ -4548,7 +4542,7 @@ export namespace machines {
    * | State     | The registration                                                              |
    * | --------- | ----------------------------------------------------------------------------- |
    * | `free`    | Held by no transaction, so the next fill that carries it starts               |
-   * | `locking` | Taken by a fill that waits for the store's lock, for at most {@link holdLimit} |
+   * | `locking` | Taken by a fill that waits for the store's lock, until it holds it             |
    * | `filling` | Carried by a fill in flight                                                    |
    * | `filled`  | Carried by a filled transaction, for {@link signLimit} until its signature     |
    * | `sending` | Carried by a signed transaction, until its receipt or its failure              |
@@ -4572,7 +4566,7 @@ export namespace machines {
         args.sendBack({ type: 'lock.taken' })
       }),
     },
-    delays: { holdLimit, signLimit, turnLimit },
+    delays: { signLimit, turnLimit },
     guards: {
       /** Whether the fill or the transaction of the event took the current hold. */
       current: (args) => {
@@ -4622,10 +4616,9 @@ export namespace machines {
         },
       },
       locking: {
-        // A lock that a stopped process never ends delays the fill by at most `holdLimit`, by which
-        // the hold of a live process ended. The fill then starts without it, and `lock` still
-        // takes it until the hold ends.
-        after: { holdLimit: { target: 'filling' } },
+        // The fill starts only once it holds the lock, so it overlaps no live hold of another
+        // process, also of one that took the lock after this wait started. The store ends the lock
+        // of a stopped process, and a failed wait sends `lock.taken` too.
         entry: 'lock',
         on: {
           'lock.taken': { target: 'filling' },

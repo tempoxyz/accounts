@@ -339,18 +339,18 @@ describe('viem', () => {
     `)
   }, 30_000)
 
-  test('sends the first transaction of an access key once the wait for the lock of its registration ends, while a stopped process holds the lock, and gives up the wait', async () => {
-    const { accounts, hold } = await stalled()
-    const release = await hold()
+  test('sends the first transaction of an access key once the store ends the lock of its registration that a stopped process left', async () => {
+    const { accounts, abandon } = await stalled()
+    await abandon()
 
-    // The machine tests of `machines.hold` show when the wait ends, and the tests of `Store.file`
-    // that a waiter that gave up takes no lock.
+    // The tests of `Store.file` show when a lock goes stale, and the machine tests of
+    // `machines.hold` that the fill starts only once it holds the lock.
     await accounts.viem.sendTransactionSync(transaction)
-    await release()
 
     expect(log(accounts)).toMatchInlineSnapshot(`
       [
         "a:lock",
+        "a:locked",
         "a:fill:authorization",
         "a:send",
         "a:receipt",
@@ -3485,7 +3485,7 @@ describe('machines.hold', () => {
     `)
   })
 
-  test('waits on a shared store for its lock, until it holds it, the longest hold of another process, or a registration', () => {
+  test('waits on a shared store for its lock, until it holds it or a registration, also past the longest hold of another process', () => {
     const [initial] = initialTransition(machines.hold, { shared: true })
 
     const locking = step(initial, { type: 'fill.start' })
@@ -3494,21 +3494,17 @@ describe('machines.hold', () => {
       locking: [locking.value, locking.context.holds],
       registered: step(locking, { type: 'registered' }).value,
       taken: step(locking, { type: 'lock.taken' }).value,
-      timedOut: step(locking, expiries.locking).value,
-      // The wait outlasts a turn of another fill.
-      turn: step(locking, expiries.filling, expiries.sending).value,
-      // A lock that the wait takes after its expiry changes no later state.
-      late: step(locking, expiries.locking, { type: 'lock.taken' }).value,
+      // The wait outlasts each turn of another fill, so a fill overlaps no hold of a live process.
+      turn: step(locking, expiries.filling, expiries.filled, expiries.sending)
+        .value,
     }).toMatchInlineSnapshot(`
       {
-        "late": "filling",
         "locking": [
           "locking",
           1,
         ],
         "registered": "free",
         "taken": "filling",
-        "timedOut": "filling",
         "turn": "locking",
       }
     `)
@@ -3613,7 +3609,6 @@ describe('machines.hold', () => {
   const expiries = {
     filled: { type: 'xstate.after.signLimit.hold.filled' },
     filling: { type: 'xstate.after.turnLimit.hold.filling' },
-    locking: { type: 'xstate.after.holdLimit.hold.locking' },
     sending: { type: 'xstate.after.turnLimit.hold.sending' },
   } as const
 
@@ -3669,8 +3664,6 @@ describe('machines.hold', () => {
       snapshot.matches('filled')
         ? [{ hold: snapshot.context.holds, type: 'transaction.signed' }]
         : [],
-    'xstate.after.holdLimit.hold.locking': (snapshot) =>
-      snapshot.matches('locking') ? [expiries.locking] : [],
     'xstate.after.signLimit.hold.filled': (snapshot) =>
       snapshot.matches('filled') ? [expiries.filled] : [],
     'xstate.after.turnLimit.hold.filling': (snapshot) =>
@@ -4114,5 +4107,21 @@ async function stalled() {
     onTestFinished(release)
     return release
   }
-  return { accounts, hold }
+  /** Leaves the lock file of a process that stopped during its hold, which renews it no more. */
+  async function abandon() {
+    const digest = new Uint8Array(
+      await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(`${name}:hold`),
+      ),
+    )
+    const hash = Array.from(digest, (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('')
+    const lock = `${Path.resolve(path)}.${hash}.lock`
+    await Fs.writeFile(lock, crypto.randomUUID(), { flag: 'wx', mode: 0o600 })
+    const past = new Date(Date.now() - 60_000)
+    await Fs.utimes(lock, past, past)
+  }
+  return { abandon, accounts, hold }
 }

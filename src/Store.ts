@@ -116,7 +116,7 @@ export declare namespace lock {
   type Options = {
     /**
      * Ends the wait for the lock once it aborts. The `viem` plugin aborts its wait for the lock of a
-     * registration at the longest hold of another process.
+     * registration once the chain registered its access key.
      */
     signal?: AbortSignal | undefined
   }
