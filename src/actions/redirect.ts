@@ -892,7 +892,11 @@ declare namespace finish {
  *
  * @example
  * ```ts
- * if (!(await Actions.authorize(auth))) Actions.redirect.login(auth)
+ * import { Login } from 'accounts/hint'
+ *
+ * // A browser with a hint cookie holds a session, so an `undefined` there needs a passkey ceremony.
+ * if (!(await Actions.authorize(auth)) && !Login.hinted(document.cookie))
+ *   Actions.redirect.login(auth)
  * ```
  */
 export function login(auth: Config, options: login.Options = {}): void {

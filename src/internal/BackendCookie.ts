@@ -64,20 +64,6 @@ export const names = {
 export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
 
 /**
- * Returns whether a cookie string, such as `document.cookie` or a request's `Cookie` header, holds
- * one of the {@link hints}. An entry without `=` names no cookie.
- */
-export function hinted(cookie: string) {
-  return cookie.split(';').some((part) => {
-    const index = part.indexOf('=')
-    return (
-      index > 0 &&
-      (hints as readonly string[]).includes(part.slice(0, index).trim())
-    )
-  })
-}
-
-/**
  * Returns whether a page at `options.host` receives the {@link hints} of the Tempo ID at
  * `options.issuer`. Tempo ID sets them on its account hint domain, the parent of its own host, such as
  * `tempo.xyz` for `id.tempo.xyz`. So only that domain and its subdomains read them. An issuer host

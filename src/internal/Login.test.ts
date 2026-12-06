@@ -36,11 +36,7 @@ describe('Login.redirect', () => {
       frame: status({ ...navigation, 'sec-fetch-dest': 'iframe' }),
       navigation: status(navigation, { cookie: 'theme=dark' }),
       navigationWithoutCookies: status(navigation),
-      noMetadataApi: status({ accept: 'application/json' }),
-      noMetadataHtmlRefused: status({
-        accept: 'application/json, text/html;q=0',
-      }),
-      noMetadataPage: status({ accept: 'Text/HTML,application/xhtml+xml' }),
+      noMetadata: status({ accept: 'text/html,application/xhtml+xml' }),
       post: status(navigation, { method: 'POST' }),
       presence: status(navigation, { cookie: 'tempo-id-signed-in=x' }),
       presenceWithoutValue: status(navigation, {
@@ -56,9 +52,7 @@ describe('Login.redirect', () => {
         "frame": undefined,
         "navigation": 302,
         "navigationWithoutCookies": 302,
-        "noMetadataApi": undefined,
-        "noMetadataHtmlRefused": undefined,
-        "noMetadataPage": 302,
+        "noMetadata": undefined,
         "post": undefined,
         "presence": undefined,
         "presenceWithoutValue": 302,

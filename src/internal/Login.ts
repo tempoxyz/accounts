@@ -15,6 +15,30 @@ import * as BackendCookie from './BackendCookie.js'
 const defaultUrl = 'https://id.tempo.xyz'
 
 /**
+ * Returns whether a cookie string, such as `document.cookie` or a request's `Cookie` header, holds
+ * one of Tempo ID's hint cookies, `tempo-id-signed-in` and `tempo-id-account`, which mark a browser
+ * with a Tempo ID session. An entry without `=` names no cookie.
+ *
+ * @example
+ * ```ts
+ * import { Login } from 'accounts/hint'
+ *
+ * if (!Login.hinted(document.cookie)) location.replace(Login.url({ returnTo: location.href }))
+ * ```
+ */
+export function hinted(cookie: string) {
+  return cookie.split(';').some((part) => {
+    const index = part.indexOf('=')
+    return (
+      index > 0 &&
+      (BackendCookie.hints as readonly string[]).includes(
+        part.slice(0, index).trim(),
+      )
+    )
+  })
+}
+
+/**
  * Returns a `302` response to Tempo ID's sign-in for a page request without Tempo ID's hint cookies,
  * and `undefined` for any other request. A server returns it in place of a signed-out page, so the
  * browser loads no page that only leaves. The hint cookies, `tempo-id-signed-in` and
@@ -46,15 +70,14 @@ export function redirect(request: Request, options: redirect.Options = {}) {
     !BackendCookie.readsHints({ host: page.hostname, issuer: issuer.hostname })
   )
     return undefined
-  const destination = request.headers.get('sec-fetch-dest')
-  if (destination !== null && destination !== 'document') return undefined
-  const mode = request.headers.get('sec-fetch-mode')
-  if (mode !== null && mode !== 'navigate') return undefined
-  // A browser without fetch metadata, such as Safari before 16.4, marks a page request by `Accept`.
-  if (mode === null && !html(request.headers.get('accept') ?? ''))
+  // Without fetch metadata, such as from Safari before 16.4, a frame looks like a page, so the
+  // request passes, and the page leaves with `Actions.redirect.login` instead.
+  if (
+    request.headers.get('sec-fetch-dest') !== 'document' ||
+    request.headers.get('sec-fetch-mode') !== 'navigate'
+  )
     return undefined
-  if (BackendCookie.hinted(request.headers.get('cookie') ?? ''))
-    return undefined
+  if (hinted(request.headers.get('cookie') ?? '')) return undefined
 
   return new Response(null, {
     headers: {
@@ -105,19 +128,4 @@ export declare namespace url {
     /** Tempo ID's URL, as `url` of `Accounts.create` names it. Defaults to `https://id.tempo.xyz`. */
     url?: string | undefined
   }
-}
-
-/**
- * Returns whether an `Accept` header offers HTML: a `text/html` range, in any case, without
- * `q=0`.
- */
-function html(accept: string) {
-  return accept.split(',').some((range) => {
-    const [type, ...parameters] = range
-      .split(';')
-      .map((part) => part.trim().toLowerCase())
-    if (type !== 'text/html') return false
-    const quality = parameters.find((part) => part.startsWith('q='))
-    return quality === undefined || Number(quality.slice(2)) > 0
-  })
 }

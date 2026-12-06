@@ -8,6 +8,7 @@
  */
 import type { Config } from '../Accounts.js'
 import * as BackendCookie from './BackendCookie.js'
+import * as Login from './Login.js'
 
 /**
  * The host of Tempo's Tempo ID. Its account hint domain, `tempo.xyz`, takes cookies. The parent of
@@ -60,7 +61,7 @@ export function read(
     }
   })()
   if (cookie === undefined) return undefined
-  return BackendCookie.hinted(cookie) ? 'present' : 'absent'
+  return Login.hinted(cookie) ? 'present' : 'absent'
 }
 
 export declare namespace read {
