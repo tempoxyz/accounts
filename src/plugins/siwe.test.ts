@@ -961,6 +961,51 @@ describe('siwe.complete', () => {
     `)
   })
 
+  test("sends a signature of another chain that starts with the byte of a keychain envelope to the account's code", async () => {
+    const { sent, transport } = closed()
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: origin,
+      plugins: [
+        backend({ store: Store.memory() }),
+        siwe({ chains: [mainnet.id] }),
+        viem({ chain: mainnet, transport }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const account = privateKeyToAccount(generatePrivateKey())
+    const attempt = async (typeId: '0x03' | '0x04') => {
+      const { id, message } = await accounts.siwe.start({
+        address: account.address,
+        chainId: mainnet.id,
+        request: new Request(`${origin}/api/siwe/challenge`),
+      })
+      return accounts.siwe
+        .complete({
+          address: account.address,
+          id,
+          message,
+          signature: concat([typeId, `0x${'11'.repeat(100)}`]),
+        })
+        .then(reason, reason)
+    }
+
+    const results = [await attempt('0x03'), await attempt('0x04')]
+
+    expect({ results, sent }).toMatchInlineSnapshot(`
+      {
+        "results": [
+          "signer",
+          "signer",
+        ],
+        "sent": [
+          "eth_call",
+          "eth_call",
+        ],
+      }
+    `)
+  })
+
   test('refuses a signature in more than two wrappers before any request', async () => {
     const { sent, transport } = node({ answer: () => one })
     const { accounts } = instance({ transport })
