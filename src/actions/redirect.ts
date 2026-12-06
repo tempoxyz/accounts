@@ -396,7 +396,8 @@ export declare namespace createUrl {
  * `RequestError` for a URL that is not a valid absolute URL, a forged `state`, a callback without a `code`,
  * or a refused code. If it refuses the token response of a redeemed code, such as one without a key
  * authorization, it revokes the response's refresh token before it throws. An exchange without a
- * response, such as offline, throws `server_error` with status 0 and `signedIn`. A fault before the
+ * response, such as offline, or without its response and body within 25 seconds, throws
+ * `server_error` with status 0 and `signedIn`. A fault before the
  * request, such as in the client assertion or the DPoP proof, throws `server_error` with status 0,
  * `signedIn`, and the fault as its `cause`. Its message names the client assertion and the DPoP key.
  * A refused client authentication, such as for a rotated client secret, throws `invalid_client`.
@@ -648,11 +649,28 @@ async function redeem(auth: Config, options: redeem.Options) {
   // browser holds that user's Tempo ID session. A failed exchange then ends the app's earlier session.
   // Only a fetch that rejects is an exchange without a response. A fault before it, such as in the
   // client assertion or the DPoP proof, is the `cause` of its own error.
-  const config = Api.answered(auth, {
-    message:
-      'The code exchange received no response. Check the connection, and sign in again.',
-  })
-  return await Api.token(config, {
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
+  // at the fetch, after the client assertion and the DPoP proof, and covers the response's body too.
+  // An aborted exchange has no response, as one that rejects.
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const config = Api.answered(
+    {
+      ...auth,
+      fetch: ((input, init) => {
+        timer = setTimeout(() => controller.abort(), Api.exchangeTimeout)
+        return (auth.fetch ?? fetch)(input, {
+          ...init,
+          signal: controller.signal,
+        })
+      }) satisfies typeof fetch,
+    },
+    {
+      message:
+        'The code exchange received no response. Check the connection, and sign in again.',
+    },
+  )
+  const exchange = Api.token(config, {
     code,
     code_verifier: verifier,
     grant_type: 'authorization_code',
@@ -705,6 +723,11 @@ async function redeem(auth: Config, options: redeem.Options) {
       status: 0,
     })
   })
+  try {
+    return await exchange
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /** Returns `error`, marked as a refusal after the user signed in. */

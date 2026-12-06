@@ -293,6 +293,59 @@ describe('handleCallback', () => {
     `)
   })
 
+  test('throws RequestError with status 0 and `signedIn` when the code exchange receives no response within its deadline', async () => {
+    const requests: string[] = []
+    // Tempo ID accepts the code exchange, and never answers it.
+    const server = Http.createServer((request) => {
+      requests.push(`${request.method} ${request.url}`)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({
+      clientId: 'https://app.example.com',
+      url: `http://127.0.0.1:${port}`,
+    })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const started = Date.now()
+    const error = await Promise.race([
+      handleCallback(auth, { pending, url }).catch((error: unknown) => error),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 30_000)),
+    ]).finally(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const elapsed = Date.now() - started
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token",
+      ]
+    `)
+    expect(
+      error instanceof RequestError
+        ? {
+            code: error.code,
+            message: error.message,
+            signedIn: error.signedIn,
+            status: error.status,
+          }
+        : String(error),
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "The code exchange received no response. Check the connection, and sign in again.",
+        "signedIn": true,
+        "status": 0,
+      }
+    `)
+    expect(elapsed < 27_000).toMatchInlineSnapshot(`true`)
+  }, 35_000)
+
   test('names the fix of a refused client authentication, and keeps the description of a refusal with a reason', async () => {
     const secret = 'client-secret'
     const refusals = [
