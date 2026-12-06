@@ -379,7 +379,8 @@ export declare namespace getSession {
      * session, as `authorize` does: `true`, the parameters of that authorization, or a function that
      * authorizes and returns the session, such as one that calls `authorize` with a fallback.
      * With `true` or the parameters, a refusal that only an interactive sign-in resolves, such as
-     * `webauthn_required`, returns `undefined`. Defaults to `false`.
+     * `webauthn_required`, returns `undefined`. `session.get` lists the instances that run no
+     * authorization. Defaults to `false`.
      */
     reauthorize?:
       | boolean
@@ -456,7 +457,11 @@ export async function upgradeAccount(
       const address =
         latest.accessKey?.account ?? latest.account?.address ?? latest.address
       if (address && !Address.isEqual(address, upgraded.address)) return
-      const change = context.session.change({ hold, update: true })
+      const change = context.session.change({
+        hold,
+        locked: true,
+        update: true,
+      })
       await change.commit({ ...latest, account: upgraded })
     })
   return upgraded

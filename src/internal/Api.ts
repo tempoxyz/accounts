@@ -2,7 +2,16 @@
  * Calls Tempo ID's API, and reads its responses into what the actions return.
  * @module
  */
-import { Base64 } from 'ox'
+import { Base64, Bytes, Hash } from 'ox'
+import {
+  type ActorRefFrom,
+  assertEvent,
+  assign,
+  createActor,
+  not,
+  type SnapshotFrom,
+  setup,
+} from 'xstate'
 import type { KeyAuthorization } from 'ox/tempo'
 import type * as Accounts from '../Accounts.js'
 import { RequestError } from '../Accounts.js'
@@ -613,6 +622,9 @@ export declare namespace grant {
 const expirySkew = 60_000
 
 /** The most bytes of a refused response's body that `refusesToken` reads. */
+/** The most APIs that one {@link refusals} record holds, so a page that calls many paths keeps a bounded record. */
+const refusalsLimit = 32
+
 const refusalBodyLimit = 64 * 1_024
 
 /** The most milliseconds that `refusesToken` waits for a refused response's body. */
@@ -866,6 +878,34 @@ export async function token(
 }
 
 /**
+ * The longest wait in `refresh`'s `prepare` callback, in milliseconds, before `refresh` re-signs
+ * its client assertion and DPoP proof, so a slow store write never sends aged credentials.
+ */
+const refreshCredentialWindow = 1_000
+
+/**
+ * Returns whether the client assertion JWT `assertion` expires within `options.waited` (capped at
+ * 5 seconds) of `options.now`, so a wait in `prepare` never sends an expired or near-expiry
+ * assertion.
+ */
+function assertionStale(
+  assertion: string | undefined,
+  options: { now: number; waited: number },
+) {
+  if (!assertion) return false
+  try {
+    const payload = assertion.split('.')[1] ?? ''
+    if (!segment.test(payload)) return false
+    const claims = JSON.parse(Base64.toString(payload)) as { exp?: unknown }
+    if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp))
+      return false
+    return claims.exp * 1000 <= options.now + Math.min(5_000, options.waited)
+  } catch {
+    return false
+  }
+}
+
+/**
  * Exchanges a refresh token for new tokens with one request to the token endpoint, and sends no
  * retry. A refresh without a response, such as offline, throws `Accounts.RequestError` with status 0.
  * An attempt still without a response at the deadline that `sent` returns throws the same.
@@ -874,25 +914,58 @@ export async function refresh(
   auth: Accounts.Config,
   options: refresh.Options,
 ): Promise<Tokens> {
-  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
-  // at the fetch, after the client assertion and the DPoP proof, so a slow signer never aborts the
-  // request before it is sent. It covers the response's body too, so a response whose body stalls
-  // settles. An aborted attempt has no response, as one that rejects.
-  const { sent } = options
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer
+  // starts at the fetch, after the client assertion, the DPoP proof, and `prepare`, so a slow
+  // signer or store write never aborts the request before it is sent. It covers the response's body
+  // too, so a response whose body stalls settles. An aborted attempt has no response, as one that
+  // rejects.
+  const { prepare, sent } = options
+  let form = await clientAuthentication(auth)
+  // The proof is signed after the client assertion, so a slow signer never ages its `iat`.
+  let headers = await dpop(auth, { method: 'POST', path: '/oauth2/token' })
+  if (prepare) {
+    const beforePrepare = Date.now()
+    await prepare()
+    const now = Date.now()
+    const waited = Math.max(0, now - beforePrepare)
+    // A slow prepare, such as a stalled store write, can age the client assertion or DPoP proof
+    // before dispatch. Re-sign them when the wait is long or the assertion is near expiry.
+    if (
+      (auth.clientAssertion || auth.dpop) &&
+      (waited >= refreshCredentialWindow ||
+        assertionStale(form.client_assertion, { now, waited }))
+    ) {
+      form = await clientAuthentication(auth)
+      headers = await dpop(auth, { method: 'POST', path: '/oauth2/token' })
+    }
+  }
+  const timeout = sent?.()
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
-  // Only a fetch that rejects is a refresh without a response. A fault before it, such as in the
-  // client assertion or the DPoP proof, keeps its own error.
-  const config = {
-    ...auth,
-    fetch: ((input, init) => {
-      const timeout = sent?.()
-      if (timeout !== undefined)
-        timer = setTimeout(() => controller.abort(), timeout)
-      return (auth.fetch ?? globalThis.fetch)(input, {
-        ...init,
-        signal: controller.signal,
-      }).catch((error: unknown) => {
+  if (timeout !== undefined)
+    timer = setTimeout(() => controller.abort(), Math.max(0, timeout))
+  try {
+    // Tempo ID issues the token after the request dispatches, so its lifetime counts from
+    // immediately before fetch, not from before `prepare` or signing.
+    const dispatchedAt = Date.now()
+    const response = await json<TokenResponse>(
+      await (auth.fetch ?? globalThis.fetch)(
+        new URL('/oauth2/token', auth.url),
+        {
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: options.refreshToken,
+            client_id: auth.clientId,
+            ...form,
+          }),
+          headers,
+          method: 'POST',
+          // A redirect would send the refresh token and the client authentication to another
+          // origin.
+          redirect: 'manual',
+          signal: controller.signal,
+        },
+      ).catch((error: unknown) => {
         throw new RequestError({
           cause: error,
           code: 'server_error',
@@ -900,16 +973,9 @@ export async function refresh(
             'The refresh received no response. Check the connection, and refresh again.',
           status: 0,
         })
-      })
-    }) satisfies typeof globalThis.fetch,
-  }
-  try {
-    return tokens(
-      await token(config, {
-        grant_type: 'refresh_token',
-        refresh_token: options.refreshToken,
       }),
     )
+    return tokens(response, { sentAt: dispatchedAt })
   } finally {
     clearTimeout(timer)
   }
@@ -917,13 +983,18 @@ export async function refresh(
 
 export declare namespace refresh {
   type Options = {
+    /**
+     * Called after the client assertion and the DPoP proof, before `sent` and the fetch. If it
+     * rejects, the refresh sends no request, and rejects with its error.
+     */
+    prepare?: (() => Promise<void>) | undefined
     /** The latest refresh token. */
     refreshToken: string
     /**
-     * Called when the fetch starts, after the client assertion and the DPoP proof. Returns the
+     * Called immediately before the fetch starts, after `prepare` and any re-signing. Returns the
      * milliseconds that the attempt waits for its response, or `undefined` for no deadline. If it
-     * throws, the refresh sends no request, and rejects with its error. Only a caller that resends an
-     * unanswered attempt sets a deadline, such as a refresh of the instance's session.
+     * throws, the refresh sends no request, and rejects with its error. Only a caller that resends
+     * an unanswered attempt sets a deadline, such as a refresh of the instance's session.
      */
     sent?: (() => number | undefined) | undefined
   }
@@ -1172,4 +1243,205 @@ type Owner = {
   type: string
   /** The owner's signing weight. */
   weight: number
+}
+
+/**
+ * Records, for each API that `session.fetch` calls, whether the API refused the access token of the
+ * call's own refresh, as `machines.refusal` decides. An API is the origin and path of a URL. The
+ * oldest API leaves first once the record holds `refusalsLimit`.
+ */
+export function refusals() {
+  const actors = new Map<string, machines.refusal.Actor>()
+  const digestOf = (token: string) =>
+    Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
+  return {
+    /** Records that the API answered `token` with a success. */
+    accepted(api: string, token: string) {
+      actors.get(api)?.send({ digest: digestOf(token), type: 'token.accepted' })
+    },
+    /**
+     * Starts the check of the API's refusal of `token`, the token of the call's own refresh, and
+     * returns the function that ends it with whether the API refused the token.
+     */
+    check(api: string, token: string) {
+      const actor = actors.get(api) ?? createActor(machines.refusal).start()
+      // The API moves to the end, so the oldest API leaves first.
+      actors.delete(api)
+      actors.set(api, actor)
+      const oldest = actors.keys().next().value
+      if (actors.size > refusalsLimit && oldest !== undefined) {
+        actors.get(oldest)?.stop()
+        actors.delete(oldest)
+      }
+      const check = Symbol()
+      actor.send({ check, digest: digestOf(token), type: 'check.start' })
+      return (refused: boolean) =>
+        actor.send({ check, type: refused ? 'check.refused' : 'check.ended' })
+    },
+    /** Returns whether the API refused `token`, the token of a refresh, with no success since. */
+    refuses(api: string, token: string) {
+      const actor = actors.get(api)
+      return (
+        actor !== undefined &&
+        machines.refuses(actor.getSnapshot(), digestOf(token))
+      )
+    },
+  }
+}
+
+export namespace machines {
+  /**
+   * The record of one API's refusal of the access token of a refresh. An API that refuses the token
+   * of a refresh refuses each token of the session, such as an API of another audience, so
+   * `session.fetch` refreshes no more for that API until the token changes. The check of a refusal
+   * reads the body after the call returns, so a success of the API with its token, or a check of
+   * another token, ends it unrecorded. Checks of one token run together, and any of them that finds
+   * the refusal records it. A check of a refused token, such as of a call that shared the refresh,
+   * keeps the refusal.
+   *
+   * | State      | A refusal of the token                         |
+   * | ---------- | ---------------------------------------------- |
+   * | `idle`     | Refreshes.                                     |
+   * | `checking` | Refreshes.                                     |
+   * | `refused`  | Refreshes only for a token other than `digest`. |
+   */
+  export const refusal = setup({
+    actions: {
+      /** Holds the check and the digest of its token, in place of the checks of another token. */
+      start: assign((args) => {
+        assertEvent(args.event, 'check.start')
+        return { checks: [args.event.check], digest: args.event.digest }
+      }),
+      /** Adds the check to the checks of its token. */
+      join: assign((args) => {
+        assertEvent(args.event, 'check.start')
+        return { checks: [...args.context.checks, args.event.check] }
+      }),
+      /** Removes the check that ended. */
+      leave: assign((args) => {
+        assertEvent(args.event, 'check.ended')
+        const ended = args.event.check
+        return {
+          checks: args.context.checks.filter((check) => check !== ended),
+        }
+      }),
+      /** Clears the checks, once one of them recorded the refusal. */
+      settle: assign(() => ({ checks: [] })),
+      /** Clears the checks and the digest. */
+      clear: assign(() => ({ checks: [], digest: undefined })),
+    },
+    guards: {
+      /** The event names a check in progress. */
+      current: (args) =>
+        'check' in args.event && args.context.checks.includes(args.event.check),
+      /** The event names the last check in progress. */
+      last: (args) =>
+        'check' in args.event &&
+        args.context.checks.length === 1 &&
+        args.context.checks[0] === args.event.check,
+      /** The event names the token of the check or of the refusal. */
+      token: (args) =>
+        'digest' in args.event && args.event.digest === args.context.digest,
+    },
+    types: {
+      context: {} as refusal.Context,
+      events: {} as refusal.Event,
+    },
+  }).createMachine({
+    context: { checks: [], digest: undefined },
+    id: 'refusal',
+    initial: 'idle',
+    states: {
+      checking: {
+        on: {
+          'check.ended': [
+            { actions: 'clear', guard: 'last', target: 'idle' },
+            { actions: 'leave', guard: 'current' },
+          ],
+          'check.refused': {
+            actions: 'settle',
+            guard: 'current',
+            target: 'refused',
+          },
+          'check.start': [
+            { actions: 'join', guard: 'token' },
+            { actions: 'start', reenter: true, target: 'checking' },
+          ],
+          'token.accepted': {
+            actions: 'clear',
+            guard: 'token',
+            target: 'idle',
+          },
+        },
+      },
+      idle: {
+        on: { 'check.start': { actions: 'start', target: 'checking' } },
+      },
+      refused: {
+        on: {
+          'check.start': {
+            actions: 'start',
+            guard: not('token'),
+            target: 'checking',
+          },
+          'token.accepted': {
+            actions: 'clear',
+            guard: 'token',
+            target: 'idle',
+          },
+        },
+      },
+    },
+  })
+
+  /** Returns whether the API refused the token of `digest`. */
+  export function refuses(snapshot: refusal.Snapshot, digest: string) {
+    return snapshot.matches('refused') && snapshot.context.digest === digest
+  }
+
+  /** The types of {@link refusal}. */
+  export namespace refusal {
+    /** The context of the record. */
+    export type Context = {
+      /** The checks in progress of the token of `digest`. */
+      checks: readonly symbol[]
+      /** The SHA-256 digest of the token of the check or of the refusal. */
+      digest: string | undefined
+    }
+
+    /** An event of the record. */
+    export type Event =
+      /** A call started the check of the API's refusal of the token of its own refresh. */
+      | {
+          /** The check. */
+          check: symbol
+          /** The SHA-256 digest of the token. */
+          digest: string
+          type: 'check.start'
+        }
+      /** The check found that the API refused the token, which the session still holds. */
+      | {
+          /** The check. */
+          check: symbol
+          type: 'check.refused'
+        }
+      /** The check found no refusal, or the session replaced the token. */
+      | {
+          /** The check. */
+          check: symbol
+          type: 'check.ended'
+        }
+      /** The API answered a token with a success that did not follow a redirect. */
+      | {
+          /** The SHA-256 digest of the token. */
+          digest: string
+          type: 'token.accepted'
+        }
+
+    /** A running record. */
+    export type Actor = ActorRefFrom<typeof refusal>
+
+    /** A snapshot of the record. */
+    export type Snapshot = SnapshotFrom<typeof refusal>
+  }
 }

@@ -32,7 +32,7 @@ import {
   createConfig,
 } from '@wagmi/core'
 import type * as Core from '@wagmi/core'
-import { Address, Hex, Provider } from 'ox'
+import { Address, Bytes, Hash, Hex, Provider } from 'ox'
 import { TransactionRequest } from 'ox/tempo'
 import { type Chain, type Transport, UserRejectedRequestError } from 'viem'
 import {
@@ -47,6 +47,7 @@ import {
 import * as Accounts from '../Accounts.js'
 import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
 import * as DefaultAccounts from '../internal/DefaultAccounts.js'
+import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
@@ -390,7 +391,14 @@ export declare namespace tempoId {
      *
      * The read of the Tempo Account, for a session without an access key, sends the session's
      * access token. If the access token expires within 5 seconds, the read waits for the refresh
-     * of `session.accessToken`.
+     * of `session.accessToken`. If Tempo ID refuses the live access token, the read refreshes the
+     * tokens once, and reads again with the new access token. If Tempo ID also refuses the new
+     * access token, the read throws that refusal, as does the refused read of any session in that
+     * refresh token's rotation lineage for a minute, also in another instance on the store, such
+     * as another tab. A later independent sign-in refreshes once as usual. If the store fails to
+     * read or write the record of that refresh, the read throws the refusal, and sends no refresh.
+     * A refused refresh token ends the session, and the read throws the refusal of the access
+     * token.
      *
      * @throws {AccountUnavailableError} When the session holds no access key, and Tempo ID returned
      *   no Tempo Account for the app. A third-party client ID, such as an origin, sends no read, so
@@ -564,7 +572,11 @@ export function wagmi(options: wagmi.Options = {}) {
         defaultSignIn,
         eager: true,
         // The default config and each config of overrides hold a connector over the instance.
-        reads: new WeakMap(),
+        reads: {
+          pending: new WeakMap(),
+          recovered: new WeakSet(),
+          started: new WeakMap(),
+        },
       })
 
       /** Returns a new config with `overrides` over the plugin's options. */
@@ -605,7 +617,14 @@ export function wagmi(options: wagmi.Options = {}) {
       return Object.defineProperties(
         Object.assign(members, { viem: client }),
         Object.getOwnPropertyDescriptors(
-          added.extend!({ viem: client } as never, context),
+          added.extend!(
+            Object.defineProperty(Object.create(instance), 'viem', {
+              configurable: true,
+              enumerable: true,
+              value: client,
+            }) as never,
+            context,
+          ),
         ),
       )
     },
@@ -813,6 +832,144 @@ function addressOf(session: Session.Any | undefined) {
 }
 
 /**
+ * The time, in milliseconds, for which the store keeps a recovery record, well past
+ * {@link recoveryWindow}, so a slow refusal of a read that started within the window still reads
+ * the record on a store that enforces entry expiry.
+ */
+const recoveryLife = 10 * 60_000
+
+/**
+ * The time, in milliseconds, after a refresh that followed a refused account read, in which the
+ * refused read of another session throws, and sends no refresh.
+ */
+const recoveryWindow = 60_000
+
+/**
+ * The record of the last refresh after a refused account read of the app, which every context on
+ * the store reads, such as another tab. The refresh writes it under its lock, before its request.
+ * The key starts with the session's name, so the record of one instance never blocks the refresh of
+ * the session of another configured chain or resource set. The record holds no user ID and no token,
+ * since a store can keep it after its expiry, such as IndexedDB.
+ */
+type Recovery = {
+  /** When the refresh wrote the record, in milliseconds since the epoch. */
+  at: number
+  /** The SHA-256 digest of the refresh token that the refresh sent. */
+  refreshToken: string
+  /** The SHA-256 digest of the refused access token. */
+  refused: string
+  /**
+   * The SHA-256 digest of the refresh token that the recovery refresh received, once committed, so
+   * another instance identifies it without the rotation list.
+   */
+  successor?: string | undefined
+}
+
+/**
+ * The account reads of the sessions of an instance, which every connector over the instance
+ * shares, so the connectors of several configs share one request.
+ */
+type Reads = {
+  /** The read in progress of each session without an address, which every caller awaits. */
+  pending: WeakMap<Session.Any, Promise<Session.Any>>
+  /**
+   * The sessions that a refresh after a refused read issued. A refused read of such a session
+   * throws, and sends no refresh, at any time.
+   */
+  recovered: WeakSet<Session.Any>
+  /** The last read that started for each session, also after it settled. */
+  started: WeakMap<Session.Any, Promise<Session.Any>>
+}
+
+/**
+ * Returns whether `value` is the record of a refresh that `refreshToken` followed after a refused
+ * read: the record names another refused access token than `refused`, the refused read started at
+ * `sentAt` within the window after the record, and `refreshToken` matches the recorded refresh
+ * token, its recorded `successor`, or follows them in `rotations`. A record dated after `sentAt`
+ * came after the read started, such as after the device clock stepped backward, so it blocks
+ * nothing. Unreadable, pending, or incomplete rotations since the record fail closed within the
+ * window.
+ */
+function follows(value: unknown, options: follows.Options) {
+  const { refreshToken, refused, rotations, sentAt } = options
+  if (typeof value !== 'object' || value === null) return false
+  const {
+    at,
+    refreshToken: recordedRefreshToken,
+    refused: recorded,
+    successor,
+  } = value as Partial<Recovery>
+  if (
+    typeof at !== 'number' ||
+    typeof recordedRefreshToken !== 'string' ||
+    typeof recorded !== 'string' ||
+    (successor !== undefined && typeof successor !== 'string')
+  )
+    return false
+  if (recorded === refused) return false
+  if (!(at <= sentAt && sentAt < at + recoveryWindow)) return false
+  const digest = Hash.sha256(Bytes.fromString(refreshToken), { as: 'Hex' })
+  if (digest === recordedRefreshToken) return true
+  if (successor !== undefined && digest === successor) return true
+  if (!rotations) return true
+  const start = rotations.find((entry) => entry.from === recordedRefreshToken)
+  let from: string | undefined
+  let anchored = false
+  if (start) {
+    anchored = true
+    if (start.to) {
+      if (start.to === refreshToken) return true
+      from = Hash.sha256(Bytes.fromString(start.to), { as: 'Hex' })
+    } else if (successor !== undefined) {
+      from = successor
+    } else {
+      return true
+    }
+  } else if (successor !== undefined) {
+    from = successor
+  }
+  if (from !== undefined) {
+    for (const _ of rotations) {
+      const entry = rotations.find((entry) => entry.from === from)
+      if (!entry) break
+      anchored = true
+      if (!entry.to) return true
+      if (entry.to === refreshToken) return true
+      from = Hash.sha256(Bytes.fromString(entry.to), { as: 'Hex' })
+    }
+  }
+  // Without an anchor in the rotation list, a full or truncated list may have evicted the lineage
+  // since the recovery, so fail closed.
+  if (
+    !anchored &&
+    InternalSession.machines.lacks({ entries: rotations, since: at })
+  )
+    return true
+  return false
+}
+
+declare namespace follows {
+  type Options = {
+    /** The refresh token of the session whose account read Tempo ID refused. */
+    refreshToken: string
+    /** The SHA-256 digest of the access token that Tempo ID refused. */
+    refused: string
+    /** The store's refresh token rotations, or `undefined` when their read failed. */
+    rotations: readonly InternalSession.Rotation[] | undefined
+    /** When the refused read sent the access token, in milliseconds since the epoch. */
+    sentAt: number
+  }
+}
+
+/** A refused account read of a session. */
+type Refusal = {
+  /** The error of the read. */
+  error: unknown
+  /** When the read sent the access token, in milliseconds since the epoch. */
+  sentAt: number
+}
+
+/**
  * Returns a connector over the instance that `source.create` returns. The connector calls it once,
  * at the first use of the instance.
  */
@@ -834,11 +991,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
   /** Whether the instance exists already, so the connector reads it at setup, also on a server. */
   eager?: boolean | undefined
   /**
-   * The account read in progress of each session without an address, which every connector over
-   * the instance awaits, so the connectors of several configs share one request. Defaults to the
-   * connector's own.
+   * The account reads of the instance's sessions, which every connector over the instance shares.
+   * Defaults to the connector's own.
    */
-  reads?: WeakMap<Session.Any, Promise<Session.Any>> | undefined
+  reads?: Reads | undefined
 }): CreateConnectorFn<tempoId.Provider, tempoId.Properties<plugins>> {
   const { defaultSignIn } = source
 
@@ -866,9 +1022,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     const providers = new Map<number | 'instance', tempoId.Provider>()
     let context: Plugin.Context | undefined
     let instance: Base | undefined
-    // The account read in progress of each session without an address, which every caller awaits.
-    const reads =
-      source.reads ?? new WeakMap<Session.Any, Promise<Session.Any>>()
+    // The account reads of the instance's sessions, which the connectors of several configs share.
+    const reads: Reads = source.reads ?? {
+      pending: new WeakMap(),
+      recovered: new WeakSet(),
+      started: new WeakMap(),
+    }
     // The clients that {@link ownAccount} returns, for each client of the instance.
     const owned = new WeakMap<object, object>()
     // The sign-outs of `disconnect` in progress. The session empties at once, but wagmi's connection
@@ -1638,11 +1797,137 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
      */
     function withAccount(held: Session.Any): Promise<Session.Any> {
       if (addressOf(held)) return Promise.resolve(held)
-      const pending = reads.get(held)
+      const pending = reads.pending.get(held)
       if (pending) return pending
-      const read = readAccount(held).finally(() => reads.delete(held))
-      reads.set(held, read)
+      const read = readAccount(held).finally(() => reads.pending.delete(held))
+      reads.pending.set(held, read)
+      reads.started.set(held, read)
       return read
+    }
+
+    /**
+     * Returns the account of `session`, which replaced the session of a read, as {@link withAccount}
+     * does. The subscriber started the read of `session` at its commit, in any connector over the
+     * instance, so the call joins that read, also once it settled, and sends no second request.
+     */
+    function joinRead(session: Session.Any): Promise<Session.Any> {
+      return reads.started.get(session) ?? withAccount(session)
+    }
+
+    /**
+     * Returns the account of the instance's session after Tempo ID refused the access token of
+     * `held` at its account read. Tempo ID refuses a live access token when the user's Tempo ID
+     * session ended elsewhere, or the device clock is slow. One refresh tells the cases apart, as
+     * `account.get` does. The read of the refreshed session, which the subscriber starts, ends this
+     * one. Throws the refusal when no refresh follows it.
+     */
+    async function recover(
+      held: Session.Any,
+      refusal: Refusal,
+    ): Promise<Session.Any> {
+      const { error, sentAt } = refusal
+      if (
+        !(error instanceof Accounts.RequestError) ||
+        error.reason !== 'invalid_token'
+      )
+        throw error
+      // A refresh beside the read can replace the refused token, and the read of the new session
+      // ends this one. A commit that keeps the token, such as of the account that another read
+      // saved, replaces nothing.
+      const current = context!.session.get()
+      if (!current) throw error
+      if (current.accessToken !== held.accessToken) return joinRead(current)
+      // The refused read of a session that a refresh after a refusal issued throws, so the reads of
+      // successive sessions never refresh without end.
+      const { refreshToken } = held
+      if (!refreshToken || reads.recovered.has(held)) throw error
+      // Every context on the store reads the record of the last refresh after a refusal, such as
+      // another tab. A failed read of the record sends no refresh, since the record can name the
+      // refusal that this session followed.
+      const store = DefaultStore.get(context!.config.store)
+      const key = `${context!.session.name}:recovery`
+      const refused = Hash.sha256(Bytes.fromString(held.accessToken), {
+        as: 'Hex',
+      })
+      const [stored, rotations] = await Promise.all([
+        store?.getItem(key).catch(() => {
+          throw error
+        }),
+        context!.session.rotations(),
+      ])
+      if (follows(stored, { refreshToken, refused, rotations, sentAt }))
+        throw error
+      // Another read's refresh can commit its session while the record loads.
+      const replaced = context!.session.get()
+      if (!replaced) throw error
+      if (replaced.accessToken !== held.accessToken) return joinRead(replaced)
+      // The refresh sends only the refresh token of `held`, so the tokens of another user's sign-in
+      // never rotate. The record lands under the lock, before the request, so a context that reads
+      // the refreshed session reads the record too. A failed write sends no request. A refused
+      // refresh token ends the session, and the read throws its own refusal. Any other failure of
+      // the refresh, such as a network error, keeps the session, and the read throws that failure.
+      let written: Recovery | undefined
+      const latest = await context!.session
+        .refresh({
+          after(session) {
+            // Only the session that this refusal's own refresh issued is marked recovered, so a
+            // joined refresh or adopted tokens from another context keep their own recovery and
+            // expiry refresh. Runs before subscribers, so the replacement read sees the mark.
+            if (Session.subject(session) === Session.subject(held))
+              reads.recovered.add(session)
+            // Persist the successor refresh token's digest beside the commit's store writes, so
+            // another instance identifies the recovered session even if the rotation write fails
+            // or earlier rotations leave the list.
+            if (!written || !session.refreshToken || !store) return
+            const successor = Hash.sha256(
+              Bytes.fromString(session.refreshToken),
+              { as: 'Hex' },
+            )
+            try {
+              return store
+                .setItem(
+                  key,
+                  { ...written, successor },
+                  { expiresAt: written.at + recoveryLife },
+                )
+                .catch(() => undefined)
+            } catch {
+              return undefined
+            }
+          },
+          async before() {
+            const recovery: Recovery = {
+              at: Date.now(),
+              refreshToken: Hash.sha256(Bytes.fromString(refreshToken), {
+                as: 'Hex',
+              }),
+              refused,
+            }
+            await store
+              ?.setItem(key, recovery, {
+                expiresAt: recovery.at + recoveryLife,
+              })
+              .catch(() => {
+                throw error
+              })
+            written = recovery
+          },
+          refreshToken,
+        })
+        .then(
+          () => context!.session.get(),
+          (failure: unknown) => {
+            if (
+              !(failure instanceof Accounts.RequestError) ||
+              failure.code !== 'invalid_grant' ||
+              context!.session.get()
+            )
+              throw failure
+            return undefined
+          },
+        )
+      if (!latest || latest.accessToken === held.accessToken) throw error
+      return joinRead(latest)
     }
 
     /** Reads the account of `held`, a session without an address, as {@link withAccount} returns it. */
@@ -1658,30 +1943,48 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // `session.accessToken`. A refresh beside the read would commit a session without an
       // account, whose own read would send a second request.
       const accessToken = await (async () => {
-        if (held.expiresAt - 5_000 <= Date.now())
-          return getInstance()
-            .session.accessToken()
-            .catch((error: unknown) => {
-              // A sign-out or another user's sign-in during the refresh ends this read, and the
-              // checks below end it, or hand it to the session that the instance holds.
-              if (error instanceof Accounts.SignedOutError) return undefined
-              throw error
-            })
-        Api.checkBound(getInstance().config, {
-          accessToken: held.accessToken,
-        })
-        return held.accessToken
+        // A session that a refresh after a refused read issued sends the access token that Tempo ID
+        // issued while it holds, also within 5 seconds of its expiry, so the read never rotates the
+        // tokens a second time. An expired one refreshes, as every other session does.
+        const live = reads.recovered.has(held)
+          ? held.expiresAt > Date.now()
+          : held.expiresAt - 5_000 > Date.now()
+        if (live) {
+          Api.checkBound(getInstance().config, {
+            accessToken: held.accessToken,
+          })
+          return held.accessToken
+        }
+        return getInstance()
+          .session.accessToken()
+          .catch((error: unknown) => {
+            // A sign-out or another user's sign-in during the refresh ends this read, and the
+            // checks below end it, or hand it to the session that the instance holds.
+            if (error instanceof Accounts.SignedOutError) return undefined
+            throw error
+          })
       })()
       // A sign-in can complete while the session refreshes, so the account goes only to the
       // session that the instance holds. A sign-out ends the read. A refresh commits a new
       // session, whose own read the subscriber starts, so this read joins it.
       const current = context!.session.get()
       if (!current) throw new Accounts.SupersededError()
-      if (current !== held) return withAccount(current)
+      if (current !== held) return joinRead(current)
       if (!accessToken) throw new Accounts.SupersededError()
       // The account belongs to the chain of the read, which a switch can leave during it.
       const chainId = getInstance().chain.get()
-      const account = await getInstance().account.get({ accessToken, chainId })
+      // The window of a recovery's record counts to the start of the read, so a slow refusal never
+      // opens a second refresh.
+      const sentAt = Date.now()
+      const read = await getInstance()
+        .account.get({ accessToken, chainId })
+        .then(
+          (account) => ({ account }),
+          (error: unknown) =>
+            recover(held, { error, sentAt }).then((next) => ({ next })),
+        )
+      if ('next' in read) return read.next
+      const { account } = read
       if (!account) return held
       // The account commits under the lock that a refresh takes, onto the session that the
       // instance holds then, so it never overtakes a refresh's tokens. Another sign-in's session
@@ -1705,7 +2008,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         )
           return { other: latest }
         const next = Session.from({ ...latest, account })
-        await context!.session.change({ update: true }).commit(next)
+        await context!.session
+          .change({ locked: true, update: true })
+          .commit(next)
         return { session: next }
       })
       return 'other' in result ? withAccount(result.other) : result.session
@@ -1787,15 +2092,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           // Without a session, wagmi keeps the ended session's account, so its next `disconnect`
           // revokes the refresh token. A session that a sign-in set during the sign-out stays.
           const held = context!.session.get()
+          const stale = machines.stale(disconnects.getSnapshot())
           disconnects.send({ type: held ? 'signOut.finish' : 'signOut.fail' })
-          if (held) disconnects.send({ type: 'connection.start' })
+          if (held && stale) disconnects.send({ type: 'connection.start' })
           throw error
         }
+        const stale = machines.stale(disconnects.getSnapshot())
         disconnects.send({ type: 'signOut.finish' })
         // A sign-in that commits during the sign-out holds a new session, which stays connected.
-        if (context!.session.get())
-          disconnects.send({ type: 'connection.start' })
-        else endConnection()
+        if (context!.session.get()) {
+          if (stale) disconnects.send({ type: 'connection.start' })
+        } else endConnection()
       },
       getAccounts,
       getChainId,
@@ -2036,23 +2343,25 @@ export namespace machines {
    * The machine of a connector's `disconnect` calls, and of wagmi's connection of the connector in
    * this context. `connected` holds while wagmi holds the connection here, from a `connect`, a
    * `reconnect`, or a sign-in of the instance. The session's subscriber ends wagmi's connection at an
-   * empty session only outside `signingOut`. In `signingOut`, `disconnect` ends it once its sign-out
-   * settles. A sign-out that rejects without a session leaves wagmi connected in `held`, so wagmi's
-   * next `disconnect` revokes the refresh token. The next sign-out or sign-in of the instance ends
-   * `held`. At the expiry of the session's access keys, `expired` ends wagmi's connection once. The
-   * read that empties the expired session, a failed renewal, or another end of the session outside
-   * `disconnect`, such as another tab's sign-out, moves it to `lapsed`. In both states, the next
-   * session connects wagmi again, also one that another tab saved, since this connector held wagmi's
-   * connection here. Another change of the session ends them.
+   * empty session only outside a sign-out. In `signingOut` and `clearing`, `disconnect` ends it once
+   * its sign-out settles. A failed sign-out from `signingOut` leaves wagmi connected in `held`, so
+   * wagmi's next `disconnect` revokes the refresh token. An addressed session moves `held` back to
+   * `connected`, and a sign-out or an unaddressed session moves it to `idle`. A failed sign-out from
+   * `clearing` returns to `idle`, since wagmi held no connection. At the expiry of the session's
+   * access keys, `expired` ends wagmi's connection once. The read that empties the expired session,
+   * a failed renewal, or another end of the session outside `disconnect` moves it to `lapsed`. In
+   * both states, the next session connects wagmi again, since this connector held wagmi's connection
+   * here. Another change of the session ends them.
    *
-   * | State        | wagmi's connection                                            | Tag         |
-   * | ------------ | ------------------------------------------------------------- | ----------- |
-   * | `idle`       | Holds no connection of this connector                         |             |
-   * | `connected`  | Follows the instance's session                                |             |
-   * | `signingOut` | Holds the account of the session that the sign-out ended      | `stale`     |
-   * | `held`       | Holds the account of the session that a failed sign-out ended | `stale`     |
-   * | `expired`    | Ended at the expiry of the session's access keys              | `resumable` |
-   * | `lapsed`     | Ended with the session, outside `disconnect`                  | `resumable` |
+   * | State        | wagmi's connection                                            | Tag                   |
+   * | ------------ | ------------------------------------------------------------- | --------------------- |
+   * | `idle`       | Holds no connection of this connector                         |                       |
+   * | `connected`  | Follows the instance's session                                |                       |
+   * | `clearing`   | Holds no connection while `disconnect` signs out              | `signingOut`          |
+   * | `signingOut` | Holds the account of the session that the sign-out ended      | `signingOut`, `stale` |
+   * | `held`       | Holds the account of the session that a failed sign-out ended | `stale`               |
+   * | `expired`    | Ended at the expiry of the session's access keys              | `resumable`           |
+   * | `lapsed`     | Ended with the session, outside `disconnect`                  | `resumable`           |
    */
   export const disconnect = setup({
     actions: {
@@ -2084,6 +2393,21 @@ export namespace machines {
     id: 'disconnect',
     initial: 'idle',
     states: {
+      clearing: {
+        on: {
+          'connection.start': { target: 'signingOut' },
+          'signOut.fail': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.finish': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.start': { actions: 'start' },
+        },
+        tags: ['signingOut'],
+      },
       connected: {
         on: {
           'session.end': { target: 'lapsed' },
@@ -2097,14 +2421,17 @@ export namespace machines {
           'connection.start': { target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
           'session.clear': { target: 'lapsed' },
-          'signOut.start': { actions: 'start', target: 'signingOut' },
+          'signOut.start': { actions: 'start', target: 'clearing' },
         },
         tags: ['resumable'],
       },
       held: {
         on: {
           'connection.start': { target: 'connected' },
-          'session.change': { target: 'idle' },
+          'session.change': [
+            { guard: 'addressed', target: 'connected' },
+            { target: 'idle' },
+          ],
           'signOut.start': { actions: 'start', target: 'signingOut' },
         },
         tags: ['stale'],
@@ -2112,14 +2439,14 @@ export namespace machines {
       idle: {
         on: {
           'connection.start': { target: 'connected' },
-          'signOut.start': { actions: 'start', target: 'signingOut' },
+          'signOut.start': { actions: 'start', target: 'clearing' },
         },
       },
       lapsed: {
         on: {
           'connection.start': { target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
-          'signOut.start': { actions: 'start', target: 'signingOut' },
+          'signOut.start': { actions: 'start', target: 'clearing' },
         },
         tags: ['resumable'],
       },
@@ -2135,7 +2462,7 @@ export namespace machines {
           ],
           'signOut.start': { actions: 'start' },
         },
-        tags: ['stale'],
+        tags: ['signingOut', 'stale'],
       },
     },
   })
@@ -2214,7 +2541,7 @@ export namespace machines {
 
   /** Returns whether a sign-out of `disconnect` runs, so wagmi's connection waits for it to settle. */
   export function signingOut(snapshot: disconnect.Snapshot) {
-    return snapshot.matches('signingOut')
+    return snapshot.hasTag('signingOut')
   }
 
   /** Returns whether wagmi can hold the account of a session that `disconnect` ended. */

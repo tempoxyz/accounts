@@ -407,6 +407,7 @@ test.describe('third-party app', () => {
       expect(session).toEqual({ state: 'rejected', value: rejected })
       expect(sent).toEqual([])
       await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(page.locator('#history')).toHaveText('pending signedOut')
       await capture('no authorization')
     })
   })
@@ -431,6 +432,7 @@ test.describe('third-party app', () => {
       expect(before.value.key).toEqual(key)
       expect(await Playwright.run(page, { name: 'Session' })).toEqual(before)
       await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
       await capture('session stays')
     })
 

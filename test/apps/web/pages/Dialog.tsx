@@ -25,10 +25,14 @@ const payment = {
 
 /** Creates the page's instance, and renders the page. */
 export async function start() {
+  const defaultDialog = App.query.get('default') === '1'
   const accounts = Accounts.create({
     ...(await App.options()),
+    ...(defaultDialog && App.query.has('par')
+      ? { par: App.query.get('par') === '1' }
+      : {}),
     plugins: [
-      ...(App.query.get('default') === '1'
+      ...(defaultDialog
         ? []
         : [
             dialog({
@@ -113,6 +117,22 @@ export async function start() {
             ...App.loginHint(),
           }),
         ),
+      'Sign in aborting during funding read': async () => {
+        const controller = new AbortController()
+        return App.describe(
+          await accounts.dialog.signIn({
+            accessKey: false,
+            funding: {
+              get amount() {
+                controller.abort(new Error('Aborted during funding read.'))
+                return '1'
+              },
+              token: 'MACH',
+            },
+            signal: controller.signal,
+          }),
+        )
+      },
       'Sign in in a popup': async () =>
         App.describe(
           await accounts.dialog.signIn({ ...App.loginHint(), mode: 'popup' }),
@@ -125,6 +145,42 @@ export async function start() {
         ),
       'Sign in with a signal': async () =>
         App.describe(await accounts.dialog.signIn({ signal: App.signal() })),
+      'Sign in with an invalid expiry': async () =>
+        App.describe(
+          await accounts.dialog.signIn({ accessKey: { expiry: 1.5 } }),
+        ),
+      'Sign in with duplicate token alias limits': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            accessKey: {
+              limits: [
+                { limit: '10', token: 'MACH' },
+                {
+                  limit: '10',
+                  token: '0x20c000000000000000000000f37de3740adec032',
+                },
+              ],
+            },
+          }),
+        ),
+      'Sign in with inherited popup and signal': async () => {
+        const signal = App.signal()
+        const parameters = Object.create({
+          get mode() {
+            return 'popup' as const
+          },
+          get signal() {
+            return signal
+          },
+        }) as Parameters<typeof accounts.dialog.signIn>[0]
+        return App.describe(await accounts.dialog.signIn(parameters))
+      },
+      'Sign in with signed zero limit': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            accessKey: { limits: [{ limit: '-0', token: 'MACH' }] },
+          }),
+        ),
       'Sign in without an access key': async () =>
         App.describe(await accounts.dialog.signIn({ accessKey: false })),
       'Update the access key to a limit of 50': () =>

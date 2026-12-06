@@ -46,6 +46,17 @@ export type ChangeOptions = {
    */
   loading?: Promise<unknown> | undefined
   /**
+   * Whether the caller holds `exclusive`, so an expired update's bookkeeping runs without taking the
+   * lock again. Defaults to `false`.
+   */
+  locked?: boolean | undefined
+  /**
+   * Runs synchronously right before `commit` sets a non-empty session in the actor, so subscribers
+   * observe any side effect it performs. Any returned promise is awaited beside the commit's store
+   * writes, and its rejection is ignored. Runs only when the change is not overtaken.
+   */
+  onSet?: ((session: Session.Any) => Promise<void> | void) | undefined
+  /**
    * Whether the change restores the session of the browser's Tempo ID session, such as
    * `authorize`, which a sign-in that completes first overtakes too.
    */
@@ -110,6 +121,13 @@ export type Rotation = {
    */
   id?: string | undefined
   /**
+   * When the replay window of the sent token started, in milliseconds since the epoch on the clock
+   * of the context that recorded it: the record of the first fetch that sent the token, which a
+   * refresh that joins the window keeps. Absent with `to`, for a token that no refresh sent, after
+   * a refresh that Tempo ID refused with a client error, and in entries of earlier versions.
+   */
+  sentAt?: number | undefined
+  /**
    * The refresh token that replaced it. Absent while the refresh waits for its answer, after a
    * refresh without one, and for a token that a sign-in revoked or a sign-in overtook the refresh of,
    * so no context revokes it again.
@@ -150,6 +168,39 @@ export type Failure = FailOptions & {
   error: unknown
 }
 
+/** What `prepare` decides to write for a pending rotation after reading the store again. */
+export type PrepareJoin = {
+  /** Whether the replay window already passed, so `prepare` skips the write and aborts the send. */
+  abort: boolean
+  /** The replay window start on this context's clock, when this refresh joins a window. */
+  earlier?: number | undefined
+  /** The `sentAt` timestamp to keep in the store, or `undefined` to start a new window now. */
+  sentAt?: number | undefined
+}
+
+/** Returned by `prepare` when `join` finds the replay window already passed and skips the write. */
+export type PrepareAborted = {
+  /** Always `true`, indicating `prepare` wrote nothing. */
+  aborted: true
+  /** The replay window start on this context's clock discovered by `join`, if any. */
+  earlier?: number | undefined
+}
+
+/** What `prepare` recorded for a refresh's first fetch. */
+export type PrepareResult = {
+  /**
+   * Whether another context can send the same token beside the change: the store held a pending
+   * rotation of it at the write, or the record landed in no conditional write.
+   */
+  contested: boolean
+  /** The replay window start on this context's clock discovered by `join`, if any. */
+  earlier?: number | undefined
+  /** The record, whose `id` names it. */
+  entry: Rotation
+  /** When this refresh opened its own replay window, in milliseconds since the epoch. */
+  openedAt?: number | undefined
+}
+
 /**
  * A change to the session. A sign-out overtakes every change that started before it. Any other
  * change overtakes an update, such as a refresh, so an update never writes an earlier user's tokens.
@@ -176,33 +227,53 @@ export type Change = {
    */
   refused: () => boolean
   /**
-   * Records the pending rotation of the refresh token that a change with `sent` sends, before its
-   * request. Resolves the record, or `undefined` when it wrote none, such as without a store or
-   * after another context rotated the token. Rejects when the store cannot record it, so the change
-   * sends no request.
+   * Records the pending rotation of the refresh token that a change with `sent` sends, at its first
+   * fetch, after the client assertion and the DPoP proof, so the replay window starts at the send.
+   * Resolves the record, or `undefined` when it wrote none, such as without a store or after
+   * another context rotated the token. Rejects when the store cannot record it, so the change sends
+   * no request.
    */
-  prepare: (options?: {
-    /**
-     * Whether the record lands in a conditional write of the store's `update`, so it never drops
-     * a record that another context wrote since the read of the rotations. Defaults to `false`.
-     */
-    atomic?: boolean | undefined
-  }) => Promise<
-    | {
-        /**
-         * Whether another context can send the same token beside the change: the store held a
-         * pending rotation of it at the write, or the record landed in no conditional write.
-         */
-        contested: boolean
-        /** The record, whose `id` names it. */
-        entry: Rotation
-      }
-    | undefined
-  >
+  prepare: {
+    (options: {
+      /**
+       * Whether the record lands in a conditional write of the store's `update`, so it never drops
+       * a record that another context wrote since the read of the rotations. Defaults to `false`.
+       */
+      atomic?: boolean | undefined
+      /**
+       * Decides what the record keeps from the pending rotation of the token that the store holds.
+       * Must have no side effects because conditional updates can run it more than once. Present
+       * where another context can send or rotate the token without the lock, such as another
+       * process on a store without one. The record then reads the rotations again, since that
+       * context can record its send or rotation during the client assertion. Takes the place of
+       * `sentAt`.
+       */
+      join: (entry: Rotation | undefined) => PrepareJoin
+    }): Promise<PrepareAborted | PrepareResult | undefined>
+    (options?: {
+      /**
+       * Whether the record lands in a conditional write of the store's `update`, so it never drops
+       * a record that another context wrote since the read of the rotations. Defaults to `false`.
+       */
+      atomic?: boolean | undefined
+      /**
+       * The start of the replay window that another refresh's sends of the token opened, as the
+       * store holds it, which the record keeps. Absent, the record starts its own window now.
+       */
+      sentAt?: number | undefined
+    }): Promise<PrepareResult | undefined>
+  }
   /**
-   * Removes the record of `prepare` in a conditional write, while the store holds it, for a change
-   * that sends no request. The record stays without `update`, when `prepare` replaced another
-   * context's pending record, and after a failed write. Never rejects.
+   * Removes the start of the replay window from the pending rotation that `prepare` recorded, after
+   * a refresh whose attempts rotated nothing, since Tempo ID refused each with a client error. A
+   * later refresh of the token then starts its own window. Rejects when the write fails.
+   */
+  unsent: () => Promise<void>
+  /**
+   * Removes the record of `prepare` while the store holds it, for a change that sends no request:
+   * in a conditional write when the store exposes `update`, or directly on a local store or a
+   * browser store serialized by Web Locks. The record stays on other stores without `update`, when
+   * `prepare` replaced another context's pending record, and after a failed write. Never rejects.
    */
   withdraw: () => Promise<void>
 }
@@ -220,6 +291,7 @@ export function create(options: create.Options): create.ReturnType {
     onMoved,
     onSignIn,
     onSignOut,
+    onUnanswered,
     signOut,
     store,
   } = options
@@ -967,10 +1039,15 @@ export function create(options: create.Options): create.ReturnType {
    * nothing, so the instance retains the tokens that no store holds then.
    */
   const unanswered = {
-    async read(): Promise<readonly string[] | undefined> {
+    async read(options?: {
+      onError?: ((error: unknown) => void) | undefined
+    }): Promise<readonly string[] | undefined> {
       const result = await (async () => ({
         value: await store?.getItem(`${name}:unanswered`),
-      }))().catch(() => undefined)
+      }))().catch((error) => {
+        options?.onError?.(error)
+        return undefined
+      })
       if (!result) return undefined
       return Array.isArray(result.value)
         ? result.value.filter(
@@ -1060,10 +1137,15 @@ export function create(options: create.Options): create.ReturnType {
    */
   const rotations = {
     /** Reads the rotations, or `undefined` when the read fails. */
-    async read(): Promise<readonly Rotation[] | undefined> {
+    async read(options?: {
+      onError?: ((error: unknown) => void) | undefined
+    }): Promise<readonly Rotation[] | undefined> {
       const result = await (async () => ({
         value: await store?.getItem(`${name}:rotated`),
-      }))().catch(() => undefined)
+      }))().catch((error) => {
+        options?.onError?.(error)
+        return undefined
+      })
       if (!result) return undefined
       return Array.isArray(result.value) ? result.value : []
     },
@@ -1098,7 +1180,8 @@ export function create(options: create.Options): create.ReturnType {
     /**
      * Returns `entries` with the rotation of `from` to `to` at the end, in place of an earlier entry
      * of `from`. Without `entries`, after a failed read, the rotation starts a list that marks
-     * earlier rotations as unknown. Without `to`, the rotation is pending or ended.
+     * earlier rotations as unknown. Without `to`, the rotation is pending or ended, and holds
+     * `sentAt` and `id` if provided.
      */
     next(
       entries: readonly Rotation[] | undefined,
@@ -1106,10 +1189,11 @@ export function create(options: create.Options): create.ReturnType {
         expiresAt?: number | undefined
         from: string
         id?: string | undefined
+        sentAt?: number | undefined
         to?: string | undefined
       },
     ): readonly Rotation[] {
-      const { expiresAt, from, id, to } = options
+      const { expiresAt, from, id, sentAt, to } = options
       const key = digest(from)
       const [first, ...rest] = [
         ...(entries ?? []).filter((entry) => entry.from !== key),
@@ -1117,7 +1201,8 @@ export function create(options: create.Options): create.ReturnType {
           at: Date.now(),
           ...(to && expiresAt ? { expiresAt } : {}),
           from: key,
-          ...(id && !to ? { id } : {}),
+          ...(!to && id ? { id } : {}),
+          ...(!to && sentAt !== undefined ? { sentAt } : {}),
           ...(to ? { to } : {}),
         },
       ].slice(-rotationLimit)
@@ -1136,6 +1221,7 @@ export function create(options: create.Options): create.ReturnType {
         expiresAt?: number | undefined
         from: string
         id?: string | undefined
+        sentAt?: number | undefined
         to?: string | undefined
       },
     ): Promise<readonly Rotation[]> {
@@ -1543,6 +1629,143 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
+   * Removes `refreshToken` from the instance's deferred and retained tokens and the store's
+   * unanswered entry. Runs under the lock. Rejects nothing.
+   */
+  async function dropUnanswered(
+    refreshToken: string,
+    current?: readonly string[],
+  ) {
+    deferredSuccessors.delete(refreshToken)
+    retained.delete(refreshToken)
+    if (!store) return
+    const tokens = current ?? (await unanswered.read())
+    if (!tokens?.includes(refreshToken)) return
+    await unanswered.write(tokens.filter((token) => token !== refreshToken))
+  }
+
+  /**
+   * Revokes the refresh token of `session`, an expired update's that `commit` dropped, under the
+   * lock, unless a logout since `started` can have revoked it, another context saved or shares it,
+   * or a context revoked it. It ends no Tempo ID session. A revocation without an answer enters the
+   * unanswered entry, or the instance's retained tokens when the store refuses the entry, so the
+   * next sign-out sends it again.
+   */
+  async function revokeExpiredUpdate(
+    session: Session.Any,
+    started: machines.session.Context,
+    options: {
+      queued: 'deferred' | 'retained' | 'store' | undefined
+      rotated: boolean
+      since: number
+    },
+  ): Promise<{ error: unknown } | undefined> {
+    const { refreshToken } = session
+    if (!actor || !refreshToken) return
+    while (true) {
+      // A revocation beside a logout in progress can arrive after it, and count as a reuse, so the
+      // revocation waits for the outcome. The sign-out counts as in progress before it takes the
+      // lock, so the wait runs outside the lock.
+      await waitFor(
+        actor,
+        (snapshot) =>
+          machines.restored({ current: snapshot.context, started }) !==
+          undefined,
+      )
+      const result = await exclusive(
+        async () => {
+          const current = context()
+          const restored = machines.restored({ current, started })
+          // A sign-out with `everywhere` that started since waits for the lock, so the revocation
+          // frees it, and waits for that logout's outcome.
+          if (restored === undefined)
+            return { failed: undefined, settled: false }
+          // A logout ended the Tempo ID session that issued the token, and a second revocation of
+          // the token counts as a reuse.
+          if (restored) {
+            await dropUnanswered(refreshToken)
+            return { failed: undefined, settled: true }
+          }
+          let readError: unknown
+          const onError = (error: unknown) => {
+            readError ??= error
+          }
+          const [stored, digests, entries, pending] = await Promise.all([
+            read(),
+            revoked.read(),
+            rotations.read({ onError }),
+            options.queued ? unanswered.read({ onError }) : undefined,
+          ])
+          const spansContexts =
+            typeof indexedDB !== 'undefined' &&
+            !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+          const decision = machines.revokesExpired({
+            digest: digest(refreshToken),
+            digests,
+            entries,
+            queued: options.queued,
+            received: refreshToken,
+            retained:
+              deferredSuccessors.has(refreshToken) ||
+              retained.has(refreshToken),
+            rotated: options.rotated,
+            rotatedLocally: rotated.has(refreshToken),
+            since: options.since,
+            spansContexts,
+            stored: stored?.refreshToken,
+            unanswered: pending,
+          })
+          if (decision !== 'revoke') {
+            if (decision === 'drop') {
+              await dropUnanswered(refreshToken, pending)
+              return { failed: undefined, settled: true }
+            }
+            return {
+              failed: {
+                error:
+                  readError ??
+                  new RequestError({
+                    code: 'server_error',
+                    message:
+                      'Revocation failed: could not read session store to verify expired refresh token. Sign out again once storage recovers.',
+                    status: 0,
+                  }),
+              },
+              settled: true,
+            }
+          }
+          deferredSuccessors.delete(refreshToken)
+          // No store holds the token, so a revocation without an answer keeps it for the next
+          // sign-out.
+          let dropped = false
+          const failed = await signOut(session, {
+            logout: false,
+            onRevoked: async () => {
+              dropped = true
+              await Promise.all([
+                revoked.write(digests, [refreshToken]),
+                dropUnanswered(refreshToken),
+              ])
+            },
+          }).then(
+            async () => {
+              if (!dropped) await dropUnanswered(refreshToken)
+              return undefined
+            },
+            async (error: unknown) => {
+              await retain(refreshToken, { logouts: current.logouts.remote })
+              return { error }
+            },
+          )
+          return { failed, settled: true }
+        },
+        { counted: false },
+      ).catch((error: unknown) => ({ failed: { error }, settled: true }))
+      if (result.settled) return result.failed
+    }
+  }
+
+  /**
    * Revokes the refresh token of `session`, a restore's that a sign-out overtook, under the lock,
    * unless a logout since `started` can have revoked it, a later change followed the sign-out, or a
    * context revoked it. It ends no Tempo ID session. A revocation without an answer rejects, and
@@ -1713,9 +1936,42 @@ export function create(options: create.Options): create.ReturnType {
   // Each token maps to the count of other tabs' logouts when it entered, since a later logout ends
   // it, and a second revocation counts as a reuse.
   const retained = new Map<string, number>()
+  // The refresh tokens of expired updates whose rotation check could not run because the rotations
+  // read failed, keyed by refresh token. They stay out of `unanswered` and `retained` until a later
+  // rotations read confirms they are unshared and unrotated, so no sign-out revokes a rotated token.
+  const deferredSuccessors = new Map<
+    string,
+    {
+      /** Whether the expired update rotated an earlier refresh token into this token. */
+      rotated: boolean
+      /** Epoch time, in milliseconds, when this instance obtained its session. */
+      since: number
+      /**
+       * The context when the expired update started, so a logout since then drops the token.
+       */
+      started: machines.session.Context
+    }
+  >()
 
   // The authorizations that run now, each settled to `undefined`, which `settled` waits for.
   const authorizations = new Set<Promise<void>>()
+  // The revocations of expired updates that run beside their commits, which an ordinary sign-out
+  // awaits before resolving so no successor stays live after sign-out completes.
+  const expiredRevocations = new Set<Promise<{ error: unknown } | undefined>>()
+
+  /**
+   * Resolves with whether another instance on the store holds or waits for the lock of an
+   * authorization, through its Web Lock, such as another tab's restore. It reads no store.
+   */
+  async function contended() {
+    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
+      ?.locks
+    if (!locks || !writes) return false
+    const { held = [], pending = [] } = await locks.query()
+    return [...held, ...pending].some(
+      (lock) => lock.name === `${name}:authorize`,
+    )
+  }
 
   /**
    * Runs `fn`, an authorization, while no authorization of another instance on the store runs, such
@@ -1725,13 +1981,22 @@ export function create(options: create.Options): create.ReturnType {
    * after `authorizeWait`, so a passkey prompt in another tab holds no restore. An uncontended
    * authorization reads nothing more. Without Web Locks, `fn` runs as it is.
    */
-  function serialized<value>(fn: () => Promise<value>): Promise<value> {
+  function serialized<value>(
+    fn: () => Promise<value>,
+    options: { contended?: boolean | undefined } = {},
+  ): Promise<value> {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
     if (!locks || !writes) return fn()
     const key = `${name}:authorize`
     return locks.request(key, { ifAvailable: true }, async (held) => {
-      if (held) return await fn()
+      if (held) {
+        // A preflight saw another authorization hold the lock, which it released before this
+        // request, so its session can be saved: read it as after a wait.
+        if (options.contended)
+          await reload({ hooks: true }).catch(() => undefined)
+        return await fn()
+      }
       // A saved session that holds needs no authorization, so its read waits for no other one. The
       // read is the store's first, which `fn` reads anyway.
       await hydrate().catch(() => undefined)
@@ -1800,23 +2065,59 @@ export function create(options: create.Options): create.ReturnType {
   return {
     actor,
     async authorize(fn, options = {}) {
-      const { lock = true } = options
-      if (!actor) return await fn()
+      const { before, lock = true } = options
+      if (!actor) {
+        await before?.({ contended: false })
+        return await fn()
+      }
       // Only the first authorization of the instance takes the lock. A nested one, or one beside
       // another, runs as it is, since the one that holds the lock can wait for it.
       const first = authorizations.size === 0 && context().delegations === 0
-      actor.send({ type: 'authorize.start' })
-      const promise = first && lock ? serialized(fn) : fn()
-      const entry = promise.then(
-        () => undefined,
-        () => undefined,
-      )
-      authorizations.add(entry)
-      try {
-        return await promise
-      } finally {
+      if (before) {
+        // The authorization counts at once, so `settled` and the reads wait for it, also while
+        // `before` runs, which holds no status.
+        let settle = () => {}
+        const entry = new Promise<void>((resolve) => {
+          settle = resolve
+        })
+        authorizations.add(entry)
+        // The machine counts `before` too, so a read without a session, such as of the access
+        // token, waits for it, and then for the authorization that follows it.
+        actor.send({ type: 'preflight.start' })
+        let busy = !first
+        try {
+          busy = busy || (await contended())
+          await before({ contended: busy })
+        } catch (error) {
+          authorizations.delete(entry)
+          actor.send({ type: 'preflight.end' })
+          settle()
+          throw error
+        }
+        // The authorization replaces the entry in the same turn, so `settled` waits on. It
+        // starts before the preflight ends, so the machine is never idle between them.
+        const result = run(busy)
+        actor.send({ type: 'preflight.end' })
         authorizations.delete(entry)
-        actor.send({ type: 'authorize.end' })
+        void result.then(settle, settle)
+        return await result
+      }
+      return await run()
+
+      async function run(contended?: boolean) {
+        actor!.send({ type: 'authorize.start' })
+        const promise = first && lock ? serialized(fn, { contended }) : fn()
+        const entry = promise.then(
+          () => undefined,
+          () => undefined,
+        )
+        authorizations.add(entry)
+        try {
+          return await promise
+        } finally {
+          authorizations.delete(entry)
+          actor!.send({ type: 'authorize.end' })
+        }
       }
     },
     change(options = {}) {
@@ -1829,6 +2130,10 @@ export function create(options: create.Options): create.ReturnType {
             if (!session) return
             // A sign-in clears the signed-out mark, as `change.commit` clears the machine's.
             if (!options.update) markedLocal = false
+            // A throw of `onSet`, synchronous or not, never discards the tokens of the commit.
+            await (async () => options.onSet?.(session))().catch(
+              () => undefined,
+            )
             const queue = options.hold ? deferred.get(options.hold) : undefined
             if (queue) queue.push(() => runSignIn(session))
             else await runSignIn(session)
@@ -1837,6 +2142,7 @@ export function create(options: create.Options): create.ReturnType {
           overtaken: () => false,
           refused: () => false,
           prepare: () => Promise.resolve(undefined),
+          async unsent() {},
           withdraw: () => Promise.resolve(),
         }
 
@@ -1855,6 +2161,8 @@ export function create(options: create.Options): create.ReturnType {
         : undefined
       // A refresh whose record of the pending rotation fails sends no request, so it rotated nothing.
       let sending: 'possible' | 'refused' = 'possible'
+      // The record of the pending rotation that opened its own replay window, if any.
+      let opened: Rotation | undefined
       // The `id` of the record of the pending rotation that `prepare` wrote, which `withdraw` removes.
       let recorded: string | undefined
       /** Returns whether a change that overtakes this one completed since it started. */
@@ -2080,6 +2388,180 @@ export function create(options: create.Options): create.ReturnType {
             startedChain,
             update: !!options.update,
           })
+          // An update whose access keys expired while its request ran, such as a refresh, never
+          // commits an expired session back to `signedIn` or writes it to the store. It empties
+          // the session for renewal, marks the rotated token ended so a waiting sign-out skips it,
+          // records the live token in `unanswered` under the lock so another instance's sign-out
+          // revokes it before resolving, and revokes the unused refresh token.
+          if (options.update && kept && Session.expired(kept)) {
+            const sent =
+              options.sent && options.sent !== kept.refreshToken
+                ? options.sent
+                : undefined
+            const apply = async () => {
+              if (!options.locked && overtaken())
+                return {
+                  finishRevoke: undefined,
+                  launchRevoke: false,
+                  overtaken: true,
+                  queued: undefined,
+                  revoking: undefined,
+                  saved: undefined,
+                } as const
+              let finishRevoke:
+                | ((result: { error: unknown } | undefined) => void)
+                | undefined
+              const revoking = kept.refreshToken
+                ? new Promise<{ error: unknown } | undefined>((resolve) => {
+                    finishRevoke = resolve
+                  })
+                : undefined
+              if (revoking) expiredRevocations.add(revoking)
+              try {
+                const beforeEmpty = kept.refreshToken ? read() : undefined
+                set(undefined, { renewing: kept })
+                if (sent) rotated.set(sent, undefined)
+                let launchRevoke = false
+                let queued: 'deferred' | 'retained' | 'store' | undefined
+                const recordExpired =
+                  sent || kept.refreshToken
+                    ? (async () => {
+                        const [digests, entries, earlier, stored] =
+                          await Promise.all([
+                            revoked.read(),
+                            rotations.read(),
+                            kept.refreshToken && store
+                              ? unanswered.read()
+                              : undefined,
+                            beforeEmpty,
+                          ])
+                        const known = sent
+                          ? entries?.find(
+                              (entry) => entry.from === digest(sent),
+                            )
+                          : undefined
+                        const spansContexts =
+                          typeof indexedDB !== 'undefined' &&
+                          !!(
+                            globalThis.navigator as
+                              | { locks?: unknown }
+                              | undefined
+                          )?.locks
+                        const decision =
+                          kept.refreshToken &&
+                          machines.restored({ current: context(), started }) !==
+                            true
+                            ? machines.revokesExpired({
+                                digest: digest(kept.refreshToken),
+                                digests,
+                                entries,
+                                received: kept.refreshToken,
+                                rotated: !!sent,
+                                rotatedLocally: rotated.has(kept.refreshToken),
+                                since,
+                                spansContexts,
+                                stored: stored?.refreshToken,
+                              })
+                            : 'drop'
+                        launchRevoke = decision !== 'drop'
+                        const queue =
+                          decision === 'revoke' ? kept.refreshToken : undefined
+                        const [, , persisted] = await Promise.all([
+                          sent ? revoked.write(digests, [sent]) : undefined,
+                          // Skip writing a truncated marker after a failed read so a peer's
+                          // recorded rotation for `sent` stays intact for recovery checks.
+                          sent && entries && !known?.to
+                            ? rotations
+                                .write(entries, { from: sent })
+                                .catch(() => undefined)
+                            : undefined,
+                          queue && earlier
+                            ? unanswered.write([
+                                ...earlier.filter((token) => token !== queue),
+                                queue,
+                              ])
+                            : undefined,
+                        ])
+                        if (queue && !persisted) {
+                          const keptRetained = machines.retains({
+                            live: [queue],
+                            logouts: context().logouts.remote,
+                            persisted: undefined,
+                            retained,
+                            unsaved: [queue],
+                          })
+                          for (const [token, remote] of keptRetained)
+                            retained.set(token, remote)
+                        }
+                        if (queue)
+                          queued = persisted?.includes(queue)
+                            ? 'store'
+                            : retained.has(queue)
+                              ? 'retained'
+                              : undefined
+                        if (decision === 'keep' && kept.refreshToken) {
+                          deferredSuccessors.set(kept.refreshToken, {
+                            rotated: !!sent,
+                            since,
+                            started,
+                          })
+                          queued = 'deferred'
+                        }
+                      })()
+                    : undefined
+                const [saved] = await Promise.all([
+                  writes?.flush().then(
+                    () => undefined,
+                    (error: unknown) => ({ error }),
+                  ),
+                  recordExpired,
+                ])
+                if (revoking && !launchRevoke) {
+                  expiredRevocations.delete(revoking)
+                  finishRevoke?.(undefined)
+                }
+                return {
+                  finishRevoke,
+                  launchRevoke,
+                  overtaken: false,
+                  queued,
+                  revoking,
+                  saved,
+                } as const
+              } catch (error) {
+                if (revoking) {
+                  expiredRevocations.delete(revoking)
+                  finishRevoke?.(undefined)
+                }
+                throw error
+              }
+            }
+            const outcome = options.locked
+              ? await apply()
+              : await exclusive(apply, { counted: false })
+            if (outcome.overtaken) throw await superseded(session)
+            // The revocation runs beside the commit, so the update waits for no round trip, and it
+            // rejects nothing.
+            if (outcome.revoking && outcome.launchRevoke) {
+              const { finishRevoke, revoking } = outcome
+              void revokeExpiredUpdate(kept, started, {
+                queued: outcome.queued,
+                rotated: !!sent,
+                since,
+              }).then(
+                (failed) => {
+                  expiredRevocations.delete(revoking)
+                  finishRevoke?.(failed)
+                },
+                (error: unknown) => {
+                  expiredRevocations.delete(revoking)
+                  finishRevoke?.({ error })
+                },
+              )
+            }
+            if (outcome.saved) throw outcome.saved.error
+            return
+          }
           // A sign-in that a switch overtook holds no access key or account on the instance's chain, so
           // the instance reads the account there.
           const unread =
@@ -2087,6 +2569,16 @@ export function create(options: create.Options): create.ReturnType {
           // A restore, such as `authorize`, reads the same Tempo ID session, so it overtakes none.
           // An update of the session that the store holds writes nothing, so the other instances on
           // the store read no message, and take no lock to read the store again.
+          // A synchronous throw of `onSet` never discards the tokens that Tempo ID already issued, as
+          // a rejection of its promise never does.
+          const afterSet = (() => {
+            if (!kept) return undefined
+            try {
+              return options.onSet?.(kept)
+            } catch {
+              return undefined
+            }
+          })()
           set(kept, {
             saved: !!options.update && !!options.stored && !writes?.failed(),
             signIn,
@@ -2119,6 +2611,9 @@ export function create(options: create.Options): create.ReturnType {
             ),
             clears ? mark(false) : undefined,
             rotation,
+            afterSet
+              ? Promise.resolve(afterSet).catch(() => undefined)
+              : undefined,
           ])
           if (saved) {
             // A failed save rejects the sign-in, so the instance holds none of its session, unless a
@@ -2181,95 +2676,250 @@ export function create(options: create.Options): create.ReturnType {
         },
         overtaken,
         refused: () => machines.refused({ current: context(), started }),
-        async prepare(parameters = {}) {
-          if (!options.sent || !store || !history) return undefined
-          const sent = options.sent
-          const key = digest(sent)
-          const id = crypto.randomUUID()
-          const known = await history
-          // A context without a shared lock, such as another process, can have rotated the token
-          // already. Its record of the successor stays, and the refresh writes none.
-          if (known?.some((entry) => entry.from === key && entry.to))
-            return undefined
-          const written = await (async () => {
+        prepare: (() => {
+          function prepare(options: {
+            atomic?: boolean | undefined
+            join: (entry: Rotation | undefined) => PrepareJoin
+          }): Promise<PrepareAborted | PrepareResult | undefined>
+          function prepare(options?: {
+            atomic?: boolean | undefined
+            sentAt?: number | undefined
+          }): Promise<PrepareResult | undefined>
+          async function prepare(
+            parameters: {
+              atomic?: boolean | undefined
+              join?: ((entry: Rotation | undefined) => PrepareJoin) | undefined
+              sentAt?: number | undefined
+            } = {},
+          ): Promise<PrepareAborted | PrepareResult | undefined> {
+            const { atomic, join, sentAt: given } = parameters
+            if (!options.sent || !store || !history) return undefined
+            const sent = options.sent
+            const key = digest(sent)
+            const id = crypto.randomUUID()
             // A write of the list that the refresh read drops a record that another context wrote
             // since the read, such as a process whose lease ended, or one of an earlier release.
-            // The conditional write runs on the latest list instead, and reports such a record.
-            if (parameters.atomic && store.update) {
-              const result = await store
-                .update<{
-                  contested: boolean
-                  entries: readonly Rotation[] | undefined
-                }>(`${name}:rotated`, (value) => {
-                  const entries = Array.isArray(value)
+            // The conditional write runs on the latest list instead, keeping concurrent completed
+            // rotations and newer replay windows intact, and reporting any contested record.
+            if ((atomic || join) && store.update) {
+              const aborted = Symbol('aborted')
+              const completed = Symbol('completed')
+              const outcome = await store
+                .update(`${name}:rotated`, (value) => {
+                  const known = Array.isArray(value)
                     ? (value as readonly Rotation[])
                     : []
-                  const entry = entries.find((entry) => entry.from === key)
-                  if (entry?.to)
-                    return {
-                      result: { contested: false, entries: undefined },
-                      value,
-                    }
-                  const next = rotations.next(entries, { from: sent, id })
+                  const existing = known.find((entry) => entry.from === key)
+                  if (existing?.to) throw completed
+                  const decision = join
+                    ? join(existing)
+                    : { abort: false, sentAt: given }
+                  if (decision.abort)
+                    throw { earlier: decision.earlier, tag: aborted }
+                  const openedAt =
+                    decision.sentAt === undefined ? Date.now() : undefined
+                  const next = rotations.next(known, {
+                    from: sent,
+                    id,
+                    sentAt: decision.sentAt ?? openedAt,
+                  })
                   return {
-                    result: { contested: entry !== undefined, entries: next },
+                    result: {
+                      contested: existing !== undefined,
+                      earlier: decision.earlier,
+                      entries: next,
+                      openedAt,
+                    },
                     value: next,
                   }
                 })
-                .catch(() => undefined)
-              if (result) return result
+                .catch((error: unknown) => {
+                  if (error === completed) return { completed: true as const }
+                  if (
+                    typeof error === 'object' &&
+                    error !== null &&
+                    'tag' in error &&
+                    (error as { tag: unknown }).tag === aborted
+                  )
+                    return {
+                      aborted: true as const,
+                      earlier: (error as { earlier?: number | undefined })
+                        .earlier,
+                    }
+                  return undefined
+                })
+              if (outcome) {
+                if ('completed' in outcome) {
+                  sending = 'possible'
+                  return undefined
+                }
+                if ('aborted' in outcome) {
+                  sending = 'refused'
+                  return { aborted: true, earlier: outcome.earlier }
+                }
+                sending = 'possible'
+                history = Promise.resolve(outcome.entries)
+                // Only a record that replaced no other context's pending record can be removed. A
+                // contested record replaced, or may have replaced, another context's pending
+                // rotation of the same token, which must stay so a later sign-in never revokes that
+                // token.
+                recorded = outcome.contested ? undefined : id
+                const entry = outcome.entries.find((entry) => entry.id === id)!
+                opened = outcome.openedAt !== undefined ? entry : undefined
+                return {
+                  contested: outcome.contested,
+                  earlier: outcome.earlier,
+                  entry,
+                  openedAt: outcome.openedAt,
+                }
+              }
             }
+            // A write from the earlier read would drop a successor that another context recorded
+            // since. After a failed read, the record starts from the earlier read.
+            const known = join
+              ? ((await rotations.read()) ?? (await history))
+              : await history
+            // A context without a shared lock, such as another process, can have rotated the token
+            // already. Its record of the successor stays, and the refresh writes none.
+            if (known?.some((entry) => entry.from === key && entry.to)) {
+              sending = 'possible'
+              return undefined
+            }
+            // The window of a send that another context recorded since the earlier read bounds this one.
+            const decision = join
+              ? join(known?.find((entry) => entry.from === key && !entry.to))
+              : { abort: false, sentAt: given }
+            if (decision.abort) {
+              sending = 'refused'
+              return { aborted: true, earlier: decision.earlier }
+            }
+            const openedAt =
+              decision.sentAt === undefined ? Date.now() : undefined
             // Without a conditional write, such as after a failed one, another context's record can
             // be lost, so the record is contested.
+            // On a local store or a browser store serialized by Web Locks, `exclusive` serializes
+            // every context on the store, so `known` holds the latest list even without `update`.
+            // Without that serialization or a conditional write, another context's record can be
+            // lost, so the record is contested.
+            const spansContexts =
+              typeof indexedDB !== 'undefined' &&
+              !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+            const contested =
+              atomic && !store.update && (store.local === true || spansContexts)
+                ? known === undefined ||
+                  known.some((entry) => entry.from === key)
+                : true
+            const entries = await rotations
+              .write(known, {
+                from: sent,
+                id,
+                sentAt: decision.sentAt ?? openedAt,
+              })
+              .catch((error) => {
+                sending = 'refused'
+                throw error
+              })
+            sending = 'possible'
+            history = Promise.resolve(entries)
+            recorded = contested ? undefined : id
+            const entry = entries.find((entry) => entry.id === id)!
+            opened = openedAt !== undefined ? entry : undefined
             return {
-              contested: true,
-              entries: await rotations.write(known, { from: sent, id }),
+              contested,
+              earlier: decision.earlier,
+              entry,
+              openedAt,
             }
-          })().catch((error: unknown) => {
-            sending = 'refused'
-            throw error
-          })
-          if (!written.entries) return undefined
-          history = Promise.resolve(written.entries)
-          // Only a record that replaced no other context's pending record can be removed. A
-          // contested record replaced, or may have replaced, another context's pending rotation of
-          // the same token, which must stay so a later sign-in never revokes that token.
-          recorded = written.contested ? undefined : id
-          const entry = written.entries.find((entry) => entry.id === id)!
-          return { contested: written.contested, entry }
+          }
+          return prepare
+        })(),
+        async unsent() {
+          if (!options.sent || !store || !opened) return
+          const sent = options.sent
+          const key = digest(sent)
+          const record = opened
+          // Another refresh that joined the window rewrote the entry at a later time, and may have sent.
+          const matches = (entries: readonly Rotation[] | undefined) => {
+            const entry = entries?.find(
+              (entry) => entry.from === key && !entry.to,
+            )
+            return (
+              !!entry &&
+              entry.at === record.at &&
+              entry.id === record.id &&
+              entry.sentAt === record.sentAt
+            )
+          }
+          if (store.update) {
+            const unchanged = Symbol('unchanged')
+            const entries = await store
+              .update(`${name}:rotated`, (value) => {
+                const current = Array.isArray(value)
+                  ? (value as readonly Rotation[])
+                  : undefined
+                if (!current || !matches(current)) throw unchanged
+                const next = rotations.next(current, { from: sent })
+                return { result: next, value: next }
+              })
+              .catch((error: unknown) => {
+                if (error === unchanged) return undefined
+                throw error
+              })
+            if (entries) history = Promise.resolve(entries)
+            return
+          }
+          // Without a conditional write, clear only where the lock spans every context on the store.
+          // Elsewhere another process can save a completed rotation between the read and the write.
+          const locks = !!(
+            globalThis.navigator as { locks?: unknown } | undefined
+          )?.locks
+          const exclusiveStore =
+            (typeof indexedDB !== 'undefined' && locks) ||
+            (store.local === true && (locks || !!store.lock))
+          if (!exclusiveStore) return
+          const current = await rotations.read()
+          if (!current || !matches(current)) return
+          history = Promise.resolve(
+            await rotations.write(current, { from: sent }),
+          )
         },
         async withdraw() {
           sending = 'refused'
+          opened = undefined
           const id = recorded
           recorded = undefined
-          if (!id || !store?.update) return
-          await store
-            .update(`${name}:rotated`, (value) => {
-              const entries = Array.isArray(value)
-                ? (value as readonly Rotation[])
-                : []
-              if (!entries.some((entry) => entry.id === id))
-                return { result: undefined, value }
-              // The list keeps its mark of missing rotations, also of an entry that the record
-              // pushed out of a full list. A list that would hold no entry for the mark keeps the
-              // record.
-              const truncated =
-                entries.length >= rotationLimit ||
-                entries.some((entry) => entry.truncated)
-              const [first, ...rest] = entries.filter(
-                (entry) => entry.id !== id,
-              )
-              if (!first)
-                return { result: undefined, value: truncated ? value : [] }
-              return {
+          if (!id || !store) return
+          const remove = (value: unknown) => {
+            const entries = Array.isArray(value)
+              ? (value as readonly Rotation[])
+              : []
+            if (!entries.some((entry) => entry.id === id)) return undefined
+            // The list keeps its mark of missing rotations, also of an entry that the record
+            // pushed out of a full list. A list that would hold no entry for the mark keeps the
+            // record.
+            const truncated =
+              entries.length >= rotationLimit ||
+              entries.some((entry) => entry.truncated)
+            const [first, ...rest] = entries.filter((entry) => entry.id !== id)
+            if (!first) return truncated ? entries : []
+            return [
+              { ...first, ...(truncated ? { truncated: true } : {}) },
+              ...rest,
+            ]
+          }
+          if (store.update) {
+            await store
+              .update(`${name}:rotated`, (value) => ({
                 result: undefined,
-                value: [
-                  { ...first, ...(truncated ? { truncated: true } : {}) },
-                  ...rest,
-                ],
-              }
-            })
-            .catch(() => undefined)
+                value: remove(value) ?? value,
+              }))
+              .catch(() => undefined)
+            return
+          }
+          const entries = await rotations.read()
+          const next = entries ? remove(entries) : undefined
+          if (next)
+            await store.setItem(`${name}:rotated`, next).catch(() => undefined)
         },
       }
     },
@@ -2328,6 +2978,15 @@ export function create(options: create.Options): create.ReturnType {
       } finally {
         actor.send({ type: 'read.end' })
       }
+    },
+    async contended() {
+      const locks = (
+        globalThis.navigator as { locks?: LockManager } | undefined
+      )?.locks
+      if (!locks || !writes || authorizations.size > 0) return false
+      // A query that rejects counts as no other authorization, so the read goes on.
+      const { held = [] } = await locks.query().catch(() => ({ held: [] }))
+      return held.some((lock) => lock.name === `${name}:authorize`)
     },
     refreshBlocked: () =>
       actor ? machines.refreshBlocked(actor.getSnapshot()) : false,
@@ -2492,24 +3151,33 @@ export function create(options: create.Options): create.ReturnType {
     // The session empties at once, also while a refresh in another tab holds the lock.
     actor?.send({ type: 'signOut' })
     const ownSignIns = actor ? context().signIns : 0
+    const deferredRotated =
+      deferredSuccessors.size > 0 ? new Set(rotated.keys()) : undefined
     rotated.clear()
     const emptied = settle(writes?.flush())
 
     // The revocation waits for the lock that a refresh holds, so it revokes the refresh token that
     // is current, never one that a refresh rotated. A refresh in another tab can save its rotated
     // token after the sign-out, so the store is read and emptied again.
-    return exclusive(async () => {
+    await exclusive(async () => {
       // The empty session saves first, so the store holds another context's session only when that
       // context saved it after the sign-out. After a failed save, the store holds this instance's
       // earlier copy, or a newer one that another context saved since.
       // The revoked digests and the unanswered entry change only under the lock, so they are read
       // once, beside the store's session.
+      let deferredReadError: unknown
       const [{ failed, stored }, earlier, digests, entries] = await Promise.all(
         [
           emptied.then(async (failed) => ({ failed, stored: await read() })),
           unanswered.read(),
           revoked.read(),
-          unsaved ? rotations.read() : undefined,
+          unsaved || deferredSuccessors.size > 0
+            ? rotations.read({
+                onError: (error) => {
+                  deferredReadError ??= error
+                },
+              })
+            : undefined,
         ],
       )
       // After a failed write, another context without a shared channel, such as another process, can
@@ -2578,10 +3246,53 @@ export function create(options: create.Options): create.ReturnType {
         remote: actor ? context().logouts.remote : undefined,
         retained,
       })
+      // Deferred expired-update tokens re-check rotations once readable; those confirmed unshared
+      // and unrotated join this sign-out's pending revocations, and those shared or rotated drop.
+      const deferredRevoking: { remote: number; token: string }[] = []
+      const deferredKept: string[] = []
+      if (deferredSuccessors.size > 0) {
+        const now = actor ? context() : undefined
+        const spansContexts =
+          typeof indexedDB !== 'undefined' &&
+          !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+        for (const [token, meta] of deferredSuccessors) {
+          if (
+            token === revoking?.refreshToken ||
+            token === options.revoked ||
+            (now &&
+              machines.restored({ current: now, started: meta.started }) ===
+                true)
+          ) {
+            deferredSuccessors.delete(token)
+            continue
+          }
+          const decision = machines.revokesExpired({
+            digest: digest(token),
+            digests,
+            entries,
+            received: token,
+            rotated: meta.rotated,
+            rotatedLocally: !!deferredRotated?.has(token) || rotated.has(token),
+            since: meta.since,
+            spansContexts,
+            stored: stored?.refreshToken,
+          })
+          if (decision === 'drop') deferredSuccessors.delete(token)
+          else if (decision === 'revoke') {
+            deferredSuccessors.delete(token)
+            deferredRevoking.push({
+              remote: meta.started.logouts.remote,
+              token,
+            })
+          } else deferredKept.push(token)
+        }
+      }
+      const deferredTokens = deferredRevoking.map((entry) => entry.token)
       const pending = [
         ...new Set([
           ...(earlier ?? []),
           ...resent,
+          ...deferredTokens,
           ...(unsavedToken ? [unsavedToken] : []),
         ]),
       ].filter(
@@ -2645,6 +3356,16 @@ export function create(options: create.Options): create.ReturnType {
           keepalive,
         }),
       )
+      if (actor && deferredSuccessors.size > 0) {
+        const after = context()
+        for (const [token, meta] of deferredSuccessors) {
+          if (
+            machines.restored({ current: after, started: meta.started }) ===
+            true
+          )
+            deferredSuccessors.delete(token)
+        }
+      }
       // Only a sign-out that rejects leaves its token live, since a page's logout ends it.
       const live = pending.filter((token) => !answered.has(token))
       if (
@@ -2690,11 +3411,20 @@ export function create(options: create.Options): create.ReturnType {
       // erases what the first one left. A token of an earlier sign-out stays in the entry that the
       // store refused to replace.
       const refusal = ending.empty ? saved : failed
+      const priorRetained =
+        deferredRevoking.length > 0
+          ? new Map([
+              ...retained,
+              ...deferredRevoking.map(
+                (entry) => [entry.token, entry.remote] as const,
+              ),
+            ])
+          : retained
       const kept = machines.retains({
         live,
         logouts,
         persisted,
-        retained,
+        retained: priorRetained,
         unsaved: [
           ...(revoking?.refreshToken && !refusal
             ? [revoking.refreshToken]
@@ -2709,27 +3439,77 @@ export function create(options: create.Options): create.ReturnType {
       if (signedOut) throw signedOut.error
       // The revocation of an unsaved session's token, or of a retained one, is the only end of that
       // token, so one without an answer rejects, as the sign-out's own does. So is the revocation of
-      // an earlier sign-out's token when this sign-out ends no session, such as a retry after a
-      // failed sign-out. The next sign-out sends it again. A token that the revoked digests hold
-      // received its answer already, so it was not sent.
+      // an earlier token when this sign-out sends no session revocation of its own, such as a retry
+      // after a failed sign-out or after another context retired the predecessor and queued its
+      // successor. The next sign-out sends it again. A token that the revoked digests hold received
+      // its answer already, so it was not sent.
       const unsent = [
         ...(unsavedToken ? [unsavedToken] : []),
+        ...deferredTokens,
         ...resent,
-        ...(ended ? [] : (earlier ?? [])),
+        ...(revoking ? [] : (earlier ?? [])),
       ]
       const failing = unsent.find(
         (token) => pending.includes(token) && !answered.has(token),
       )
       // The revocation's own error carries Tempo ID's status and reason, such as a rate limit.
-      if (failing && errors.has(failing)) throw errors.get(failing)
-      if (failing)
-        throw new RequestError({
+      if (failing && errors.has(failing)) {
+        const error = errors.get(failing)
+        onUnanswered?.(error)
+        throw error
+      }
+      if (failing) {
+        const error = new RequestError({
           code: 'server_error',
           message:
             'Revocation failed: no response for the refresh token of the unsaved session. Sign out again once online.',
           status: 0,
         })
+        onUnanswered?.(error)
+        throw error
+      }
+      if (deferredKept.some((token) => deferredSuccessors.has(token))) {
+        const error =
+          deferredReadError ??
+          new RequestError({
+            code: 'server_error',
+            message:
+              'Revocation failed: could not read session store to verify expired refresh token. Sign out again once storage recovers.',
+            status: 0,
+          })
+        onUnanswered?.(error)
+        throw error
+      }
     })
+    // An ordinary sign-out resolves only after any expired-update successor revocation settles,
+    // unless an `everywhere` logout starts meanwhile (which waits for this sign-out first).
+    if (!options.everywhere && expiredRevocations.size > 0) {
+      const pending = [...expiredRevocations]
+      const results = await new Promise<
+        readonly ({ error: unknown } | undefined)[]
+      >((resolve) => {
+        if (actor && actor.getSnapshot().context.logouts.running > 0) {
+          resolve([])
+          return
+        }
+        const subscription = actor?.subscribe((snapshot) => {
+          if (snapshot.context.logouts.running > 0) {
+            subscription?.unsubscribe()
+            resolve([])
+          }
+        })
+        // Entries resolve to `{ error } | undefined` and never reject.
+        void Promise.all(pending).then((settled) => {
+          subscription?.unsubscribe()
+          resolve(settled)
+        })
+      })
+      const failed = results.find((result) => result !== undefined)
+      if (failed) {
+        onUnanswered?.(failed.error)
+        throw failed.error
+      }
+    }
   }
 }
 
@@ -2768,6 +3548,12 @@ export declare namespace create {
     onSignIn?: ((session: Session.Any) => Promise<void> | void) | undefined
     /** Runs after another tab's sign-out empties the session. */
     onSignOut?: (() => Promise<void> | void) | undefined
+    /**
+     * Runs before a sign-out rejects with a revocation or verification error after local store
+     * erasure succeeded, so callers that already revoked the app's tokens can distinguish it from a
+     * failed store erasure.
+     */
+    onUnanswered?: ((error: unknown) => void) | undefined
     /** Ends the server session, and revokes the tokens of the session that ended, when one did. */
     signOut: (
       session: Session.Any | undefined,
@@ -2835,6 +3621,14 @@ export declare namespace create {
       fn: () => Promise<value>,
       options?: {
         /**
+         * Runs first, inside the authorization but before its status, such as a check that rejects
+         * a refused call with no `pending`. `contended` is whether another authorization runs, in the
+         * instance, or in another one on the store, which can still set a session.
+         */
+        before?:
+          | ((options: { contended: boolean }) => Promise<void>)
+          | undefined
+        /**
          * Whether the authorization waits for one of another instance on the store, such as another
          * tab's restore. A renewal that a transaction retries waits for none, so its request starts
          * at once. Defaults to `true`.
@@ -2844,6 +3638,12 @@ export declare namespace create {
     ) => Promise<value>
     /** Begins a change to the session, or with `update`, a change of the current session's tokens. */
     change: (options?: ChangeOptions) => Change
+    /**
+     * Resolves whether another instance on the store holds the Web Lock of its authorization, such
+     * as another tab's restore. Resolves `false` without Web Locks, without a store, and while this
+     * instance authorizes. Never rejects.
+     */
+    contended: () => Promise<boolean>
     /**
      * Runs `fn`, a callback inside an authorization, such as a function `reauthorize` or a plugin's
      * `restore` hook. While it runs, `idle` waits for that authorization no more, so a call in `fn`
@@ -3016,6 +3816,21 @@ const markLife = 86_400_000
 
 /** The number of rotations that the store keeps. */
 const rotationLimit = 8
+
+/**
+ * The most milliseconds after the first attempt's fetch in which a refresh sends the token again
+ * after an attempt without a response, so the retries stay within the 30 seconds in which a rotated
+ * token returns the same tokens.
+ */
+export const replayWindow = 20_000
+
+/**
+ * The most milliseconds by which the clock of another host on the store can run behind this one,
+ * which a start of the replay window that the host recorded covers. Of the 10 seconds between the
+ * replay window and the 30 seconds in which a rotated token returns the same tokens, it takes one,
+ * and leaves the rest for the last send to reach Tempo ID.
+ */
+const replaySkew = 1_000
 
 /**
  * The longest wait of an authorization for another instance's authorization of the same session, in
@@ -3430,6 +4245,14 @@ export namespace machines {
       })),
       /** Clears the signed-out mark after a change committed a session that is no update. */
       commit: assign({ marked: false }),
+      /** Counts an authorization's `before` that started. */
+      preflight: assign((args) => ({
+        preflights: args.context.preflights + 1,
+      })),
+      /** Counts an authorization's `before` that ended. */
+      preflighted: assign((args) => ({
+        preflights: args.context.preflights - 1,
+      })),
       /** Records that a subscription deferred its initial load while a read was in progress. */
       defer: assign({ deferred: true }),
       /** Counts a callback that started inside an authorization. */
@@ -3769,6 +4592,7 @@ export namespace machines {
       logouts: { remote: 0, running: 0, started: 0, succeeded: 0, unknown: 0 },
       marked: false,
       moved: undefined,
+      preflights: 0,
       reads: 0,
       refusals: 0,
       refusing: [],
@@ -3805,6 +4629,9 @@ export namespace machines {
       hydrate: { actions: 'hydrate', target: '.settling' },
       'hydrate.defer': { actions: 'defer', guard: 'deferring' },
       'lapsed.checked': { actions: 'check' },
+      // A preflight changes no value of `select`, so the status stays.
+      'preflight.end': { actions: 'preflighted' },
+      'preflight.start': { actions: 'preflight' },
       load: { actions: 'load', target: '.settling' },
       'logout.remote': { actions: 'logout' },
       'logout.succeed': { actions: 'succeed' },
@@ -3887,6 +4714,11 @@ export namespace machines {
        * it too.
        */
       moved: number | undefined
+      /**
+       * The number of authorizations whose `before` runs, before the authorization starts. A read
+       * without a session waits for them, and they hold no status.
+       */
+      preflights: number
       /**
        * The number of callbacks in progress inside an authorization, such as a function
        * `reauthorize`. Each one holds its authorization, which a read of the session then waits for
@@ -4017,6 +4849,14 @@ export namespace machines {
       | {
           /** A change that is no update committed a session, which clears the signed-out mark. */
           type: 'change.commit'
+        }
+      | {
+          /** An authorization's `before` ended, after its authorization started or with a refusal. */
+          type: 'preflight.end'
+        }
+      | {
+          /** An authorization's `before` started, before its authorization. */
+          type: 'preflight.start'
         }
       | {
           /** A callback inside an authorization ended. */
@@ -4684,6 +5524,107 @@ export namespace machines {
   }
 
   /**
+   * Returns how the refresh token of an expired session that an update commit emptied is handled,
+   * without counting as a reuse of a token that another context holds, rotated, or already revoked,
+   * and without dropping a queued token after a transient store read failure.
+   *
+   * | Case                                                                                   | Result   |
+   * | -------------------------------------------------------------------------------------- | -------- |
+   * | The revoked digests hold the token                                                     | `drop`   |
+   * | Queued in the store, and the unanswered entry is unreadable                            | `keep`   |
+   * | Queued in the store, and the unanswered entry no longer holds the token                | `drop`   |
+   * | Queued in deferred or retained, no longer held, and the unanswered entry is unreadable | `keep`   |
+   * | Queued in deferred or retained, no longer held, and absent from the unanswered entry   | `drop`   |
+   * | Rotated update, and the store holds the token                                          | `drop`   |
+   * | Rotated update, rotations are unreadable, and Web Locks do not span contexts           | `keep`   |
+   * | Rotated update, and `shares` marks the token shared                                    | `drop`   |
+   * | Rotated update, rotations lack history, and Web Locks do not span contexts             | `drop`   |
+   * | Unrotated update, and this instance rotated the token                                  | `drop`   |
+   * | Unrotated update, and the store holds another refresh token                            | `drop`   |
+   * | Unrotated update, and rotations are unreadable                                         | `keep`   |
+   * | Unrotated update, and rotations lack history or rotated the token                      | `drop`   |
+   * | Otherwise                                                                              | `revoke` |
+   */
+  export function revokesExpired(
+    options: machines.revokesExpired.Options,
+  ): machines.revokesExpired.ReturnType {
+    const {
+      digest,
+      digests,
+      entries,
+      queued,
+      received,
+      retained,
+      rotated,
+      rotatedLocally,
+      since,
+      spansContexts,
+      stored,
+      unanswered,
+    } = options
+    if (digests.includes(digest)) return 'drop'
+    if (queued === 'store') {
+      if (!unanswered) return 'keep'
+      if (!unanswered.includes(received)) return 'drop'
+    }
+    if ((queued === 'deferred' || queued === 'retained') && !retained) {
+      if (!unanswered) return 'keep'
+      if (!unanswered.includes(received)) return 'drop'
+    }
+    if (rotated) {
+      if (stored === received) return 'drop'
+      if (!entries && !spansContexts) return 'keep'
+      if (shares({ digest, digests, entries, received, spansContexts }))
+        return 'drop'
+      if (!spansContexts && entries && lacks({ entries, since })) return 'drop'
+      return 'revoke'
+    }
+    if (rotatedLocally) return 'drop'
+    if (stored && stored !== received) return 'drop'
+    if (!entries) return 'keep'
+    if (
+      lacks({ entries, since }) ||
+      entries.some((entry) => entry.from === digest)
+    )
+      return 'drop'
+    return 'revoke'
+  }
+
+  export declare namespace revokesExpired {
+    type Options = {
+      /** The SHA-256 digest of the refresh token. */
+      digest: string
+      /** The digests of the refresh tokens that a context revoked. */
+      digests: readonly string[]
+      /** The store's rotations, or `undefined` after a failed read. */
+      entries: readonly Rotation[] | undefined
+      /** Where `commit` queued the token before revoking it, if anywhere. */
+      queued?: 'deferred' | 'retained' | 'store' | undefined
+      /** The refresh token of the expired update session. */
+      received: string
+      /** Whether this instance still holds `received` in its deferred or retained tokens. */
+      retained?: boolean | undefined
+      /** Whether the update rotated an earlier refresh token into `received`. */
+      rotated: boolean
+      /** Whether this instance already rotated `received`. */
+      rotatedLocally: boolean
+      /** Epoch time, in milliseconds, when this instance obtained its session. */
+      since: number
+      /**
+       * Whether Web Locks span every context on the store, as in a browser, where the update holds
+       * them, so no other context received `received`.
+       */
+      spansContexts: boolean
+      /** The refresh token that the store holds, or `undefined` when empty. */
+      stored: string | undefined
+      /** The store's unanswered refresh tokens, or `undefined` after a failed read. */
+      unanswered?: readonly string[] | undefined
+    }
+
+    type ReturnType = 'drop' | 'keep' | 'revoke'
+  }
+
+  /**
    * Returns how the end of a refusal marked `signedIn` treats the store under the lock: whether it
    * empties the store, and the session whose refresh token it revokes.
    *
@@ -5301,6 +6242,8 @@ export namespace machines {
   }
 
   export function idle(snapshot: machines.session.Snapshot) {
+    // An authorization's `before` can lead to an authorization that sets a session.
+    if (snapshot.context.preflights > 0) return false
     if (snapshot.matches('signedIn')) return true
     const { authorizations, delegations } = snapshot.context
     return authorizations <= delegations
@@ -5364,6 +6307,87 @@ export namespace machines {
     }
 
     type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether `current` holds tokens that replace an access token that an API refused, which
+   * a refresh or a sign-in received after `requestedAt`, when the refused request read its token,
+   * and whose access token holds at `now`. The refresh after the refusal then returns `current`,
+   * and sends no request. Tokens received earlier, such as another context's tokens that a Tempo ID
+   * session that ended elsewhere also ended, refresh. Without `receivedAt`, `expiresAt` less
+   * `lifetime` is no later than that receipt. Tempo ID has not confirmed the grant of `current`
+   * since the refusal, so a caller that the API refuses again refreshes once more.
+   */
+  export function replaced(
+    options: machines.replaced.Options,
+  ): machines.replaced.ReturnType {
+    const { current, lifetime, now, refusedToken, requestedAt } = options
+    // A local or guest session holds no tokens to refresh.
+    if (!Session.tempoId(current)) return false
+    if (current.accessToken === refusedToken) return false
+    if (current.expiresAt <= now) return false
+    const received =
+      current.receivedAt ??
+      (lifetime === undefined ? undefined : current.expiresAt - lifetime)
+    if (received === undefined) return false
+    // Tokens received in the millisecond the request read its token count as earlier: the call
+    // cannot tell them from tokens that another context saved just before the read, which refresh.
+    return received > requestedAt
+  }
+
+  export declare namespace replaced {
+    type Options = {
+      /** The session that the refresh read under the lock. */
+      current: Session.Any
+      /** The lifetime of the access token of `current`, in milliseconds. Absent when unknown. */
+      lifetime: number | undefined
+      /** The time of the read under the lock, in milliseconds since the epoch. */
+      now: number
+      /** The access token that the API refused. */
+      refusedToken: string
+      /** When the refused request read its access token, in milliseconds since the epoch. */
+      requestedAt: number
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns when the replay window of the pending rotation `entry` started, on this context's
+   * clock, or `undefined` for an entry without a start, or whose window passed at `now`. Another
+   * host on the store can run a clock behind this one, which ages the start that it recorded, so
+   * such a start counts up to `replaySkew` later. A clock that runs ahead never sets a start after
+   * `now`, since the record preceded the read.
+   */
+  export function replayStart(
+    options: machines.replayStart.Options,
+  ): machines.replayStart.ReturnType {
+    const { entry, now, shared } = options
+    if (
+      !entry ||
+      entry.to ||
+      typeof entry.sentAt !== 'number' ||
+      !Number.isFinite(entry.sentAt)
+    )
+      return undefined
+    const start = Math.min(entry.sentAt + (shared ? 0 : replaySkew), now)
+    return now - start <= replayWindow ? start : undefined
+  }
+
+  export declare namespace replayStart {
+    type Options = {
+      /** The rotation of the sent token that the store holds. Absent without one. */
+      entry: Rotation | undefined
+      /** A time after the read of `entry`, in milliseconds since the epoch. */
+      now: number
+      /**
+       * Whether every context on the store reads this context's clock, as on one device or in one
+       * process.
+       */
+      shared: boolean
+    }
+
+    type ReturnType = number | undefined
   }
 
   /**

@@ -2,10 +2,14 @@
  * Runs the `viem` plugin without a server: the account of the default client before and after the
  * instance reads its saved session, an action held across `switchChain`, the access token that
  * the relay route receives, the access token of the owner's account read during a refresh, the
- * passkey owner of a coordinated transaction, the machine of a retry's screen, and the machine of the hold of a registration.
+ * passkey owner of a coordinated transaction, the hold of a registration across two instances on one
+ * shared store, the machine of a retry's screen, and the machine of the hold of a registration.
  * @module
  */
+import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
 import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -23,6 +27,7 @@ import * as Tokens from 'viem/tokens'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import {
   createActor,
+  fromCallback,
   fromPromise,
   getNextSnapshot,
   initialTransition,
@@ -36,6 +41,7 @@ import * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
+import * as File from '../stores/File.js'
 import { dialog } from '../test/dialog.js'
 import { backend } from './backend.js'
 import { device } from './device.js'
@@ -224,6 +230,133 @@ describe('viem', () => {
         }
       `)
   })
+
+  test('holds the first fill of an access key, which carries its authorization, across two instances on one shared store, such as two runs of a CLI on `Store.file`, until its transaction lands', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    // The node holds the receipt of the first instance's transaction until the second instance
+    // starts its own.
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const a = sharedInstance({ landed, log, name: 'a', owner, path })
+    await a.dialog.signIn()
+    const b = sharedInstance({ log, name: 'b', owner, path })
+    await b.session.get()
+
+    const first = a.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const second = b.viem.sendTransactionSync(transaction)
+    await expect
+      .poll(() => log.some((entry) => entry.startsWith('b:')))
+      .toBe(true)
+    land()
+    await Promise.all([first, second])
+
+    expect(log).toMatchInlineSnapshot(`
+      [
+        "a:lock",
+        "a:locked",
+        "a:fill:authorization",
+        "a:send",
+        "b:lock",
+        "a:receipt",
+        "b:locked",
+        "b:fill:authorization",
+        "b:send",
+        "b:receipt",
+      ]
+    `)
+  })
+
+  test('waits for the lock of a registration that another process holds, and fills only once it ends the lock', async () => {
+    const { accounts, hold } = await stalled()
+    const release = await hold()
+
+    const sent = accounts.viem.sendTransactionSync(transaction)
+    // The machine tests of `machines.hold` show that the wait outlasts a turn, up to the longest
+    // hold of another process.
+    await expect.poll(() => log(accounts)).toContain('a:lock')
+    const before = [...log(accounts)]
+    await release()
+    await sent
+
+    expect({ before, after: log(accounts) }).toMatchInlineSnapshot(`
+      {
+        "after": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+        ],
+        "before": [
+          "a:lock",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('takes the lock of a registration once for two fills of one instance, whose second waits for the hold in memory', async () => {
+    const { accounts, hold } = await stalled()
+    const release = await hold()
+
+    const sent = [
+      accounts.viem.sendTransactionSync(transaction),
+      accounts.viem.sendTransactionSync(transaction),
+    ]
+    // A second fill that took the lock of the store too would log its own `a:lock` before the
+    // first fill holds the lock, which the log after the release shows.
+    await expect.poll(() => log(accounts)).toContain('a:lock')
+    const before = [...log(accounts)]
+    await release()
+    await Promise.all(sent)
+
+    expect({ before, after: log(accounts) }).toMatchInlineSnapshot(`
+      {
+        "after": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+        ],
+        "before": [
+          "a:lock",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('sends the first transaction of an access key once the store ends the lock of its registration that a stopped process left', async () => {
+    const { accounts, abandon } = await stalled()
+    await abandon()
+
+    // The tests of `Store.file` show when a lock goes stale, and the machine tests of
+    // `machines.hold` that the fill starts only once it holds the lock.
+    await accounts.viem.sendTransactionSync(transaction)
+
+    expect(log(accounts)).toMatchInlineSnapshot(`
+      [
+        "a:lock",
+        "a:locked",
+        "a:fill:authorization",
+        "a:send",
+        "a:receipt",
+      ]
+    `)
+  }, 30_000)
 
   test('rejects a retry with RetryAccountError, and starts no device grant, when the session changes to another user before the fix reads it', async () => {
     const store = Store.memory()
@@ -3352,6 +3485,68 @@ describe('machines.hold', () => {
     `)
   })
 
+  test('waits on a shared store for its lock, until it holds it or a registration, also past the longest hold of another process', () => {
+    const [initial] = initialTransition(machines.hold, { shared: true })
+
+    const locking = step(initial, { type: 'fill.start' })
+
+    expect({
+      locking: [locking.value, locking.context.holds],
+      registered: step(locking, { type: 'registered' }).value,
+      taken: step(locking, { type: 'lock.taken' }).value,
+      // The wait outlasts each turn of another fill, so a fill overlaps no hold of a live process.
+      turn: step(locking, expiries.filling, expiries.filled, expiries.sending)
+        .value,
+    }).toMatchInlineSnapshot(`
+      {
+        "locking": [
+          "locking",
+          1,
+        ],
+        "registered": "free",
+        "taken": "filling",
+        "turn": "locking",
+      }
+    `)
+  })
+
+  test('takes the lock of the store at the start of a hold, and ends it with the hold', () => {
+    const events: string[] = []
+    const actor = createActor(
+      machines.hold.provide({
+        actors: {
+          lock: fromCallback((args) => {
+            events.push('lock')
+            args.sendBack({ type: 'lock.taken' })
+            return () => events.push('release')
+          }),
+        },
+      }),
+      { input: { shared: true } },
+    ).start()
+
+    actor.send({ type: 'fill.start' })
+    const held = [actor.getSnapshot().value, ...events]
+    actor.send({ hold: 1, type: 'fill.done' })
+    actor.send({ type: 'registered' })
+
+    expect({ events, held, value: actor.getSnapshot().value })
+      .toMatchInlineSnapshot(`
+        {
+          "events": [
+            "lock",
+            "release",
+          ],
+          "held": [
+            "filling",
+            "lock",
+          ],
+          "value": "free",
+        }
+      `)
+    actor.stop()
+  })
+
   test('starts one waiting fill at a time when the hold ends', async () => {
     const actor = createActor(machines.hold).start()
     actor.send({ type: 'fill.start' })
@@ -3383,9 +3578,10 @@ describe('machines.hold', () => {
   })
 
   test('reaches every state along its shortest paths, and handles every event type', () => {
-    const snapshots = getShortestPaths(machines.hold, traversal).map(
-      (path) => path.state,
-    )
+    const snapshots = getShortestPaths(machines.hold, {
+      ...traversal,
+      input: { shared: true },
+    }).map((path) => path.state)
 
     const reached = new Set(snapshots.map((snapshot) => snapshot.value))
     const handled = new Set(
@@ -3402,6 +3598,7 @@ describe('machines.hold', () => {
         "filled",
         "filling",
         "free",
+        "locking",
         "sending",
       ]
     `)
@@ -3452,6 +3649,8 @@ describe('machines.hold', () => {
         : [],
     'fill.start': (snapshot) =>
       snapshot.matches('free') ? [{ type: 'fill.start' }] : [],
+    'lock.taken': (snapshot) =>
+      snapshot.matches('locking') ? [{ type: 'lock.taken' }] : [],
     registered: (snapshot) =>
       snapshot.matches('free') ? [] : [{ type: 'registered' }],
     'transaction.failed': (snapshot) =>
@@ -3753,4 +3952,176 @@ function relayRoute() {
       return Response.json({ id: body.id, jsonrpc: '2.0', result: {} })
     }) as typeof globalThis.fetch,
   }
+}
+
+/** A transaction of one call, which pays its fee in a token that the transport of `sharedInstance` accepts. */
+const transaction = {
+  calls: [{ data: '0x', to: '0x00000000000000000000000000000000000000aa' }],
+  feeToken: '0x20c0000000000000000000000000000000000001',
+} as const
+
+/**
+ * Returns an instance of one process on the `Store.file` at `path`, with its own handle on the
+ * file, signed in by `owner`. Its transport records each fill, send, and receipt in `log`, and
+ * holds the receipt until `landed` resolves. Its store records each lock of a registration's hold.
+ */
+function sharedInstance(options: {
+  landed?: Promise<void> | undefined
+  log: string[]
+  name: string
+  owner: `0x${string}`
+  path: string
+}) {
+  const { landed, log, name, owner, path } = options
+  const store = File.create(path)
+  return Accounts.create({
+    chain: 42431,
+    clientId: 'https://app.example.com',
+    plugins: [
+      dialog({ privateKey: owner }),
+      viem({
+        retry: false,
+        transport: custom({
+          async request(args: { method: string; params?: unknown }) {
+            const [first] = (args.params ?? []) as readonly unknown[]
+            if (args.method === 'eth_chainId') return '0xa5bf'
+            if (args.method === 'eth_fillTransaction') {
+              const request = first as Record<string, unknown>
+              log.push(
+                `${name}:fill:${request.keyAuthorization ? 'authorization' : 'none'}`,
+              )
+              return {
+                raw: '0x',
+                tx: {
+                  ...request,
+                  chainId: '0xa5bf',
+                  gas: '0x186a0',
+                  maxFeePerGas: '0x3b9aca00',
+                  maxPriorityFeePerGas: '0x1',
+                  nonce: request.nonce ?? '0x7',
+                  nonceKey: request.nonceKey ?? '0x0',
+                  type: '0x76',
+                },
+              }
+            }
+            if (args.method === 'eth_sendRawTransactionSync') {
+              const envelope = TxEnvelopeTempo.deserialize(
+                first as TxEnvelopeTempo.Serialized,
+              )
+              log.push(`${name}:send`)
+              await landed
+              log.push(`${name}:receipt`)
+              const hash = `0x${'11'.repeat(32)}`
+              return {
+                blockHash: `0x${'22'.repeat(32)}`,
+                blockNumber: '0x1',
+                contractAddress: null,
+                cumulativeGasUsed: '0x5208',
+                effectiveGasPrice: '0x1',
+                from: (
+                  envelope.signature as
+                    | { userAddress?: string | undefined }
+                    | undefined
+                )?.userAddress,
+                gasUsed: '0x5208',
+                logs: [],
+                logsBloom: `0x${'00'.repeat(256)}`,
+                status: '0x1',
+                to: '0x00000000000000000000000000000000000000aa',
+                transactionHash: hash,
+                transactionIndex: '0x0',
+                type: '0x76',
+              }
+            }
+            throw new Error(`Unexpected request: ${args.method}`)
+          },
+        }),
+      }),
+    ],
+    store: Store.from({
+      ...store,
+      lock: (key, fn, options) => {
+        if (!key.endsWith(':hold')) return store.lock!(key, fn, options)
+        log.push(`${name}:lock`)
+        return store.lock!(
+          key,
+          (check) => {
+            log.push(`${name}:locked`)
+            return fn(check)
+          },
+          options,
+        )
+      },
+    }),
+    url: 'http://127.0.0.1:9',
+  })
+}
+
+/** The logs of the instances that `stalled` returns. */
+const logs = new WeakMap<object, string[]>()
+
+/** Returns the log of an instance that `stalled` returns. */
+function log(accounts: object) {
+  return logs.get(accounts)!
+}
+
+/**
+ * Returns an instance `a` of one process, signed in on a `Store.file` of a new folder, and `hold`,
+ * which takes the lock of its access key's registration from another handle on the file, as another
+ * process does, until the function that it returns ends the lock.
+ */
+async function stalled() {
+  const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+  onTestFinished(() =>
+    Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+  )
+  const path = Path.join(directory, 'store.json')
+  const entries: string[] = []
+  const accounts = sharedInstance({
+    log: entries,
+    name: 'a',
+    owner: Secp256k1.randomPrivateKey(),
+    path,
+  })
+  logs.set(accounts, entries)
+  await accounts.dialog.signIn()
+  const { accessKey } = (await accounts.session.get())!
+  const address = KeyAuthorization.fromRpc(accessKey!.keyAuthorization).address
+  const name = `tempo-id:registered:${JSON.stringify([42431, accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+  async function hold() {
+    let stop = () => {}
+    const stopped = new Promise<void>((resolve) => {
+      stop = resolve
+    })
+    let held: Promise<unknown> = Promise.resolve()
+    await new Promise<void>((resolve) => {
+      held = File.create(path).lock!(`${name}:hold`, () => {
+        resolve()
+        return stopped
+      })
+    })
+    const release = async () => {
+      stop()
+      await held
+    }
+    onTestFinished(release)
+    return release
+  }
+  /** Leaves the lock file of a process that stopped during its hold, which renews it no more. */
+  async function abandon() {
+    const digest = new Uint8Array(
+      await crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(`${name}:hold`),
+      ),
+    )
+    const hash = Array.from(digest, (byte) =>
+      byte.toString(16).padStart(2, '0'),
+    ).join('')
+    const lock = `${Path.resolve(path)}.${hash}.lock`
+    await Fs.writeFile(lock, crypto.randomUUID(), { flag: 'wx', mode: 0o600 })
+    const past = new Date(Date.now() - 60_000)
+    await Fs.utimes(lock, past, past)
+  }
+  return { abandon, accounts, hold }
 }
