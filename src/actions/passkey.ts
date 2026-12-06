@@ -548,8 +548,7 @@ async function challenge(auth: Config, options: challenge.Options) {
       }),
     })
     const body = await Api.json<Api.Headless>(response)
-    const tokens =
-      'accessToken' in body.tokens ? body.tokens : Api.tokens(body.tokens)
+    const tokens = Api.headlessTokens(body.tokens)
     // The registration's tokens hold the session, so this grant's refresh token goes.
     if (tokens.refreshToken)
       await Api.revoke(auth, { refreshToken: tokens.refreshToken }).catch(
@@ -836,11 +835,12 @@ function forget(options: { credentialId: string; rpId: string }) {
 function excluded(error: unknown, options: excluded.Options): never {
   const cause = (error as excluded.Wrapped | undefined)?.cause
 
-  // Chromium also rejects a creation with an `InvalidStateError` while another ceremony is pending.
+  // Earlier Chromium releases also reject a creation with an `InvalidStateError` while another
+  // ceremony is pending, which {@link Headless.closed} reads.
   if (
     options.excludes &&
     cause?.name === 'InvalidStateError' &&
-    !/pending/i.test(cause.message ?? '')
+    !/\bpending\b/i.test(cause.message ?? '')
   )
     throw Object.assign(
       new Error(
