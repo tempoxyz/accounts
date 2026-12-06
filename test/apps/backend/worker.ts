@@ -804,20 +804,25 @@ export default new Hono()
     const silent = c.req.path.startsWith('/authenticated/silent')
     const result = await main.handler.authenticate(
       c.req.raw,
-      silent ? { hint: false, mode: 'silent' } : {},
+      silent ? { hint: false, mode: 'silent' } : { sessionGrant: true },
     )
     if (result.type === 'response') return result.response
     const email =
       result.type === 'session' && result.session.method === 'tempo-id'
         ? result.session.user.email
         : undefined
-    return c.html(
+    const response = await c.html(
       html`<!doctype html>
         <title>Authenticated</title>
         <output id="session"
           >${email ? `Signed in as ${email}` : 'Signed out'}</output
         >`,
     )
+    // A session that Tempo ID's session grant signed in sets the app's cookie.
+    if (result.type === 'session')
+      for (const [name, value] of result.headers ?? [])
+        response.headers.append(name, value)
+    return response
   })
   .route('/fund', fund)
   // The longer path comes first, since the first route that matches a path answers it.

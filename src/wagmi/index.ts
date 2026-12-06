@@ -406,8 +406,9 @@ export declare namespace tempoId {
      * @throws {SignInRequiredError} Without `signIn`, when the instance holds no session, and each
      *   of its sign-in plugins takes input, such as `email`.
      * @throws {UserRejectedRequestError} When the user closes the sign-in, such as the dialog or
-     *   the popup, when a later sign-in replaces it, or when the user denies the request, such as
-     *   with Deny on the approval page or for a device code. It is Viem's error, with `code` 4001,
+     *   the popup, when a later sign-in replaces it, when another passkey prompt of the page is
+     *   pending, or when the user denies the request, such as with Deny on the approval page or for
+     *   a device code. A pending passkey prompt continues. It is Viem's error, with `code` 4001,
      *   as wagmi's other connectors throw it. Its `cause` holds the sign-in's `AbortError`, or the
      *   denial's `Accounts.RequestError` with `access_denied` and no `reason`. wagmi stays
      *   disconnected. A failed `connect` with `chainId` selects the earlier chain again, also in
@@ -868,6 +869,22 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // earlier chain again.
     const connects = createActor(machines.connect).start()
 
+    /** Returns whether `error` is a user close or denial. */
+    function isRejection(error: unknown) {
+      return (
+        (error as { name?: unknown } | undefined)?.name === 'AbortError' ||
+        Callback.denied(error)
+      )
+    }
+
+    /** Rethrows `error`, wrapped as `UserRejectedRequestError` for a user close or denial. */
+    function rethrowRejection(error: unknown): never {
+      // wagmi and EIP-1193 read a refused request as code 4001, which a closed dialog or popup
+      // is, and so is the user's denial.
+      if (isRejection(error)) throw new UserRejectedRequestError(error as Error)
+      throw error
+    }
+
     /**
      * Returns the address of the instance's session, and signs the user in first when the instance
      * holds no session, the call names `accessKey`, or {@link foreign} names the session.
@@ -934,16 +951,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         )
           throw new Accounts.SupersededError()
         return undefined
-      })().catch((error: unknown) => {
-        // wagmi and EIP-1193 read a refused request as code 4001, which a closed dialog or popup
-        // is, and so is the user's denial.
-        if (
-          (error as { name?: unknown } | undefined)?.name === 'AbortError' ||
-          Callback.denied(error)
-        )
-          throw new UserRejectedRequestError(error as Error)
-        throw error
-      })
+      })().catch(rethrowRejection)
       if (!session) throw new SignInIncompleteError()
 
       const address = addressOf(await withAccount(session))
@@ -982,8 +990,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /** Returns the instance's chain ID, once its stored selection loads. */
     async function getChainId() {
-      await restored()
+      await loadChain()
       return getInstance().chain.get()
+    }
+
+    /** Loads the instance's stored chain selection without restoring the session. */
+    async function loadChain() {
+      getInstance()
+      await context!.chain.load().catch(() => undefined)
     }
 
     /**
@@ -1001,7 +1015,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /** Returns the address of the instance's session as a list, empty while signed out. */
     async function getAccounts(): Promise<readonly Address.Address[]> {
-      const address = addressOf(await restored())
+      const address = addressOf(await restoredSession())
       return address ? [address] : []
     }
 
@@ -1279,7 +1293,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
        * the instance chain's. Empty while signed out.
        */
       async function accountsOf(): Promise<readonly Address.Address[]> {
-        if (!(await restored())) return []
+        if (!(await restoredSession())) return []
         // The client's account reads the session at each use, and throws while signed out.
         const address = (() => {
           try {
@@ -1336,9 +1350,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             case 'eth_accounts':
               return accountsOf()
             case 'eth_chainId':
-              // The stored chain loads with the session, so the provider never reports the
-              // configured chain before it.
-              if (chainId === undefined) await restored().catch(() => undefined)
+              // The stored chain loads before the provider reports it, without restoring the
+              // session.
+              if (chainId === undefined) await loadChain()
               return Hex.fromNumber(chainOf())
             case 'eth_requestAccounts':
               await connectInstance({})
@@ -1370,7 +1384,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
             }
             default:
               // The following provider reads the chain once the stored selection loads.
-              if (chainId === undefined) await restored().catch(() => undefined)
+              if (chainId === undefined) await loadChain()
               return getInstance()
                 .viem({ chainId: chainOf() })
                 .request(parameters as never)
@@ -1519,6 +1533,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       return instance.session.status.get().session
     }
 
+    /** Returns {@link restored}, treating a user close or denial as signed out. */
+    function restoredSession() {
+      return restored().catch((error: unknown) => {
+        if (isRejection(error)) return undefined
+        throw error
+      })
+    }
+
     /**
      * Returns the instance's session as {@link restored} does. Outside a page, no message tells the
      * instance of another context's change, such as another process's sign-in or sign-out on a
@@ -1631,15 +1653,20 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     return {
       async connect(parameters = {}) {
         const { chainId, withCapabilities } = parameters
-        // `getChainId` can create the instance, so the call records it first.
-        const created = instance === undefined
-        const previous = chainId === undefined ? undefined : await getChainId()
-        const target = chainId === previous ? undefined : chainId
         if (
-          target !== undefined &&
-          !config.chains.some((entry) => entry.id === target)
+          chainId !== undefined &&
+          !config.chains.some((entry) => entry.id === chainId)
         )
-          throw new ChainNotConfiguredError({ chainId: target })
+          throw new ChainNotConfiguredError({ chainId })
+        // `restored` can create the instance, so the call records it first.
+        const created = instance === undefined
+        const previous =
+          chainId === undefined
+            ? undefined
+            : await restored()
+                .catch(rethrowRejection)
+                .then(() => getInstance().chain.get())
+        const target = chainId === previous ? undefined : chainId
         // Each call starts an attempt, so a failed earlier call never selects its chain again under
         // a later call. The attempt starts before the switch, so the switch ends no earlier call.
         connects.send({

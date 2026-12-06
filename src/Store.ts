@@ -53,8 +53,9 @@ export type Store = {
    * Native, and for a store that is not `local`, such as `Store.redis` that processes share, whose
    * Web Locks span one process only. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, and the store of `accounts/expo` set it. Absent, each instance
    * orders only its own writes and refreshes. A lock that a stale holder can lose, such as the lock
-   * file of `Store.file`, passes `fn` a `check`, which throws once another process took the lock
-   * over, so the holder writes nothing after it.
+   * file of `Store.file` or the lease of `Store.postgres`, passes `fn` a `check`, which throws once
+   * another process took the lock over, so the holder writes nothing after it. The lock then runs
+   * `fn` again under a new hold.
    */
   lock?:
     | (<result>(
@@ -97,7 +98,7 @@ export type Store = {
    * deletes the entry. The `backend` plugin writes the logout index of each `sid` with it, so
    * concurrent sign-ins of one `sid` on different processes keep each session, in the round trips
    * of a read and a write. The `redirect` plugin removes its sign-out flag with it, so where `update`
-   * is one conditional write, a newer flag of another instance stays. The guest account's first key pair lands with it, so a stale holder of the lock never replaces a saved one, as does each guest session's revision, so each start ranks later. `Store.file`, `Store.postgres`, `Store.redis`, and the store of `accounts/expo` set it.
+   * is one conditional write, a newer flag of another instance stays. The guest account's first key pair lands with it, so a stale holder of the lock never replaces a saved one, as does each guest session's revision, so each start ranks later. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, and the store of `accounts/expo` set it.
    */
   update?:
     | (<result>(
@@ -148,6 +149,7 @@ export {
   create as file,
   InvalidFileError,
   NodeRequiredError,
+  WorkingDirectoryError,
 } from './stores/File.js'
 export { InvalidValueError } from './internal/StoreValue.js'
 export { create as memory } from './stores/Memory.js'

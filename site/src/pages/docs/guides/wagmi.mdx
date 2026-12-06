@@ -131,7 +131,7 @@ export const accounts = Accounts.create({
 
 `connect.mutate` opens Tempo ID's dialog, which requests the access key. `useConnection` then returns the Tempo Account's address.
 
-If the user closes the dialog or denies the request, `connect` throws Viem's `UserRejectedRequestError`, and wagmi stays disconnected.
+If the user closes the dialog or denies the request, `connect` throws Viem's `UserRejectedRequestError`, and wagmi stays disconnected. It throws the same error while another passkey prompt of the page is pending, and that prompt continues.
 
 ```tsx [App.tsx]
 import { useConnect, useConnection, useConnectors } from 'wagmi'

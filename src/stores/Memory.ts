@@ -14,11 +14,13 @@ import type * as Store from '../Store.js'
  * `CryptoKey` stays the same key. A value that a structured clone refuses, such as a function,
  * rejects the write. A runtime without `structuredClone`, such as React Native on Hermes, keeps
  * each value as it is. A read skips an expired entry. A write deletes the expired entries once the
- * store doubles its size since the last such sweep, so each write costs constant time on average. A
- * restart loses every value, so it serves one process, such as in development or tests. A page
- * load also loses every value, so `redirect.signIn` without `open` refuses the store with
- * `invalid_request` before any request. The store sets `local`, so where a lock spans the process, such as in Node or a
- * browser, an instance's `session.refresh` that Tempo ID refuses throws after one request. The
+ * store doubles its size since the last such sweep, so each write costs constant time on average.
+ * `update` reads, runs its function, and writes in one step. Thus no instance on the store drops
+ * the write of another, such as the sign-out flag of the `redirect` plugin. A restart loses
+ * every value, so it serves one process, such as in development or tests. A page load also loses
+ * every value, so `redirect.signIn` without `open` refuses the store with `invalid_request`
+ * before any request. The store sets `local`, so where a lock spans the process, such as in Node
+ * or a browser, an instance's `session.refresh` that Tempo ID refuses throws after one request. The
  * `backend` plugin's refresh still sends a refused token again, since backends can share a store.
  * On a page, another tab's `signOut` with `everywhere` empties the tab's session and its store at
  * once, since that logout revoked the tokens of the browser's Tempo ID session.
@@ -64,21 +66,12 @@ export function create(): Store.Store {
     },
     setItem(key, value, options = {}) {
       // A refused clone rejects the write, and keeps the entry as it was.
-      const copy = (() => {
-        try {
-          return { value: clone(value) }
-        } catch (error) {
-          return { error }
-        }
-      })()
-      if ('error' in copy) return Promise.reject(copy.error)
-      if (entries.size >= sweepAt) {
-        for (const [name, entry] of entries)
-          if (Expiry.expired(entry)) entries.delete(name)
-        sweepAt = Math.max(64, entries.size * 2)
+      try {
+        write(key, { expiresAt: options.expiresAt, value: clone(value) })
+        return Promise.resolve()
+      } catch (error) {
+        return Promise.reject(error)
       }
-      entries.set(key, { expiresAt: options.expiresAt, value: copy.value })
-      return Promise.resolve()
     },
     takeItem(key) {
       const entry = entries.get(key)
@@ -87,5 +80,43 @@ export function create(): Store.Store {
       // The entry leaves the store, so its own value needs no clone.
       return Promise.resolve(entry.value)
     },
+    // The read, `fn`, and the write run in one synchronous step. No other call of the process runs
+    // between them, so the write lands on the value that `fn` read.
+    update(key, fn) {
+      try {
+        while (true) {
+          const entry = entries.get(key)
+          const current =
+            entry && !Expiry.expired(entry) ? clone(entry.value) : undefined
+          const { expiresAt, result, value } = fn(current)
+          const copy = value === undefined ? undefined : clone(value)
+          // The clone runs the getters of `value`, and a getter can write `key`. Then `fn` runs
+          // again on the new entry, as `Store.update` allows.
+          if (entries.get(key) !== entry) continue
+          if (copy === undefined) entries.delete(key)
+          else write(key, { expiresAt, value: copy })
+          return Promise.resolve(result)
+        }
+      } catch (error) {
+        return Promise.reject(error)
+      }
+    },
+  }
+
+  /**
+   * Writes `value`, a clone that the caller made, at `key`. At the sweep size, the write first
+   * deletes the expired entries.
+   */
+  function write(
+    key: string,
+    options: { expiresAt: number | undefined; value: unknown },
+  ) {
+    const { expiresAt, value } = options
+    if (entries.size >= sweepAt) {
+      for (const [name, entry] of entries)
+        if (Expiry.expired(entry)) entries.delete(name)
+      sweepAt = Math.max(64, entries.size * 2)
+    }
+    entries.set(key, { expiresAt, value })
   }
 }

@@ -6,9 +6,9 @@
 import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
 import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
-import type * as Funding from '../internal/Funding.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
+import type * as Funding from '../internal/Funding.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
@@ -370,8 +370,8 @@ export function redirect(options: redirect.Options = {}) {
             // sign-in after it would sign the user straight back in.
             if (silent && (await context.session.signedOut())) return undefined
             // A refused silent sign-in returns to the page, which would start another one, so a tab
-            // tries once an hour.
-            if (silent && !silentAllowed(context.config)) return undefined
+            // tries once an hour. A throttled tab returns before the reads.
+            if (silent && !silentAllowed(config)) return undefined
             // The page leaves at the redirect, which aborts the requests in flight, so a sign-out
             // that runs, such as at a switch of account, revokes its refresh token first. The
             // revocation and the logout each settle within their own deadline.
@@ -383,11 +383,82 @@ export function redirect(options: redirect.Options = {}) {
             // A sign-out that started during the reads holds requests in flight too. Without one,
             // `ended` resolves at once.
             await context.session.ended()
+            const RedirectActions = await import('../actions/redirect.js')
             // A sign-out that started during the reads keeps the Tempo ID session too.
             if (silent && (await context.session.signedOut())) return undefined
-            const RedirectActions = await import('../actions/redirect.js')
-            await RedirectActions.start(config, { ...request(), loginHint })
-            return undefined
+            if (!silent) {
+              await RedirectActions.start(config, { ...request(), loginHint })
+              return undefined
+            }
+            // The copy and the mark read the configuration in one tick, after the last await, so an
+            // app that changes it during the reads, such as its `redirectUri` or `url`, starts with
+            // its current values and marks the issuer that the request goes to. Of starts that
+            // overlap, only the first marks. A start that sends no request rolls the mark back, and
+            // a failed pushed request waits a minute. A failure after a pushed request succeeds keeps
+            // the hour mark.
+            const push = { state: 'none' as 'failed' | 'none' | 'succeeded' }
+            const baseFetch = config.fetch ?? globalThis.fetch
+            const startConfig = Object.defineProperties(
+              Object.create(Object.getPrototypeOf(config)),
+              {
+                ...Object.getOwnPropertyDescriptors(config),
+                clientId: {
+                  configurable: true,
+                  enumerable: true,
+                  value: config.clientId,
+                  writable: true,
+                },
+                fetch: {
+                  configurable: true,
+                  enumerable: true,
+                  value: (async (...args: Parameters<typeof fetch>) => {
+                    push.state = 'failed'
+                    const response = await baseFetch(...args)
+                    if (response.ok) {
+                      const body = await response
+                        .clone()
+                        .text()
+                        .catch(() => undefined)
+                      if (body !== undefined) {
+                        try {
+                          const parsed: unknown = JSON.parse(body)
+                          if (
+                            typeof parsed === 'object' &&
+                            parsed !== null &&
+                            'request_uri' in parsed &&
+                            typeof parsed.request_uri === 'string'
+                          )
+                            push.state = 'succeeded'
+                        } catch {
+                          // Invalid JSON fails the pushed authorization request.
+                        }
+                      }
+                    }
+                    return response
+                  }) as typeof fetch,
+                  writable: true,
+                },
+                url: {
+                  configurable: true,
+                  enumerable: true,
+                  value: config.url,
+                  writable: true,
+                },
+              },
+            ) as typeof config
+            const silentMark = markSilent(startConfig)
+            if (!silentMark) return undefined
+            try {
+              await RedirectActions.start(startConfig, {
+                ...request(),
+                loginHint,
+              })
+              return undefined
+            } catch (error) {
+              if (push.state === 'failed') silentMark.retry()
+              else if (push.state === 'none') silentMark.rollback()
+              throw error
+            }
           }
 
           // The system browser keeps its Tempo ID session after the app signs out, so the first
@@ -442,7 +513,7 @@ export function redirect(options: redirect.Options = {}) {
           // shows that another instance's sign-in since removed it. A failed read shows neither. A
           // store without `update`, or one that other processes share, such as `Store.redis` on a
           // cluster, can drop a newer flag at a removal. Only a `local` store with `update`, such as
-          // the device's secure store, shows the removal of this flag.
+          // `Store.memory` or the device's secure store, shows the removal of this flag.
           const read =
             flag !== undefined &&
             'value' in flag &&
@@ -596,56 +667,63 @@ export function redirect(options: redirect.Options = {}) {
           })().catch(() => undefined),
         ])
       },
-      restore(context) {
-        // Only a page in a window holds a redirect's callback.
-        if (open || typeof location === 'undefined') return Promise.resolve()
-        const pending = completing.get(context.config)
-        if (pending) return pending
-        // Skip loading redirect actions when the URL carries no callback parameters and this
-        // store has not already started completing a callback on this page.
-        const store = DefaultStore.get(context.config.store)
-        const params = new URLSearchParams(location.search)
-        const hasCallback =
-          params.has('code') ||
-          params.has('error') ||
-          params.has('guest') ||
-          params.has('state')
-        if (!hasCallback && (!store || !completedStores.has(store)))
-          return Promise.resolve()
-        if (store) completedStores.add(store)
-        const completion = (async () => {
-          const change = context.session.change()
-          const config = configOf(context)
-          // A page holds one result for each app and chain, a failure too, which applies once.
-          const RedirectActions = await import('../actions/redirect.js')
-          const result = await RedirectActions.complete(config).catch(
-            (error: unknown) => {
-              if (typeof error === 'object' && error !== null) {
-                if (applied.has(error)) return undefined
-                applied.add(error)
-              }
-              // The user selected "Continue as guest", which issues no tokens.
-              if (SignIn.guestSelected(context, error)) return 'guest' as const
-              // A silent sign-in that found no Tempo ID session restores no session, and no error.
-              if (SignIn.silentRefusal(error)) return undefined
-              return change.fail(error)
+      // Only a page-redirect flow without `open` completes a callback on load. Omitting `restore`
+      // with `open` lets `session.status.subscribe` hydrate the stored session on load.
+      ...(open
+        ? {}
+        : {
+            restore(context) {
+              // Only a page in a window holds a redirect's callback.
+              if (typeof location === 'undefined') return Promise.resolve()
+              const pending = completing.get(context.config)
+              if (pending) return pending
+              // Skip loading redirect actions when the URL carries no callback parameters and this
+              // store has not already started completing a callback on this page.
+              const store = DefaultStore.get(context.config.store)
+              const params = new URLSearchParams(location.search)
+              const hasCallback =
+                params.has('code') ||
+                params.has('error') ||
+                params.has('guest') ||
+                params.has('state')
+              if (!hasCallback && (!store || !completedStores.has(store)))
+                return Promise.resolve()
+              if (store) completedStores.add(store)
+              const completion = (async () => {
+                const change = context.session.change()
+                const config = configOf(context)
+                // A page holds one result for each app and chain, a failure too, which applies once.
+                const RedirectActions = await import('../actions/redirect.js')
+                const result = await RedirectActions.complete(config).catch(
+                  (error: unknown) => {
+                    if (typeof error === 'object' && error !== null) {
+                      if (applied.has(error)) return undefined
+                      applied.add(error)
+                    }
+                    // The user selected "Continue as guest", which issues no tokens.
+                    if (SignIn.guestSelected(context, error))
+                      return 'guest' as const
+                    // A silent sign-in that found no Tempo ID session restores no session, and no error.
+                    if (SignIn.silentRefusal(error)) return undefined
+                    return change.fail(error)
+                  },
+                )
+                if (result === 'guest') {
+                  await SignIn.guest(context, { change })
+                  return
+                }
+                // `undefined` means the page is not a callback. The page holds one result for each app and
+                // chain, which applies once, so an instance created after a sign-out restores no session.
+                if (!result || applied.has(result)) return
+                applied.add(result)
+                await change.commit(SignIn.toSession(result))
+              })().finally(() => {
+                completing.set(context.config, Promise.resolve())
+              })
+              completing.set(context.config, completion)
+              return completion
             },
-          )
-          if (result === 'guest') {
-            await SignIn.guest(context, { change })
-            return
-          }
-          // `undefined` means the page is not a callback. The page holds one result for each app and
-          // chain, which applies once, so an instance created after a sign-out restores no session.
-          if (!result || applied.has(result)) return
-          applied.add(result)
-          await change.commit(SignIn.toSession(result))
-        })().finally(() => {
-          completing.set(context.config, Promise.resolve())
-        })
-        completing.set(context.config, completion)
-        return completion
-      },
+          }),
     },
     id: 'redirect',
   })
@@ -655,21 +733,76 @@ export function redirect(options: redirect.Options = {}) {
 const silentInterval = 60 * 60 * 1000
 
 /**
- * Returns whether the tab may start a silent sign-in of the app of `config`, and marks its start in
- * `sessionStorage`. A tab that cannot read or write the mark never may, since each load of its
- * page would start another one.
+ * How long a tab waits before retrying a silent sign-in whose pushed request failed, in
+ * milliseconds: a minute.
  */
-function silentAllowed(config: Plugin.Context['config']) {
-  const key = `tempo-id:silent:${config.clientId}`
+const silentRetryInterval = 60 * 1000
+
+/**
+ * Marks the start of a silent sign-in of the app of `config` in `sessionStorage`, and returns
+ * handles to roll back the mark when no request left, or shorten it to {@link silentRetryInterval}
+ * when a pushed request failed. Returns `undefined` while the tab's mark has not expired, or when
+ * the tab cannot read or write `sessionStorage`.
+ */
+function markSilent(
+  config: Pick<Plugin.Context['config'], 'clientId' | 'url'>,
+):
+  | {
+      retry: () => void
+      rollback: () => void
+    }
+  | undefined {
+  const key = silentKey(config)
   try {
-    const last = Number(sessionStorage.getItem(key))
-    if (last && Date.now() - last < silentInterval) return false
-    const now = String(Date.now())
-    sessionStorage.setItem(key, now)
-    return sessionStorage.getItem(key) === now
+    const previous = sessionStorage.getItem(key)
+    const now = Date.now()
+    const until = Number(previous)
+    if (until > now) return undefined
+    const value = String(now + silentInterval)
+    sessionStorage.setItem(key, value)
+    if (sessionStorage.getItem(key) !== value) return undefined
+    return {
+      retry() {
+        try {
+          if (sessionStorage.getItem(key) !== value) return
+          sessionStorage.setItem(key, String(Date.now() + silentRetryInterval))
+        } catch {
+          // Storage became unavailable before the retry mark.
+        }
+      },
+      rollback() {
+        try {
+          if (sessionStorage.getItem(key) !== value) return
+          if (previous === null) sessionStorage.removeItem(key)
+          else sessionStorage.setItem(key, previous)
+        } catch {
+          // Storage became unavailable before the rollback.
+        }
+      },
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Returns whether the tab's mark of a silent sign-in of the app of `config` has expired, without
+ * marking. A tab that cannot read `sessionStorage` never may.
+ */
+function silentAllowed(
+  config: Pick<Plugin.Context['config'], 'clientId' | 'url'>,
+) {
+  const key = silentKey(config)
+  try {
+    return !(Number(sessionStorage.getItem(key)) > Date.now())
   } catch {
     return false
   }
+}
+
+/** Returns the `sessionStorage` key of the silent sign-in mark of the app of `config` at its issuer. */
+function silentKey(config: Pick<Plugin.Context['config'], 'clientId' | 'url'>) {
+  return `tempo-id:silent:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
 }
 
 export declare namespace redirect {
@@ -739,7 +872,8 @@ export declare namespace redirect {
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
        * and no error. It requests no access key, and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
-       * loops. With `open`, a sign-out before it returns `undefined` without a request.
+       * loops. After a failed pushed request, it waits a minute. With `open`, a sign-out before it
+       * returns `undefined` without a request.
        */
       prompt?: 'none' | undefined
       /**

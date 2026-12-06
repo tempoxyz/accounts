@@ -266,7 +266,8 @@ export function passkey(options: passkey.Options = {}) {
          *   receives no response, such as offline. If the last request receives no response, Tempo
          *   ID can hold the passkey, so the authenticator keeps it.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
-         *   lets it time out. The session does not change.
+         *   lets it time out, or when another passkey prompt of the page is pending. The session
+         *   does not change.
          * @throws {Error} Named `InvalidStateError`, when the authenticator already holds one of
          *   the user's passkeys, before any request after the options. Offer a sign-in with that
          *   passkey. The session does not change.
@@ -610,7 +611,8 @@ export function passkey(options: passkey.Options = {}) {
          *   receives no response, such as offline. Before the sign-in verifies, `signedIn` is
          *   `false` and the session does not change.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
-         *   lets it time out. The session does not change.
+         *   lets it time out, or when another passkey prompt of the page is pending, such as at a
+         *   second click. That prompt continues. The session does not change.
          * @throws {Error} With the reason of `signal`, or an `AbortError` where the signal has no
          *   reason, when `signal` aborts before or during the passkey prompt. The session does
          *   not change.
@@ -764,8 +766,8 @@ export declare namespace passkey {
        *
        * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request receives
        *   no response, as `passkey.signIn` throws it.
-       * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, as
-       *   `passkey.signIn` throws it.
+       * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or when
+       *   another passkey prompt of the page is pending, as `passkey.signIn` throws it.
        * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
        *   `Store.redis`, and the sign-in generates an access key. The handle sends no request.
        */
