@@ -94,6 +94,9 @@ export async function authorize<
         return await Api.json<{ user: unknown }>(
           await answered.fetch!(new URL('/v1/auth/session', auth.url), {
             credentials: 'include',
+            // The states let the check take a pending session of a handoff's finish, as the
+            // authorization does.
+            headers: Login.header(auth.url),
             // A redirect would send the session cookie's request to another origin.
             redirect: 'manual',
             signal: controller.signal,
