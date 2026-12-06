@@ -406,8 +406,9 @@ export declare namespace tempoId {
      * @throws {SignInRequiredError} Without `signIn`, when the instance holds no session, and each
      *   of its sign-in plugins takes input, such as `email`.
      * @throws {UserRejectedRequestError} When the user closes the sign-in, such as the dialog or
-     *   the popup, when a later sign-in replaces it, or when the user denies the request, such as
-     *   with Deny on the approval page or for a device code. It is Viem's error, with `code` 4001,
+     *   the popup, when a later sign-in replaces it, when another passkey prompt of the page is
+     *   pending, or when the user denies the request, such as with Deny on the approval page or for
+     *   a device code. A pending passkey prompt continues. It is Viem's error, with `code` 4001,
      *   as wagmi's other connectors throw it. Its `cause` holds the sign-in's `AbortError`, or the
      *   denial's `Accounts.RequestError` with `access_denied` and no `reason`. wagmi stays
      *   disconnected. A failed `connect` with `chainId` selects the earlier chain again, also in
