@@ -15,7 +15,14 @@ import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Address, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress } from 'ox/tempo'
-import { createClient, custom, http, type Transport } from 'viem'
+import {
+  createClient,
+  custom,
+  encodeErrorResult,
+  http,
+  type Transport,
+} from 'viem'
+import { Abis } from 'viem/tempo'
 import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Guest from '../actions/guest.js'
@@ -24,6 +31,7 @@ import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as Plugin from '../Plugin.js'
 import { backend } from '../plugins/backend.js'
+import { device } from '../plugins/device.js'
 import { viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -2276,6 +2284,198 @@ describe('mpp', () => {
       ]
     `)
   })
+
+  test('retries a low-balance charge with the device plugin when the viem plugin is absent', async (context) => {
+    const token = '0x20c0000000000000000000000000000000000000' as const
+    // Tempo localnet's default RPC URL is http://localhost:8545. The node refuses each fill for
+    // the balance of the token and reports zero balance on reads.
+    const rpcServer = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        let payload: unknown
+        try {
+          payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        } catch {
+          response.writeHead(400, { 'Content-Type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              error: { code: -32700, message: 'Parse error' },
+              id: null,
+              jsonrpc: '2.0',
+            }),
+          )
+          return
+        }
+        const handle = (call: unknown) => {
+          if (typeof call !== 'object' || call === null || Array.isArray(call))
+            return {
+              error: { code: -32600, message: 'Invalid Request' },
+              id: null,
+              jsonrpc: '2.0',
+            }
+          const { id = null, method } = call as {
+            id?: unknown
+            method?: unknown
+          }
+          if (typeof method !== 'string')
+            return {
+              error: { code: -32600, message: 'Invalid Request' },
+              id,
+              jsonrpc: '2.0',
+            }
+          if (method === 'eth_chainId')
+            return { id, jsonrpc: '2.0', result: '0x539' }
+          if (method === 'eth_call')
+            return {
+              id,
+              jsonrpc: '2.0',
+              result: `0x${'00'.repeat(32)}`,
+            }
+          if (method === 'eth_fillTransaction')
+            return {
+              error: {
+                code: 3,
+                data: encodeErrorResult({
+                  abi: Abis.tip20,
+                  args: [0n, 1_000_000n, token],
+                  errorName: 'InsufficientBalance',
+                }),
+                message: 'execution reverted',
+              },
+              id,
+              jsonrpc: '2.0',
+            }
+          return {
+            error: { code: -32601, message: `Unexpected: ${method}` },
+            id,
+            jsonrpc: '2.0',
+          }
+        }
+        const body = Array.isArray(payload)
+          ? payload.map(handle)
+          : handle(payload)
+        response.writeHead(200, { 'Content-Type': 'application/json' })
+        response.end(JSON.stringify(body))
+      })
+    })
+    const listening = await new Promise<boolean>((resolve, reject) => {
+      rpcServer.once('error', (error: NodeJS.ErrnoException) => {
+        if (error.code === 'EADDRINUSE') resolve(false)
+        else reject(error)
+      })
+      rpcServer.listen(8545, '127.0.0.1', () => resolve(true))
+    })
+    if (!listening) {
+      context.skip()
+      return
+    }
+    onTestFinished(
+      () => new Promise<void>((resolve) => rpcServer.close(() => resolve())),
+    )
+
+    const deviceRequests: Record<string, string>[] = []
+    const tempoId = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        if (request.url === '/device/code') {
+          const params = new URLSearchParams(
+            Buffer.concat(chunks).toString('utf8'),
+          )
+          deviceRequests.push(Object.fromEntries(params.entries()))
+          response.writeHead(400, { 'Content-Type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              error: 'invalid_request',
+              error_description: 'This client cannot request funding.',
+              reason: 'funding_not_allowed',
+            }),
+          )
+          return
+        }
+        response.writeHead(404)
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const tempoIdUrl = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+
+    const challenge = Challenge.fromMethod(Methods.charge, {
+      id: 'charge',
+      realm: 'mpp.test',
+      request: {
+        amount: '1',
+        chainId: 1337,
+        currency: token,
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+    const merchant = Http.createServer((_, response) => {
+      response.writeHead(402, {
+        'WWW-Authenticate': Challenge.serialize(challenge),
+      })
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      merchant.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => merchant.close(() => resolve())),
+    )
+    const merchantUrl = `http://127.0.0.1:${(merchant.address() as { port: number }).port}/paid`
+
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([tempoIdUrl, 'cli:acme-example', 1337])}`,
+      {
+        state: {
+          session: session({
+            chainId: 1337,
+            expiry: 3600,
+            limits: [{ limit: 10_000_000n, token }],
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} }), mpp()],
+      store,
+      url: tempoIdUrl,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .fetch(merchantUrl)
+      .catch((error: unknown) => error)
+
+    expect({
+      code: error instanceof Accounts.RequestError ? error.code : undefined,
+      fundingHint: deviceRequests[0]?.funding_hint,
+      fundingToken: deviceRequests[0]?.funding_token,
+      name: error instanceof Error ? error.name : undefined,
+      reason: error instanceof Accounts.RequestError ? error.reason : undefined,
+      requests: deviceRequests.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_request",
+        "fundingHint": "1",
+        "fundingToken": "0x20C0000000000000000000000000000000000000",
+        "name": "Accounts.RequestError",
+        "reason": "funding_not_allowed",
+        "requests": 1,
+      }
+    `)
+  })
 })
 
 /** Returns an instance with the `mpp` plugin, whose chain and Tempo ID are at a URL where nothing listens. */
@@ -2375,6 +2575,7 @@ const name =
 
 /** Returns a session whose access key expires `expiry` seconds from now, with a signed key authorization. */
 function session(options: {
+  chainId?: number | undefined
   expiry: number
   /** The token limits of the access key. Absent, the access key spends any token. */
   limits?: KeyAuthorization.KeyAuthorization['limits']
@@ -2382,11 +2583,12 @@ function session(options: {
   /** The calls that the access key may make. Absent, the access key makes any call. */
   scopes?: KeyAuthorization.KeyAuthorization['scopes']
 }) {
+  const chainId = options.chainId ?? 42431
   const owner = options.owner ?? Secp256k1.randomPrivateKey()
   const privateKey = Secp256k1.randomPrivateKey()
   const authorization = KeyAuthorization.from({
     address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
-    chainId: 42431n,
+    chainId: BigInt(chainId),
     expiry: Math.floor(Date.now() / 1000) + options.expiry,
     ...(options.limits ? { limits: options.limits } : {}),
     ...(options.scopes ? { scopes: options.scopes } : {}),
@@ -2401,7 +2603,7 @@ function session(options: {
       account: Address.fromPublicKey(
         Secp256k1.getPublicKey({ privateKey: owner }),
       ),
-      chainId: 42431,
+      chainId,
       keyAuthorization: KeyAuthorization.toRpc(
         KeyAuthorization.from(authorization, { signature }),
       ),
