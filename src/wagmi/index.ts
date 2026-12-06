@@ -161,6 +161,8 @@ export class StoreRequiredError extends Error {
  * a session, so a session that another instance saved to a shared store since, such as another
  * process's, connects with no sign-in. A session without an access key receives the Tempo Account
  * that Tempo ID selects for the app, as `accounts.account.get` returns it.
+ * On a page, `connect` and wagmi's `reconnect` renew a saved session whose access key expired
+ * through the browser's Tempo ID session, with no screen. If the renewal fails, `connect` signs in.
  *
  * wagmi's actions use the instance's Viem client, so they sign as the `viem` plugin does. The
  * access key signs transactions, messages, and typed data. The account's owner signs messages and
@@ -1503,7 +1505,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     /**
      * Returns the instance's session once an authorization in progress returns, such as the page's
      * restore with `reauthorize`, so wagmi stays reconnecting while the status is `pending` or
-     * `reauthorizing`.
+     * `reauthorizing`. On a page, a saved session whose access key expired renews through the
+     * browser's Tempo ID session with no screen, as the `react` plugin's first render does. A
+     * failed renewal returns no session, so `connect` signs in.
      */
     async function restored(): Promise<Session.Any | undefined> {
       const instance = getInstance()
@@ -1516,7 +1520,24 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         (snapshot) =>
           snapshot.matches('signedIn') || snapshot.matches('signedOut'),
       )
-      return instance.session.status.get().session
+      const settled = instance.session.status.get().session
+      if (settled || !renews()) return settled
+      // The renewal follows the read that emptied the expired session, which keeps it for the next
+      // authorization. The authorization skips a third-party app, and a sign-out since.
+      return await instance.session
+        .get({ reauthorize: true })
+        .catch(() => context!.session.get())
+    }
+
+    /**
+     * Returns whether a read renews a saved session whose access key expired. Only a page holds the
+     * browser's Tempo ID session. A page load empties a store that sets `local`, with the
+     * signed-out mark of a sign-out, so a renewal there could sign the user in again.
+     */
+    function renews() {
+      if (typeof document === 'undefined') return false
+      if (getInstance().config.store?.local) return false
+      return context!.session.renewing() !== undefined
     }
 
     /**

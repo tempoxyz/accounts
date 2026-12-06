@@ -7,6 +7,7 @@
  * @module
  */
 import type { Page } from '@playwright/test'
+import type { Permissions } from 'accounts'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -24,10 +25,18 @@ const message = 'Sign in to the wagmi page'
  * Tempo Account, as the first step of a test. Returns the Tempo Account that wagmi shows.
  */
 function connect(page: Page, options: connect.Options) {
-  const { capture, code, email, plugin = false, second = false } = options
+  const {
+    accessKey,
+    capture,
+    code,
+    email,
+    plugin = false,
+    second = false,
+  } = options
   return test.step('connects wagmi with a sign-in through the dialog', async () => {
     await page.goto(
       Web.url({
+        ...(accessKey ? { accessKey } : {}),
         message,
         path: Apps.web.paths.wagmi,
         ...(plugin ? { plugin: '1' } : {}),
@@ -58,6 +67,8 @@ function connect(page: Page, options: connect.Options) {
 
 declare namespace connect {
   type Options = {
+    /** The permissions of the access key that each sign-in requests. Defaults to the page's own. */
+    accessKey?: Permissions.Permissions | undefined
     /** Adds a screenshot of the page to the report. */
     capture: (name: string) => Promise<void>
     /** Returns the code that the inbox holds for an address. */
@@ -225,6 +236,55 @@ test.describe('wagmi', () => {
           value: null,
         })
         await capture('disconnected after a reload')
+      })
+    })
+
+    test('renews the access key with no dialog at a reconnection and at a connection after its expiry', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const account = await connect(page, {
+        accessKey: { expiry: '15s', limits: [{ limit: '5', token: 'ousd' }] },
+        capture,
+        code,
+        email,
+      })
+      const first = (await Playwright.run(page, { name: 'Session' })).value
+
+      await test.step('reconnects after a reload past the expiry with a new access key, and opens no dialog', async () => {
+        await expect
+          .poll(() => Chain.time(), { timeout: 30_000 })
+          .toBeGreaterThan(first.key.expiry)
+        await page.reload()
+
+        await expect(status(page)).toHaveText('connected')
+        await expect(page.locator('#account')).toHaveText(account)
+        await Playwright.uncovered(page)
+        const session = (await Playwright.run(page, { name: 'Session' })).value
+        expect(session.key.account).toBe(account)
+        expect(session.key.id).not.toBe(first.key.id)
+        await capture('reconnected with a new access key')
+      })
+
+      await test.step('connects after the expiry ends the connection with a new access key, and opens no dialog', async () => {
+        const second = (await Playwright.run(page, { name: 'Session' })).value
+        await expect
+          .poll(() => Chain.time(), { timeout: 30_000 })
+          .toBeGreaterThan(second.key.expiry)
+        await expect(status(page)).toHaveText('disconnected')
+        const connected = await Playwright.run(page, { name: 'Connect' })
+
+        expect(connected).toEqual({
+          state: 'fulfilled',
+          value: { accounts: [account], chainId: Chain.chain.id },
+        })
+        await expect(status(page)).toHaveText('connected')
+        await Playwright.uncovered(page)
+        const session = (await Playwright.run(page, { name: 'Session' })).value
+        expect(session.key.id).not.toBe(second.key.id)
+        await capture('connected with a new access key')
       })
     })
 
