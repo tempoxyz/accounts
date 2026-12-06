@@ -137,7 +137,11 @@ export function create(storage: create.Storage): create.ReturnType {
         // The lock below awaits `put`, so its rejection reaches the caller.
         put.catch(() => {})
         await alarms('alarm', async () => {
-          const [alarm] = await Promise.all([storage.getAlarm(), put])
+          const read = storage.getAlarm()
+          // The lock of the key waits for `put` to settle, also when the read of the alarm fails.
+          read.catch(() => {})
+          await put
+          const alarm = await read
           // An earlier alarm stays, since it sets the next alarm when it runs.
           if (alarm === null || expiresAt < alarm)
             await storage.setAlarm(expiresAt)
