@@ -441,10 +441,6 @@ export function create(options: create.Options): create.ReturnType {
             type: 'response',
           }
 
-    const returnPath =
-      options.returnTo === undefined
-        ? page
-        : returnTo(options.returnTo, { origin: url.origin })
     // A refused sign-in returns to the page with `error` and marks the browser, so a page never
     // redirects again from it. An `error` without the mark, such as one in a typed URL, counts not.
     // A browser that sends no cookie completes no sign-in, so its `error` stops the redirect too.
@@ -455,6 +451,65 @@ export function create(options: create.Options): create.ReturnType {
           name: BackendCookie.names.failed,
           scope,
         }) !== undefined)
+
+    // A browser with Tempo ID's session grant signs in on this request, with no redirect. A refusal,
+    // such as a grant of an ended session, falls back to the redirect.
+    // A refused sign-in's callback keeps its refusal, so the grant overrides no denial.
+    // A silent page that a refused check marked waits for the mark's end, as its own check does.
+    const throttled =
+      mode === 'silent' &&
+      BackendCookie.get(request, { name: BackendCookie.names.checked, scope })
+    const grant =
+      options.sessionGrant &&
+      navigation(request) &&
+      !failed &&
+      !signedOut(request, { scope }) &&
+      !throttled
+        ? grantOf(request)
+        : undefined
+    if (grant) {
+      const exchanged = await backend
+        .exchange({
+          accessKey: mode === 'required' ? accessKey : false,
+          grant,
+          userIp: options.userIp,
+        })
+        .catch((error: unknown) => {
+          if (error instanceof RequestError) return undefined
+          throw error
+        })
+      if (exchanged) {
+        // A cookie whose read the store refused names a session that the grant replaces, as a callback does.
+        await replace(request, { id: exchanged.session.id })
+        // The response sets a live session cookie, so no shared cache keeps it.
+        const headers = new Headers({ 'cache-control': 'private, no-store' })
+        headers.append(
+          'set-cookie',
+          sessionCookie(exchanged.session, { scope }),
+        )
+        // The grant names the current Tempo ID session, so the next page runs no check of it.
+        const presence = presenceOf(request)
+        if (presence)
+          headers.append(
+            'set-cookie',
+            presenceCookie({ scope, value: presence }),
+          )
+        for (const cookie of signedInCookies(request, { scope, silent: true }))
+          headers.append('set-cookie', cookie)
+        // A silent check in progress in another tab counts as superseded, so its callback replaces
+        // no session that the grant signed in.
+        headers.append(
+          'set-cookie',
+          BackendCookie.serialize({ name: BackendCookie.names.switch, scope }),
+        )
+        return { headers, session: exchanged.session, type: 'session' }
+      }
+    }
+
+    const returnPath =
+      options.returnTo === undefined
+        ? page
+        : returnTo(options.returnTo, { origin: url.origin })
     if (mode === 'silent') {
       if (
         !navigation(request) ||
@@ -1400,6 +1455,7 @@ export function create(options: create.Options): create.ReturnType {
  * | Request | `required` | `silent` |
  * | --- | --- | --- |
  * | The cookie names a live session | `session` | `session` |
+ * | With `sessionGrant`, a navigation without a session, with Tempo ID's session grant (`__Secure-tempo-id-grant`) | `session`, with `headers` that set the app's cookie | The same, without an access key, unless a refused check marked the browser in the last hour |
  * | A navigation with a live session of Tempo ID, after the browser switched Tempo ID sessions | `response`: a 302 to Tempo ID with `prompt=none` | The same |
  * | A navigation without a session | `response`: a 302 to Tempo ID | `response`: a 302 to Tempo ID with `prompt=none`, if a hint cookie is present, else `signedOut` |
  * | Any other request without a session | `response`: a 401 `login_required` | `signedOut` |
@@ -1415,6 +1471,12 @@ export function create(options: create.Options): create.ReturnType {
  * key. The same user keeps the app's session, with its access keys. A refused or failed check keeps
  * it too, and checks again after an hour for an answer that needs a Tempo ID page, else a minute.
  * Without one presence mark, as for an app on another domain, no check runs.
+ *
+ * Tempo ID's session grant reaches only the servers of first-party apps under its parent domain, such
+ * as `tempo.xyz`, with backend sign-in. With `sessionGrant`, such a server exchanges it at the first navigation, so the
+ * page renders signed in, with no redirect and no Tempo ID page. A `required` page's `accessKey` must
+ * fit the headless ceiling, or the exchange fails, and the redirect follows. A sign-out from the app
+ * stops the exchange, as it stops a silent sign-in.
  */
 export declare namespace authenticate {
   type Options = {
@@ -1448,6 +1510,17 @@ export declare namespace authenticate {
      * Defaults to the page's path and query.
      */
     returnTo?: string | undefined
+    /**
+     * Whether a navigation without a session exchanges Tempo ID's session grant, and returns the
+     * session with `headers` that set the app's cookie. The app appends `headers` to its response.
+     * Otherwise, each navigation exchanges the grant again. Defaults to `false`.
+     */
+    sessionGrant?: boolean | undefined
+    /**
+     * The end user's IP address, which Tempo ID counts for the session grant in place of the app
+     * server's. Absent, a client that sends forged grants spends the app's quota.
+     */
+    userIp?: string | undefined
   }
 
   /**
@@ -1456,7 +1529,13 @@ export declare namespace authenticate {
    */
   type ReturnType =
     | {
-        /** The session that the request's cookie names. */
+        /**
+         * The headers of a session that the browser's session grant signed in on this request: its
+         * `Set-Cookie` values, and `Cache-Control: private, no-store`. Append them to the page's
+         * response. Absent for the session of the request's cookie.
+         */
+        headers?: Headers | undefined
+        /** The session that the request's cookie names, or that the session grant signed in. */
         session: backend.Session.Cookie
         /** The request has a session. */
         type: 'session'
@@ -1502,6 +1581,9 @@ export declare namespace create {
     /** The plugin's operations, which it keeps off the namespace's enumerable members. */
     [BackendOperations.key]: backend.Operations
     end: (parameters: backend.end.Parameters) => Promise<void>
+    exchange: (
+      parameters: backend.exchange.Parameters,
+    ) => Promise<backend.exchange.ReturnType>
     get: (parameters: {
       id: string
     }) => Promise<backend.Session.Cookie | undefined>
@@ -2116,6 +2198,18 @@ function presenceOf(request: Request) {
   if (values.length !== 1) return undefined
   const value = BackendCookie.get(request, { name: BackendCookie.hints[0] })
   return value && presenceValue.test(value) ? value : undefined
+}
+
+/**
+ * Returns Tempo ID's session grant of `request`, or `undefined` without one. A request with several
+ * cookies of its name holds none, since one of them can come from another host under the domain.
+ */
+function grantOf(request: Request) {
+  const values = (request.headers.get('cookie') ?? '')
+    .split(';')
+    .filter((part) => part.trim().startsWith(`${BackendCookie.grant}=`))
+  if (values.length !== 1) return undefined
+  return BackendCookie.get(request, { name: BackendCookie.grant })
 }
 
 /** A presence mark that Tempo ID writes: a digest of 22 URL-safe Base64 characters, or `1` of an earlier release. */

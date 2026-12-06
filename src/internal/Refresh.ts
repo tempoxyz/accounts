@@ -17,7 +17,7 @@ import * as InternalSession from './Session.js'
  * in this instance empties the session while the call reads the store, the call sends no request
  * and returns the instance's session.
  */
-export function refresh(
+export async function refresh(
   context: Plugin.Context,
   options: refresh.Options = {},
 ): Promise<Session.Any | undefined> {
@@ -25,10 +25,11 @@ export function refresh(
   // The instance's session, and the time, when the call starts, before it waits for the lock.
   const started = context.session.get()
   const startedAt = Date.now()
+  let committed = false
 
   // One refresh runs at a time, also across a browser's tabs, and each reads the stored session
   // first, so it never sends a refresh token that another tab rotated.
-  return context.session.exclusive(async (hold) => {
+  const result = await context.session.exclusive(async (hold) => {
     const waited = Date.now() - startedAt
     // A change that is no update yields only to a sign-out that empties this instance's session at
     // once, as its own does. Another tab's sign-out waits for the lock that the refresh holds, so
@@ -67,8 +68,9 @@ export function refresh(
     const adopted = current !== loaded
     if (margin !== undefined && current.expiresAt - margin > Date.now()) {
       await context.session
-        .change({ stored: adopted, update: true })
+        .change({ hold, stored: adopted, update: true })
         .commit(current)
+      committed = true
       return context.session.get()
     }
     // A refresh or a sign-in that held the lock while this call waited saved tokens newer than the
@@ -87,14 +89,16 @@ export function refresh(
       })
     ) {
       await context.session
-        .change({ stored: adopted, update: true })
+        .change({ hold, stored: adopted, update: true })
         .commit(current)
+      committed = true
       return context.session.get()
     }
     // Another context saved other tokens during the reads, so its rotation can have completed
     // after the read of the rotations. The change then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation.
     const change = context.session.change({
+      hold,
       rotations:
         refreshToken === loaded?.refreshToken
           ? Promise.resolve(rotations)
@@ -122,16 +126,18 @@ export function refresh(
     })
     // Another context recorded a pending rotation of this token, and its sends can have rotated it
     // since this call started, also while the call waited for the lock.
-    const recorded = !!rotations?.some(
+    const recorded_remote = !!rotations?.some(
       (entry) => entry.from === sentDigest && !entry.to,
     )
-    const pending = !rotations || recorded
+    const pending = !rotations || recorded_remote
     // A call that waited for the lock behind another context's retries shares a window from its
     // own start, so calls that start together on one store end together, while each still retries
     // its own unanswered send. A call that got the lock at once keeps its full retry schedule, also
     // after an earlier failed refresh or a pending rotation from another clock.
     const deadline =
-      recorded && waited >= retryDelays[0] ? startedAt + retryWindow : undefined
+      recorded_remote && waited >= retryDelays[0]
+        ? startedAt + retryWindow
+        : undefined
     const final =
       spansContexts ||
       (context.config.store?.local === true &&
@@ -372,13 +378,19 @@ export function refresh(
       idToken: tokens.idToken ?? current.idToken,
     }
     return change.commit(session).then(
-      () => session,
+      () => {
+        committed = true
+        return session
+      },
       (error: unknown) => {
         if (error instanceof SupersededError) return context.session.get()
         throw error
       },
     )
   })
+  // Deferred `onSignIn` hooks run after the lock releases and can sign out or switch the session.
+  // Re-read the live session so callers never receive credentials that a hook superseded.
+  return committed ? context.session.get() : result
 }
 
 export declare namespace refresh {

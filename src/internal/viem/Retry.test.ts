@@ -190,6 +190,40 @@ describe('create', () => {
       }
     `)
   })
+
+  test("reads the node's refusal of an access key whose authorization expired by the chain's clock as an access key failure", async () => {
+    const retry = Retry.create()
+    // A node whose clock is ahead of the device's refuses the first transaction of an access key
+    // that the device still reads as live.
+    const transport = retry.transport(
+      custom(
+        {
+          request() {
+            return Promise.reject(
+              Object.assign(
+                new Error(
+                  'keychain precompile error: Account keychain error: ExpiryInPast(ExpiryInPast)',
+                ),
+                { code: -32003 },
+              ),
+            )
+          },
+        },
+        { retryCount: 0 },
+      ),
+    )
+
+    const error = await transport({})
+      .request({ method: 'eth_fillTransaction', params: [{}] })
+      .catch((error: unknown) => error)
+
+    expect(retry.errorName(error)).toMatchInlineSnapshot(`"ExpiryInPast"`)
+    expect(retry.classify(error)).toMatchInlineSnapshot(`
+      {
+        "kind": "accessKey",
+      }
+    `)
+  })
 })
 
 describe('refused', () => {

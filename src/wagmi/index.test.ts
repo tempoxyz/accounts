@@ -1803,6 +1803,189 @@ describe('tempoId', () => {
       }
     `)
   }, 10_000)
+
+  test('loads only the stored chain on `getChainId` and `eth_chainId`, and throws `UserRejectedRequestError` from `connect` with `chainId` on a denied restore', async () => {
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const memory = Store.memory()
+    await memory.setItem(`${key}:chain`, tempoModerato.id)
+    const reads: string[] = []
+    const store = Store.from({
+      async getItem(name) {
+        reads.push(name === key ? 'session' : name.slice(key.length))
+        return memory.getItem(name)
+      },
+      removeItem: (name) => memory.removeItem(name),
+      setItem: (name, value, options) => memory.setItem(name, value, options),
+    })
+    let restores = 0
+    const config = createConfig({
+      chains: [tempo, tempoModerato],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            Plugin.from({
+              hooks: {
+                restore() {
+                  restores += 1
+                  if (restores > 1) return Promise.resolve()
+                  return Promise.reject(
+                    new Accounts.RequestError({
+                      code: 'access_denied',
+                      message: 'User denied access',
+                      status: 0,
+                    }),
+                  )
+                },
+              },
+              id: 'callback',
+            }),
+          ],
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: {
+        [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+        [tempoModerato.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+      },
+    })
+    const connector = config.connectors[0]!
+    const provider = await connector.getProvider()
+
+    const chainId = await connector
+      .getChainId()
+      .catch((error: Error) => error.name)
+    const rpcChainId = await provider.request({ method: 'eth_chainId' })
+    const readsBeforeConnect = [...reads]
+    const restoresBeforeConnect = restores
+    const denied = await connect(config, {
+      chainId: tempo.id,
+      connector,
+    }).catch((error: Error & { cause?: unknown; code?: unknown }) => ({
+      cause:
+        error.cause instanceof Accounts.RequestError ? error.cause.code : null,
+      code: error.code ?? null,
+      name: error.name,
+    }))
+
+    expect({
+      chainAfter: await connector.getChainId(),
+      chainId,
+      denied,
+      readsBeforeConnect,
+      restores,
+      restoresBeforeConnect,
+      rpcChainId,
+      status: getConnection(config).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "chainAfter": 42431,
+        "chainId": 42431,
+        "denied": {
+          "cause": "access_denied",
+          "code": 4001,
+          "name": "UserRejectedRequestError",
+        },
+        "readsBeforeConnect": [
+          ":chain",
+        ],
+        "restores": 1,
+        "restoresBeforeConnect": 0,
+        "rpcChainId": "0xa5bf",
+        "status": "disconnected",
+      }
+    `)
+  })
+
+  test('returns no accounts from `eth_accounts` and `getAccounts` on a denied restore, and still rejects on a server error', async () => {
+    const makeConfig = (error: Accounts.RequestError) => {
+      let restores = 0
+      return createConfig({
+        chains: [tempo, tempoModerato],
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              Plugin.from({
+                hooks: {
+                  restore() {
+                    restores += 1
+                    if (restores > 1) return Promise.resolve()
+                    return Promise.reject(error)
+                  },
+                },
+                id: 'callback',
+              }),
+            ],
+            store: Store.memory(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports: {
+          [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+          [tempoModerato.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+        },
+      })
+    }
+    const denied = () =>
+      new Accounts.RequestError({
+        code: 'access_denied',
+        message: 'User denied access',
+        status: 0,
+      })
+    const failed = () =>
+      new Accounts.RequestError({
+        code: 'server_error',
+        message: 'Temporary failure',
+        status: 500,
+      })
+
+    const providerConnector = makeConfig(denied()).connectors[0]!
+    const provider = await providerConnector.getProvider()
+    await provider.request({ method: 'eth_chainId' })
+    const rpcDenied = await provider.request({ method: 'eth_accounts' })
+
+    const accountsConnector = makeConfig(denied()).connectors[0]!
+    const getAccountsDenied = await accountsConnector.getAccounts()
+
+    const failedProvider =
+      await makeConfig(failed()).connectors[0]!.getProvider()
+    const rpcFailed = await failedProvider
+      .request({ method: 'eth_accounts' })
+      .catch((error: Error & { code?: unknown }) => ({
+        code: error.code ?? null,
+        name: error.name,
+      }))
+
+    const getAccountsFailed = await makeConfig(failed())
+      .connectors[0]!.getAccounts()
+      .catch((error: Error & { code?: unknown }) => ({
+        code: error.code ?? null,
+        name: error.name,
+      }))
+
+    expect({
+      getAccountsDenied,
+      getAccountsFailed,
+      rpcDenied,
+      rpcFailed,
+    }).toMatchInlineSnapshot(`
+      {
+        "getAccountsDenied": [],
+        "getAccountsFailed": {
+          "code": "server_error",
+          "name": "Accounts.RequestError",
+        },
+        "rpcDenied": [],
+        "rpcFailed": {
+          "code": "server_error",
+          "name": "Accounts.RequestError",
+        },
+      }
+    `)
+  })
 })
 
 describe('wagmi', () => {

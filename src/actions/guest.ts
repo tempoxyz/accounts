@@ -1699,30 +1699,52 @@ async function create(
   const { check, key } = options
   const held = await GuestKey.read(store, { key })
   if (held) return held
-  const value: P256Entry | WebCryptoP256.createKeyPair.ReturnType = store.json
-    ? { privateKey: P256.randomPrivateKey(), type: 'p256' }
-    : await WebCryptoP256.createKeyPair()
+  const p256 = (): P256Entry => ({
+    privateKey: P256.randomPrivateKey(),
+    type: 'p256',
+  })
+  const value = store.json ? p256() : await WebCryptoP256.createKeyPair()
   // A holder that lost the lock to another process, such as after a pause past a stale lock,
   // writes nothing, and runs again, so it reads the other process's key pair.
   await check?.()
-  // The first key pair lands only on an empty entry, so a key pair that another process saved,
-  // whose guest account it may have shown for funding, stays.
-  if (store.update) {
-    const stored = await store.update(key, (current) =>
-      current === undefined || current === null
-        ? { result: value as unknown, value }
-        : { result: current, value: current },
+
+  /** Saves `value` as the first key pair, and returns the key pair that the entry holds. */
+  async function save(
+    value: P256Entry | WebCryptoP256.createKeyPair.ReturnType,
+  ) {
+    // The first key pair lands only on an empty entry, so a key pair that another process saved,
+    // whose guest account it may have shown for funding, stays.
+    if (store.update) {
+      const stored = await store.update(key, (current) =>
+        current === undefined || current === null
+          ? { result: value as unknown, value }
+          : { result: current, value: current },
+      )
+      return GuestKey.decode(stored)
+    }
+    // Only this process reads a `local` store, such as the `expo` preset's, and the lock spans the
+    // process, so no other caller saved a key pair since the read.
+    if (!store.local) {
+      const again = await GuestKey.read(store, { key })
+      if (again) return again
+    }
+    await store.setItem(key, value)
+    return GuestKey.decode(value)
+  }
+
+  return await save(value).catch(async (error: unknown) => {
+    // A store of structured clones without `CryptoKey`, such as a Durable Object's storage, refuses
+    // the WebCrypto key pair and writes nothing. It then keeps a P256 private key, but only when no
+    // other party reads it: a `local` or `private` store, as `Store.durableObject` is.
+    if (
+      store.json ||
+      (error as { name?: unknown } | null | undefined)?.name !==
+        'DataCloneError'
     )
-    return GuestKey.decode(stored)
-  }
-  // Only this process reads a `local` store, such as the `expo` preset's, and the lock spans the
-  // process, so no other caller saved a key pair since the read.
-  if (!store.local) {
-    const again = await GuestKey.read(store, { key })
-    if (again) return again
-  }
-  await store.setItem(key, value)
-  return GuestKey.decode(value)
+      throw error
+    if (!store.local && !store.private) throw error
+    return await save(p256())
+  })
 }
 
 declare namespace create {

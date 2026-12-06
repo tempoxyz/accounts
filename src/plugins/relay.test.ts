@@ -13,6 +13,7 @@ import { Account, Relay } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as AccessToken from '../AccessToken.js'
 import * as Accounts from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -97,6 +98,24 @@ describe('relay', () => {
         "status": 429,
       }
     `)
+  })
+
+  test('refuses an access token with a body that reads as a token refusal without the challenge, as a page at another origin reads it', async () => {
+    const keys = await issuer()
+    const accounts = instance(keys)
+
+    const response = await accounts.relay.fetch(
+      request({
+        token: await keys.sign({ clientId: 'https://other.example' }),
+      }),
+    )
+    // A page reads only the safelisted headers of a cross-origin response that exposes no other.
+    const cors = new Response(response.body, {
+      headers: { 'content-type': response.headers.get('content-type')! },
+      status: response.status,
+    })
+
+    expect(await Api.refusesToken(cors)).toMatchInlineSnapshot(`true`)
   })
 
   test("returns 503 when the issuer's key set cannot be fetched", async () => {
