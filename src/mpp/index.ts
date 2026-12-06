@@ -2512,8 +2512,28 @@ function create(options: {
   }
 
   // The signal of the request of each challenge in progress, by the challenge's ID, which
-  // `onChallenge` reads.
+  // `onChallenge` and the charge's credential read. The request removes it once it settles.
   const signals = new Map<string, AbortSignal>()
+  // mppx checks the request's signal only before the charge's credential, so the access key reads it
+  // before and after each signature. An abort during the charge's preparation, such as its RPC
+  // reads, then signs and sends nothing, also in `push` mode, where the payer broadcasts.
+  const charges = charge.map((method) => ({
+    ...method,
+    createCredential: (
+      parameters: Parameters<typeof method.createCredential>[0],
+    ) => {
+      const signal = signals.get(parameters.challenge.id)
+      signal?.throwIfAborted()
+      if (!signal || !account) return method.createCredential(parameters)
+      return method.createCredential({
+        ...parameters,
+        context: {
+          ...parameters.context,
+          account: checked(account, { check: () => signal.throwIfAborted() }),
+        },
+      })
+    },
+  }))
   const http = MppxTransport.http()
   const mppx = Mppx.create({
     ...(fetch ? { fetch } : {}),
@@ -2521,7 +2541,7 @@ function create(options: {
     // mppx flattens the nested arrays. Each type holds its method without the method too, so the
     // type of `orderChallenges` admits both offers.
     methods: [
-      charge,
+      charges,
       // A subscription's credential is the Tempo Account's own signature of the merchant's access
       // key. The account names no signer, so mppx requests it with `wallet_authorizeAccessKey`,
       // which the client's transport answers with Tempo ID's dialog.
@@ -2566,11 +2586,8 @@ function create(options: {
         : ([] as readonly ReturnType<typeof tempo.subscription>[]),
     ],
     // mppx passes no signal to `onChallenge`, so each request's signal comes from its event.
-    onChallenge: (challenge) => {
-      const signal = signals.get(challenge.id)
-      signals.delete(challenge.id)
-      return check(challenge, { signal })
-    },
+    onChallenge: (challenge) =>
+      check(challenge, { signal: signals.get(challenge.id) }),
     ...(orderChallenges !== undefined ? { orderChallenges } : {}),
     // The payer pays only through its own `fetch`, so the app's other requests stay unchanged.
     polyfill: false,
@@ -2918,6 +2935,10 @@ function create(options: {
         .fetch(input, tracked)
         .catch(async (error: unknown) => {
           if (!call.sent) call.end?.()
+          // Viem wraps the reason of an abort before a signature in its own error. A request that
+          // sent its credential keeps the error of mppx, since its payment can still land.
+          const signal = signalOf(input, init)
+          if (!call.sent && signal?.aborted) throw signal.reason
           throw (
             elsewhere(call) ??
             (await spent(error, { charge: call.charge, mark: marks })) ??
@@ -2925,7 +2946,6 @@ function create(options: {
           )
         })
         .finally(() => {
-          // A request that fails before `onChallenge` leaves its signal.
           for (const id of call.challenges ?? []) signals.delete(id)
         })
       if (response.ok || !call.sent) {
