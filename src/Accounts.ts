@@ -3491,11 +3491,14 @@ export function create<
                   // Another context can save new tokens while the refresh fails, so the call reads
                   // the store before it gives up on the refused token.
                   // An adopted session of another user runs the plugins' sign-in hooks, as a
-                  // restore does.
+                  // restore does. A stored token that another DPoP key binds cannot authenticate
+                  // the resend, so the call returns the first response.
                   const stored = await context.session
                     .reload({ hooks: true })
                     .catch(() => undefined)
-                  return stored?.accessToken === token || !stored?.accessToken
+                  if (!stored?.accessToken || stored.accessToken === token)
+                    return true
+                  return Api.unbound(config, { accessToken: stored.accessToken })
                 }
               }
               return refresh().then(
