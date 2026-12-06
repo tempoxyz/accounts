@@ -176,31 +176,35 @@ export declare namespace redirect {
  * state takes it. Only a Tempo ID with a site proxy, whose handoff `redirect` starts, receives them.
  */
 export function header(url: string): Record<string, string> {
-  if (typeof document === 'undefined') return {}
-  // `new URL`, since `URL.parse` is missing from Safari before 18, and this runs in every
-  // authorization.
-  const host = (() => {
-    try {
-      return new URL(url).host
-    } catch {
-      return ''
-    }
-  })()
-  if (!Object.hasOwn(sites, host)) return {}
+  if (typeof document === 'undefined' || !sited(url)) return {}
   const kept = states(read())
   return kept.length > 0 ? { [loginHeader]: kept.join('.') } : {}
 }
 
 /**
- * Deletes the page's own state cookies after an authorization that Tempo ID answered with tokens.
+ * Deletes the page's own state cookies after an authorization that the Tempo ID at `url` answered
+ * with tokens. Only a Tempo ID with a site received them.
  * The browser then holds a live session, which Tempo ID keeps over any other pending one, so no
  * state of another tab's handoff still matters.
  */
-export function forget() {
+export function forget(url: string) {
+  if (!sited(url)) return
   for (const part of read().split(';')) {
     const name = part.trim().split('=')[0] ?? ''
     if (name.startsWith(`${BackendCookie.login}.`))
       document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
+  }
+}
+
+/**
+ * Returns whether the Tempo ID at `url` has a site. It parses with `new URL`, since `URL.parse` is
+ * missing from Safari before 18, and this runs in every authorization.
+ */
+function sited(url: string) {
+  try {
+    return Object.hasOwn(sites, new URL(url).host)
+  } catch {
+    return false
   }
 }
 
