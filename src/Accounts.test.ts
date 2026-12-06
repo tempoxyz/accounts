@@ -11590,6 +11590,206 @@ describe('switchChain', () => {
     )
   })
 
+  test('refreshes once and retries with a fresh DPoP proof when Tempo ID refuses the access token during switchChain, and signs out when the refresh token is also refused', async () => {
+    const dpop = await Dpop.create()
+    const jkt = Dpop.thumbprint(dpop)
+    const makeToken = (id: string, aud: string) =>
+      [
+        Base64.fromString(JSON.stringify({ alg: 'RS256', typ: 'at+jwt' }), {
+          pad: false,
+          url: true,
+        }),
+        Base64.fromString(
+          JSON.stringify({
+            aud,
+            client_id: 'client_1',
+            cnf: { jkt },
+            exp: Math.floor(Date.now() / 1000) + 300,
+            iat: Math.floor(Date.now() / 1000),
+            jti: id,
+            sub: 'user_1',
+          }),
+          { pad: false, url: true },
+        ),
+        'sig',
+      ].join('.')
+
+    const requests: string[] = []
+    let origin = ''
+    let first = ''
+    let second = ''
+    let mode: 'refresh' | 'revoke' = 'refresh'
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      const url = `${parsed.origin}${parsed.pathname}`
+      const auth = String(request.headers.authorization ?? '')
+      const proof = String(request.headers.dpop ?? '')
+      const token = auth.startsWith('DPoP ') ? auth.slice(5) : undefined
+      jwtVerify(proof, EmbeddedJWK, { typ: 'dpop+jwt' })
+        .then(async ({ payload, protectedHeader }) => {
+          const expectedAth = token
+            ? Base64.fromBytes(Hash.sha256(Bytes.fromString(token)), {
+                pad: false,
+                url: true,
+              })
+            : undefined
+          const bound =
+            (await calculateJwkThumbprint(protectedHeader.jwk!)) === jkt &&
+            payload.htm === request.method &&
+            payload.htu === url &&
+            payload.ath === expectedAth
+          const label =
+            token === second ? 'v2' : token === first ? 'v1' : 'none'
+          requests.push(
+            `${request.method} ${parsed.pathname}${parsed.search} scheme=${auth.split(' ')[0] || 'none'} token=${label} bound=${bound}`,
+          )
+          response.setHeader('content-type', 'application/json')
+          if (parsed.pathname === '/oauth2/token') {
+            if (mode === 'revoke') {
+              response.writeHead(400)
+              return response.end(JSON.stringify({ error: 'invalid_grant' }))
+            }
+            response.writeHead(200)
+            return response.end(
+              JSON.stringify({
+                access_token: second,
+                expires_in: 300,
+                refresh_token: 'refresh-token-2',
+                token_type: 'DPoP',
+              }),
+            )
+          }
+          if (parsed.pathname === '/v1/account' && token !== second) {
+            response.writeHead(401, {
+              'www-authenticate': 'DPoP error="invalid_token"',
+            })
+            return response.end(
+              JSON.stringify({
+                error: 'invalid_token',
+                reason: 'invalid_token',
+              }),
+            )
+          }
+          response.writeHead(200)
+          response.end(
+            JSON.stringify({
+              id: 'user_1',
+              tempo: [
+                {
+                  address: owner.address,
+                  config: {
+                    chainId: 1337,
+                    owners: [
+                      { owner: owner.address, type: 'privy', weight: 1 },
+                    ],
+                    salt: `0x${'00'.repeat(32)}`,
+                    threshold: 1,
+                    version: '0x1',
+                  },
+                  realm: { id: 'default', name: 'Default' },
+                },
+              ],
+            }),
+          )
+        })
+        .catch((error: unknown) => {
+          response.writeHead(500)
+          response.end(String(error))
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    origin = `http://127.0.0.1:${port}`
+    first = makeToken('v1', origin)
+    second = makeToken('v2', origin)
+    const key = `tempo-id:session:${JSON.stringify([origin, 'client_1', 42431])}`
+
+    try {
+      const store = Store.memory()
+      await store.setItem(key, {
+        state: {
+          session: Session.from({
+            accessKey: await createAccessKey(42431),
+            accessToken: first,
+            expiresAt: Date.now() + 60_000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'client_1',
+        dpop,
+        store,
+        url: origin,
+      })
+
+      await accounts.switchChain({ chainId: 1337 })
+      const switched = await accounts.session.get()
+
+      // When Tempo ID refuses both the access token and the refresh token, the session ends
+      // and the chain stays unchanged.
+      mode = 'revoke'
+      const revokedStore = Store.memory()
+      await revokedStore.setItem(key, {
+        state: {
+          session: Session.from({
+            accessKey: await createAccessKey(42431),
+            accessToken: first,
+            expiresAt: Date.now() + 60_000,
+            refreshToken: 'refresh-token-1',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const revoked = Accounts.create({
+        chain: 42431,
+        clientId: 'client_1',
+        dpop,
+        store: revokedStore,
+        url: origin,
+      })
+      await revoked.session.get()
+      const error = await revoked
+        .switchChain({ chainId: 1337 })
+        .catch((error: unknown) => error)
+
+      expect({
+        account: switched?.account?.address,
+        chainId: accounts.config.chainId,
+        refreshed: switched?.accessToken === second,
+        requests,
+        revokedChainId: revoked.config.chainId,
+        revokedError: error instanceof Error ? error.name : undefined,
+        revokedStatus: revoked.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "account": "0x14791697260E4c9A71f18484C9f997B308e59325",
+          "chainId": 1337,
+          "refreshed": true,
+          "requests": [
+            "GET /v1/account?chain=1337&client_id=client_1 scheme=DPoP token=v1 bound=true",
+            "POST /oauth2/token scheme=none token=none bound=true",
+            "GET /v1/account?chain=1337&client_id=client_1 scheme=DPoP token=v2 bound=true",
+            "GET /v1/account?chain=1337&client_id=client_1 scheme=DPoP token=v1 bound=true",
+            "POST /oauth2/token scheme=none token=none bound=true",
+          ],
+          "revokedChainId": 42431,
+          "revokedError": "Accounts.SignedOutError",
+          "revokedStatus": "signedOut",
+        }
+      `)
+    } finally {
+      server.close()
+    }
+  })
+
   test('keeps the switched chain and moved session when an afterSignIn hook throws', async () => {
     const store = Store.memory()
     const [mainnet, moderato] = await Promise.all([
