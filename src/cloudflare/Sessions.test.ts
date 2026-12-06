@@ -634,6 +634,30 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
       }
     `)
   })
+
+  test('behavior: a sign-in that fails keeps no tag for a later `link` of its ID', async () => {
+    const result = await run([
+      'const tags = []',
+      'const randomUUID = crypto.randomUUID.bind(crypto)',
+      'crypto.randomUUID = () => { const tag = randomUUID(); tags.push(tag); return tag }',
+      "const sessions = Sessions.durableObject(namespace)({ clientId: 'app', url: 'http://127.0.0.1:9' })",
+      "const index = env.SESSIONS.getByName(JSON.stringify(['app', 'sid_1', 'sid']))",
+      "const id = 'a'.repeat(43)",
+      "const failed = await sessions.complete({ id, url: 'https://app.example.com/callback?code=1&state=state' }).then(() => false, () => true)",
+      'const stale = tags.at(-1)',
+      "await sessions.link({ id, sid: 'sid_1' })",
+      'const entries = (await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []',
+      'return Response.json({ entries: entries.length, failed, stale: entries.some((entry) => entry.tag === stale) })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "entries": 1,
+        "failed": true,
+        "stale": false,
+      }
+    `)
+  })
 })
 
 /** Returns a new P-256 private key as a JWK, which a test Worker imports as a DPoP key. */
