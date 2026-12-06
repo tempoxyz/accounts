@@ -1709,7 +1709,9 @@ export type Accounts<
     }
     /**
      * Empties the session at once, also when the request fails, deletes the saved session, and
-     * revokes its refresh token at `POST /oauth2/revoke`. The user's Tempo ID session, and every
+     * revokes its refresh token at `POST /oauth2/revoke`. On a page, the browser sends the
+     * revocation also when the page unloads during it, such as at a redirect sign-in that follows
+     * the sign-out. The user's Tempo ID session, and every
      * other app's session, stay signed in. The instance saves a signed-out mark, so `session.get`
      * with `reauthorize`, and the `react` plugin's first render, sign the user in again only
      * after the next sign-in, such as through `authorize`. Access tokens work until they expire,
@@ -2230,8 +2232,9 @@ export function create<
       const revoke = (
         refreshToken: string,
         onAnswer: (() => Promise<void>) | undefined,
+        keepalive: boolean,
       ) =>
-        Api.revoke(config, { refreshToken }).then(
+        Api.revoke(config, { keepalive, refreshToken }).then(
           async () => {
             await onAnswer?.()
             return undefined
@@ -2260,10 +2263,20 @@ export function create<
           // user's other devices.
           if (restored && !ClientId.thirdParty(config.clientId))
             return undefined
-          return revoke(ended.refreshToken, onRevoked)
+          return revoke(
+            ended.refreshToken,
+            onRevoked,
+            options.keepalive === true,
+          )
         })(),
         ...pending.map(async (entry) => {
-          const result = await revoke(entry.refreshToken, entry.onRevoked)
+          // The store's entry keeps a pending token for a resend, and a page's unload skips the entry's
+          // update after the answer, so a revocation that outlived the unload would be sent again.
+          const result = await revoke(
+            entry.refreshToken,
+            entry.onRevoked,
+            false,
+          )
           if (result) {
             // A disconnection ignores it, as it does the sign-out's own.
             if (typeof result.error === 'object' && result.error)

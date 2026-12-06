@@ -1020,17 +1020,34 @@ export function create(options: create.Options): create.ReturnType {
     // ponytail: the 32 latest digests, enough for a sign-out's own token, the 16 pending tokens of
     // the unanswered entry, and the sessions that one store's contexts hold. A digest that the list
     // holds moves to its end.
-    /** Writes `digests` with the digest of each token of `tokens` at the end, in order. */
-    async write(digests: readonly string[], tokens: readonly string[]) {
-      if (!store || tokens.length === 0) return
+    /**
+     * Writes `digests` with the digest of each token of `tokens` at the end, in order. Without
+     * tokens, it writes only when `always`, such as to remove a mark that `mark` wrote ahead.
+     */
+    async write(
+      digests: readonly string[],
+      tokens: readonly string[],
+      options: { always?: boolean | undefined } = {},
+    ): Promise<void> {
+      await revoked.mark(digests, tokens, options)
+    },
+    /** Writes as `write` does, and returns whether no store misses the digests. */
+    async mark(
+      digests: readonly string[],
+      tokens: readonly string[],
+      options: { always?: boolean | undefined } = {},
+    ): Promise<boolean> {
+      if (!store) return true
+      if (tokens.length === 0 && !options.always) return true
       const added = tokens.map((token): string => digest(token))
       const next = [
         ...digests.filter((entry) => !added.includes(entry)),
         ...added.filter((entry, index) => added.lastIndexOf(entry) === index),
       ].slice(-32)
-      await (async () => store.setItem(`${name}:revoked`, next))().catch(
-        () => undefined,
-      )
+      return (async () => {
+        await store.setItem(`${name}:revoked`, next)
+        return true
+      })().catch(() => false)
     },
   }
 
@@ -2572,6 +2589,19 @@ export function create(options: create.Options): create.ReturnType {
           token !== revoking?.refreshToken &&
           !revoked.has(digests, { refreshToken: token }),
       )
+      // A token that the store's unanswered entry can hold, or one whose entry the sign-out could
+      // not read, is sent again by a later sign-out, as is one of a session that the store still
+      // holds after a failed erase, so its revocation ends at a page's unload. A revocation that
+      // outlives the unload is marked first, since the unload skips the marks after the answer, and
+      // another context that holds the token, such as a tab that waits for the lock, would send it
+      // again. The marks after the answer replace it, so one without an answer is sent again.
+      const keepalive =
+        !!Api.page() &&
+        !!revoking?.refreshToken &&
+        !!earlier &&
+        !earlier.includes(revoking.refreshToken) &&
+        !erased &&
+        (await revoked.mark(digests, [revoking.refreshToken]))
       const answered = new Set<string>()
       // The errors of the pending revocations without an answer, by token.
       const errors = new Map<string, unknown>()
@@ -2612,6 +2642,7 @@ export function create(options: create.Options): create.ReturnType {
             refreshToken,
           })),
           unrevoked: skipped,
+          keepalive,
         }),
       )
       // Only a sign-out that rejects leaves its token live, since a page's logout ends it.
@@ -2633,7 +2664,7 @@ export function create(options: create.Options): create.ReturnType {
           : []),
       ]
       const [, persisted] = await Promise.all([
-        revoked.write(digests, marks),
+        revoked.write(digests, marks, { always: keepalive }),
         (async () => {
           // An entry that the sign-out could not read is never replaced, so a new read adds the live
           // tokens to it. The entries before the filter count, so an answered revocation of this
@@ -2755,6 +2786,13 @@ export declare namespace create {
          * nothing.
          */
         onLogoutUnknown?: (() => void) | undefined
+        /**
+         * Whether the revocation of the sign-out's own token outlives a page's unload. Defaults to
+         * `false`. Only a token that no store keeps, nor sends again, sets `true`, since the unload
+         * skips the store's update after the answer, and a second revocation counts as a reuse.
+         * Pending revocations never outlive it.
+         */
+        keepalive?: boolean | undefined
         /** Runs once Tempo ID answers the revocation, so other contexts send it no more. */
         onRevoked?: (() => Promise<void>) | undefined
         /**
