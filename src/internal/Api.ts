@@ -842,7 +842,8 @@ export async function par(auth: Accounts.Config, parameters: URLSearchParams) {
 
 /**
  * Posts a form to the token endpoint, with the client ID, any client authentication, and a DPoP proof
- * when the instance holds a key. A redirect in place of a response throws `server_error`. The returned
+ * when the instance holds a key. A redirect in place of a response throws `server_error`, and so does
+ * a success response that is no object, such as `null` from a proxy, with status 200. The returned
  * `expires_in` counts from the request's start, not from its response.
  */
 export async function token(
@@ -869,6 +870,15 @@ export async function token(
       redirect: 'manual',
     }),
   )
+  // A success response that is no object holds no tokens. Its read would throw a `TypeError`, which
+  // a caller reports as a fault before the request. The refusal quotes none of the response.
+  if (typeof response !== 'object' || response === null)
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        "Invalid response: the token response holds no access token or no lifetime. Check the instance's `url`, then retry the request.",
+      status: 200,
+    })
   if (typeof response.expires_in !== 'number') return response
   return {
     ...response,

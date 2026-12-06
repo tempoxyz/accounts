@@ -384,6 +384,59 @@ describe('handleCallback', () => {
       ]
     `)
   })
+  test('reads a success response of the code exchange that holds JSON `null` as a token response without tokens, not as a fault before the request', async () => {
+    const requests: string[] = []
+    // A proxy in front of Tempo ID answers the code exchange with status 200 and the JSON `null`.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end('null')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({
+      clientId: 'https://app.example.com',
+      url: `http://127.0.0.1:${port}`,
+    })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const error = await (async () => {
+      try {
+        return await handleCallback(auth, { pending, url })
+      } catch (error) {
+        return error
+      } finally {
+        await new Promise((resolve) => server.close(resolve))
+      }
+    })()
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token",
+      ]
+    `)
+    expect(
+      error instanceof RequestError
+        ? {
+            code: error.code,
+            message: error.message,
+            signedIn: error.signedIn,
+            status: error.status,
+          }
+        : String(error),
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "Invalid response: the token response holds no access token or no lifetime. Check the instance's \`url\`, then retry the request.",
+        "signedIn": true,
+        "status": 200,
+      }
+    `)
+  })
 })
 
 describe('handleResult', () => {
