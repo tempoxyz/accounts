@@ -217,7 +217,7 @@ describe('Store.durableObject', () => {
       '  get: count((key) => storage.get(key)),',
       '  getAlarm: count(() => storage.getAlarm()),',
       '  list: count((options) => storage.list(options)),',
-      '  put: count((key, value) => storage.put(key, value)),',
+      '  put: count((...args) => storage.put(...args)),',
       '  setAlarm: count((time) => storage.setAlarm(time)),',
       '})',
       'const expiresAt = Date.now() + 3_600_000',
@@ -229,9 +229,9 @@ describe('Store.durableObject', () => {
       'const keys = [...(await storage.list()).keys()]',
       'return Response.json({',
       '  alarm: (await storage.getAlarm()) === expiresAt,',
-      "  value: await counted.getItem('a'),",
       '  keys,',
       '  rounds: { expiring, kept },',
+      "  value: await counted.getItem('a'),",
       '})',
     ])
 
@@ -243,9 +243,36 @@ describe('Store.durableObject', () => {
         ],
         "rounds": {
           "expiring": 2,
-          "kept": 1,
+          "kept": 2,
         },
         "value": "kept",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: setItem of a value that the storage refuses keeps the earlier value and its expiry', async () => {
+    const { result } = await run([
+      'const expiresAt = Date.now() + 3_600_000',
+      "await store.setItem('a', 'first', { expiresAt })",
+      'const refused = async (options) => {',
+      "  try { await store.setItem('a', () => {}, options) } catch (error) { return error.name }",
+      '}',
+      'const errors = [await refused({ expiresAt: expiresAt + 1 }), await refused(undefined)]',
+      'return Response.json({',
+      '  errors,',
+      "  expiry: (await this.ctx.storage.get('expires:a')) === expiresAt,",
+      "  value: await store.getItem('a'),",
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "DataCloneError",
+          "DataCloneError",
+        ],
+        "expiry": true,
+        "value": "first",
       }
     `)
   }, 30_000)
@@ -259,7 +286,7 @@ describe('Store.durableObject', () => {
       '  get: (key) => storage.get(key),',
       '  getAlarm: () => storage.getAlarm(),',
       '  list: (options) => storage.list(options),',
-      '  put: (key, value) => storage.put(key, value),',
+      '  put: (...args) => storage.put(...args),',
       '  setAlarm: (time) => storage.setAlarm(time),',
       '})',
       'const expiresAt = Date.now() - 1',
@@ -298,7 +325,7 @@ describe('Store.durableObject', () => {
       '  get: (key) => storage.get(key),',
       '  getAlarm: () => storage.getAlarm(),',
       '  list: (options) => storage.list(options),',
-      '  put: (key, value) => storage.put(key, value),',
+      '  put: (...args) => storage.put(...args),',
       '  setAlarm: (time) => storage.setAlarm(time),',
       '})',
       'const expiresAt = Date.now() - 1',

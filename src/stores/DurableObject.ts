@@ -106,24 +106,24 @@ export function create(storage: create.Storage): create.ReturnType {
     },
     async setItem(key, value, options = {}) {
       const { expiresAt } = options
-      // The value and its expiry are written with no await between them, so the object's storage
-      // commits both at once, and the alarm deletes no value by an expiry of an earlier write. The
-      // read of the alarm needs neither write, so it runs beside them.
-      const writes = [
-        storage.put(`${valuePrefix}${key}`, {
-          expiresAt,
-          value,
-        } satisfies Expiry.Entry<unknown>),
-        expiresAt === undefined
-          ? storage.delete([`${expiryPrefix}${key}`])
-          : storage.put(`${expiryPrefix}${key}`, expiresAt),
-      ]
+      const entry = { expiresAt, value } satisfies Expiry.Entry<unknown>
       if (expiresAt === undefined) {
-        await Promise.all(writes)
+        // The delete waits for the value. If the storage refuses the value, the earlier value keeps
+        // its expiry, so the alarm still deletes it.
+        await storage.put(`${valuePrefix}${key}`, entry)
+        await storage.delete([`${expiryPrefix}${key}`])
         return
       }
 
-      const [alarm] = await Promise.all([storage.getAlarm(), ...writes])
+      // One `put` writes the value and its expiry, so the storage commits both or neither. The read
+      // of the alarm needs neither write, so it runs beside the `put`.
+      const [alarm] = await Promise.all([
+        storage.getAlarm(),
+        storage.put({
+          [`${expiryPrefix}${key}`]: expiresAt,
+          [`${valuePrefix}${key}`]: entry,
+        }),
+      ])
       // An earlier alarm stays, since it sets the next alarm when it runs.
       if (alarm === null || expiresAt < alarm) await storage.setAlarm(expiresAt)
     },
@@ -158,8 +158,11 @@ export declare namespace create {
     getAlarm: () => Promise<number | null>
     /** Lists the values whose keys start with `options.prefix`. */
     list: <value>(options: { prefix: string }) => Promise<Map<string, value>>
-    /** Writes `value` at `key`. */
-    put: (key: string, value: unknown) => Promise<void>
+    /** Writes `value` at `key`, or each value of `entries` at its key in one atomic write. */
+    put: {
+      (key: string, value: unknown): Promise<void>
+      (entries: Record<string, unknown>): Promise<void>
+    }
     /** Sets the alarm, in milliseconds. */
     setAlarm: (scheduledTime: number) => Promise<void>
   }
