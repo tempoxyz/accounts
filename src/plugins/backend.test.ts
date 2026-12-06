@@ -38,6 +38,32 @@ describe('backend', () => {
     )
   })
 
+  test('rejects a session grant with invalid_target and status 0, before any request, for an instance with resource', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      clientSecret: 'secret',
+      plugins: [backend({ store: Store.memory() })],
+      resource: 'https://api.example.com',
+      url: 'http://127.0.0.1:9',
+    })
+
+    // Nothing listens at the URL, so a request would reject with a network error instead.
+    const error = await accounts.backend
+      .exchange({ grant: 'grant' })
+      .then(() => undefined)
+      .catch((error: Accounts.RequestError) => error)
+
+    expect({
+      reason: error?.reason,
+      status: error?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "reason": "invalid_target",
+        "status": 0,
+      }
+    `)
+  })
+
   test('returns a session whose access key holds', async () => {
     const accounts = instance({ store: Store.memory() })
     const { id } = await accounts.backend.save({

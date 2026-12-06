@@ -11,7 +11,8 @@ import * as KeySet from '../internal/KeySet.js'
  * Returns the `keySet` of a configuration on Cloudflare Workers. Each new isolate starts from the
  * copy that the Cache API of `name` holds at the Worker's location, so it verifies without a fetch
  * of the set. Each fetched set replaces the copy, which expires at the set's `maxAge`. Background
- * fetches, and the writes of the copy, run in `waitUntil`, so they end after the response.
+ * fetches, writes of the copy, and background writes of registered access key marks run in
+ * `waitUntil`, so they finish after the response.
  *
  * @example
  * ```ts
