@@ -1385,7 +1385,8 @@ export type Accounts<
        * The preloaded payment's `pay`, or the next `pay` of the same payment, takes the frame. Without `account`, the frame pays from
        * the session's account on the payment's chain, and without either it loads nothing. Before
        * the stored session loads, such as at the page's start, it waits for that read, unless a
-       * plugin restores, such as the `redirect` plugin, whose restore only `session.get` runs. A
+       * plugin restores, such as the `redirect` plugin, whose restore only `session.get` runs. With `account` and no
+       * `chainId` in a page, it waits for the stored chain selection to load. A
        * sign-out, a `pay`, or a later `preload` during that read makes the call load nothing. A
        * plugin's send, such as the `viem` plugin's, runs first, and the frame shows only if it sends
        * nothing. It loads nothing where `Actions.account.pay_preload` loads nothing. A sign-out
@@ -3883,6 +3884,12 @@ export function create<
         !context.session.get()
       )
         await session.load({ expired: 'keep' }).catch(() => undefined)
+      else if (
+        typeof document !== 'undefined' &&
+        parameters.account !== undefined &&
+        parameters.chainId === undefined
+      )
+        await chain.load().catch(() => undefined)
       // A sign-out, a `pay`, or a later preload during the read ended this call's payment, or
       // loaded the frame of its own.
       if (payPreloadGeneration !== generation) return preloaded
