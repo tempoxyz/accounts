@@ -347,6 +347,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
   // `session`, where it can.
   const senders = new WeakMap<Accounts.Config, Sender>()
 
+  /** Wires `instance`'s session and device hooks for relay auth and off-page retries. */
+  function attachInstance(instance: Accounts.Accounts) {
+    // The `relay` plugin extends a partial instance without a session, whose route sends no fill.
+    if (instance.session)
+      sessions.set(instance.config, {
+        accessToken: instance.session.accessToken,
+        // The page's form of `session.fetch`, which every instance with a session holds.
+        fetch: instance.session.fetch as (
+          parameters: Actions_accounts.fetch.Parameters,
+        ) => Promise<Response>,
+      })
+    const devices = instance as unknown as Devices
+    if (devices.device)
+      deviceRequests.set(instance.config, devices.device.request)
+  }
+
   const plugin = Plugin.from({
     actions: (context) => {
       const { config } = context
@@ -675,7 +691,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // so a deletion never lands before a write that started earlier.
       const writes = new Map<string, Promise<void>>()
 
-      /** Runs `fn`, a store write of the mark `name`, after the earlier writes of the mark. */
+      /**
+       * Runs `fn`, a store write of the mark `name`, after the earlier writes of the mark, and
+       * keeps it running after a Worker's response through `config.keySet.defer` when set.
+       */
       function write(name: string, fn: () => Promise<void>) {
         const run = (writes.get(name) ?? Promise.resolve())
           .then(fn)
@@ -684,6 +703,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             if (writes.get(name) === run) writes.delete(name)
           })
         writes.set(name, run)
+        // A caller's `defer` can throw synchronously, such as outside a request scope; the mark
+        // write still runs without turning a completed transaction or sign-out into an error.
+        try {
+          config.keySet?.defer?.(run)
+        } catch {}
       }
 
       /**
@@ -1368,8 +1392,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * refresh, or for a token that another DPoP key binds, the request carries none. If the route
        * refuses the access token with an `invalid_token` challenge, such as where its clock reads the
        * token as expired, the tokens refresh once and the request goes again, as `session.fetch` sends it.
-       * A page reads the challenge of a route at another origin only if the route lists
-       * `WWW-Authenticate` in `Access-Control-Expose-Headers`.
+       * At another origin, the page reads the refusal from the JSON-RPC body of the relay route,
+       * also where the route does not list `WWW-Authenticate` in `Access-Control-Expose-Headers`.
        */
       async function relayFetch(
         input: string | URL | Request,
@@ -2598,21 +2622,68 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 transport: options.transport,
               })
             : Promise.resolve(0n)
+        // A failed balance read falls back to 0n only for a single direct TIP-20 transfer or MPP
+        // payment whose refusal names required, where required + allowed is the exact minimum
+        // balance. Batches and arbitrary contract calls can spend the token before reverting, so
+        // required alone can sit below the account's balance.
+        const fallback = (() => {
+          if (
+            failure.kind !== 'balance' ||
+            !failure.token ||
+            failure.required === undefined
+          )
+            return false
+          if (parameters === undefined) return true
+          const needed = parseUnits(failure.required, 6)
+          if (
+            named &&
+            Address.isEqual(named.token, failure.token) &&
+            named.amount === needed
+          )
+            return true
+          if (typeof parameters !== 'object' || parameters === null)
+            return false
+          const call = parameters as {
+            address?: unknown
+            amount?: unknown
+            calls?: unknown
+            data?: unknown
+            from?: unknown
+            functionName?: unknown
+            to?: unknown
+            token?: unknown
+          }
+          return (
+            call.address === undefined &&
+            call.calls === undefined &&
+            call.data === undefined &&
+            call.from === undefined &&
+            call.functionName === undefined &&
+            typeof call.amount === 'bigint' &&
+            call.amount === needed &&
+            typeof call.to === 'string' &&
+            typeof call.token === 'string' &&
+            Address.validate(call.token, { strict: false }) &&
+            Address.isEqual(call.token, failure.token)
+          )
+        })()
         const needs =
           failure.kind === 'balance' &&
           failure.amount !== undefined &&
           failure.token
-            ? Promise.all([read(failure.token), allowance]).then(
-                ([balance, allowed]) => {
-                  const total =
-                    balance + parseUnits(failure.amount!, 6) + allowed
-                  const required =
-                    failure.required === undefined
-                      ? 0n
-                      : parseUnits(failure.required, 6) + allowed
-                  return total > required ? total : required
-                },
-              )
+            ? Promise.all([
+                fallback
+                  ? read(failure.token).catch(() => 0n)
+                  : read(failure.token),
+                allowance,
+              ]).then(([balance, allowed]) => {
+                const total = balance + parseUnits(failure.amount!, 6) + allowed
+                const required =
+                  failure.required === undefined
+                    ? 0n
+                    : parseUnits(failure.required, 6) + allowed
+                return total > required ? total : required
+              })
             : undefined
         needs?.catch(() => undefined)
         // A new access key resolves a spent limit and a missing access key at once, and a second
@@ -3238,11 +3309,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // the error of a payment above the access key's known limits, since a sign-in for another
           // access key fixes it. A low balance, and the instance's own errors, reject as they are.
           const name = retry.errorName(error)
-          // A revoked access key sends no payment of any amount, such as after a revocation on Tempo
-          // ID's connections page, so the error names the access key, as a charge of `mpp` does.
-          if (name === 'KeyAlreadyRevoked')
-            throw new AccessKeyRequiredError({ cause: error })
           const kind = retry.classify(error)?.kind
+          // An access key that the chain holds revoked or expired, or does not hold, sends no payment
+          // of any amount, such as after a revocation on Tempo ID's connections page, or on a device
+          // whose clock is behind the chain's. So the error names the access key, not a limit.
+          if (name !== undefined && kind === 'accessKey')
+            throw new AccessKeyRequiredError({ cause: error })
           const signIn =
             limited ||
             (name !== undefined &&
@@ -3297,7 +3369,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         apply: (_, __, args: [viem.Overrides?]) => get(args[0]),
         // The settings key returns the plugin's chains and transports, which the wagmi plugin reads.
         // No client holds the key, so it shadows no member.
-        get: (_, key) => (key === settings ? own : Reflect.get(get(), key)),
+        get(_, key) {
+          if (key === settings) return own
+          if (key === attach) return attachInstance
+          return Reflect.get(get(), key)
+        },
         getOwnPropertyDescriptor(_, key) {
           const descriptor = Reflect.getOwnPropertyDescriptor(get(), key)
           return descriptor && { ...descriptor, configurable: true }
@@ -3311,18 +3387,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
     // `accounts.viem.token.transferSync()` does.
     extend: (instance: Accounts.Accounts) => {
       // A restored or new session reads its access key's mark before its first transaction.
-      // The `relay` plugin extends a partial instance without a session, whose route sends no fill.
-      if (instance.session)
-        sessions.set(instance.config, {
-          accessToken: instance.session.accessToken,
-          // The page's form of `session.fetch`, which every instance with a session holds.
-          fetch: instance.session.fetch as (
-            parameters: Actions_accounts.fetch.Parameters,
-          ) => Promise<Response>,
-        })
-      const devices = instance as unknown as Devices
-      if (devices.device)
-        deviceRequests.set(instance.config, devices.device.request)
+      attachInstance(instance)
       const namespace = (
         instance as unknown as {
           viem: viem.Namespace & { [settings]: viem.Settings }
@@ -3467,8 +3532,8 @@ export declare namespace viem {
      * and a fixed `session`'s client, send none. Without a token, such as while signed out or after
      * a failed refresh, a request carries none. If the route refuses the token with a 401 whose
      * `WWW-Authenticate` names `invalid_token`, the tokens refresh once and the request goes
-     * again, as `session.fetch` sends it. A route at another origin must list `WWW-Authenticate`
-     * in `Access-Control-Expose-Headers`, or the page cannot read the challenge. In the object form
+     * again, as `session.fetch` sends it. At another origin, the page reads the refusal from the route's
+     * JSON-RPC body, also without `WWW-Authenticate` in `Access-Control-Expose-Headers`. In the object form
      * of the plugin, it applies to the
      * same chain as `transport`, and other chains pay their own fees. A call's `transport` override
      * sends without it. Absent, each transaction pays its own fees, unless `transport` sponsors
@@ -3495,8 +3560,8 @@ export declare namespace viem {
     | {
         /**
          * An access key that the chain does not hold, expired, or revoked, signs in for a new one
-         * with the same limits and scopes: the node's `KeyNotFound`, `KeyExpired`, and
-         * `KeyAlreadyRevoked`. The embedded sign-in shows. An expired access key renews with no
+         * with the same limits and scopes: the node's `ExpiryInPast`, `KeyNotFound`, `KeyExpired`,
+         * and `KeyAlreadyRevoked`. The embedded sign-in shows. An expired access key renews with no
          * screen first.
          *
          * A session with an access key on another chain, such as after `accounts.switchChain`,
@@ -3867,6 +3932,12 @@ export declare namespace viem {
    */
   type Namespace = Client & ((overrides?: Overrides) => Client)
 }
+
+/**
+ * The key of `accounts.viem` that wires an instance's session and device hooks when another plugin
+ * creates a fallback `viem` namespace without running `extend`.
+ */
+export const attach: typeof ViemSettings.attach = ViemSettings.attach
 
 /**
  * The key of `accounts.viem` that returns the plugin's {@link viem.Settings}. The entries of the

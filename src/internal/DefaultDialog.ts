@@ -34,8 +34,9 @@ export type Dialog = ReturnType<typeof dialog<{}>>
 
 /**
  * Returns the dialog plugin, whose module loads on the first call of an action. In a browser, the
- * module loads as the instance is created without a saved session or with an expired one, and once
- * the session ends. It then preloads the dialog's frame as `dialog()` does. A page that restores a
+ * module loads after the page renders and any mount authorization settles without a saved session
+ * or with an expired one, and once the session ends. It then preloads the dialog's frame as
+ * `dialog()` does. A page that restores a
  * live session, or renews an expired one through an authorization in progress, loads no code of
  * the dialog before the session ends or an action runs. A sign-in whose load of the module fails in
  * a browser without a connection throws as the loaded sign-in does offline. A revocation or a change
@@ -49,7 +50,8 @@ export function plugin(): Dialog {
   /** Loads the dialog plugin once. A failed load, such as offline, lets the next call try again. */
   function load() {
     loading ??= import('./DefaultDialogLoader.js')
-      .then((module) => (loaded_plugin = module.create()))
+      .then((module) => module.create())
+      .then((loaded) => (loaded_plugin = loaded))
       .catch((error: unknown) => {
         loading = undefined
         throw error
@@ -150,6 +152,23 @@ export function plugin(): Dialog {
         extend()
         return {}
       }
+      const follow = () => {
+        // The loaded plugin subscribes after the status changes, and a subscription never receives
+        // the current status, so `signedOut` reads no store. A renewal, at `reauthorizing`, is a
+        // request of the page, so it loads no code of the dialog.
+        context.session.status.subscribe((status) => {
+          if (status.status === 'signedOut') extend({ session: status.session })
+        })
+      }
+      // The first load's `signedOut` ends no session: the page's authorization at mount can still
+      // restore one, so the read below decides. Only the ends after the first load load the chunk.
+      if (context.session.status.get().status === 'pending') {
+        const stop = context.session.status.subscribe((status) => {
+          if (status.status === 'pending') return
+          stop()
+          follow()
+        })
+      } else follow()
       // A page that restores a live session shows no sign-in, so it loads no code of the dialog until
       // the session ends. A failed read loads it, since the page then shows a sign-in. An
       // authorization that runs, such as the one of `react` at mount, can restore a session or renew
@@ -157,23 +176,18 @@ export function plugin(): Dialog {
       void context.session.reload().then(
         async (session) => {
           if (session && !Session.expired(session)) return
-          if (session) {
-            await context.session.settled()
-            // Without an authorization, the instance can keep the expired session, which shows a
-            // sign-in.
-            const current = context.session.get()
-            if (current && !Session.expired(current)) return
-          }
+          // The page starts its mount authorization as it renders, after this read, so the chunk
+          // waits for the page first, as the loaded `dialog` plugin does.
+          await rendered()
+          await context.session.settled()
+          // Without an authorization, the instance can keep the expired session, which shows a
+          // sign-in.
+          const current = context.session.get()
+          if (current && !Session.expired(current)) return
           extend({ session })
         },
         () => extend(),
       )
-      // The loaded plugin subscribes after the status changes, and a subscription never receives the
-      // current status, so `signedOut` reads no store. A renewal, at `reauthorizing`, is a request
-      // of the page, so it loads no code of the dialog.
-      context.session.status.subscribe((status) => {
-        if (status.status === 'signedOut') extend({ session: status.session })
-      })
       return {}
     },
     // A sign-out closes the loaded plugin's sign-ins in progress. Before the load, none runs.
@@ -198,6 +212,22 @@ export function plugin(): Dialog {
 
 /** The actions of the dialog plugin. */
 type Actions = ReturnType<NonNullable<Dialog['actions']>>
+
+/**
+ * Resolves once the page finishes its load and its main thread is idle (within 1 second), so an
+ * authorization that runs at mount starts before the default dialog loads its chunk.
+ */
+async function rendered() {
+  if (document.readyState !== 'complete')
+    await new Promise((resolve) =>
+      window.addEventListener('load', resolve, { once: true }),
+    )
+  await new Promise<void>((resolve) => {
+    if (typeof requestIdleCallback === 'function')
+      requestIdleCallback(() => resolve(), { timeout: 1_000 })
+    else setTimeout(resolve, 0)
+  })
+}
 
 /**
  * Returns whether the browser reports whether anything covers an element, with IntersectionObserver
