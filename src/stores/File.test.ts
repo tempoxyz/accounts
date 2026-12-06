@@ -409,6 +409,204 @@ describe('Store.file', () => {
     await Fs.rm(directory, { force: true, recursive: true })
   })
 
+  test('behavior: a process that exits while it holds a lock removes its lock file', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'store.json')
+    // The process holds the lock of a key with a hold that never settles, such as a fill whose
+    // transaction was never signed, and exits once nothing else keeps it alive.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as File from './File.ts'",
+          `const store = File.create(${JSON.stringify(path)})`,
+          'const held = Promise.withResolvers()',
+          "void store.lock('key', () => { held.resolve(); return new Promise(() => {}) })",
+          'await held.promise',
+          "console.log((await import('node:fs')).readdirSync(" +
+            JSON.stringify(directory) +
+            ").filter((name) => name.endsWith('.lock')).length)",
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const held = await new Promise<string>((resolve, reject) => {
+      const child = ChildProcess.spawn(process.execPath, [
+        '--input-type=module',
+      ])
+      let stderr = ''
+      let stdout = ''
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString()
+      })
+      child.on('close', (code) => {
+        if (code === 0) resolve(stdout.trim())
+        else reject(new Error(stderr))
+      })
+      child.stdin.end(output.outputFiles[0]!.text)
+    })
+    const locks = (await Fs.readdir(directory)).filter((name) =>
+      name.endsWith('.lock'),
+    )
+    await Fs.rm(directory, { force: true, recursive: true })
+    // The process held one lock file before it exited, and left none.
+    expect({ held, locks }).toMatchInlineSnapshot(`
+      {
+        "held": "1",
+        "locks": [],
+      }
+    `)
+  })
+
+  test('behavior: a process that exits while it holds a lock that it took over from its own earlier hold removes the lock file', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'store.json')
+    // The first hold of the process goes stale, and a second hold of the same process takes its lock
+    // over. The first hold then ends, and the process exits during the second, which never settles.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Fs from 'node:fs'",
+          "import * as File from './File.ts'",
+          `const store = File.create(${JSON.stringify(path)})`,
+          `const directory = ${JSON.stringify(directory)}`,
+          'const first = Promise.withResolvers()',
+          'const firstHeld = Promise.withResolvers()',
+          "const done = store.lock('key', () => { firstHeld.resolve(); return first.promise })",
+          'await firstHeld.promise',
+          "const lock = Fs.readdirSync(directory).find((name) => name.endsWith('.lock'))",
+          'const past = new Date(Date.now() - 60_000)',
+          'Fs.utimesSync(directory + "/" + lock, past, past)',
+          'const secondHeld = Promise.withResolvers()',
+          "void store.lock('key', () => { secondHeld.resolve(); return new Promise(() => {}) })",
+          'await secondHeld.promise',
+          'first.resolve()',
+          'await done',
+          "console.log(Fs.readdirSync(directory).filter((name) => name.endsWith('.lock')).length)",
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const held = await new Promise<string>((resolve, reject) => {
+      const child = ChildProcess.spawn(process.execPath, [
+        '--input-type=module',
+      ])
+      let stderr = ''
+      let stdout = ''
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString()
+      })
+      child.on('close', (code) => {
+        if (code === 0) resolve(stdout.trim())
+        else reject(new Error(stderr))
+      })
+      child.stdin.end(output.outputFiles[0]!.text)
+    })
+    const locks = (await Fs.readdir(directory)).filter((name) =>
+      name.endsWith('.lock'),
+    )
+    await Fs.rm(directory, { force: true, recursive: true })
+    // The second hold held one lock file before the process exited, which left none.
+    expect({ held, locks }).toMatchInlineSnapshot(`
+      {
+        "held": "1",
+        "locks": [],
+      }
+    `)
+  })
+
+  test('behavior: a process that exits after another process took its lock over leaves that lock in place', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'store.json')
+    // The hold of the process never settles, and another process takes its lock over. The process
+    // then exits. A lock that the exit moved aside, even for a moment, would let a waiter of a third
+    // process create its own lock meanwhile, and moving it changes its status change time.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Fs from 'node:fs'",
+          "import * as File from './File.ts'",
+          `const store = File.create(${JSON.stringify(path)})`,
+          `const directory = ${JSON.stringify(directory)}`,
+          'const held = Promise.withResolvers()',
+          "void store.lock('key', () => { held.resolve(); return new Promise(() => {}) })",
+          'await held.promise',
+          "const lock = directory + '/' + Fs.readdirSync(directory).find((name) => name.endsWith('.lock'))",
+          'Fs.rmSync(lock)',
+          "Fs.writeFileSync(lock, 'successor', { flag: 'wx' })",
+          'const { ctimeNs, ino } = Fs.statSync(lock, { bigint: true })',
+          'console.log(JSON.stringify({ ctimeNs: String(ctimeNs), ino: String(ino) }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const before = await new Promise<string>((resolve, reject) => {
+      const child = ChildProcess.spawn(process.execPath, [
+        '--input-type=module',
+      ])
+      let stderr = ''
+      let stdout = ''
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString()
+      })
+      child.on('close', (code) => {
+        if (code === 0) resolve(stdout.trim())
+        else reject(new Error(stderr))
+      })
+      child.stdin.end(output.outputFiles[0]!.text)
+    })
+    const locks = await Promise.all(
+      (await Fs.readdir(directory))
+        .filter((name) => name.endsWith('.lock'))
+        .map(async (name) => {
+          const lock = Path.join(directory, name)
+          const { ctimeNs, ino } = await Fs.stat(lock, { bigint: true })
+          return {
+            content: await Fs.readFile(lock, 'utf8'),
+            untouched:
+              JSON.stringify({ ctimeNs: String(ctimeNs), ino: String(ino) }) ===
+              before,
+          }
+        }),
+    )
+    await Fs.rm(directory, { force: true, recursive: true })
+    // The lock of the other process stayed in place, and the exit never moved it.
+    expect(locks).toMatchInlineSnapshot(`
+      [
+        {
+          "content": "successor",
+          "untouched": true,
+        },
+      ]
+    `)
+  })
+
   test('behavior: sends one refresh for two processes on one file, whose Web Locks span one process', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
@@ -548,6 +746,50 @@ describe('Store.file', () => {
       ]
     `)
   }, 30_000)
+
+  test('behavior: an aborted signal ends the wait for the lock that another store of the file holds, which then runs no fn', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'store.json')
+    const first = File.create(path)
+    const second = File.create(path)
+    const events: string[] = []
+    const release = Promise.withResolvers<void>()
+    const holding = Promise.withResolvers<void>()
+    const held = first.lock!('session', async () => {
+      events.push('first start')
+      holding.resolve()
+      await release.promise
+      events.push('first end')
+    })
+    await holding.promise
+
+    const controller = new AbortController()
+    const waiting = second.lock!(
+      'session',
+      () => {
+        events.push('second start')
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    )
+    controller.abort(new Error('gave up'))
+    const error = await waiting.catch((error: Error) => error.message)
+    release.resolve()
+    await held
+    // A waiter that kept polling would take the lock once the first store ends it.
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect({ error, events }).toMatchInlineSnapshot(`
+      {
+        "error": "gave up",
+        "events": [
+          "first start",
+          "first end",
+        ],
+      }
+    `)
+  })
 
   test('behavior: lock removes the lock file of a relative path after its hold changes the working directory', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
