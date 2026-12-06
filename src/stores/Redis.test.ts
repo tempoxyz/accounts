@@ -4,6 +4,7 @@
  */
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
+import * as Path from 'node:path'
 import * as Util from 'node:util'
 import { Redis as IORedis } from 'ioredis'
 import { GenericContainer, Wait } from 'testcontainers'
@@ -892,6 +893,72 @@ describe('Store.redis', () => {
         ],
       }
     `)
+  }, 120_000)
+
+  test('behavior: a process whose hold never settles exits once nothing else keeps it alive', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const options = {
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    }
+    // The process holds the lock of a key with a hold that never settles, such as a fill whose
+    // transaction was never signed, and then quits its client.
+    const output = await Esbuild.build({
+      banner: {
+        js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+      },
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { Redis as IORedis } from 'ioredis'",
+          "import * as Redis from './Redis.ts'",
+          `const client = new IORedis(${JSON.stringify(options)})`,
+          'const store = Redis.create({ sendCommand: (args) => client.call(...args) })',
+          'const held = Promise.withResolvers()',
+          "void store.lock('key', () => { held.resolve(); return new Promise(() => {}) })",
+          'await held.promise',
+          'client.disconnect()',
+          "console.log('held')",
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    // The process prints once its hold runs. A process that still runs 5 seconds later is stopped.
+    const exited = await new Promise<boolean>((resolve, reject) => {
+      const child = ChildProcess.spawn(
+        process.execPath,
+        ['--input-type=module'],
+        {
+          cwd: Path.resolve(import.meta.dirname, '../..'),
+        },
+      )
+      let stderr = ''
+      let timer: ReturnType<typeof setTimeout> | undefined
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      child.stdout.on('data', () => {
+        timer ??= setTimeout(() => child.kill(), 5_000)
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (code === 0) resolve(true)
+        else if (timer) resolve(false)
+        else reject(new Error(stderr))
+      })
+      child.stdin.end(output.outputFiles[0]!.text)
+    })
+    await container.stop()
+
+    expect(exited).toMatchInlineSnapshot(`true`)
   }, 120_000)
 
   test('behavior: sends one refresh for two processes on one Redis, whose Web Locks span one process', async () => {

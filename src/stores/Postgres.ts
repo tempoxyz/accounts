@@ -4,6 +4,7 @@
  */
 import { createActor } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
+import * as Clock from '../internal/Clock.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 import * as Redis from './Redis.js'
@@ -233,6 +234,8 @@ export function create(
               },
             },
           }),
+          // The renewals keep no process alive, as those of `Store.redis`.
+          { clock: Clock.unref },
         ).start()
         // The check reads the lease on the database's clock. A lease that ended never returns to the
         // hold, since a renewal extends only a live lease and a new hold writes its own token. So a

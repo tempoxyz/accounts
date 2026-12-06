@@ -57,6 +57,7 @@ import * as AccessKey_internal from '../internal/AccessKey.js'
 import type * as Actions_accounts from '../internal/Actions.js'
 import * as Api from '../internal/Api.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
+import * as Clock from '../internal/Clock.js'
 import * as InternalSession from '../internal/Session.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as GuestKey from '../internal/GuestKey.js'
@@ -879,7 +880,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   actors: { lock: machines.locked(locks, `${name}:hold`) },
                 })
               : machines.hold,
-            { clock: unrefClock, input: { shared: !!locks } },
+            { clock: Clock.unref, input: { shared: !!locks } },
           ).start()
         // The oldest hold goes first, so a long-running backend holds a bounded set.
         if (!filling.has(name) && filling.size >= registeredLimit)
@@ -3987,20 +3988,6 @@ const signLimit = 1_000
  * send, each at their limits. Another process ends the store's lock of a hold by then.
  */
 const holdLimit = 2 * turnLimit + signLimit
-
-/**
- * The clock of the hold machines, whose timers keep no process alive, such as a CLI that exits
- * after its last send. A fill that waits on a hold keeps the process alive with its own wait.
- */
-const unrefClock = {
-  clearTimeout: (id: unknown) =>
-    clearTimeout(id as ReturnType<typeof setTimeout>),
-  setTimeout(fn: (...args: unknown[]) => void, timeout: number) {
-    const timer = setTimeout(fn, timeout)
-    ;(timer as { unref?: () => void }).unref?.()
-    return timer
-  },
-}
 
 /** The turn of a payment whose transaction carries the authorization of a registration. */
 type Turn = {

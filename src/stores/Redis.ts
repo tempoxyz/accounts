@@ -10,6 +10,7 @@ import {
   setup,
 } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
+import * as Clock from '../internal/Clock.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 
@@ -142,6 +143,9 @@ export function create(client: create.Client): Store.Store {
           },
         },
       }),
+      // The renewals keep no process alive, such as a CLI whose last fill was never signed, so the
+      // process exits once `fn` waits on nothing else, and its lease expires within `lease`.
+      { clock: Clock.unref },
     ).start()
     try {
       return await fn()

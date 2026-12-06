@@ -3,6 +3,9 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import * as Esbuild from 'esbuild'
+import * as ChildProcess from 'node:child_process'
+import * as Path from 'node:path'
 import { Bytes, Hash, WebCryptoP256 } from 'ox'
 import postgres from 'postgres'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -544,6 +547,61 @@ describe('Store.postgres', () => {
         "ran": false,
       }
     `)
+  })
+
+  test('behavior: a process whose hold never settles exits once nothing else keeps it alive', async () => {
+    // The process holds the lock of a key with a hold that never settles, such as a fill whose
+    // transaction was never signed, and then closes its database.
+    const output = await Esbuild.build({
+      bundle: true,
+      external: ['@electric-sql/pglite'],
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { PGlite } from '@electric-sql/pglite'",
+          "import * as Postgres from './Postgres.ts'",
+          'const database = new PGlite()',
+          'const store = Postgres.create({ query: (text, values) => database.query(text, [...values]) })',
+          'const held = Promise.withResolvers()',
+          "void store.lock('session', () => { held.resolve(); return new Promise(() => {}) })",
+          'await held.promise',
+          'await database.close()',
+          "console.log('held')",
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    // The process prints once its hold runs. A process that still runs 5 seconds later is stopped.
+    const exited = await new Promise<boolean>((resolve, reject) => {
+      const child = ChildProcess.spawn(
+        process.execPath,
+        ['--input-type=module'],
+        {
+          cwd: Path.resolve(import.meta.dirname, '../..'),
+        },
+      )
+      let stderr = ''
+      let timer: ReturnType<typeof setTimeout> | undefined
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      child.stdout.on('data', () => {
+        timer ??= setTimeout(() => child.kill(), 5_000)
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (code === 0) resolve(true)
+        else if (timer) resolve(false)
+        else reject(new Error(stderr))
+      })
+      child.stdin.end(output.outputFiles[0]!.text)
+    })
+
+    expect(exited).toMatchInlineSnapshot(`true`)
   })
 
   test('behavior: a replica that waits for the lock of another replica sends one query per attempt', async () => {
