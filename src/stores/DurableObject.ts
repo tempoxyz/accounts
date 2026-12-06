@@ -15,7 +15,8 @@ import type * as Store from '../Store.js'
  * `lock` and a `connect` in memory: the instances on one store send one refresh, and a sign-out of
  * one empties the session of the others at once. The store sets `local`, since only the object
  * reads its storage, so an instance's `session.refresh` that Tempo ID refuses throws after one
- * request. Create one store for each object, such as in a field of its class.
+ * request. A Durable Object's storage refuses a `CryptoKey`, so the store keeps a guest account's
+ * key pair as a P256 private key. Create one store for each object, such as in a field of its class.
  *
  * @example
  * ```ts

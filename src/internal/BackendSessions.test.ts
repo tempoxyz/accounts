@@ -161,6 +161,21 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test('keeps the latest logout token issue of a `sid` that two instances on one store close at the same time', async () => {
+    const store = Store.memory()
+    const [a, b] = [replica(store), replica(store)]
+    const issuedAt = 1_800_000_000_000
+
+    await Promise.all([
+      a.close({ issuedAt, sid: 'sid' }),
+      b.close({ issuedAt: issuedAt - 60_000, sid: 'sid' }),
+    ])
+
+    expect(
+      await store.getItem('tempo-id:logout-issued-at:sid'),
+    ).toMatchInlineSnapshot(`1800000000000`)
+  })
+
   test('opens the index of a `sid` 20 minutes after its close, also while a kept session holds it', async () => {
     const store = Store.memory()
     const [a, b] = [replica(store), replica(store)]
@@ -212,6 +227,10 @@ describe('BackendSessions.create', () => {
       async setItem(key, value, options) {
         writes.push(key)
         return memory.setItem(key, value, options)
+      },
+      async update(key, fn) {
+        writes.push(key)
+        return memory.update!(key, fn)
       },
     })
 

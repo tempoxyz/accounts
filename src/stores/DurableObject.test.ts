@@ -101,6 +101,54 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: the first guest session creates the guest account, whose key pair the store keeps and signs with', async () => {
+    const { result } = await run([
+      "const Guest = await import('../actions/guest.ts')",
+      'const accounts = Accounts.create({',
+      '  chain: 4217,',
+      "  clientId: 'cli:guest-example',",
+      '  store,',
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const session = await Guest.session(accounts.config).catch((error) => error)',
+      "if (session instanceof Error) return Response.json({ error: session.name + ': ' + session.message })",
+      'const restored = await Guest.session(accounts.config)',
+      "const signature = await Guest.account(accounts.config, { session }).sign({ hash: '0x' + '11'.repeat(32) })",
+      'return Response.json({ restored: restored.address === session.address, signature: typeof signature })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "restored": true,
+        "signature": "string",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: a guest session on the storage of a store that other parties read rejects with `DataCloneError`, and keeps no P256 private key', async () => {
+    const { result } = await run([
+      "const Guest = await import('../actions/guest.ts')",
+      "const Store = await import('../Store.ts')",
+      'const shared = Store.from({ ...store, local: false })',
+      'const accounts = Accounts.create({',
+      '  chain: 4217,',
+      "  clientId: 'cli:guest-example',",
+      '  store: shared,',
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const error = await Guest.session(accounts.config).then(() => undefined, (error) => error)',
+      'const entries = [...(await this.ctx.storage.list()).values()]',
+      'return Response.json({ error: error?.name, p256: JSON.stringify(entries).includes("p256") })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "error": "DataCloneError",
+        "p256": false,
+      }
+    `)
+  }, 30_000)
+
   test('behavior: lock runs a second call of a key after the first settles, in a runtime without Web Locks', async () => {
     const { result } = await run([
       'const order = []',

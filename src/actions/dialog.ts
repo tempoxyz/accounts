@@ -40,6 +40,7 @@ import {
   resources,
 } from '../internal/Request.js'
 import * as Popup from '../internal/Popup.js'
+import * as PopupWindow from '../internal/PopupWindow.js'
 import * as Sheet from '../internal/Sheet.js'
 import type { Store } from '../Store.js'
 import * as Funding from './funding.js'
@@ -217,6 +218,9 @@ export declare namespace preload {
  * - `popup` opens Tempo ID's pages in a popup window, with `display=popup`, so they show compact
  *   screens. An access key may exceed the headless ceiling, since the approval page shows it.
  *
+ * A preloaded frame that failed to load, such as after a dropped connection, closes, and the call
+ * loads a new frame in its place.
+ *
  * The page must be on the origin of the redirect URI, since the callback reaches the page only on
  * that origin. Outside a secure context, `iframe` signs in with `popup`. A page on `http:`, such as
  * `http://localhost`, signs in with `popup` too, unless Tempo ID is on `http:` itself, such as a
@@ -292,32 +296,42 @@ export async function signIn(
       let session: PageSession.Siwe | undefined
       // The verification runs within the sign-in, so a later sign-in, the signal, or a close of the
       // dialog ends it too.
-      await sign(auth, {
-        crossOriginOpenerPolicy,
-        message: (ended) => siweChallenge(auth, { basePath, signal: ended }),
-        mode,
-        redirectUri,
-        async settle(signed, ended) {
-          session = await siweVerify(auth, {
-            ...signed,
-            basePath,
-            signal: ended,
-          })
-        },
-        signal,
-        timeout,
-      })
+      await sign(
+        auth,
+        PopupWindow.attach(
+          {
+            crossOriginOpenerPolicy,
+            message: (ended) =>
+              siweChallenge(auth, { basePath, signal: ended }),
+            mode,
+            redirectUri,
+            async settle(signed, ended) {
+              session = await siweVerify(auth, {
+                ...signed,
+                basePath,
+                signal: ended,
+              })
+            },
+            signal,
+            timeout,
+          },
+          PopupWindow.read(options),
+        ),
+      )
       return session!
     }
     const { authorization } = await authorize<undefined, PageSession.TempoId>(
       auth,
-      {
-        backend: { basePath },
-        mode,
-        redirectUri,
-        signal,
-        timeout,
-      },
+      PopupWindow.attach(
+        {
+          backend: { basePath },
+          mode,
+          redirectUri,
+          signal,
+          timeout,
+        },
+        PopupWindow.read(options),
+      ),
     )
     return authorization
   }
@@ -429,22 +443,28 @@ async function sign(
       signature: challengeSignature!,
     }
   }
-  const result = (await signInPage(auth, {
-    ...rest,
-    challenge:
-      typeof source === 'string'
-        ? source
-        : async (signal) => (message = await source(signal)),
-    // The signature keeps no token, so the request names no resource and keeps the frame.
-    resource: [],
-    scope: auth.scope
-      .split(' ')
-      .filter((entry) => entry !== 'offline_access')
-      .join(' '),
-    settle:
-      settle &&
-      ((authorization, signal) => settle(signed(authorization), signal)),
-  })) as Authorization
+  const result = (await signInPage(
+    auth,
+    PopupWindow.attach(
+      {
+        ...rest,
+        challenge:
+          typeof source === 'string'
+            ? source
+            : async (signal) => (message = await source(signal)),
+        // The signature keeps no token, so the request names no resource and keeps the frame.
+        resource: [],
+        scope: auth.scope
+          .split(' ')
+          .filter((entry) => entry !== 'offline_access')
+          .join(' '),
+        settle:
+          settle &&
+          ((authorization, signal) => settle(signed(authorization), signal)),
+      },
+      PopupWindow.read(options),
+    ),
+  )) as Authorization
   return signed(result)
 }
 
@@ -471,84 +491,131 @@ async function authorize<
     timeout = 10_000,
     ...rest
   } = options
-  signal?.throwIfAborted()
-  cancel?.throwIfAborted()
-  // Tempo ID redeems the code and posts the authorization, unless the page severs the popup's
-  // opener, which then receives nothing, or the instance binds its tokens with DPoP, whose proof
-  // only the page signs. A pushed request and a funding hint redeem on the page too, since Tempo ID
-  // keeps no seed in a push and seals a funded code into the deposit page's state. The backend
-  // redeems the code of its own request, which it never pushes.
-  const pushed = !backend && pushes(auth)
-  const responseMode = (() => {
-    if (backend || crossOriginOpenerPolicy || auth.dpop) return undefined
-    if (pushed || rest.funding) return undefined
-    return 'web_message' as const
-  })()
+  const taken = PopupWindow.take(options)
+  const reserved = retried ? undefined : taken
+  let handed = false
+  const { actor, entry, mode, popup, prompt, redirectUri, responseMode } =
+    (() => {
+      try {
+        signal?.throwIfAborted()
+        cancel?.throwIfAborted()
+        // Tempo ID redeems the code and posts the authorization, unless the page severs the popup's
+        // opener, which then receives nothing, or the instance binds its tokens with DPoP, whose proof
+        // only the page signs. A pushed request and a funding hint redeem on the page too, since Tempo ID
+        // keeps no seed in a push and seals a funded code into the deposit page's state. The backend
+        // redeems the code of its own request, which it never pushes.
+        const pushed = !backend && pushes(auth)
+        const responseMode = (() => {
+          if (backend || crossOriginOpenerPolicy || auth.dpop) return undefined
+          if (pushed || rest.funding) return undefined
+          return 'web_message' as const
+        })()
 
-  // The mode is chosen before the first `await`, so a popup still opens within the gesture. Tempo
-  // ID lets only the redirect URI's origin frame the sign-in, and only in a secure context. A page
-  // on `http:`, such as `http://localhost`, is one, but signs in with a popup for a Tempo ID on
-  // `https:`, as `Popup.http` describes. A browser without IntersectionObserver v2 cannot show
-  // that nothing covers the frame, so only a frame that Tempo ID trusts, as its loaded page
-  // reports, signs in there. The frame takes the
-  // request's own parameters, so an instance that pushes them signs in with a popup. Buy MACH on iOS
-  // and iPadOS runs Apple Pay, which no frame runs, and a popup opens only within the gesture, so a
-  // request with such a funding hint signs in with a popup, whose own pages show the deposit page.
-  const redirectUri =
-    rest.redirectUri ?? auth.redirectUri ?? `${window.location.origin}/`
-  // A popup's callback page posts on a channel of its own origin, which no page of another origin
-  // receives.
-  if (new URL(redirectUri).origin !== window.location.origin)
-    throw new OriginError({ origin: window.location.origin, redirectUri })
-  // A refused expiry or funding hint throws before the popup or the dialog opens, as it does before
-  // any request.
-  if (rest.accessKey) permissions(auth, { accessKey: rest.accessKey })
-  fundingParameters(rest.funding)
-  // The page takes clicks while a popup is open, and until a frame's dialog shows, so a sign-in in
-  // either mode ends when the next one starts.
-  const actor = slot(auth)
-  actor.send({ type: 'replace' })
-  // Without a connection, the frame and the popup load no page of Tempo ID, so the dialog would
-  // offer a popup at its timeout that fails too. The call fails as a request without a response,
-  // after the checks of its options and after it replaced the pending sign-in.
-  if (navigator.onLine === false)
-    throw new RequestError({
-      code: 'server_error',
-      message:
-        'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
-      status: 0,
-    })
-  const entry = machines.entry(actor.getSnapshot())
-  const mode =
-    requested === 'iframe' &&
-    !(
-      rest.funding &&
-      Popup.coinflow({
-        ...rest.funding,
-        chainId: auth.chainId,
-      })
-    ) &&
-    !pushed &&
-    framed(auth, { redirectUri }) &&
-    // A frame issues tokens for a registered resource only if its loaded page reports it. An older
-    // Tempo ID's frame sets the request's resource to its own origin, so a popup issues them there.
-    Sheet.machines.frames({
-      resource: resources(auth, rest).length > 0,
-      resources: entry?.sheet.resources(),
-      trusted: entry?.sheet.trusted(),
-      visibility: visibility(),
-    })
-      ? 'iframe'
-      : 'popup'
+        // The mode is chosen before the first `await`, so a popup still opens within the gesture. Tempo
+        // ID lets only the redirect URI's origin frame the sign-in, and only in a secure context. A page
+        // on `http:`, such as `http://localhost`, is one, but signs in with a popup for a Tempo ID on
+        // `https:`, as `Popup.http` describes. A browser without IntersectionObserver v2 cannot show
+        // that nothing covers the frame, so only a frame that Tempo ID trusts, as its loaded page
+        // reports, signs in there. The frame takes the
+        // request's own parameters, so an instance that pushes them signs in with a popup. Buy MACH on iOS
+        // and iPadOS runs Apple Pay, which no frame runs, and a popup opens only within the gesture, so a
+        // request with such a funding hint signs in with a popup, whose own pages show the deposit page.
+        const redirectUri =
+          rest.redirectUri ?? auth.redirectUri ?? `${window.location.origin}/`
+        // A popup's callback page posts on a channel of its own origin, which no page of another origin
+        // receives.
+        if (new URL(redirectUri).origin !== window.location.origin)
+          throw new OriginError({ origin: window.location.origin, redirectUri })
+        // A refused expiry or funding hint throws before the popup or the dialog opens, as it does before
+        // any request.
+        if (rest.accessKey) permissions(auth, { accessKey: rest.accessKey })
+        fundingParameters(rest.funding)
+        // The page takes clicks while a popup is open, and until a frame's dialog shows, so a sign-in in
+        // either mode ends when the next one starts.
+        const actor = slot(auth)
+        actor.send({ type: 'replace' })
+        // Without a connection, the frame and the popup load no page of Tempo ID, so the dialog would
+        // offer a popup at its timeout that fails too. The call fails as a request without a response,
+        // after the checks of its options and after it replaced the pending sign-in.
+        if (navigator.onLine === false)
+          throw new RequestError({
+            code: 'server_error',
+            message:
+              'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.',
+            status: 0,
+          })
+        const entry = machines.entry(actor.getSnapshot())
+        const mode =
+          requested === 'iframe' &&
+          !(
+            rest.funding &&
+            Popup.coinflow({
+              ...rest.funding,
+              chainId: auth.chainId,
+            })
+          ) &&
+          !pushed &&
+          framed(auth, { redirectUri }) &&
+          // A frame issues tokens for a registered resource only if its loaded page reports it. An older
+          // Tempo ID's frame sets the request's resource to its own origin, so a popup issues them there.
+          Sheet.machines.frames({
+            resource: resources(auth, rest).length > 0,
+            resources: entry?.sheet.resources(),
+            trusted: entry?.sheet.trusted(),
+            visibility: visibility(),
+          })
+            ? 'iframe'
+            : 'popup'
+        const prompt = machines.prompts({
+          activated: Popup.activated(),
+          mode,
+          requested,
+          reserved,
+          retried,
+        })
+        if (prompt)
+          return {
+            actor,
+            entry,
+            mode,
+            popup: undefined,
+            prompt,
+            redirectUri,
+            responseMode,
+          }
+        if (mode !== 'popup')
+          return {
+            actor,
+            entry,
+            mode,
+            popup: undefined,
+            prompt: false,
+            redirectUri,
+            responseMode,
+          }
+        handed = true
+        const popup =
+          reserved !== undefined
+            ? reserved.popup
+            : Popup.openPopup('about:blank')
+        return {
+          actor,
+          entry,
+          mode,
+          popup,
+          prompt: false,
+          redirectUri,
+          responseMode,
+        }
+      } finally {
+        if (!handed) reserved?.popup.close()
+      }
+    })()
 
   // Outside a gesture, such as after a failed transaction or for a retry, a popup blocker refuses
   // the popup that `iframe` falls back to, so a dialog offers it, and the user's click on Continue
   // starts the sign-in again. The offer holds the dialog's token, so a later sign-in replaces it.
-  if (
-    (requested !== 'popup' || retried) &&
-    mode === 'popup' &&
-    !Popup.activated()
-  )
+  if (prompt)
     return await new Promise((resolve, reject) => {
       actor.send({ type: 'start' })
       const call = actor.getSnapshot().context.call ?? 0
@@ -596,9 +663,6 @@ async function authorize<
       cancel?.addEventListener('abort', cancelOffer, { once: true })
     })
 
-  // A popup blocker accepts `window.open` only within the gesture, so the popup opens blank before
-  // the first `await`, and navigates once the URL is ready.
-  const popup = mode === 'popup' ? Popup.openPopup('about:blank') : undefined
   if (popup === null) throw new BlockedError()
   // A later sign-in replaces this one from the start, while its request still builds, and closes
   // the blank popup before it navigates.
@@ -659,14 +723,26 @@ async function authorize<
   // The sign-in takes the preloaded frame of the same redirect URI, and keeps it loaded for the next
   // sign-in once it settles. A frame of another redirect URI closes, and so does one that the page
   // removed, such as when a framework mounts into the body after the client preloads it, or one
-  // in a scheme that the page no longer declares.
-  const reused =
-    mode === 'iframe' &&
-    entry?.redirectUri === redirectUri &&
-    entry.sheet.connected()
-      ? entry.sheet
-      : undefined
-  if (entry) actor.send({ reuse: reused !== undefined, type: 'take' })
+  // in a scheme that the page no longer declares. A frame that failed to load closes once, such as
+  // after a dropped connection at the page's load, so the sign-in loads a new frame in its place.
+  // A page whose frames always fail to load, such as one whose CSP refuses Tempo ID, keeps each
+  // later failed frame, so the dialog offers the popup at the click.
+  // The machine decides, and emits `taken` synchronously within `send`.
+  let reused: Sheet.create.ReturnType | undefined
+  if (entry) {
+    const subscription = actor.on('taken', (event) => {
+      if (event.reuse) reused = entry.sheet
+    })
+    actor.send({
+      failed: entry.sheet.failure() === 'unavailable',
+      fits:
+        mode === 'iframe' &&
+        entry.redirectUri === redirectUri &&
+        entry.sheet.connected(),
+      type: 'take',
+    })
+    subscription.unsubscribe()
+  }
 
   const store = items(auth)
   let broadcast: BroadcastChannel | undefined
@@ -1527,8 +1603,15 @@ export namespace machines {
         call: context.calls + 1,
         calls: context.calls + 1,
       })),
+      /** Holds that a sign-in replaced a frame that failed to load, which none does again. */
+      reload: assign({ reloaded: true }),
       /** Releases the preloaded frame, which a sign-in owns or closed. */
       take: assign({ entry: undefined }),
+      /** Emits `taken`, with whether the sign-in shows the preloaded frame. */
+      taken: emit((_, params: { reuse: boolean }) => ({
+        reuse: params.reuse,
+        type: 'taken' as const,
+      })),
     },
     guards: {
       /** Whether the sign-in that ended kept its frame loaded for the next one. */
@@ -1536,8 +1619,19 @@ export namespace machines {
       /** Whether the sign-in that ended still holds the dialog. */
       owned: ({ context, event }) =>
         event.type === 'end' && event.call === context.call,
+      /**
+       * Whether the sign-in closes a frame that failed to load, to load a new one in its place. A
+       * sign-in does so once, so a page whose frames always fail offers the popup at later clicks.
+       * Only a frame that the sign-in would show counts: a popup sign-in, or one of another redirect
+       * URI, closes the frame without loading a new one in its place.
+       */
+      reload: ({ context, event }) =>
+        event.type === 'take' &&
+        event.failed &&
+        event.fits &&
+        !context.reloaded,
       /** Whether the sign-in shows the preloaded frame. */
-      reuse: ({ event }) => event.type === 'take' && event.reuse,
+      reuse: ({ event }) => event.type === 'take' && event.fits,
     },
     types: {
       context: {} as machines.dialog.Context,
@@ -1545,7 +1639,13 @@ export namespace machines {
       events: {} as machines.dialog.Event,
     },
   }).createMachine({
-    context: { call: undefined, calls: 0, entry: undefined, queued: undefined },
+    context: {
+      call: undefined,
+      calls: 0,
+      entry: undefined,
+      queued: undefined,
+      reloaded: false,
+    },
     id: 'dialog',
     states: {
       call: {
@@ -1584,8 +1684,29 @@ export namespace machines {
                 target: 'preloaded',
               },
               take: [
-                { actions: 'take', guard: 'reuse', target: 'empty' },
-                { actions: ['close', 'take'], target: 'empty' },
+                {
+                  actions: [
+                    'close',
+                    'reload',
+                    'take',
+                    { params: { reuse: false }, type: 'taken' },
+                  ],
+                  guard: 'reload',
+                  target: 'empty',
+                },
+                {
+                  actions: ['take', { params: { reuse: true }, type: 'taken' }],
+                  guard: 'reuse',
+                  target: 'empty',
+                },
+                {
+                  actions: [
+                    'close',
+                    'take',
+                    { params: { reuse: false }, type: 'taken' },
+                  ],
+                  target: 'empty',
+                },
               ],
             },
           },
@@ -1620,6 +1741,11 @@ export namespace machines {
       entry: Entry | undefined
       /** The options of a preload that waits for the sign-in that holds the dialog, if any. */
       queued: Entry['options'] | undefined
+      /**
+       * Whether a sign-in closed a preloaded frame that failed to load, to load a new one in its
+       * place. No later sign-in does so again.
+       */
+      reloaded: boolean
     }
 
     /** An event of the machine. */
@@ -1657,19 +1783,28 @@ export namespace machines {
           type: 'start'
         }
       | {
-          /** Whether the sign-in shows the preloaded frame, which it then owns, or closes it. */
-          reuse: boolean
-          /** A sign-in takes the preloaded frame. */
+          /** Whether the preloaded frame failed to load, as opposed to a page that asked for a popup. */
+          failed: boolean
+          /** Whether the frame can show the sign-in: its redirect URI, its scheme, and the page hold it. */
+          fits: boolean
+          /** A sign-in takes the preloaded frame, which it then shows and owns, or closes. */
           type: 'take'
         }
 
     /** An event that the machine emits. */
-    export type Emitted = {
-      /** The token of the sign-in that the next one replaced. */
-      call: number
-      /** A later sign-in replaced the sign-in of `call`, which rejects. */
-      type: 'replaced'
-    }
+    export type Emitted =
+      | {
+          /** The token of the sign-in that the next one replaced. */
+          call: number
+          /** A later sign-in replaced the sign-in of `call`, which rejects. */
+          type: 'replaced'
+        }
+      | {
+          /** Whether the sign-in shows the preloaded frame, or closed it. */
+          reuse: boolean
+          /** A sign-in took the preloaded frame. */
+          type: 'taken'
+        }
 
     /** A running instance of {@link machine}. */
     export type Actor = XStateActor<typeof dialog>
@@ -1722,8 +1857,42 @@ export namespace machines {
     return snapshot.matches({ call: 'running' })
   }
 
+  /** Returns whether a sign-in replaced a preloaded frame that failed to load, which none does again. */
+  export function reloaded(snapshot: machines.dialog.Snapshot) {
+    return snapshot.context.reloaded
+  }
+
   /** Returns the preloaded frame, or `undefined` without one. */
   export function entry(snapshot: machines.dialog.Snapshot) {
     return snapshot.context.entry
+  }
+
+  /**
+   * Returns whether an authorization that resolved to `popup` offers a Continue prompt instead of
+   * opening a popup directly: no open popup was reserved ahead of time, the call fell back to a
+   * popup implicitly (or is retrying), and the page no longer holds user activation.
+   */
+  export function prompts(options: machines.prompts.Options): boolean {
+    return (
+      !options.reserved &&
+      (options.requested !== 'popup' || Boolean(options.retried)) &&
+      options.mode === 'popup' &&
+      !options.activated
+    )
+  }
+
+  export declare namespace prompts {
+    type Options = {
+      /** Whether the page still holds user activation. */
+      activated: boolean
+      /** The resolved presentation mode. */
+      mode: 'iframe' | 'popup'
+      /** The caller's requested mode, if any. */
+      requested: 'iframe' | 'popup' | undefined
+      /** The popup reserved ahead of time, if any. */
+      reserved: PopupWindow.Reserved | undefined
+      /** Whether this attempt retries after a failed frame or popup. */
+      retried?: boolean | undefined
+    }
   }
 }
