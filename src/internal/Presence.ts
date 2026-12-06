@@ -60,12 +60,7 @@ export function read(
     }
   })()
   if (cookie === undefined) return undefined
-  const names = cookie
-    .split(';')
-    .map((entry) => entry.slice(0, entry.indexOf('=')).trim())
-  return BackendCookie.hints.some((name) => names.includes(name))
-    ? 'present'
-    : 'absent'
+  return BackendCookie.hinted(cookie) ? 'present' : 'absent'
 }
 
 export declare namespace read {

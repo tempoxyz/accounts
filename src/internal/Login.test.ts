@@ -37,9 +37,15 @@ describe('Login.redirect', () => {
       navigation: status(navigation, { cookie: 'theme=dark' }),
       navigationWithoutCookies: status(navigation),
       noMetadataApi: status({ accept: 'application/json' }),
+      noMetadataHtmlRefused: status({
+        accept: 'application/json, text/html;q=0',
+      }),
       noMetadataPage: status({ accept: 'Text/HTML,application/xhtml+xml' }),
       post: status(navigation, { method: 'POST' }),
       presence: status(navigation, { cookie: 'tempo-id-signed-in=x' }),
+      presenceWithoutValue: status(navigation, {
+        cookie: 'tempo-id-signed-inX',
+      }),
       suffixOfPresence: status(navigation, {
         cookie: 'my-tempo-id-signed-in=x',
       }),
@@ -51,9 +57,11 @@ describe('Login.redirect', () => {
         "navigation": 302,
         "navigationWithoutCookies": 302,
         "noMetadataApi": undefined,
+        "noMetadataHtmlRefused": undefined,
         "noMetadataPage": 302,
         "post": undefined,
         "presence": undefined,
+        "presenceWithoutValue": 302,
         "suffixOfPresence": 302,
       }
     `)
