@@ -883,8 +883,9 @@ declare namespace finish {
  * `Login.redirect` of `accounts/hint`.
  *
  * Call it only for a browser without a Tempo ID session, such as after an `Actions.authorize` that
- * returned `undefined` with no hint cookie. A refusal that needs a passkey ceremony, such as
- * `webauthn_required`, holds a session, so the sign-in would return to the same refusal.
+ * returned `undefined`. A refusal that needs a passkey ceremony, such as `webauthn_required`, holds a
+ * session, so `Actions.authorize` throws it, and the sign-in would return to the same refusal. A hint
+ * cookie can outlive the session, so it never decides.
  *
  * The page leaves with `location.replace`, so Back from the sign-in page skips the page that left.
  *
@@ -892,11 +893,8 @@ declare namespace finish {
  *
  * @example
  * ```ts
- * import { Login } from 'accounts/hint'
- *
- * // A browser with a hint cookie holds a session, so an `undefined` there needs a passkey ceremony.
- * if (!(await Actions.authorize(auth)) && !Login.hinted(document.cookie))
- *   Actions.redirect.login(auth)
+ * // `undefined` means no Tempo ID session. A refusal that needs a ceremony throws.
+ * if (!(await Actions.authorize(auth))) Actions.redirect.login(auth)
  * ```
  */
 export function login(auth: Config, options: login.Options = {}): void {
