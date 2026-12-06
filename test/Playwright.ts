@@ -582,9 +582,9 @@ export declare namespace popup {
 }
 
 /**
- * Waits, with no user gesture, until the dialog on `page` shows a prompt, and returns its text. A
- * spec reads the prompt of an action that decides after a wait with this, since `prompt` holds a
- * gesture, within which the action opens a popup in place of the prompt.
+ * Waits, with no user gesture, until the dialog on `page` shows a prompt, and returns its text.
+ * Playwright's own reads hold a gesture, within which an action opens a popup in place of the
+ * prompt. So a spec reads the prompt of an action that decides after a wait with this.
  */
 export async function offered(page: Page) {
   const expression = `document.querySelector('dialog[data-tempo-id-dialog][open]:not([data-closing])')?.textContent ?? ''`

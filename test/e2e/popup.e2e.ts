@@ -552,7 +552,7 @@ test.describe('popup', () => {
     })
 
     try {
-      // The access key names its token by address, with a limit in base units, so no later sign-in
+      // The access key names its token by address, with a limit in base units. So no later sign-in
       // waits for the chunk's token list before it replaces an earlier one.
       await page.goto(
         Web.url({
