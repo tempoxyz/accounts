@@ -3384,17 +3384,23 @@ export function create<
                 (Api.page() === undefined &&
                   (context.config.redirectUri === undefined ||
                     Callback.native(context.config.redirectUri))))
-            // If another instance on the store authorizes, such as another tab, the read waits for
-            // its session in the authorization's Web Lock, as a read that authorizes does.
-            const contended = unauthorized && (await session.contended())
             // An authorization that runs now, such as `accounts.authorize` beside a sign-in, sets
             // the session that the read returns, so a read without a session waits for it, in place
             // of a second authorization.
-            if (!reauthorize || (unauthorized && !contended)) {
+            if (!reauthorize || unauthorized) {
               await restore()
               const loaded = await context.session.load()
-              if (loaded || !(await context.session.settled())) return loaded
-              return await context.session.load()
+              if (loaded) return loaded
+              if (await context.session.settled())
+                return await context.session.load()
+              // If another instance on the store authorizes, such as another tab, the read waits for
+              // its session in the authorization's Web Lock, as a read that authorizes does. The
+              // check follows the read of the store, as the lock's request does there.
+              if (!unauthorized || !(await session.contended()))
+                return undefined
+              return await context.session.authorize(() =>
+                context.session.load(),
+              )
             }
 
             const fn = (() => {
@@ -3453,7 +3459,6 @@ export function create<
               if (loaded) return loaded
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
               if (await session.signedOut()) return undefined
-              if (unauthorized) return undefined
               return await fn()
             })
           })

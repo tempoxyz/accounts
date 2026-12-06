@@ -4261,19 +4261,20 @@ describe('session.get', () => {
     const restoring = create()
     const gate = Promise.withResolvers<void>()
 
-    // The first instance, such as another tab, holds its authorization until the gate opens.
+    // The first instance, such as another tab, holds its authorization until the gate opens. The
+    // second starts together with it, before the first requests its Web Lock.
     const authorized = authorizing.session.get({
       reauthorize: async () => {
         await gate.promise
         return await authorizing.local.signIn()
       },
     })
+    const restored = restoring.session.get({ reauthorize: true })
     await expect
       .poll(async () =>
-        (await navigator.locks.query()).held?.map((lock) => lock.name),
+        (await navigator.locks.query()).pending?.map((lock) => lock.name),
       )
       .toContain(`${name}:authorize`)
-    const restored = restoring.session.get({ reauthorize: true })
     gate.resolve()
     const [a, b] = await Promise.all([authorized, restored])
 
