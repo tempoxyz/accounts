@@ -19,6 +19,12 @@ const url = `${Apps.web.url}${Apps.web.paths.dialog}`
 /** The URL of the dialog page whose `useSession` authorizes nothing at a mount. */
 const passive = `${url}?reauthorize=0`
 
+/**
+ * A state cookie of a handoff to Tempo ID's sign-in, whose sign-in Tempo ID holds no record of. The
+ * suite's Tempo ID has no site, so no authorization sends it.
+ */
+const handoffCookie = `__Host-tempo-id-login.0=${'a'.repeat(43)}; Path=/; Secure; SameSite=Lax`
+
 /** The URL of Tempo ID's token endpoint. */
 const tokenUrl = `${TempoId.url}/oauth2/token`
 
@@ -785,6 +791,61 @@ test.describe('useSession', () => {
       expect(requests).toEqual([])
       await capture('reloaded')
     })
+  })
+
+  test('stays signed out at a page load after a sign-out of the app alone that a handoff state preceded', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+
+    await test.step('signs out of the app alone over a handoff state', async () => {
+      await page.evaluate((cookie) => {
+        document.cookie = cookie
+      }, handoffCookie)
+      await Playwright.run(page, { name: 'Sign out' })
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(await page.evaluate(() => document.cookie)).not.toContain(
+        '__Host-tempo-id-login.',
+      )
+    })
+
+    await test.step('requests no token at the next page load', async () => {
+      const requests = grants(page)
+      await page.reload()
+
+      await expect(page.locator('#history')).toHaveText('pending signedOut')
+      expect(requests).toEqual([])
+      await capture('reloaded')
+    })
+  })
+
+  test('keeps the saved session at a page load with a handoff state that a Tempo ID without a site never takes, and authorizes nothing', async ({
+    capture,
+    code,
+    context,
+    email,
+    page,
+  }) => {
+    await page.goto(url)
+    await enter(page, { code, email })
+    // Without the Tempo ID session, an authorization would find no session and end the saved one.
+    await context.clearCookies({ domain: new URL(TempoId.url).hostname })
+    await page.evaluate((cookie) => {
+      document.cookie = cookie
+    }, handoffCookie)
+    const requests = record(page)
+
+    await page.reload()
+
+    await expect(page.locator('#history')).toHaveText('pending signedIn')
+    await expect(page.locator('#email')).toHaveText(email)
+    expect(requests).toEqual([])
+    await capture('kept')
   })
 
   test('stays signed out at a page load after a sign-out on `Store.memory`, and authorizes nothing', async ({

@@ -90,7 +90,7 @@ export const external = process.env.TEMPO_ID_URL || undefined
  */
 export const image =
   process.env.TEMPO_ID_IMAGE ||
-  'ghcr.io/tempoxyz/id-dev:f39289357b2da16021088b137d5f271098c3d318'
+  'ghcr.io/tempoxyz/id-dev:c08a341ab3b0294882a6da24f90be7a8e2e53c2e'
 
 /** The port that the container serves on, and publishes on the host. */
 export const port = 8787

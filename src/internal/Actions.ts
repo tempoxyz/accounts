@@ -12,6 +12,8 @@ import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
 import * as Headless from './Headless.js'
+import * as Login from './Login.js'
+import * as Presence from './Presence.js'
 import { permissions, request } from './Request.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 import type * as TempoAccount from './TempoAccount.js'
@@ -62,6 +64,15 @@ export async function authorize<
     permissions(auth, { accessKey })
     AccessKey.own(accessKey)
   }
+  // A page under Tempo ID's account hint domain reads in Tempo ID's hint cookies whether the browser
+  // holds a session. Without one, the call sends no request. With one, the authorization is the only
+  // request. Elsewhere, the call checks the session first.
+  const presence =
+    options.check === undefined
+      ? Presence.read(auth, { hint: options.hint })
+      : undefined
+  if (presence === 'absent') return undefined
+  const check = options.check ?? presence !== 'present'
   // A request without a response, such as offline, throws `server_error` with status 0, so the
   // app tells it from a refusal and retries.
   const answered = Api.answered(auth, {
@@ -73,7 +84,10 @@ export async function authorize<
   // check, the authorization's own `session_required` refusal returns no session.
   const [session, generated] = await Promise.all([
     (async () => {
-      if (options.check === false) return { user: true }
+      // A page with handoff states sends the authorization alone, which takes a pending session and
+      // names its wallet step. A check would take the session and lose the step.
+      if (!check || Object.keys(Login.header(auth.url)).length > 0)
+        return { user: true }
       // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer
       // covers the response's body too. A check that it aborts throws as one without a response.
       const controller = new AbortController()
@@ -114,6 +128,8 @@ export async function authorize<
   const lifetime = Headless.lifetime(json)
   // With `passkey`, a passkey that owns the account signs the access key on the page. Tempo ID
   // issues the tokens during the request that returns them, so their lifetime counts from its start.
+  // The states that the authorization sends, read at the same moment as its header.
+  const sent = typeof document === 'undefined' ? [] : Login.states(Login.read())
   const { response, sentAt } = await Headless.post(answered, {
     getFn: options.getFn,
     json: {
@@ -124,6 +140,30 @@ export async function authorize<
     },
     passkey: options.passkey ?? false,
   })
+  // The browser holds a live session now, so the page's handoff states go.
+  if (response.ok && typeof document !== 'undefined')
+    Login.forget(response.url || auth.url, { sent })
+  // A session that the authorization took from a handoff's finish can continue on Tempo ID first,
+  // such as at a new user's wallet step. The page leaves, so the call never settles.
+  // Only a page of Tempo ID's own origin continues it.
+  const next = (() => {
+    const value = response.headers.get(Login.continueHeader)
+    if (!value || typeof location === 'undefined') return undefined
+    try {
+      // The issuer that answered, since the app can change `auth.url` during the request.
+      const issuer = new URL(response.url || auth.url)
+      const url = new URL(value, issuer)
+      return url.protocol === 'https:' && url.origin === issuer.origin
+        ? url.href
+        : undefined
+    } catch {
+      return undefined
+    }
+  })()
+  if (next) {
+    location.replace(next)
+    return await new Promise<never>(() => {})
+  }
   // Without the check, `session_required` means no session. With it, the session can end between
   // the two requests. Any other 401 throws its reason.
   if (response.status === 401) {
@@ -209,11 +249,20 @@ export declare namespace authorize {
      * a Tempo ID session receives no refusal. With `false`, the authorization is the only request,
      * and Tempo ID's `session_required` refusal returns `undefined`. Use `false` where the user
      * most likely holds the session, such as at the renewal of an expired access key. Defaults to
-     * `true`.
+     * `true`, except on a page that reads Tempo ID's hint cookies (see `hint`).
      */
     check?: boolean | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * Whether a call without `check` reads Tempo ID's hint cookies, `tempo-id-signed-in` and
+     * `tempo-id-account`, in place of the check. Tempo ID sets them on its account hint domain, such
+     * as `tempo.xyz`, while the browser holds a session. A page on `https:` under that domain then
+     * sends the authorization alone with a hint cookie, and returns `undefined` with no request
+     * without one. A page outside that domain checks the session as before. Defaults to `true` for Tempo's Tempo ID at `id.tempo.xyz`,
+     * and `false` for another, whose parent domain can be a public suffix that takes no cookie.
+     */
+    hint?: boolean | undefined
     /**
      * Whether a passkey that owns the account signs the access key or the challenge on the page, with
      * `getFn` or `navigator.credentials.get`. The ceremony prompts the user, so the call needs a click.

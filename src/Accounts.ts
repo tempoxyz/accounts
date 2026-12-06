@@ -30,6 +30,7 @@ import type * as Connections from './internal/Connections.js'
 import * as Handler from './internal/Handler.js'
 import type { Dpop } from './internal/Dpop.js'
 import * as Api from './internal/Api.js'
+import * as BackendCookie from './internal/BackendCookie.js'
 import * as Callback from './internal/Callback.js'
 import * as Chains from './internal/Chains.js'
 import * as ClientId from './internal/ClientId.js'
@@ -38,6 +39,7 @@ import type * as Core from './internal/Core.js'
 import * as Refresh from './internal/Refresh.js'
 import * as DefaultStore from './internal/DefaultStore.js'
 import * as Hint from './internal/Hint.js'
+import * as Login from './internal/Login.js'
 import * as InstanceChain from './internal/InstanceChain.js'
 import * as InternalSession from './internal/Session.js'
 import type * as KeySet from './internal/KeySet.js'
@@ -2500,6 +2502,7 @@ export function create<
       settled: session.settled,
       signedOut: session.signedOut,
       status: session.status,
+      unmark: session.unmark,
     },
   }
 
@@ -4139,11 +4142,11 @@ export function create<
               )
             }
 
-            const fn = (() => {
-              if (typeof reauthorize === 'function')
-                return () => session.delegate(reauthorize)
+            // The instance's own authorization, with the parameters of `reauthorize`. With `keep`, a
+            // refusal for a missing Tempo ID session keeps the held session.
+            const authorizeWith = (keep: boolean) => {
               const authorizeParameters =
-                reauthorize === true ? {} : reauthorize
+                typeof reauthorize === 'object' ? reauthorize : {}
               return async () => {
                 const change = context.session.change({ restore: true })
                 const Core = await loadCore().catch((error: unknown) =>
@@ -4158,6 +4161,7 @@ export function create<
                 const authorized = await Core.runAuthorize(context, {
                   ...authorizeParameters,
                   change,
+                  keep,
                   renew:
                     accessKey_option === undefined && merged.account !== false,
                 }).catch((error: unknown) => {
@@ -4172,7 +4176,11 @@ export function create<
                 const { upgradeAvailable: _, ...next } = authorized
                 return next
               }
-            })()
+            }
+            const fn =
+              typeof reauthorize === 'function'
+                ? () => session.delegate(reauthorize)
+                : authorizeWith(false)
 
             // A sign-out without `everywhere`, in this instance or in another tab, stops the
             // authorization, so a signed-out instance holds no authorization, and its status stays
@@ -4191,10 +4199,30 @@ export function create<
             // The callbacks run inside the authorization, so a session read in them waits for none.
             return await context.session.authorize(async () => {
               await restore(() => session.delegate(runRestore))
+              // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
+              // the authorization takes that sign-in's session. So it runs over a saved session and
+              // the sign-out mark, or each load of the page would start the sign-in again.
+              // Only a Tempo ID with a site receives the states, as `Core.runAuthorize` reads them.
+              const handoff =
+                Object.keys(Login.header(context.config.url)).length > 0
               const loaded = await context.session.load()
-              if (loaded) return loaded
+              if (loaded) {
+                if (!handoff) return loaded
+                // The instance's own authorization takes the handoff's session, also for a function
+                // `reauthorize`, whose refusal could not keep the saved session. A stale state, whose
+                // sign-in Tempo ID no longer holds, keeps the saved session. A sign-out or another
+                // sign-in that overtakes the authorization still wins, so the fallback reads the
+                // current session, not the one loaded before.
+                const next = await authorizeWith(true)().catch(
+                  (error: unknown) => {
+                    if (error instanceof SupersededError) throw error
+                    return undefined
+                  },
+                )
+                return next ?? (await context.session.load())
+              }
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
-              if (await session.signedOut()) return undefined
+              if (!handoff && (await session.signedOut())) return undefined
               return await fn()
             })
           })
@@ -4559,6 +4587,11 @@ export function create<
     if (options.everywhere && ClientId.thirdParty(config.clientId))
       throw new EverywhereNotAllowedError()
     discardPay()
+    // A handoff state from before the sign-out belongs to no later sign-in, so no restore
+    // authorizes it over the signed-out mark.
+    // `Login.read` returns no cookie where the context has no cookie access, such as a sandboxed frame.
+    for (const { name } of BackendCookie.logins(Login.read()))
+      document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
     const before = (async () => {

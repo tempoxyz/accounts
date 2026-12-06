@@ -64,6 +64,75 @@ export const names = {
 export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
 
 /**
+ * Returns whether a page at `options.host` receives the {@link hints} of the Tempo ID at
+ * `options.issuer`. Tempo ID sets them on its account hint domain, the parent of its own host, such as
+ * `tempo.xyz` for `id.tempo.xyz`. So only that domain and its subdomains read them. An issuer host
+ * with fewer than three labels, or an IP address, has no such parent. The parent can still be a
+ * public suffix, such as `workers.dev`, which takes no cookie, so a caller reads hints only for a
+ * Tempo ID whose parent domain takes cookies.
+ */
+export function readsHints(options: readsHints.Options) {
+  // An IP address has no parent domain.
+  if (options.issuer.includes(':') || /^[\d.]+$/.test(options.issuer))
+    return false
+  const parent = options.issuer.split('.').slice(1).join('.')
+  if (!parent.includes('.')) return false
+  return options.host === parent || options.host.endsWith(`.${parent}`)
+}
+
+export declare namespace readsHints {
+  type Options = {
+    /** The page's hostname. */
+    host: string
+    /** Tempo ID's hostname. */
+    issuer: string
+  }
+}
+
+/**
+ * The name prefix of the cookies on the app's own host that hold the states of the handoffs that
+ * `redirect.login` started, one under `<prefix>.<slot>`, one of eight slots that the state's digest
+ * picks. No other host reads or sets them. The page sends them with its authorization, which takes
+ * the session that the handoff's finish kept pending.
+ */
+export const login = '__Host-tempo-id-login'
+
+/** The number of state cookies of {@link login} that a page's host holds at most. */
+export const loginSlots = 8
+
+/** The exact name of each state cookie of {@link login}, one for each slot. */
+const loginName = new RegExp(`^${login}\\.[0-${loginSlots - 1}]$`)
+
+/**
+ * Returns the state cookies of {@link login} in a cookie string, such as `document.cookie`, with a
+ * well-formed state. Only the ASCII whitespace of the cookie syntax separates entries, so a name with
+ * other leading characters, such as U+00A0, never reads as a host-only cookie's.
+ */
+export function logins(cookie: string) {
+  return cookie
+    .split(';')
+    .map((part) => {
+      // A linear scan, since a regular expression that trims both ends runs in quadratic time on a
+      // long run of whitespace inside the entry.
+      let start = 0
+      let end = part.length
+      while (start < end && (part[start] === ' ' || part[start] === '\t'))
+        start++
+      while (end > start && (part[end - 1] === ' ' || part[end - 1] === '\t'))
+        end--
+      const entry = part.slice(start, end)
+      const index = entry.indexOf('=')
+      return {
+        name: index === -1 ? entry : entry.slice(0, index),
+        value: index === -1 ? '' : entry.slice(index + 1),
+      }
+    })
+    .filter(
+      (entry) => loginName.test(entry.name) && /^[\w-]{43}$/.test(entry.value),
+    )
+}
+
+/**
  * The session grant that Tempo ID sets on its account hint domain beside the presence mark. It seals
  * the browser's Tempo ID session, and only Tempo ID opens it. A first-party app's server exchanges it
  * for the user's tokens with `Actions.backend.session.signIn`.
@@ -97,6 +166,7 @@ const defaultStart = `__Host-${defaultScope.prefix}.`
 /** A cookie's name. */
 export type Name =
   | typeof grant
+  | `${typeof login}.${string}`
   | (typeof hints)[number]
   | (typeof names)[keyof typeof names]
   | `${typeof pendingPrefix}${string}`

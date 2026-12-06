@@ -309,6 +309,39 @@ export const accounts = Accounts.create({
 
 :::
 
+### Send signed-out visitors to Tempo ID
+
+A first-party app on Tempo ID's site, such as `wallet.tempo.xyz` for `id.tempo.xyz`, can leave its sign-in to Tempo ID. Its server answers a signed-out page request with <SourceLink name="redirect.login" path="src/plugins/redirect.ts">`redirect.login`</SourceLink>, which redirects a browser without Tempo ID's hint cookies to Tempo ID's sign-in. Tempo ID returns to the page, whose first session read takes the session, with no code to redeem. The app needs the client ID of its registration as an enabled first-party app, since Tempo ID returns only to such an app's origin.
+
+:::code-group
+
+```ts [server.ts]
+import { Hono } from 'hono'
+import { accounts } from './tempo.config.js'
+
+const app = new Hono()
+
+app.get('/dashboard', (c) => {
+  const login = accounts.redirect.login(c.req.raw) // [!code hl]
+  if (login) return login // [!code hl]
+  return c.html(page())
+})
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { redirect } from 'accounts/plugins'
+
+export const accounts = Accounts.create({
+  clientId: 'client_wallet',
+  plugins: [redirect()],
+})
+```
+
+:::
+
+A page without a Tempo ID session calls `redirect.login` with no request, and leaves the same way.
+
 ### Check the expiry in an open page
 
 The hook empties an expired session only when it reads the store, so a page that stays open can hold a session whose access key expired. <SourceLink name="expired" path="src/Session.ts">`Session.expired`</SourceLink> reports it.

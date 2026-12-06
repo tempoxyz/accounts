@@ -15,7 +15,8 @@
  * redirect plugin pushes each authorization request through `/oauth2/par`. "Sign in silently, then
  * move Tempo ID" starts at a closed port and moves the instance's `url` back to Tempo ID while the
  * sign-in reads the store. "Sign in silently, then change the redirect URI" adds `?moved=1` to the
- * instance's `redirectUri` while the sign-in reads the store.
+ * instance's `redirectUri` while the sign-in reads the store. "Leave for the sign-in page" leaves
+ * with `redirect.login`, which returns to the page with no code.
  * @module
  */
 import { Accounts, Store } from 'accounts'
@@ -46,6 +47,9 @@ export async function start() {
 
   App.mount(accounts, {
     actions: {
+      // Leaves for Tempo ID's sign-in page, which returns to this page with a session.
+      'Leave for the sign-in page': () =>
+        Promise.resolve(accounts.redirect.login()),
       Prefetch: () => accounts.redirect.prefetch(),
       'Sign in': async () =>
         App.describe(

@@ -9,6 +9,7 @@ import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import type * as Funding from '../internal/Funding.js'
+import * as Login from '../internal/Login.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
@@ -148,7 +149,70 @@ export function redirect(options: redirect.Options = {}) {
     actions: (context) => {
       const config = configOf(context)
 
+      // `login` takes a request on a server, or nothing on a page.
+      function login_(
+        request: Request,
+        options?: redirect.login.Options,
+      ): Response | undefined
+      function login_(options?: redirect.login.Options): void
+      function login_(
+        request?: Request | redirect.login.Options,
+        options: redirect.login.Options = {},
+      ): Response | undefined {
+        // The handoff sends no authorization request, so it reads the instance's own configuration,
+        // whose `url` follows later changes, not the copy with `par`.
+        // A request of another Fetch implementation or realm fails `instanceof Request`, so its shape
+        // decides. The options hold neither field.
+        if (request && 'headers' in request && 'url' in request)
+          return Login.redirect(request, {
+            ...options,
+            url: context.config.url,
+          })
+        if (typeof document === 'undefined')
+          throw new TypeError(
+            'Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with `redirect.signIn` and `open`.',
+          )
+        const url = Login.url({
+          returnTo: request?.returnTo ?? window.location.href,
+          url: context.config.url,
+        })
+        // The page returns with no state of its own host, so a signed-out mark of an earlier
+        // sign-out of the app would keep it signed out. The call is a sign-in, so the mark goes
+        // first. The write never rejects.
+        void context.session.unmark().then(() => window.location.replace(url))
+        return undefined
+      }
+
       return {
+        /**
+         * Sends a signed-out visitor of a first-party app's page to Tempo ID's sign-in, which returns
+         * to the page with a session that the page's first authorization takes, with no code to
+         * redeem. On Tempo's deployment, the sign-in runs on the site proxy's page, such as
+         * `tempo.com/login`. Tempo ID returns only to a page of an enabled first-party app's origin.
+         *
+         * With a `Request`, a server answers a page request before the page renders. It returns a
+         * `302` response for a top-level `GET` of a document without Tempo ID's hint cookies, and
+         * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. For
+         * a Tempo ID with a site proxy, the response goes straight to the site's sign-in page, and
+         * keeps the handoff's state in a cookie of the page's own host. Only a server under Tempo
+         * ID's account hint domain, such as `tempo.xyz`, receives the hint cookies.
+         *
+         * Without a `Request`, the page leaves with `location.replace`. Call it only for a browser
+         * without a Tempo ID session, such as after an authorization that returned `undefined`.
+         *
+         * @throws {TypeError} Without a `Request`, outside a page, such as in Node or React Native,
+         *   before any navigation.
+         *
+         * @example
+         * ```ts
+         * // On the server, before the page renders.
+         * app.get('/dashboard', (c) => accounts.redirect.login(c.req.raw) ?? render(c))
+         *
+         * // On the page, without a Tempo ID session.
+         * accounts.redirect.login()
+         * ```
+         */
+        login: login_,
         /**
          * Prefetches the scripts and style sheets of Tempo ID's sign-in page, so the page that
          * `redirect.signIn` opens loads them from the browser's cache. Returns their URLs. Outside
@@ -867,6 +931,16 @@ export declare namespace redirect {
      * `clientAssertion`, and `false` otherwise.
      */
     par?: boolean | undefined
+  }
+
+  namespace login {
+    type Options = {
+      /**
+       * The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's
+       * origin. Defaults to the request's URL, or the page's.
+       */
+      returnTo?: string | undefined
+    }
   }
 
   namespace open {

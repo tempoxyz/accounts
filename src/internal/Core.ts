@@ -63,11 +63,19 @@ export declare namespace authorize {
      * Whether the call reads `GET /v1/auth/session` before the authorization, so a visitor without
      * a Tempo ID session sends no refused request. With `false`, the authorization is the only
      * request. Use `false` where the user most likely holds the session, such as after an earlier
-     * sign-in in the browser. Defaults to `true` without a held or saved session, else `false`.
+     * sign-in in the browser. Defaults to `true` without a held or saved session, except on a page
+     * that reads Tempo ID's hint cookies (see `hint`), else `false`.
      */
     check?: boolean | undefined
     /** Runs the ceremony of a passkey that owns the account, in place of `navigator.credentials.get`. */
     getFn?: Actions.authorize.Options['getFn']
+    /**
+     * Whether a call without `check` and without a held or saved session reads Tempo ID's hint
+     * cookies in place of the check. On a page under Tempo ID's account hint domain, such as
+     * `wallet.tempo.xyz` for `id.tempo.xyz`, a browser without a hint cookie then sends no request.
+     * Defaults to `true` for Tempo's Tempo ID at `id.tempo.xyz`, and `false` for another.
+     */
+    hint?: boolean | undefined
     /**
      * Whether a passkey that owns the account signs the access key on the page, so a call with
      * `true` runs from a click. Defaults to `false`.
@@ -81,6 +89,11 @@ export declare namespace authorize {
      * import overtakes the restore.
      */
     change?: SessionChange | undefined
+    /**
+     * Whether a refusal for a missing Tempo ID session keeps the held session, as for the restore
+     * over a saved session with a stale handoff state. Defaults to `false`.
+     */
+    keep?: boolean | undefined
     /**
      * Whether the renewal of an expired access key that the sign-in named requests that access
      * key's permissions again, for the same lifetime, when the call names no `accessKey` and no other
@@ -200,9 +213,13 @@ export async function runAuthorize(
             // A held or saved session shows that the user most likely holds the Tempo ID session. So
             // the call sends the authorization alone. Its `session_required` refusal returns no
             // session.
+            // Without a held or saved session, `Actions.authorize` decides, from Tempo ID's hint
+            // cookies where the page reads them.
             check:
-              parameters.check ?? (renewed === undefined && held === undefined),
+              parameters.check ??
+              (renewed === undefined && held === undefined ? undefined : false),
             getFn: parameters.getFn ?? config.getFn,
+            hint: parameters.hint,
             passkey: parameters.passkey,
           })
     )
@@ -225,6 +242,9 @@ export async function runAuthorize(
       })
   if (result instanceof RequestError) return result
   if (!result) {
+    // A restore that authorizes over a saved session for a handoff state alone found that state
+    // stale, which ends no session, so the held session stays.
+    if (parameters.keep && held) return undefined
     // Another tab's sign-in that the store holds stays, so the empty result clears only this
     // instance's earlier session. An overtaken change commits nothing, so it adopts nothing either,
     // which a sign-out in progress would then keep.
