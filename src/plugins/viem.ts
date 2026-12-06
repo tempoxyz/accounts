@@ -686,7 +686,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // so a deletion never lands before a write that started earlier.
       const writes = new Map<string, Promise<void>>()
 
-      /** Runs `fn`, a store write of the mark `name`, after the earlier writes of the mark. */
+      /**
+       * Runs `fn`, a store write of the mark `name`, after the earlier writes of the mark, and
+       * keeps it running after a Worker's response through `config.keySet.defer` when set.
+       */
       function write(name: string, fn: () => Promise<void>) {
         const run = (writes.get(name) ?? Promise.resolve())
           .then(fn)
@@ -695,6 +698,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             if (writes.get(name) === run) writes.delete(name)
           })
         writes.set(name, run)
+        // A caller's `defer` can throw synchronously, such as outside a request scope; the mark
+        // write still runs without turning a completed transaction or sign-out into an error.
+        try {
+          config.keySet?.defer?.(run)
+        } catch {}
       }
 
       /**

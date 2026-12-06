@@ -2382,6 +2382,119 @@ describe('viem', () => {
     await expect.poll(() => memory.getItem(name)).toBeUndefined()
   })
 
+  test('passes background registration mark writes and sign-out deletions to keySet.defer', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKey = createAccessKey({ chainId: 4217, owner })
+    const address = KeyAuthorization.fromRpc(accessKey.keyAuthorization).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, accessKey.account.toLowerCase(), address.toLowerCase()])}`
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const deferred: Promise<unknown>[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      keySet: {
+        defer(promise) {
+          deferred.push(promise)
+        },
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    const { keyAuthorizationManager } = accounts.viem
+      .account as Account.AccessKeyAccount
+
+    await keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: accessKey.account,
+      chainId: 4217,
+    })
+    const countAfterMark = deferred.length
+    await Promise.all(deferred)
+    const storedAfterMark = Boolean(await store.getItem(name))
+
+    await accounts.signOut()
+    const countAfterSignOut = deferred.length
+    await Promise.all(deferred)
+    const storedAfterSignOut = Boolean(await store.getItem(name))
+
+    expect({
+      countAfterMark,
+      countAfterSignOut,
+      storedAfterMark,
+      storedAfterSignOut,
+    }).toMatchInlineSnapshot(`
+      {
+        "countAfterMark": 1,
+        "countAfterSignOut": 2,
+        "storedAfterMark": true,
+        "storedAfterSignOut": false,
+      }
+    `)
+  })
+
+  test('ignores a synchronous throw from keySet.defer while writing or deleting a registration mark', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKey = createAccessKey({ chainId: 4217, owner })
+    const address = KeyAuthorization.fromRpc(accessKey.keyAuthorization).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, accessKey.account.toLowerCase(), address.toLowerCase()])}`
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      keySet: {
+        defer() {
+          throw new Error('outside request scope')
+        },
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    const { keyAuthorizationManager } = accounts.viem
+      .account as Account.AccessKeyAccount
+
+    await keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: accessKey.account,
+      chainId: 4217,
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+
+    await accounts.signOut()
+    await expect.poll(() => store.getItem(name)).toBeUndefined()
+  })
+
   test("drops the registration mark of a saved session's access key that expired before the instance started", async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
