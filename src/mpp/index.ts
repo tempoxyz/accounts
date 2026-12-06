@@ -329,6 +329,9 @@ const limitSpent = Symbol('limitSpent')
  */
 const resent = Symbol('resent')
 
+/** The symbol of mppx's fetch wrapper, which names the fetch it wraps. */
+const wrapper = Symbol.for('mppx.fetch.wrapper')
+
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
   /** The IDs of the challenges whose signals the request recorded in the payer's `requests`. */
@@ -489,17 +492,26 @@ export function mpp(options: mpp.Options = {}) {
       const nonces = new Map<string, string>()
       // After a `use_dpop_nonce` refusal, each `DPoP-Nonce` header of the API names the nonce of
       // the next proof (RFC 9449 §8.2), also on a success, as `session.fetch` reads it.
+      // mppx unwraps a payment-aware fetch, which would pay a 402 with its own signer, so this
+      // wrapper unwraps it too, at each request, as it reads `globalThis.fetch`.
       const fetch_identity = scope
         ? async (input: RequestInfo | URL, init?: RequestInit) => {
-            const response = await (fetch ?? globalThis.fetch)(input, init)
+            const response = await unwrap(fetch ?? globalThis.fetch)(
+              input,
+              init,
+            )
             const request = input instanceof Request ? input : undefined
             const headers = new Headers(init?.headers ?? request?.headers)
             const next = response.headers.get('dpop-nonce')
-            if (!next || !headers.has('dpop')) return response
-            const { origin } = new URL(
-              request?.url ?? String(input),
-              globalThis.location?.href,
-            )
+            if (!next || !proves(headers)) return response
+            // The read of the origin never rejects a response that the API returned. The getter of
+            // `location` throws in Deno without `--location`.
+            let origin: string
+            try {
+              origin = new URL(request?.url ?? String(input), Api.page()).origin
+            } catch {
+              return response
+            }
             if (nonces.has(origin) || Api.dpopNonce(response))
               nonces.set(origin, next)
             return response
@@ -866,8 +878,7 @@ export function mpp(options: mpp.Options = {}) {
             // An API that requires a DPoP nonce refuses a proof without it, so a proof to an origin
             // that named one holds it. mppx signs proofs without a nonce.
             const nonce = nonces.get(new URL(request.url).origin)
-            if (nonce === undefined || !proved.headers.has('dpop'))
-              return proved
+            if (nonce === undefined || !proves(proved.headers)) return proved
             const headers = new Headers(proved.headers)
             const tokenHeaders = await Api.tokenHeaders(instance.config, {
               accessToken,
@@ -885,7 +896,7 @@ export function mpp(options: mpp.Options = {}) {
           async retry(response, { request }) {
             // An API that requires a DPoP nonce refuses a proof without its current one, and names
             // it in `DPoP-Nonce` (RFC 9449 §9). That refusal sends the request once more with it.
-            const nonce = request.headers.has('dpop')
+            const nonce = proves(request.headers)
               ? Api.dpopNonce(response)
               : undefined
             if (nonce !== undefined) {
@@ -2198,6 +2209,23 @@ function paid(request: Request) {
  * no other process reads. A read of the store before the message would apply another tab's
  * sign-out without the plugins' hooks, which the message's handler runs.
  */
+/**
+ * Whether the SDK proved a request with a DPoP access token, and not the app beside a Bearer token,
+ * for which the SDK signs no proof that holds a nonce.
+ */
+function proves(headers: Headers) {
+  return (
+    headers.has('dpop') && /^dpop\s/i.test(headers.get('Authorization') ?? '')
+  )
+}
+
+/** Returns the fetch that an mppx fetch wrapper wraps, as `Mppx.create` unwraps it. */
+function unwrap(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
+  let current = fetch as typeof fetch & { [wrapper]?: typeof fetch }
+  while (current[wrapper]) current = current[wrapper]
+  return current
+}
+
 function messaged(store: Store.Store | undefined) {
   if (typeof document !== 'undefined')
     return typeof BroadcastChannel !== 'undefined'

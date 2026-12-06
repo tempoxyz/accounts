@@ -2454,26 +2454,7 @@ describe('mpp', () => {
   })
 
   test('sends a request to an origin of `identity.scope` once more with the nonce of a `use_dpop_nonce` refusal of a DPoP token, and sends the nonce of each later `DPoP-Nonce` header in the next proof', async () => {
-    const dpop = await Dpop.create()
-    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
-    const accessToken = [
-      { alg: 'RS256', typ: 'at+jwt' },
-      {
-        cnf: { jkt: Dpop.thumbprint(dpop) },
-        exp: Math.floor(Date.now() / 1000) + 3600,
-        sub: 'user_1',
-      },
-    ]
-      .map((part) =>
-        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
-      )
-      .concat('signature')
-      .join('.')
-    const store = Store.memory()
-    await store.setItem(name, {
-      state: { session: { ...session({ expiry: 3600 }), accessToken } },
-      version: 0,
-    })
+    const { dpop, store } = await dpopSession()
     const api = nonceApi()
     const accounts = instance({
       dpop,
@@ -2514,6 +2495,77 @@ describe('mpp', () => {
           200,
           200,
         ],
+      }
+    `)
+  })
+
+  test('sends the requests of a payer with `identity.scope` through the fetch that an mppx fetch wrapper wraps, as mppx does without `identity.scope`', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    // A payment-aware fetch, such as the one of `Mppx.create`, pays a 402 with its own signer.
+    const wrapped = Object.assign(
+      (): Promise<Response> =>
+        Promise.reject(new Error('The mppx fetch wrapper received a request.')),
+      { [Symbol.for('mppx.fetch.wrapper')]: api.fetch },
+    )
+    const accounts = instance({
+      dpop,
+      fetch: wrapped,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const response = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({
+      nonces: api.requests.map((request) => request.nonce),
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "nonces": [
+          undefined,
+          "nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('returns the response of a request to an origin of `identity.scope` whose `DPoP-Nonce` it reads where the getter of `location` throws, as in Deno without `--location`', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const accounts = instance({
+      dpop,
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      get() {
+        throw new ReferenceError(
+          'Access to "location", run again with --location <href>.',
+        )
+      },
+    })
+
+    const response = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes')
+      .finally(() => {
+        delete (globalThis as { location?: unknown }).location
+      })
+
+    expect({
+      nonces: api.requests.map((request) => request.nonce),
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "nonces": [
+          undefined,
+          "nonce-1",
+        ],
+        "status": 200,
       }
     `)
   })
@@ -2903,6 +2955,33 @@ function instance(
  * carries a credential. Nothing listens at its chain's URL, so it refuses each credential, after the
  * access key signed it.
  */
+/**
+ * Returns a DPoP key, and a store that holds a session whose access token is a DPoP token of the
+ * key, which names its thumbprint in `cnf.jkt`.
+ */
+async function dpopSession() {
+  const dpop = await Dpop.create()
+  const accessToken = [
+    { alg: 'RS256', typ: 'at+jwt' },
+    {
+      cnf: { jkt: Dpop.thumbprint(dpop) },
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      sub: 'user_1',
+    },
+  ]
+    .map((part) =>
+      Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+    )
+    .concat('signature')
+    .join('.')
+  const store = Store.memory()
+  await store.setItem(name, {
+    state: { session: { ...session({ expiry: 3600 }), accessToken } },
+    version: 0,
+  })
+  return { dpop, store }
+}
+
 /**
  * Returns an API that verifies each DPoP proof and its DPoP token (RFC 9449 §7.1), and requires a
  * nonce (§9). Each response names the nonce of the next proof in `DPoP-Nonce`, so the nonce
