@@ -484,6 +484,9 @@ export function mpp(options: mpp.Options = {}) {
       // Tempo Account, or start of a guest session. One subscription per instance holds it, so a
       // discarded manager holds none.
       let ends = 0
+      // The DPoP nonce of each origin of `identity.scope` that refused a proof with
+      // `use_dpop_nonce` (RFC 9449 §9), so each later proof to it holds the nonce.
+      const nonces = new Map<string, string>()
       instance.session.subscribe((next, before) => {
         if (!before || !Session.same(next, before)) ends++
         // A sign-out keeps the guest key pair, so another start of the guest session holds the same
@@ -841,12 +844,37 @@ export function mpp(options: mpp.Options = {}) {
               throw error
             })
             if (accessToken === undefined) return request
-            return from(accessToken).prove(request, attempt)
+            const proved = await from(accessToken).prove(request, attempt)
+            // An API that requires a DPoP nonce refuses a proof without it, so a proof to an origin
+            // that named one holds it. mppx signs proofs without a nonce.
+            const nonce = nonces.get(new URL(request.url).origin)
+            if (nonce === undefined || !proved.headers.has('dpop'))
+              return proved
+            const headers = new Headers(proved.headers)
+            const tokenHeaders = await Api.tokenHeaders(instance.config, {
+              accessToken,
+              method: request.method,
+              nonce,
+              url: request.url,
+            })
+            for (const [key, value] of Object.entries(tokenHeaders))
+              headers.set(key, value)
+            return new Request(proved, { headers })
           },
           // The endpoint refused a live access token, such as one that expired at the endpoint
           // first. One refresh separates that case from a Tempo ID session that ended elsewhere, as
           // `session.fetch` does. mppx resends an unpaid request once, and never a paid one.
           async retry(response, { request }) {
+            // An API that requires a DPoP nonce refuses a proof without its current one, and names
+            // it in `DPoP-Nonce` (RFC 9449 §9). That refusal sends the request once more with it.
+            const nonce = request.headers.has('dpop')
+              ? Api.dpopNonce(response)
+              : undefined
+            if (nonce !== undefined) {
+              nonces.set(new URL(request.url).origin, nonce)
+              if (request.signal.aborted) throw Retry.aborted(request.signal)
+              return {}
+            }
             // An abort during the read of the response starts no refresh. The hook reads a copy, so
             // it returns no decision, and the caller gets the response and its body, as from fetch.
             const refused = await Retry.abortable(Api.refusesToken(response), {
@@ -1656,7 +1684,9 @@ export declare namespace mpp {
      * ID token, and once the earlier one expires the requests carry none until the next sign-in, so
      * an endpoint that requires the email can refuse a long session. If an endpoint refuses the
      * live access token with `invalid_token`, as `session.fetch` reads it, the tokens refresh once,
-     * and an unpaid request goes again with the new access token. A paid request to an endpoint
+     * and an unpaid request goes again with the new access token. If an endpoint refuses a DPoP
+     * proof with `use_dpop_nonce`, an unpaid request goes again once with the nonce of its
+     * `DPoP-Nonce` header, and each later proof to the origin holds it. A paid request to an endpoint
      * without mppx's `requiresAuth`, which takes the credential in `Authorization`, carries no
      * identity. A payer of a fixed `session` or a named `account` sends none. Defaults to no
      * identity.

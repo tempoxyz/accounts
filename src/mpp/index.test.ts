@@ -13,7 +13,7 @@ import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Address, type Hex, Secp256k1 } from 'ox'
+import { Address, Base64, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress } from 'ox/tempo'
 import {
   createClient,
@@ -2450,6 +2450,87 @@ describe('mpp', () => {
           false,
         ],
       ]
+    `)
+  })
+
+  test('sends a request to an origin of `identity.scope` once more with the nonce of a `use_dpop_nonce` refusal of a DPoP token, and holds the nonce for the next request', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      {
+        cnf: { jkt: Dpop.thumbprint(dpop) },
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        sub: 'user_1',
+      },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: { ...session({ expiry: 3600 }), accessToken } },
+      version: 0,
+    })
+    const requests: unknown[] = []
+    const accounts = instance({
+      dpop,
+      // The API accepts only a proof with the nonce of its last response (RFC 9449 §9).
+      fetch: async (input, init) => {
+        const request = new Request(input, init)
+        const proof = request.headers.get('dpop') ?? ''
+        const { nonce } = JSON.parse(
+          Base64.toString(proof.split('.')[1] ?? ''),
+        ) as { nonce?: string | undefined }
+        requests.push({ body: await request.text(), nonce })
+        if (nonce === 'nonce-1') return new Response('free')
+        return Response.json(
+          { error: 'use_dpop_nonce' },
+          {
+            headers: {
+              'dpop-nonce': 'nonce-1',
+              'www-authenticate': 'DPoP error="use_dpop_nonce"',
+            },
+            status: 401,
+          },
+        )
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const first = await accounts.mpp().fetch('https://api.example.com/notes', {
+      body: 'note',
+      method: 'POST',
+    })
+    const second = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({
+      requests,
+      statuses: [first.status, second.status],
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          {
+            "body": "note",
+            "nonce": undefined,
+          },
+          {
+            "body": "note",
+            "nonce": "nonce-1",
+          },
+          {
+            "body": "",
+            "nonce": "nonce-1",
+          },
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
     `)
   })
 
