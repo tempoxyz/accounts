@@ -882,6 +882,10 @@ declare namespace finish {
  * first-party app's page on Tempo ID's site gains. A server answers the page request sooner with
  * `Login.redirect` of `accounts/hint`.
  *
+ * Call it only for a browser without a Tempo ID session, such as after an `Actions.authorize` that
+ * returned `undefined` with no hint cookie. A refusal that needs a passkey ceremony, such as
+ * `webauthn_required`, holds a session, so the sign-in would return to the same refusal.
+ *
  * The page leaves with `location.replace`, so Back from the sign-in page skips the page that left.
  *
  * @throws {TypeError} Outside a page, such as in Node or React Native, before any navigation.
@@ -894,7 +898,7 @@ declare namespace finish {
 export function login(auth: Config, options: login.Options = {}): void {
   if (typeof document === 'undefined')
     throw new TypeError(
-      'Missing page: Tempo ID returns from its sign-in page to a page. Sign in with `redirect.signIn` and `open`, or with the device grant.',
+      'Missing page: the sign-in returns to a page. Sign in with `redirect.signIn` and `open`, or with the device grant.',
     )
 
   window.location.replace(

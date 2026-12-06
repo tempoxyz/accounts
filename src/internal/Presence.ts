@@ -26,14 +26,25 @@ export function read(
   auth: Config,
   options: read.Options = {},
 ): 'absent' | 'present' | undefined {
-  if (typeof document === 'undefined' || typeof location === 'undefined')
+  if (
+    options.hint === false ||
+    typeof document === 'undefined' ||
+    typeof location === 'undefined' ||
+    location.protocol !== 'https:'
+  )
     return undefined
-  const issuer = URL.parse(auth.url)
+  // `new URL`, since `URL.parse` is missing from Safari before 18.
+  const issuer = (() => {
+    try {
+      return new URL(auth.url)
+    } catch {
+      return undefined
+    }
+  })()
   if (
     !issuer ||
     !(options.hint ?? issuer.hostname === tempo) ||
     issuer.protocol !== 'https:' ||
-    location.protocol !== 'https:' ||
     !BackendCookie.readsHints({
       host: location.hostname,
       issuer: issuer.hostname,

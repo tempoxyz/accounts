@@ -13,65 +13,50 @@ const navigation = {
 }
 
 describe('Login.redirect', () => {
-  test.each([
-    [
-      'a navigation without a hint cookie',
-      'GET',
-      navigation,
-      'theme=dark',
-      true,
-    ],
-    ['a navigation without cookies', 'GET', navigation, undefined, true],
-    [
-      "a browser's navigation without fetch metadata",
-      'GET',
-      {},
-      undefined,
-      true,
-    ],
-    [
-      'a navigation with a cookie whose name ends with the presence mark',
-      'GET',
-      navigation,
-      'my-tempo-id-signed-in=x',
-      true,
-    ],
-    [
-      'a navigation with the presence mark',
-      'GET',
-      navigation,
-      'tempo-id-signed-in=x',
-      false,
-    ],
-    [
-      'a navigation with the account hint',
-      'GET',
-      navigation,
-      'theme=dark; tempo-id-account=0x01',
-      false,
-    ],
-    [
-      "an app's dialog in a frame",
-      'GET',
-      { ...navigation, 'sec-fetch-dest': 'iframe' },
-      undefined,
-      false,
-    ],
-    [
-      "a page's fetch",
-      'GET',
-      { 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors' },
-      undefined,
-      false,
-    ],
-    ['a form post', 'POST', navigation, undefined, false],
-  ] as const)('%s redirects: %s', (_, method, headers, cookie, redirects) => {
-    const request = new Request('https://wallet.tempo.xyz/activity?tab=1', {
-      headers: { ...headers, ...(cookie ? { cookie } : {}) },
-      method,
-    })
+  test('redirects only a page request without a hint cookie', () => {
+    const status = (
+      headers: Record<string, string>,
+      options: { cookie?: string; method?: string } = {},
+    ) =>
+      Login.redirect(
+        new Request('https://wallet.tempo.xyz/activity?tab=1', {
+          headers: {
+            ...headers,
+            ...(options.cookie ? { cookie: options.cookie } : {}),
+          },
+          method: options.method ?? 'GET',
+        }),
+      )?.status
 
-    expect(Login.redirect(request) !== undefined).toBe(redirects)
+    expect({
+      accountHint: status(navigation, {
+        cookie: 'theme=dark; tempo-id-account=0x01',
+      }),
+      fetch: status({ 'sec-fetch-dest': 'empty', 'sec-fetch-mode': 'cors' }),
+      frame: status({ ...navigation, 'sec-fetch-dest': 'iframe' }),
+      navigation: status(navigation, { cookie: 'theme=dark' }),
+      navigationWithoutCookies: status(navigation),
+      noMetadataApi: status({ accept: 'application/json' }),
+      noMetadataPage: status({ accept: 'text/html,application/xhtml+xml' }),
+      post: status(navigation, { method: 'POST' }),
+      presence: status(navigation, { cookie: 'tempo-id-signed-in=x' }),
+      suffixOfPresence: status(navigation, {
+        cookie: 'my-tempo-id-signed-in=x',
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "accountHint": undefined,
+        "fetch": undefined,
+        "frame": undefined,
+        "navigation": 302,
+        "navigationWithoutCookies": 302,
+        "noMetadataApi": undefined,
+        "noMetadataPage": 302,
+        "post": undefined,
+        "presence": undefined,
+        "suffixOfPresence": 302,
+      }
+    `)
   })
 
   test('returns an uncached redirect to the handoff, which returns to the page', () => {
@@ -107,6 +92,7 @@ describe('Login.redirect', () => {
       'https://wallet.other.co.uk/activity',
       'https://id.example.co.uk',
     ],
+    ['an IP issuer', 'https://wallet.example.org/activity', 'https://10.0.0.5'],
     [
       'the parent of a two-label issuer',
       'https://wallet.example.org/activity',

@@ -67,9 +67,14 @@ export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
  * Returns whether a page at `options.host` receives the {@link hints} of the Tempo ID at
  * `options.issuer`. Tempo ID sets them on its account hint domain, the parent of its own host, such as
  * `tempo.xyz` for `id.tempo.xyz`. So only that domain and its subdomains read them. An issuer host
- * with fewer than three labels has no such parent.
+ * with fewer than three labels, or an IP address, has no such parent. The parent can still be a
+ * public suffix, such as `workers.dev`, which takes no cookie, so a caller reads hints only for a
+ * Tempo ID whose parent domain takes cookies.
  */
 export function readsHints(options: readsHints.Options) {
+  // An IP address has no parent domain.
+  if (options.issuer.includes(':') || /^[\d.]+$/.test(options.issuer))
+    return false
   const parent = options.issuer.split('.').slice(1).join('.')
   if (!parent.includes('.')) return false
   return options.host === parent || options.host.endsWith(`.${parent}`)

@@ -326,7 +326,7 @@ app.get('/dashboard', (c) => {
 })
 ```
 
-A page whose restore fails calls <SourceLink name="login" path="src/actions/redirect.ts">`Actions.redirect.login`</SourceLink> to leave the same way.
+A page whose restore finds no Tempo ID session calls <SourceLink name="login" path="src/actions/redirect.ts">`Actions.redirect.login`</SourceLink> to leave the same way. A restore refused for a passkey ceremony, such as `webauthn_required`, holds a session, so the page runs the ceremony instead.
 
 ### Check the expiry in an open page
 
