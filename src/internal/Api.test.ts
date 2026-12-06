@@ -6,7 +6,9 @@
  * the refusal of an access token by an API response.
  * @module
  */
-import { decodeJwt } from 'jose'
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { decodeJwt, exportJWK, generateKeyPair } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Polyfill from 'whatwg-fetch'
@@ -14,6 +16,7 @@ import * as Accounts from '../Accounts.js'
 import type { RequestError } from '../Accounts.js'
 import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
+import * as ClientAssertion from './ClientAssertion.js'
 import * as Dpop from './Dpop.js'
 
 const base64url = { pad: false, url: true } as const
@@ -940,6 +943,94 @@ describe('tokenHeaders', () => {
         0,
         60,
       ]
+    `)
+  })
+})
+
+describe('refresh', () => {
+  test('re-signs client assertion and DPoP proof after a slow prepare, and counts token lifetime from dispatch', async () => {
+    let receivedAssertion: string | undefined
+    let receivedDpop: string | undefined
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.setEncoding('utf8')
+      request.on('data', (chunk: string) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        const parameters = new URLSearchParams(body)
+        receivedAssertion = parameters.get('client_assertion') ?? undefined
+        receivedDpop =
+          typeof request.headers.dpop === 'string'
+            ? request.headers.dpop
+            : undefined
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token-2',
+            expires_in: 60,
+            refresh_token: 'refresh-token-2',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const { privateKey } = await generateKeyPair('ES256', {
+      extractable: true,
+    })
+    const signer = ClientAssertion.fromPrivateKey({
+      expiresIn: 60,
+      privateKey: await exportJWK(privateKey),
+    })
+    const signedAssertions: string[] = []
+    const dpop = await Dpop.create()
+    const auth = Accounts.from({
+      async clientAssertion(context) {
+        const jwt = await signer(context)
+        signedAssertions.push(jwt)
+        return jwt
+      },
+      clientId: 'https://app.example.com',
+      dpop,
+      url,
+    })
+    let preparedAt: number | undefined
+    let dispatchedAt: number | undefined
+
+    const result = await Api.refresh(auth, {
+      async prepare() {
+        const startedAt = Date.now()
+        await expect
+          .poll(() => Date.now() - startedAt, { interval: 50, timeout: 5_000 })
+          .toBeGreaterThan(1_100)
+        preparedAt = Date.now()
+      },
+      refreshToken: 'refresh-token-1',
+      sent() {
+        dispatchedAt = Date.now()
+        return undefined
+      },
+    }).finally(() => server.close())
+
+    const firstClaims = decodeJwt(signedAssertions[0]!)
+    const sentClaims = decodeJwt(receivedAssertion!)
+    const dpopClaims = decodeJwt(receivedDpop!)
+    expect({
+      freshAssertion:
+        signedAssertions.length === 2 &&
+        receivedAssertion === signedAssertions[1] &&
+        sentClaims.jti !== firstClaims.jti &&
+        sentClaims.iat! >= Math.floor(preparedAt! / 1000),
+      freshDpop: dpopClaims.iat! >= Math.floor(preparedAt! / 1000) - 60,
+      lifetimePreserved: result.expiresAt >= dispatchedAt! + 59_000,
+    }).toMatchInlineSnapshot(`
+      {
+        "freshAssertion": true,
+        "freshDpop": true,
+        "lifetimePreserved": true,
+      }
     `)
   })
 })
