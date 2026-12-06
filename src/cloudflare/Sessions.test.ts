@@ -579,6 +579,39 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
       }
     `)
   })
+  test('behavior: a sign-out removes the session ID from the index of its `sid`, as with a `store`, so each sign-in again leaves no entry', async () => {
+    const result = await run([
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
+      "const index = env.SESSIONS.getByName(JSON.stringify(['app', 'sid_1', 'sid']))",
+      'const entries = async () => ((await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []).length',
+      'const counts = []',
+      'for (const revoke of [true, true, false]) {',
+      '  const { id } = await accounts.backend.save({ session })',
+      '  names.length = 0',
+      '  await accounts.backend.end({ id, revoke })',
+      '  counts.push({ entries: await entries(), objects: names.length })',
+      '}',
+      'return Response.json(counts)',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        {
+          "entries": 0,
+          "objects": 2,
+        },
+        {
+          "entries": 0,
+          "objects": 2,
+        },
+        {
+          "entries": 0,
+          "objects": 2,
+        },
+      ]
+    `)
+  })
 })
 
 /** Returns a new P-256 private key as a JWK, which a test Worker imports as a DPoP key. */

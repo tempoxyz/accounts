@@ -115,7 +115,7 @@ export function create(
   const spent = new Map<string, number>()
   // The `end` call in progress for each session ID, which concurrent calls share, and for which no
   // refresh starts. `end` awaits a refresh that started before it, and revokes the token it stored.
-  const ending = new Map<string, Promise<void>>()
+  const ending = new Map<string, Promise<end.ReturnType>>()
   // The `sid` guard of each `end` in progress. A call with another guard reads the session again
   // once that call settles, since its own guard can decide otherwise.
   const endingSid = new Map<string, string | undefined>()
@@ -466,7 +466,7 @@ export function create(
     return next && view(next, id)
   }
 
-  return {
+  const sessions: create.ReturnType = {
     close(options) {
       const { sid } = options
       // A `link` of another process rewrites the index, so the close writes a key of its own, which
@@ -660,9 +660,12 @@ export function create(
       completing.set(id, completed)
       return completed
     },
-    end(options) {
+    async end(options) {
+      await sessions.end_unlink(options)
+    },
+    end_unlink(options) {
       const { id } = options
-      const run = (): Promise<void> => {
+      const run = (): Promise<end.ReturnType> => {
         // Concurrent calls share one revocation, since a second revocation of a refresh token revokes
         // every refresh token of the app for the user. Only a call of the same `sid` guard shares it,
         // and stops its revocation.
@@ -798,6 +801,17 @@ export function create(
           // names `sid`, and `logout` drops its IDs itself. A failed deletion keeps the entry, so a
           // logout token still finds the session.
           if (sid && tag !== undefined) await unindex({ id, sid, tag })
+          // Without indexes of its own, the store keeps no index of the `sid`, so the caller that keeps
+          // it elsewhere drops the ID, such as `Sessions.durableObject` in the object of the `sid`.
+          if (
+            !indexes &&
+            options.sid === undefined &&
+            stored &&
+            'sid' in stored &&
+            stored.sid
+          )
+            return { issuedAt: storedIssuedAt, sid: stored.sid }
+          return undefined
         })().finally(() => {
           ending.delete(id)
           endingIssuedAt.delete(id)
@@ -977,6 +991,7 @@ export function create(
       return { id, ...(options.prompt ? { prompt: options.prompt } : {}), url }
     },
   }
+  return sessions
 }
 
 export declare namespace create {
@@ -1029,6 +1044,11 @@ export declare namespace create {
      * entry, and the end resolves.
      */
     end: (options: end.Options) => Promise<void>
+    /**
+     * Ends the session as `end` does, and returns the `sid` of the deleted session for a store
+     * without `indexes`, so the caller drops the session's ID from the index that it keeps elsewhere.
+     */
+    end_unlink: (options: end.Options) => Promise<end.ReturnType>
     /**
      * Sends a request with the session's access token, as `Actions.fetch` does, after a refresh if
      * necessary. Returns `undefined` without a session.
@@ -1195,6 +1215,20 @@ export declare namespace end {
      */
     sid?: string | undefined
   }
+
+  /**
+   * The `sid` of the session that `end_unlink` deleted, and when Tempo ID issued its tokens, in
+   * milliseconds. Present only for a store without `indexes`, and for a call without `sid`, so the
+   * caller removes the session ID from the index of the `sid` that it keeps elsewhere.
+   */
+  type ReturnType =
+    | {
+        /** When Tempo ID issued the session's tokens. Absent for a token without `iat`. */
+        issuedAt: number | undefined
+        /** The Tempo ID session that the session named. */
+        sid: string
+      }
+    | undefined
 }
 
 export declare namespace fetch {

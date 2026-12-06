@@ -29,7 +29,8 @@ const maxNameSize = 1024
  * instance's DPoP key, and the object refuses a call that issues or uses tokens if `config` holds
  * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass. `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the
  * index of its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
- * `discard`. Its `store` keeps each entry in the object that the entry's key names, so every
+ * `discard`. `end` without `sid` then calls `unlink` on the object of the ended session's `sid`, so
+ * each sign-in again leaves no entry in its index. Its `store` keeps each entry in the object that the entry's key names, so every
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
  * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
@@ -134,17 +135,32 @@ export function durableObject(
               tempoIdUrl,
             }),
           )
-        // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
-        // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
-        // or `end` ends the session of any issue.
-        else if (revoke === false)
-          Rpc.unwrap(
-            await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl }),
+        else {
+          // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
+          // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
+          // or `end` ends the session of any issue.
+          const ended = Rpc.unwrap(
+            revoke === false
+              ? await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl })
+              : await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
           )
-        else
-          Rpc.unwrap(
-            await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
-          )
+          // The object of the `sid` drops the ID, so each sign-in again of the `sid` leaves no
+          // entry. An entry that a sign-in links under the ID with later tokens stays. A failed write
+          // keeps the entry, which a logout token drops, and `end` still resolves. An object of an
+          // earlier release returns no `sid`.
+          if (ended)
+            await index(ended.sid)
+              .unlink({
+                ids: [id],
+                issuedAt: ended.issuedAt,
+                jkt,
+                scope,
+                sid: ended.sid,
+                tempoIdUrl,
+              })
+              .then(Rpc.unwrap)
+              .catch(() => undefined)
+        }
       },
       async get(options) {
         if (!named(options.id)) return undefined

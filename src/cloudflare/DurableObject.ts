@@ -348,7 +348,7 @@ export function sessions<env>(
       options: sessions.Call<{ id: string; issuedAt?: number | undefined }>,
     ) {
       return Rpc.wrap(async () =>
-        (await this.#unchecked(options)).end({
+        (await this.#unchecked(options)).end_unlink({
           id: options.id,
           issuedAt: options.issuedAt,
           revoke: false,
@@ -358,7 +358,7 @@ export function sessions<env>(
 
     end(options: sessions.Call<{ id: string; issuedAt?: number | undefined }>) {
       return Rpc.wrap(async () =>
-        (await this.#unchecked(options)).end({
+        (await this.#unchecked(options)).end_unlink({
           id: options.id,
           issuedAt: options.issuedAt,
         }),
@@ -585,18 +585,21 @@ export declare namespace sessions {
     ) => Promise<Rpc.Result<Rpc.Wire<BackendSessions.BackendSession>>>
     /**
      * Deletes the session without a revocation, for a session that Tempo ID ended. With `issuedAt`,
-     * in milliseconds, a session whose tokens Tempo ID issued later stays.
+     * in milliseconds, a session whose tokens Tempo ID issued later stays. Returns the `sid` of the
+     * deleted session, whose object holds the index that names it. An object of an earlier release
+     * returns nothing.
      */
     discard: (
       options: Call<{ id: string; issuedAt?: number | undefined }>,
-    ) => Promise<Rpc.Result<void>>
+    ) => Promise<Rpc.Result<BackendSessions.end.ReturnType>>
     /**
      * Revokes the session's refresh token, then deletes the session. With `issuedAt`, in
-     * milliseconds, a session whose tokens Tempo ID issued later stays.
+     * milliseconds, a session whose tokens Tempo ID issued later stays. Returns the `sid` of the
+     * deleted session, as `discard` does.
      */
     end: (
       options: Call<{ id: string; issuedAt?: number | undefined }>,
-    ) => Promise<Rpc.Result<void>>
+    ) => Promise<Rpc.Result<BackendSessions.end.ReturnType>>
     /**
      * Ends the session as `end`, or as `discard` with `revoke: false`, only while it names `sid`,
      * so a session of another `sid` stays. An object of an earlier release lacks it, and reads only
