@@ -2403,6 +2403,15 @@ export function create<
     })
   }
 
+  // The refresh in progress for an access token that expires, which every caller in the meantime
+  // awaits, so concurrent requests rotate the refresh token once.
+  let refreshing: Promise<Session.Any | undefined> | undefined
+  // The access token that `refreshing` replaces.
+  let refreshingFor: string | undefined
+  // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
+  // request, also before the instance first reads the store, or while that refresh saves its tokens.
+  let rotating: Promise<Session.Any | undefined> | undefined
+
   const context: Plugin.Context = {
     accessKey,
     defaultAccessKey: () =>
@@ -2438,6 +2447,48 @@ export function create<
         ])
         return loaded
       },
+      name,
+      // A refresh after a refusal joins a refresh in progress, and `session.accessToken` joins it,
+      // so the tokens rotate once. If the joined refresh resolves with the refused refresh token,
+      // such as a margin refresh that returned stored tokens or a refresh that committed them
+      // before finishing its hooks, the call starts a fresh refresh for that token.
+      refresh: async (options) => {
+        const starting = session.get()
+        const settled = (result: Session.Any | undefined) => {
+          if (
+            (starting && result?.accessToken !== starting.accessToken) ||
+            result?.refreshToken !== options.refreshToken
+          )
+            return { session: result }
+          const current = session.get()
+          if (current?.refreshToken !== options.refreshToken)
+            return { session: current }
+          return undefined
+        }
+        let joined: Promise<Session.Any | undefined> | undefined
+        for (;;) {
+          if (refreshing) {
+            const pending = refreshing
+            if (pending === joined) return await pending
+            joined = pending
+            const done = settled(await pending)
+            if (done) return done.session
+            continue
+          }
+          const pending = rotating
+          const run: Promise<Session.Any | undefined> = (async () => {
+            if (pending) {
+              const done = settled(await pending)
+              if (done) return done.session
+            }
+            return await Refresh.refresh(context, options)
+          })().finally(() => {
+            if (refreshing === run) refreshing = undefined
+          })
+          refreshing = run
+          return await run
+        }
+      },
       reload: session.reload,
       renewing: session.renewing,
       rotations: session.rotations,
@@ -2460,14 +2511,6 @@ export function create<
     plugin.setup?.(context)
   }
 
-  // The refresh in progress for an access token that expires, which every caller in the meantime
-  // awaits, so concurrent requests rotate the refresh token once.
-  let refreshing: Promise<Session.Any | undefined> | undefined
-  // The access token that `refreshing` replaces.
-  let refreshingFor: string | undefined
-  // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
-  // request, also before the instance first reads the store, or while that refresh saves its tokens.
-  let rotating: Promise<Session.Any | undefined> | undefined
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
@@ -2590,28 +2633,33 @@ export function create<
     const resolved = await (async () => {
       if (current.expiresAt - 30_000 > Date.now())
         return { session: current, token: current.accessToken }
-      if (!refreshing) {
-        refreshingFor = current.accessToken
-        refreshing = Refresh.refresh(context, { margin: 30_000 }).finally(
-          () => {
-            refreshing = undefined
-            refreshingFor = undefined
-          },
-        )
-      }
+      const pending =
+        refreshing ??
+        (() => {
+          refreshingFor = current.accessToken
+          const run = Refresh.refresh(context, { margin: 30_000 }).finally(
+            () => {
+              if (refreshing !== run) return
+              refreshing = undefined
+              refreshingFor = undefined
+            },
+          )
+          refreshing = run
+          return run
+        })()
       // A token that stays valid for the request serves it while the refresh runs beside it, so no
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
-        refreshing.catch(() => undefined)
+        pending.catch(() => undefined)
         // A refresh of an earlier token, which saved this token and has not settled yet, replaces
         // none of it, so the call reports only a refresh of its own token.
-        if (refreshingFor === current.accessToken) options.beside?.(refreshing)
+        if (refreshingFor === current.accessToken) options.beside?.(pending)
         return { session: current, token: current.accessToken }
       }
       // The refresh reloads the store, so without new tokens the instance holds the session that
       // another context saved there, or none after its sign-out.
       const latest =
-        (await refreshing.catch((error: unknown) => {
+        (await pending.catch((error: unknown) => {
           // A refused refresh token, such as a revoked one, empties the session, so the call throws
           // as it throws without a session, also before the next call reads the empty session.
           // Any other failure, such as a store that refuses the empty session, keeps its own error.
