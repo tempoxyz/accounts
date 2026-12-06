@@ -8,7 +8,8 @@
  * | `/severed/`  | Sends the header, and names no policy, so the first attempt receives no response  |
  *
  * A page with the header is its own redirect URI: the popup returns to it, and `dialog.callback`
- * posts the callback to the page that opened it.
+ * posts the callback to the page that opened it. With `default=1`, the page uses the default
+ * dialog plugin and passes `mode: 'popup'` per call.
  * @module
  */
 import { Accounts } from 'accounts'
@@ -18,33 +19,51 @@ import * as App from '../App.js'
 /** Creates the page's instance, and renders the page, or completes the popup's callback. */
 export async function start(options: start.Options = {}) {
   const { crossOriginOpenerPolicy, redirectUri } = options
+  const defaultDialog = App.query.get('default') === '1'
+  const mode = defaultDialog ? ({ mode: 'popup' } as const) : {}
   const accounts = Accounts.create({
     ...(await App.options()),
     plugins: [
-      dialog({
-        ...(crossOriginOpenerPolicy ? { crossOriginOpenerPolicy } : {}),
-        mode: 'popup',
-      }),
+      ...(defaultDialog
+        ? []
+        : [
+            dialog({
+              ...(crossOriginOpenerPolicy ? { crossOriginOpenerPolicy } : {}),
+              mode: 'popup',
+            }),
+          ]),
       ...App.plugins(),
     ],
     ...(redirectUri ? { redirectUri } : {}),
   })
 
-  // The popup's load of the redirect URI closes the popup, so it renders nothing.
-  if (redirectUri && (await accounts.dialog.callback())) return
+  // The popup's load of the redirect URI closes the popup, so it renders nothing. A page under
+  // `default=1` without callback parameters skips the check so it renders without loading the chunk.
+  if (
+    redirectUri &&
+    (!defaultDialog || App.query.has('code') || App.query.has('error')) &&
+    (await accounts.dialog.callback())
+  )
+    return
 
   App.mount(accounts, {
     actions: {
       'Sign a message': () =>
-        accounts.dialog.signMessage({ message: App.message() }),
+        accounts.dialog.signMessage({ ...mode, message: App.message() }),
       'Sign in': async () =>
         App.describe(
-          await accounts.dialog.signIn({ ...App.request(), ...App.funding() }),
+          await accounts.dialog.signIn({
+            ...App.request(),
+            ...App.funding(),
+            ...mode,
+          }),
         ),
       'Sign in with a signal': async () =>
-        App.describe(await accounts.dialog.signIn({ signal: App.signal() })),
+        App.describe(
+          await accounts.dialog.signIn({ ...mode, signal: App.signal() }),
+        ),
       'Update the access key to a limit of 50': () =>
-        accounts.dialog.updateAccessKey({ limits: [App.limit] }),
+        accounts.dialog.updateAccessKey({ ...mode, limits: [App.limit] }),
     },
   })
 }
