@@ -1536,9 +1536,10 @@ export type Accounts<
        * one call, so they send one authorization, and each returns its session. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
-       * One authorization spans the restore, so `session.status` is `pending` throughout, or
-       * `reauthorizing` with the expired session. The result holds no `upgradeAvailable`. A
-       * function can call `authorize` itself to read it.
+       * If an authorization runs, it spans the restore, so `session.status` is `pending`
+       * throughout, or `reauthorizing` with the expired session. If no authorization can run, as
+       * the next paragraph describes, the status keeps its value, such as `signedOut`. The result
+       * holds no `upgradeAvailable`. A function can call `authorize` itself to read it.
        *
        * With `true` or an object, a refusal that only an interactive sign-in resolves
        * (`upgrade_required` or `webauthn_required`) returns `undefined`, so the page shows its

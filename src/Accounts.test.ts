@@ -4218,7 +4218,7 @@ describe('session.get', () => {
         clientId: 'f2d1c7a4-8b6e-4c1f-9a3d-5e7b2c4d6f80',
         redirectUri: 'myapp://callback',
       }),
-      noPage: create({ clientId: 'https://app.example.com' }),
+      noPage: create({ clientId: '0b6e3f2a-9c4d-4e7b-8a1f-3d5c7e9b2a64' }),
       thirdParty: create({ clientId: 'http://localhost:5190' }),
     }
     const statuses: Record<string, string[]> = {}

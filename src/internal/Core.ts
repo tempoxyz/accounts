@@ -379,10 +379,8 @@ export declare namespace getSession {
      * session, as `authorize` does: `true`, the parameters of that authorization, or a function that
      * authorizes and returns the session, such as one that calls `authorize` with a fallback.
      * With `true` or the parameters, a refusal that only an interactive sign-in resolves, such as
-     * `webauthn_required`, returns `undefined`. If no authorization can run, such as for a
-     * third-party client ID, or outside a page without a web `redirectUri`, the call reads only the
-     * saved session, as without `reauthorize`. It then sends no request, and the status shows no
-     * `pending`. Defaults to `false`.
+     * `webauthn_required`, returns `undefined`. `session.get` lists the instances that run no
+     * authorization. Defaults to `false`.
      */
     reauthorize?:
       | boolean
