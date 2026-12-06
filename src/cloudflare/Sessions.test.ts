@@ -635,26 +635,43 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
-  test('behavior: a sign-in that fails keeps no tag for a later `link` of its ID', async () => {
+  test('behavior: a sign-out ends each of two saves that overlap under one ID, with no entry left in the index of their sid', async () => {
     const result = await run([
-      'const tags = []',
-      'const randomUUID = crypto.randomUUID.bind(crypto)',
-      'crypto.randomUUID = () => { const tag = randomUUID(); tags.push(tag); return tag }',
-      "const sessions = Sessions.durableObject(namespace)({ clientId: 'app', url: 'http://127.0.0.1:9' })",
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
       "const index = env.SESSIONS.getByName(JSON.stringify(['app', 'sid_1', 'sid']))",
-      "const id = 'a'.repeat(43)",
-      "const failed = await sessions.complete({ id, url: 'https://app.example.com/callback?code=1&state=state' }).then(() => false, () => true)",
-      'const stale = tags.at(-1)',
-      "await sessions.link({ id, sid: 'sid_1' })",
-      'const entries = (await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []',
-      'return Response.json({ entries: entries.length, failed, stale: entries.some((entry) => entry.tag === stale) })',
+      'const entries = async () => ((await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []).length',
+      'const { id } = await accounts.backend.save({ session })',
+      'await Promise.all([accounts.backend.save({ id, session }), accounts.backend.save({ id, session })])',
+      'const linked = await entries()',
+      'await accounts.backend.end({ id })',
+      'return Response.json({ ended: await entries(), linked })',
     ])
 
     expect(result).toMatchInlineSnapshot(`
       {
-        "entries": 1,
-        "failed": true,
-        "stale": false,
+        "ended": 0,
+        "linked": 1,
+      }
+    `)
+  })
+
+  test('behavior: a logout token of the sid leaves no tag of the session in its object', async () => {
+    const result = await run([
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await accounts.backend.save({ session })',
+      "const object = env.SESSIONS.getByName(JSON.stringify(['app', id]))",
+      'const tag = async () => typeof (await object.getItem({ key: `tempo-id:link:${id}` })).value',
+      'const saved = await tag()',
+      "await object.endSid({ id, revoke: false, sid: 'sid_1' })",
+      'return Response.json({ ended: await tag(), saved })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "ended": "undefined",
+        "saved": "string",
       }
     `)
   })

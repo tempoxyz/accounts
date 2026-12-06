@@ -355,11 +355,11 @@ export function sessions<env>(
     discard(
       options: sessions.Call<{ id: string; issuedAt?: number | undefined }>,
     ) {
-      return Rpc.wrap(() => this.#end(options, false))
+      return Rpc.wrap(() => this.#end({ ...options, revoke: false }))
     }
 
     end(options: sessions.Call<{ id: string; issuedAt?: number | undefined }>) {
-      return Rpc.wrap(() => this.#end(options, undefined))
+      return Rpc.wrap(() => this.#end(options))
     }
 
     endSid(
@@ -370,7 +370,11 @@ export function sessions<env>(
         sid: string
       }>,
     ) {
-      return Rpc.wrap(async () => (await this.#unchecked(options)).end(options))
+      // The object drops the tag of the ended session too, which a session without an expiry would
+      // keep. The logout drops its entries itself.
+      return Rpc.wrap(async () => {
+        await this.#end(options)
+      })
     }
 
     get(options: sessions.Call<{ id: string }>) {
@@ -530,10 +534,14 @@ export function sessions<env>(
      * and the entry stays until a logout token of the `sid` drops it.
      */
     async #end(
-      options: sessions.Call<{ id: string; issuedAt?: number | undefined }>,
-      revoke: false | undefined,
+      options: sessions.Call<{
+        id: string
+        issuedAt?: number | undefined
+        revoke?: boolean | undefined
+        sid?: string | undefined
+      }>,
     ): Promise<sessions.end.ReturnType> {
-      const { id, issuedAt } = options
+      const { id, issuedAt, revoke, sid } = options
       const key = tagKey(id)
       const tag = await this.#store.getItem(key)
       const ended = await (
@@ -541,7 +549,8 @@ export function sessions<env>(
       ).end_unlink({
         id,
         issuedAt,
-        ...(revoke === false ? { revoke } : {}),
+        ...(revoke === undefined ? {} : { revoke }),
+        ...(sid === undefined ? {} : { sid }),
       })
       if (!ended || typeof tag !== 'string') return undefined
       // A save after the deletion wrote the tag of its own entry, which stays.
@@ -561,11 +570,15 @@ export function sessions<env>(
     ) {
       if (options.tag === undefined || !sid) return
       const expiresAt = BackendSessions.expiresAt(session)
-      await this.#store.setItem(
-        tagKey(options.id),
-        options.tag,
-        expiresAt === undefined ? {} : { expiresAt },
-      )
+      // The session is stored, and a callback's code is spent, so a failed write keeps the sign-in.
+      // An `end` then finds no tag, and the entry stays until a logout token of the `sid` drops it.
+      await this.#store
+        .setItem(
+          tagKey(options.id),
+          options.tag,
+          expiresAt === undefined ? {} : { expiresAt },
+        )
+        .catch(() => undefined)
     }
 
     /**

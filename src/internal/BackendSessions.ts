@@ -803,13 +803,7 @@ export function create(
           if (sid && tag !== undefined) await unindex({ id, sid, tag })
           // Without indexes of its own, the store keeps no index of the `sid`, so the caller that keeps
           // it elsewhere drops the ID, such as `Sessions.durableObject` in the object of the `sid`.
-          if (
-            !indexes &&
-            options.sid === undefined &&
-            stored &&
-            'sid' in stored &&
-            stored.sid
-          )
+          if (!indexes && stored && 'sid' in stored && stored.sid)
             return { sid: stored.sid }
           return undefined
         })().finally(() => {
@@ -1230,8 +1224,8 @@ export declare namespace end {
 
   /**
    * The `sid` of the session that `end_unlink` deleted. Present only for a store without
-   * `indexes`, and for a call without `sid`, so the caller removes the session ID from the index of
-   * the `sid` that it keeps elsewhere.
+   * `indexes`, so the caller removes the session ID from the index of the `sid` that it keeps
+   * elsewhere. A logout token's `logout` drops the IDs of its `sid` itself.
    */
   type ReturnType =
     | {

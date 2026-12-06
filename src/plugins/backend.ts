@@ -262,8 +262,7 @@ export function backend(options: backend.Options) {
          * that it stored. A SIWE session holds no refresh token, so `end` deletes it without a
          * request. With a `store` that has `lock` or `update`, or with `Sessions.durableObject`, `end`
          * also removes the session ID from the index of its `sid`, so a session without an expiry
-         * leaves no entry. A failed write of
-         * the index keeps the entry, which a logout token drops, and `end` still resolves. With
+         * leaves no entry. A failed write of the index keeps the entry, which a logout token drops, and `end` still resolves. With
          * `revoke: false`, `end` deletes the session without a request. Use it for a session that
          * Tempo ID ended, such as one that a
          * [logout token](https://github.com/tempoxyz/id/blob/main/docs/authentication.md#back-channel-logout)
@@ -317,8 +316,9 @@ export function backend(options: backend.Options) {
             grant,
             userIp,
           })
+          const tag = crypto.randomUUID()
           const saved = await sessions
-            .save({ id: newId(), session })
+            .save({ id: newId(), session, tag })
             .catch(async (error: unknown) => {
               // No cookie or store entry names the new refresh token, so it is revoked, as a callback
               // whose write fails revokes its token. A failed revocation leaves the write's error.
@@ -339,6 +339,7 @@ export function backend(options: backend.Options) {
               id: saved.id,
               issuedAt: issuedAt(session),
               sid: saved.sid,
+              tag,
             }))
           )
             throw new RequestError({
@@ -628,13 +629,19 @@ export function backend(options: backend.Options) {
           if (Session_.guest(parameters.session)) throw new GuestSessionError()
           const id = parameters.id ?? newId()
           BackendSessions.checkId(id)
-          const saved = await sessions.save({ id, session: parameters.session })
+          const tag = crypto.randomUUID()
+          const saved = await sessions.save({
+            id,
+            session: parameters.session,
+            tag,
+          })
           if (saved.sid)
             await link({
               expiresAt: BackendSessions.expiresAt(parameters.session),
               id: saved.id,
               issuedAt: issuedAt(parameters.session),
               sid: saved.sid,
+              tag,
             })
           return saved
         },
@@ -770,11 +777,14 @@ export function backend(options: backend.Options) {
         // `sessions.complete`, so malformed inputs reach no session store or Durable Object.
         const parsed = Callback.url(url)
         if (!BackendSessions.validId(id)) throw new PendingNotFoundError()
+        // The sessions keep the tag, which `link` gives the session's entry in the index of its
+        // `sid`, so an end removes only that entry.
+        const tag = crypto.randomUUID()
         const session = sealed
-          ? await unseal({ id, parsed, sealed })
+          ? await unseal({ id, parsed, sealed, tag })
           : localSessions
             ? await localSessions.complete({ id, url: parsed })
-            : await sessions.complete({ id, url: parsed.href })
+            : await sessions.complete({ id, tag, url: parsed.href })
         await Promise.all([
           session.sid
             ? link({
@@ -782,6 +792,7 @@ export function backend(options: backend.Options) {
                 id,
                 issuedAt: issuedAt(session),
                 sid: session.sid,
+                tag,
               })
             : undefined,
           replace?.(),
@@ -797,8 +808,9 @@ export function backend(options: backend.Options) {
         id: string
         parsed: URL
         sealed: string
+        tag: string
       }) {
-        const { id, parsed } = parameters
+        const { id, parsed, tag } = parameters
         const opened = secret
           ? ((await Seal.open(parameters.sealed, {
               context: `${config.clientId} ${id}`,
@@ -826,6 +838,7 @@ export function backend(options: backend.Options) {
           : sessions.complete({
               id,
               pending: opened.pending,
+              tag,
               url: parsed.href,
             })
       }
@@ -1102,6 +1115,8 @@ export declare namespace backend {
       options: Omit<complete.Parameters, 'sealed'> & {
         /** The opened state of a sealed sign-in. Absent, the store holds the sign-in in progress. */
         pending?: Pending.WithoutAccessKey | undefined
+        /** The tag that the `link` of the sign-in gives the session's entry in the index of its `sid`. */
+        tag?: string | undefined
       },
     ) => Promise<Session.TempoId>
     /** Revokes the session's refresh token, then deletes the session, or only deletes it. */
@@ -1141,6 +1156,8 @@ export declare namespace backend {
     save: (options: {
       id: string
       session: save.Session
+      /** The tag that the `link` of the sign-in gives the session's entry in the index of its `sid`. */
+      tag?: string | undefined
     }) => Promise<save.ReturnType>
     /** Starts the session's redirect sign-in, and returns the URL of Tempo ID's page. */
     start: (

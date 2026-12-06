@@ -31,7 +31,7 @@ const maxNameSize = 1024
  * `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the index of
  * its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
  * `discard`. `end` without `sid` then calls `unlink` on the object of the ended session's `sid`
- * with the tag that `save` or `complete` gave its entry, so each sign-in again leaves no entry in
+ * with the tag that the plugin gave both the session and its entry at the sign-in, so each sign-in again leaves no entry in
  * the index, and a session that a sign-in saves again under the ID keeps its own. Its `store` keeps
  * each entry in the object that the entry's key names, so every
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
@@ -102,49 +102,23 @@ export function durableObject(
       BackendSessions.validId(id) &&
       new TextEncoder().encode(Rpc.name({ clientId: app.clientId, id }))
         .byteLength <= maxNameSize
-    // The tag of each session ID that `complete` or `save` stored, which the next `link` of the ID
-    // writes to its entry. The object of the session keeps the tag, and `end` returns it, so
-    // `unlink` removes only the entry of the ended session. A call that throws, or returns no
-    // `sid`, has no `link`, so the map drops its tag.
-    const tags = new Map<string, string>()
-    /** Stores a new tag of `id` for `run`, and drops it unless `run` returns a `sid`. */
-    async function tagged<result extends { sid?: string | undefined }>(
-      id: string,
-      run: (tag: string) => Promise<result>,
-    ) {
-      const tag = crypto.randomUUID()
-      tags.set(id, tag)
-      const drop = () => {
-        if (tags.get(id) === tag) tags.delete(id)
-      }
-      try {
-        const result = await run(tag)
-        if (!result.sid) drop()
-        return result
-      } catch (error) {
-        drop()
-        throw error
-      }
-    }
     return {
       async complete(options) {
         if (!named(options.id)) throw new PendingNotFoundError()
         const { pending, ...rest } = options
-        return tagged(options.id, async (tag) => {
-          const call = { ...rest, jkt, scope, tag, tempoIdUrl }
-          // An object of an earlier release reads no `pending`, and would find no sign-in in its
-          // store. It has no `redeem`, so a sealed sign-in's call throws there instead.
-          return current(
-            Rpc.fromWire(
-              Rpc.unwrap(
-                pending
-                  ? await stub(options.id).redeem({ ...call, pending })
-                  : await stub(options.id).complete(call),
-              ),
+        const call = { ...rest, jkt, scope, tempoIdUrl }
+        // An object of an earlier release reads no `pending`, and would find no sign-in in its
+        // store. It has no `redeem`, so a sealed sign-in's call throws there instead.
+        return current(
+          Rpc.fromWire(
+            Rpc.unwrap(
+              pending
+                ? await stub(options.id).redeem({ ...call, pending })
+                : await stub(options.id).complete(call),
             ),
-            options.id,
-          )
-        })
+          ),
+          options.id,
+        )
       },
       async end(options) {
         const { id, issuedAt, revoke, sid } = options
@@ -225,40 +199,34 @@ export function durableObject(
         )
       },
       async link(options) {
-        const tag = tags.get(options.id)
-        tags.delete(options.id)
         return Rpc.unwrap(
           await index(options.sid).link({
             ...options,
             jkt,
             scope,
-            ...(tag ? { tag } : {}),
             tempoIdUrl,
           }),
         )
       },
       async save(options) {
-        const { session } = options
-        return tagged(options.id, async (tag) => {
-          const saved = Rpc.unwrap(
-            await stub(options.id).save({
-              id: options.id,
-              jkt,
-              scope,
-              session: Rpc.toWire(session),
-              tag,
-              tempoIdUrl,
-            }),
-          )
-          // An object of an earlier release returns only `id`, while a deployment runs both
-          // releases.
-          const sid =
-            saved.sid ??
-            ('idToken' in session
-              ? BackendSessions.sessionId(session.idToken)
-              : undefined)
-          return { ...saved, ...(sid ? { sid } : {}) }
-        })
+        const { session, tag } = options
+        const saved = Rpc.unwrap(
+          await stub(options.id).save({
+            id: options.id,
+            jkt,
+            scope,
+            session: Rpc.toWire(session),
+            ...(tag ? { tag } : {}),
+            tempoIdUrl,
+          }),
+        )
+        // An object of an earlier release returns only `id`, while a deployment runs both releases.
+        const sid =
+          saved.sid ??
+          ('idToken' in session
+            ? BackendSessions.sessionId(session.idToken)
+            : undefined)
+        return { ...saved, ...(sid ? { sid } : {}) }
       },
       async start(options) {
         return Rpc.unwrap(
