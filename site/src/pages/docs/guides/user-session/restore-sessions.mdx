@@ -311,22 +311,36 @@ export const accounts = Accounts.create({
 
 ### Send signed-out visitors to Tempo ID
 
-A first-party app on Tempo ID's site, such as `wallet.tempo.xyz` for `id.tempo.xyz`, can leave its sign-in to Tempo ID. Its server answers a signed-out page request with <SourceLink name="redirect" path="src/internal/Login.ts">`Login.redirect`</SourceLink> of `accounts/hint`. It reads Tempo ID's hint cookies, and redirects a browser without them to Tempo ID's sign-in, which returns to the page with a pending session. The page's first `Actions.authorize` sends the state that the server kept in a cookie of the page's own host, which takes the session, with no session check. A new user's session then continues at the wallet step on Tempo ID, and the page navigates there.
+A first-party app on Tempo ID's site, such as `wallet.tempo.xyz` for `id.tempo.xyz`, can leave its sign-in to Tempo ID. Its server answers a signed-out page request with <SourceLink name="redirect.login" path="src/plugins/redirect.ts">`redirect.login`</SourceLink>, which redirects a browser without Tempo ID's hint cookies to Tempo ID's sign-in. Tempo ID returns to the page, whose first session read takes the session, with no code to redeem.
+
+:::code-group
 
 ```ts [server.ts]
-import { Login } from 'accounts/hint'
 import { Hono } from 'hono'
+import { accounts } from './tempo.config.js'
 
 const app = new Hono()
 
 app.get('/dashboard', (c) => {
-  const login = Login.redirect(c.req.raw) // [!code hl]
+  const login = accounts.redirect.login(c.req.raw) // [!code hl]
   if (login) return login // [!code hl]
   return c.html(page())
 })
 ```
 
-A page without a Tempo ID session calls <SourceLink name="login" path="src/actions/redirect.ts">`Actions.redirect.login`</SourceLink> to leave the same way. `Actions.authorize` returns `undefined` only without a session. A refusal that needs a passkey ceremony, such as `webauthn_required`, holds a session, so it throws, and the page runs the ceremony instead.
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { redirect } from 'accounts/plugins'
+
+export const accounts = Accounts.create({
+  clientId: 'https://app.example',
+  plugins: [redirect()],
+})
+```
+
+:::
+
+A page without a Tempo ID session calls `redirect.login` with no request, and leaves the same way.
 
 ### Check the expiry in an open page
 

@@ -91,7 +91,7 @@ export declare namespace readsHints {
 
 /**
  * The name prefix of the cookies on the app's own host that hold the states of the handoffs that
- * `Login.redirect` started, one under `<prefix>.<slot>`, one of eight slots that the state's digest
+ * `redirect.login` started, one under `<prefix>.<slot>`, one of eight slots that the state's digest
  * picks. No other host reads or sets them. The page sends them with its authorization, which takes
  * the session that the handoff's finish kept pending.
  */

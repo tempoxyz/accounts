@@ -19,6 +19,50 @@ import * as Store from '../Store.js'
 import { redirect } from './index.js'
 
 describe('redirect', () => {
+  test('login answers a signed-out page request with the sign-in of the instance’s Tempo ID, and refuses outside a page without a request', () => {
+    const accounts = Accounts.create({
+      clientId: 'tempo-wallet',
+      plugins: [redirect()],
+    })
+    const request = (cookie?: string) =>
+      new Request('https://wallet.tempo.xyz/activity', {
+        headers: {
+          ...(cookie ? { cookie } : {}),
+          'sec-fetch-dest': 'document',
+          'sec-fetch-mode': 'navigate',
+        },
+      })
+
+    const response = accounts.redirect.login(request())
+    const location = new URL(response?.headers.get('location') ?? '')
+    const page = (() => {
+      try {
+        accounts.redirect.login()
+        return 'left'
+      } catch (error) {
+        return error instanceof Error
+          ? `${error.name}: ${error.message}`
+          : error
+      }
+    })()
+
+    expect({
+      hinted: accounts.redirect.login(request('tempo-id-signed-in=1')),
+      location: `${location.origin}${location.pathname}`,
+      page,
+      returnTo: location.searchParams.get('return_to'),
+      status: response?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "hinted": undefined,
+        "location": "https://tempo.com/login",
+        "page": "TypeError: Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with \`redirect.signIn\` and \`open\`.",
+        "returnTo": "https://wallet.tempo.xyz/activity",
+        "status": 302,
+      }
+    `)
+  })
+
   test('refuses a sign-in without open outside a page before it writes the pending redirect to the store', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'session.json')

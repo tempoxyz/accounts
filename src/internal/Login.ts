@@ -9,7 +9,6 @@
  * through Tempo ID. Tempo ID's finish keeps the session pending, and the page's authorization sends
  * the state to take it. A page's script starts at Tempo ID's handoff instead, which sets the state on
  * its own origin. Tempo ID returns only to a page of an enabled first-party app's origin.
- * The module imports only cookie names and hashing, so a server's entry adds no code of the instance.
  * @module
  */
 import { Base64, Bytes, Hash } from 'ox'
@@ -45,8 +44,6 @@ export const loginHeader = 'tempo-id-login'
  *
  * @example
  * ```ts
- * import { Login } from 'accounts/hint'
- *
  * if (!Login.hinted(document.cookie)) location.replace(Login.url({ returnTo: location.href }))
  * ```
  */
@@ -83,8 +80,6 @@ export function hinted(cookie: string) {
  *
  * @example
  * ```ts
- * import { Login } from 'accounts/hint'
- *
  * app.get('/activity', (c) => Login.redirect(c.req.raw) ?? render(c))
  * ```
  */
@@ -101,7 +96,7 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   )
     return undefined
   // Without fetch metadata, such as from Safari before 16.4, a frame looks like a page, so the
-  // request passes, and the page leaves with `Actions.redirect.login` instead.
+  // request passes, and the page leaves with `redirect.login` instead.
   if (
     request.headers.get('sec-fetch-dest') !== 'document' ||
     request.headers.get('sec-fetch-mode') !== 'navigate'
@@ -246,8 +241,6 @@ export function states(cookie: string) {
  *
  * @example
  * ```ts
- * import { Login } from 'accounts/hint'
- *
  * location.replace(Login.url({ returnTo: location.href }))
  * ```
  */

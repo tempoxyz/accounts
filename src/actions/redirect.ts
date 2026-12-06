@@ -18,7 +18,6 @@ import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
-import * as Login from '../internal/Login.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Verifier from '../internal/Verifier.js'
@@ -871,53 +870,6 @@ declare namespace finish {
     body: Api.TokenResponse
     /** The redirect's state, whose material the authorization's access key holds. */
     pending: Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey
-  }
-}
-
-/**
- * Sends the browser to Tempo ID's sign-in, which returns to `returnTo` once the browser holds a Tempo
- * ID session. On Tempo's deployment, the sign-in runs on the site proxy's page, such as
- * `tempo.com/login`. The page then authorizes through that session with `Actions.authorize`, with no
- * code to redeem. Tempo ID returns only to a page of an enabled first-party app's origin, so only a
- * first-party app's page on Tempo ID's site gains. A server answers the page request sooner with
- * `Login.redirect` of `accounts/hint`.
- *
- * Call it only for a browser without a Tempo ID session, such as after an `Actions.authorize` that
- * returned `undefined`. A refusal that needs a passkey ceremony, such as `webauthn_required`, holds a
- * session, so `Actions.authorize` throws it, and the sign-in would return to the same refusal. A hint
- * cookie can outlive the session, so it never decides.
- *
- * The page leaves with `location.replace`, so Back from the sign-in page skips the page that left.
- *
- * @throws {TypeError} Outside a page, such as in Node or React Native, before any navigation.
- *
- * @example
- * ```ts
- * // `undefined` means no Tempo ID session. A refusal that needs a ceremony throws.
- * if (!(await Actions.authorize(auth))) Actions.redirect.login(auth)
- * ```
- */
-export function login(auth: Config, options: login.Options = {}): void {
-  if (typeof document === 'undefined')
-    throw new TypeError(
-      'Missing page: the sign-in returns to a page. Sign in with `redirect.signIn` and `open`, or with the device grant.',
-    )
-
-  window.location.replace(
-    Login.url({
-      returnTo: options.returnTo ?? window.location.href,
-      url: auth.url,
-    }),
-  )
-}
-
-export declare namespace login {
-  type Options = {
-    /**
-     * The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's
-     * origin. Defaults to the page's URL.
-     */
-    returnTo?: string | undefined
   }
 }
 
