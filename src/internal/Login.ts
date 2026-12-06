@@ -164,8 +164,17 @@ export declare namespace redirect {
  * state takes it. Only a Tempo ID with a site proxy, whose handoff `redirect` starts, receives them.
  */
 export function header(url: string): Record<string, string> {
-  if (typeof document === 'undefined' || !sites[URL.parse(url)?.host ?? ''])
-    return {}
+  if (typeof document === 'undefined') return {}
+  // `new URL`, since `URL.parse` is missing from Safari before 18, and this runs in every
+  // authorization.
+  const host = (() => {
+    try {
+      return new URL(url).host
+    } catch {
+      return ''
+    }
+  })()
+  if (!sites[host]) return {}
   const kept = states(read())
   return kept.length > 0 ? { [loginHeader]: kept.join('.') } : {}
 }
