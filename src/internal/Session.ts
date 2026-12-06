@@ -1781,6 +1781,20 @@ export function create(options: create.Options): create.ReturnType {
   const authorizations = new Set<Promise<void>>()
 
   /**
+   * Resolves with whether another instance on the store holds or waits for the lock of an
+   * authorization, through its Web Lock, such as another tab's restore. It reads no store.
+   */
+  async function contended() {
+    const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
+      ?.locks
+    if (!locks || !writes) return false
+    const { held = [], pending = [] } = await locks.query()
+    return [...held, ...pending].some(
+      (lock) => lock.name === `${name}:authorize`,
+    )
+  }
+
+  /**
    * Runs `fn`, an authorization, while no authorization of another instance on the store runs, such
    * as another tab's restore of the same Tempo ID session. An authorization that waited reads the
    * store first, so a session that the other one saved returns with no request, and runs the plugins'
@@ -1788,13 +1802,22 @@ export function create(options: create.Options): create.ReturnType {
    * after `authorizeWait`, so a passkey prompt in another tab holds no restore. An uncontended
    * authorization reads nothing more. Without Web Locks, `fn` runs as it is.
    */
-  function serialized<value>(fn: () => Promise<value>): Promise<value> {
+  function serialized<value>(
+    fn: () => Promise<value>,
+    options: { contended?: boolean | undefined } = {},
+  ): Promise<value> {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
     if (!locks || !writes) return fn()
     const key = `${name}:authorize`
     return locks.request(key, { ifAvailable: true }, async (held) => {
-      if (held) return await fn()
+      if (held) {
+        // A preflight saw another authorization hold the lock, which it released before this
+        // request, so its session can be saved: read it as after a wait.
+        if (options.contended)
+          await reload({ hooks: true }).catch(() => undefined)
+        return await fn()
+      }
       // A saved session that holds needs no authorization, so its read waits for no other one. The
       // read is the store's first, which `fn` reads anyway.
       await hydrate().catch(() => undefined)
@@ -1863,23 +1886,59 @@ export function create(options: create.Options): create.ReturnType {
   return {
     actor,
     async authorize(fn, options = {}) {
-      const { lock = true } = options
-      if (!actor) return await fn()
+      const { before, lock = true } = options
+      if (!actor) {
+        await before?.({ contended: false })
+        return await fn()
+      }
       // Only the first authorization of the instance takes the lock. A nested one, or one beside
       // another, runs as it is, since the one that holds the lock can wait for it.
       const first = authorizations.size === 0 && context().delegations === 0
-      actor.send({ type: 'authorize.start' })
-      const promise = first && lock ? serialized(fn) : fn()
-      const entry = promise.then(
-        () => undefined,
-        () => undefined,
-      )
-      authorizations.add(entry)
-      try {
-        return await promise
-      } finally {
+      if (before) {
+        // The authorization counts at once, so `settled` and the reads wait for it, also while
+        // `before` runs, which holds no status.
+        let settle = () => {}
+        const entry = new Promise<void>((resolve) => {
+          settle = resolve
+        })
+        authorizations.add(entry)
+        // The machine counts `before` too, so a read without a session, such as of the access
+        // token, waits for it, and then for the authorization that follows it.
+        actor.send({ type: 'preflight.start' })
+        let busy = !first
+        try {
+          busy = busy || (await contended())
+          await before({ contended: busy })
+        } catch (error) {
+          authorizations.delete(entry)
+          actor.send({ type: 'preflight.end' })
+          settle()
+          throw error
+        }
+        // The authorization replaces the entry in the same turn, so `settled` waits on. It
+        // starts before the preflight ends, so the machine is never idle between them.
+        const result = run(busy)
+        actor.send({ type: 'preflight.end' })
         authorizations.delete(entry)
-        actor.send({ type: 'authorize.end' })
+        void result.then(settle, settle)
+        return await result
+      }
+      return await run()
+
+      async function run(contended?: boolean) {
+        actor!.send({ type: 'authorize.start' })
+        const promise = first && lock ? serialized(fn, { contended }) : fn()
+        const entry = promise.then(
+          () => undefined,
+          () => undefined,
+        )
+        authorizations.add(entry)
+        try {
+          return await promise
+        } finally {
+          authorizations.delete(entry)
+          actor!.send({ type: 'authorize.end' })
+        }
       }
     },
     change(options = {}) {
@@ -3040,6 +3099,14 @@ export declare namespace create {
       fn: () => Promise<value>,
       options?: {
         /**
+         * Runs first, inside the authorization but before its status, such as a check that rejects
+         * a refused call with no `pending`. `contended` is whether another authorization runs, in the
+         * instance, or in another one on the store, which can still set a session.
+         */
+        before?:
+          | ((options: { contended: boolean }) => Promise<void>)
+          | undefined
+        /**
          * Whether the authorization waits for one of another instance on the store, such as another
          * tab's restore. A renewal that a transaction retries waits for none, so its request starts
          * at once. Defaults to `true`.
@@ -3650,6 +3717,14 @@ export namespace machines {
       })),
       /** Clears the signed-out mark after a change committed a session that is no update. */
       commit: assign({ marked: false }),
+      /** Counts an authorization's `before` that started. */
+      preflight: assign((args) => ({
+        preflights: args.context.preflights + 1,
+      })),
+      /** Counts an authorization's `before` that ended. */
+      preflighted: assign((args) => ({
+        preflights: args.context.preflights - 1,
+      })),
       /** Records that a subscription deferred its initial load while a read was in progress. */
       defer: assign({ deferred: true }),
       /** Counts a callback that started inside an authorization. */
@@ -3989,6 +4064,7 @@ export namespace machines {
       logouts: { remote: 0, running: 0, started: 0, succeeded: 0, unknown: 0 },
       marked: false,
       moved: undefined,
+      preflights: 0,
       reads: 0,
       refusals: 0,
       refusing: [],
@@ -4025,6 +4101,9 @@ export namespace machines {
       hydrate: { actions: 'hydrate', target: '.settling' },
       'hydrate.defer': { actions: 'defer', guard: 'deferring' },
       'lapsed.checked': { actions: 'check' },
+      // A preflight changes no value of `select`, so the status stays.
+      'preflight.end': { actions: 'preflighted' },
+      'preflight.start': { actions: 'preflight' },
       load: { actions: 'load', target: '.settling' },
       'logout.remote': { actions: 'logout' },
       'logout.succeed': { actions: 'succeed' },
@@ -4107,6 +4186,11 @@ export namespace machines {
        * it too.
        */
       moved: number | undefined
+      /**
+       * The number of authorizations whose `before` runs, before the authorization starts. A read
+       * without a session waits for them, and they hold no status.
+       */
+      preflights: number
       /**
        * The number of callbacks in progress inside an authorization, such as a function
        * `reauthorize`. Each one holds its authorization, which a read of the session then waits for
@@ -4237,6 +4321,14 @@ export namespace machines {
       | {
           /** A change that is no update committed a session, which clears the signed-out mark. */
           type: 'change.commit'
+        }
+      | {
+          /** An authorization's `before` ended, after its authorization started or with a refusal. */
+          type: 'preflight.end'
+        }
+      | {
+          /** An authorization's `before` started, before its authorization. */
+          type: 'preflight.start'
         }
       | {
           /** A callback inside an authorization ended. */
@@ -5521,6 +5613,8 @@ export namespace machines {
   }
 
   export function idle(snapshot: machines.session.Snapshot) {
+    // An authorization's `before` can lead to an authorization that sets a session.
+    if (snapshot.context.preflights > 0) return false
     if (snapshot.matches('signedIn')) return true
     const { authorizations, delegations } = snapshot.context
     return authorizations <= delegations
