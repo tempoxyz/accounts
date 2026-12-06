@@ -63,11 +63,19 @@ export declare namespace authorize {
      * Whether the call reads `GET /v1/auth/session` before the authorization, so a visitor without
      * a Tempo ID session sends no refused request. With `false`, the authorization is the only
      * request. Use `false` where the user most likely holds the session, such as after an earlier
-     * sign-in in the browser. Defaults to `true` without a held or saved session, else `false`.
+     * sign-in in the browser. Defaults to `true` without a held or saved session, except on a page
+     * that reads Tempo ID's hint cookies (see `hint`), else `false`.
      */
     check?: boolean | undefined
     /** Runs the ceremony of a passkey that owns the account, in place of `navigator.credentials.get`. */
     getFn?: Actions.authorize.Options['getFn']
+    /**
+     * Whether a call without `check` and without a held or saved session reads Tempo ID's hint
+     * cookies in place of the check. On a page under Tempo ID's account hint domain, such as
+     * `wallet.tempo.xyz` for `id.tempo.xyz`, a browser without a hint cookie then sends no request.
+     * Pass `false` for a Tempo ID that sets no hint cookies. Defaults to `true`.
+     */
+    hint?: boolean | undefined
     /**
      * Whether a passkey that owns the account signs the access key on the page, so a call with
      * `true` runs from a click. Defaults to `false`.
@@ -200,9 +208,13 @@ export async function runAuthorize(
             // A held or saved session shows that the user most likely holds the Tempo ID session. So
             // the call sends the authorization alone. Its `session_required` refusal returns no
             // session.
+            // Without a held or saved session, `Actions.authorize` decides, from Tempo ID's hint
+            // cookies where the page reads them.
             check:
-              parameters.check ?? (renewed === undefined && held === undefined),
+              parameters.check ??
+              (renewed === undefined && held === undefined ? undefined : false),
             getFn: parameters.getFn ?? config.getFn,
+            hint: parameters.hint,
             passkey: parameters.passkey,
           })
     )

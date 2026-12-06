@@ -12,6 +12,7 @@ import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
 import * as Headless from './Headless.js'
+import * as Presence from './Presence.js'
 import { permissions, request } from './Request.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 import type * as TempoAccount from './TempoAccount.js'
@@ -63,6 +64,15 @@ export async function authorize<
     permissions(auth, { accessKey })
     AccessKey.own(accessKey)
   }
+  // A page under Tempo ID's account hint domain reads in Tempo ID's hint cookies whether the browser
+  // holds a session. Without one, the call sends no request. With one, the authorization is the only
+  // request. Elsewhere, the call checks the session first.
+  const presence =
+    options.check === undefined && options.hint !== false
+      ? Presence.read(auth)
+      : undefined
+  if (presence === 'absent') return undefined
+  const check = options.check ?? presence !== 'present'
   // A request without a response, such as offline, throws `server_error` with status 0, so the
   // app tells it from a refusal and retries.
   const answered = Api.answered(auth, {
@@ -74,7 +84,7 @@ export async function authorize<
   // check, the authorization's own `session_required` refusal returns no session.
   const [session, generated] = await Promise.all([
     (async () => {
-      if (options.check === false) return { user: true }
+      if (!check) return { user: true }
       // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer
       // covers the response's body too. A check that it aborts throws as one without a response.
       const controller = new AbortController()
@@ -210,11 +220,20 @@ export declare namespace authorize {
      * a Tempo ID session receives no refusal. With `false`, the authorization is the only request,
      * and Tempo ID's `session_required` refusal returns `undefined`. Use `false` where the user
      * most likely holds the session, such as at the renewal of an expired access key. Defaults to
-     * `true`.
+     * `true`, except on a page that reads Tempo ID's hint cookies (see `hint`).
      */
     check?: boolean | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * Whether a call without `check` reads Tempo ID's hint cookies, `tempo-id-signed-in` and
+     * `tempo-id-account`, in place of the check. Tempo ID sets them on its account hint domain, such
+     * as `tempo.xyz`, while the browser holds a session. A page on `https:` under that domain then
+     * sends the authorization alone with a hint cookie, and returns `undefined` with no request
+     * without one. A page on another site checks the session as before. Pass `false` for a Tempo ID that sets no hint cookies.
+     * Defaults to `true`.
+     */
+    hint?: boolean | undefined
     /**
      * Whether a passkey that owns the account signs the access key or the challenge on the page, with
      * `getFn` or `navigator.credentials.get`. The ceremony prompts the user, so the call needs a click.
