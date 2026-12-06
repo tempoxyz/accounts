@@ -298,6 +298,40 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: removeItem after an overlapping setItem of a key removes the value', async () => {
+    const { result } = await run([
+      "const pending = store.setItem('a', 'value')",
+      "await store.removeItem('a')",
+      'await pending',
+      "return Response.json({ value: (await store.getItem('a')) ?? null })",
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "value": null,
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: overlapping setItem calls of two keys keep the alarm at the earlier expiry', async () => {
+    const { result } = await run([
+      'const early = Date.now() + 3_600_000',
+      'const late = early + 86_400_000',
+      'const pending = [',
+      "  store.setItem('early', 'early', { expiresAt: early }),",
+      "  store.setItem('late', 'late', { expiresAt: late }),",
+      ']',
+      'await Promise.all(pending)',
+      'return Response.json({ alarm: (await this.ctx.storage.getAlarm()) === early })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+      }
+    `)
+  }, 30_000)
+
   test('behavior: alarm deletes every expired entry in one call to the storage, and keeps the alarm of the live one', async () => {
     const { result } = await run([
       'const deletes = []',
