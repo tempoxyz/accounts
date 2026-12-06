@@ -391,6 +391,13 @@ export async function fund(
     ...fundingParameters(options.funding),
     guest_request: options.guest,
   })
+  // React Native's `AbortSignal` has no `reason`, and Hermes has no `DOMException`.
+  const aborted = () =>
+    options.signal?.reason !== undefined
+      ? options.signal.reason
+      : Object.assign(new Error('The funding code request was aborted.'), {
+          name: 'AbortError',
+        })
   const code = await Api.json<{
     expires_in: number
     interval: number
@@ -405,7 +412,7 @@ export async function fund(
       redirect: 'manual',
       signal: options.signal ?? null,
     }).catch((error: unknown) => {
-      if (options.signal?.aborted) throw options.signal.reason
+      if (options.signal?.aborted) throw aborted()
       throw new RequestError({
         cause: error,
         code: 'server_error',
@@ -414,7 +421,11 @@ export async function fund(
         status: 0,
       })
     }),
-  )
+  ).catch((error: unknown) => {
+    // An abort while the body arrives fails the read of the body, which is no network failure.
+    if (options.signal?.aborted) throw aborted()
+    throw error
+  })
   return {
     expiresIn: code.expires_in,
     interval: code.interval,

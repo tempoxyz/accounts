@@ -282,10 +282,20 @@ export const sessionTimeout = 10_000
  * Revokes a refresh token at `/oauth2/revoke` (RFC 7009), with the app's client authentication. A
  * revocation without a response, such as offline, throws `Accounts.RequestError` with status 0. One
  * still without a response after {@link revokeTimeout} resolves, since it can have reached Tempo ID.
+ * On a page, the request outlives the page's unload when `keepalive` is `true`.
  */
 export async function revoke(
   auth: Accounts.Config,
-  options: { refreshToken: string },
+  options: {
+    /**
+     * Whether the request outlives the page's unload. Defaults to `false`. Only a token that no
+     * store keeps, nor sends again, sets `true`, since the unload skips the store's update after the
+     * answer, and a second revocation counts as a reuse. The page's keepalive quota, which other
+     * uploads can fill, can reject such a request before it is sent.
+     */
+    keepalive?: boolean | undefined
+    refreshToken: string
+  },
 ): Promise<void> {
   const body = new URLSearchParams({
     client_id: auth.clientId,
@@ -301,18 +311,25 @@ export async function revoke(
   try {
     // Only a fetch that rejects is a revocation without a response. A fault before it, such as in
     // the client assertion, keeps its own error.
-    const response = await (auth.fetch ?? fetch)(
-      new URL('/oauth2/revoke', auth.url),
-      {
+    const send = (keepalive: boolean) =>
+      (auth.fetch ?? fetch)(new URL('/oauth2/revoke', auth.url), {
         body,
         // A session cookie fails the issuer's origin check, and the revocation needs none.
         credentials: 'omit',
+        ...(keepalive ? { keepalive: true } : {}),
         method: 'POST',
         // A redirect would send the refresh token and the client authentication to another origin.
         redirect: 'manual',
         signal: controller.signal,
-      },
-    ).catch((error: unknown) => {
+      })
+    // A page that unloads, such as at a redirect sign-in after the sign-out, cancels its other
+    // requests. The browser still sends this one, so Tempo ID revokes the refresh token that the
+    // store no longer holds.
+    const keepalive = options.keepalive === true && !!page()
+    // The page's keepalive quota, which other uploads can fill, can reject the request before it is
+    // sent. It is never sent again here, since a rejection can also follow a revocation that reached
+    // Tempo ID, so it counts as one without an answer, which a later sign-out sends again.
+    const response = await send(keepalive).catch((error: unknown) => {
       // A revocation that the timer aborts can have reached Tempo ID, and a second revocation counts
       // as a reuse, which revokes the app's tokens on the user's other devices. It counts as
       // answered, as one that a page's unload aborts does.
@@ -621,7 +638,8 @@ export function expired(token: string) {
  * Returns whether the response refuses its request's access token: status 401, with a
  * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1). Without a readable
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
- * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`. The read takes a clone, so
+ * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`, and so does a JSON-RPC
+ * error whose `data.reason` is `invalid_token`, as the relay route answers. The read takes a clone, so
  * the caller still reads the body. A body larger than 64 KiB, or one that does not end in 2 seconds,
  * does not refuse the access token, so a slow body never holds the caller.
  */
@@ -636,10 +654,15 @@ export async function refusesToken(response: Response) {
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
   const body = await readBody(response)
+  if (typeof body !== 'object' || body === null) return false
+  const { error } = body as { error?: unknown }
+  if (error === 'invalid_token') return true
+  // The relay route answers a JSON-RPC error, which names the refusal in `data.reason`.
   return (
-    typeof body === 'object' &&
-    body !== null &&
-    (body as { error?: unknown }).error === 'invalid_token'
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { data?: { reason?: unknown } | null }).data?.reason ===
+      'invalid_token'
   )
 }
 
@@ -843,6 +866,34 @@ export async function token(
 }
 
 /**
+ * The longest wait in `refresh`'s `prepare` callback, in milliseconds, before `refresh` re-signs
+ * its client assertion and DPoP proof, so a slow store write never sends aged credentials.
+ */
+const refreshCredentialWindow = 1_000
+
+/**
+ * Returns whether the client assertion JWT `assertion` expires within `options.waited` (capped at
+ * 5 seconds) of `options.now`, so a wait in `prepare` never sends an expired or near-expiry
+ * assertion.
+ */
+function assertionStale(
+  assertion: string | undefined,
+  options: { now: number; waited: number },
+) {
+  if (!assertion) return false
+  try {
+    const payload = assertion.split('.')[1] ?? ''
+    if (!segment.test(payload)) return false
+    const claims = JSON.parse(Base64.toString(payload)) as { exp?: unknown }
+    if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp))
+      return false
+    return claims.exp * 1000 <= options.now + Math.min(5_000, options.waited)
+  } catch {
+    return false
+  }
+}
+
+/**
  * Exchanges a refresh token for new tokens with one request to the token endpoint, and sends no
  * retry. A refresh without a response, such as offline, throws `Accounts.RequestError` with status 0.
  * An attempt still without a response at the deadline that `sent` returns throws the same.
@@ -851,25 +902,58 @@ export async function refresh(
   auth: Accounts.Config,
   options: refresh.Options,
 ): Promise<Tokens> {
-  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
-  // at the fetch, after the client assertion and the DPoP proof, so a slow signer never aborts the
-  // request before it is sent. It covers the response's body too, so a response whose body stalls
-  // settles. An aborted attempt has no response, as one that rejects.
-  const { sent } = options
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer
+  // starts at the fetch, after the client assertion, the DPoP proof, and `prepare`, so a slow
+  // signer or store write never aborts the request before it is sent. It covers the response's body
+  // too, so a response whose body stalls settles. An aborted attempt has no response, as one that
+  // rejects.
+  const { prepare, sent } = options
+  let form = await clientAuthentication(auth)
+  // The proof is signed after the client assertion, so a slow signer never ages its `iat`.
+  let headers = await dpop(auth, { method: 'POST', path: '/oauth2/token' })
+  if (prepare) {
+    const beforePrepare = Date.now()
+    await prepare()
+    const now = Date.now()
+    const waited = Math.max(0, now - beforePrepare)
+    // A slow prepare, such as a stalled store write, can age the client assertion or DPoP proof
+    // before dispatch. Re-sign them when the wait is long or the assertion is near expiry.
+    if (
+      (auth.clientAssertion || auth.dpop) &&
+      (waited >= refreshCredentialWindow ||
+        assertionStale(form.client_assertion, { now, waited }))
+    ) {
+      form = await clientAuthentication(auth)
+      headers = await dpop(auth, { method: 'POST', path: '/oauth2/token' })
+    }
+  }
+  const timeout = sent?.()
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
-  // Only a fetch that rejects is a refresh without a response. A fault before it, such as in the
-  // client assertion or the DPoP proof, keeps its own error.
-  const config = {
-    ...auth,
-    fetch: ((input, init) => {
-      const timeout = sent?.()
-      if (timeout !== undefined)
-        timer = setTimeout(() => controller.abort(), timeout)
-      return (auth.fetch ?? globalThis.fetch)(input, {
-        ...init,
-        signal: controller.signal,
-      }).catch((error: unknown) => {
+  if (timeout !== undefined)
+    timer = setTimeout(() => controller.abort(), Math.max(0, timeout))
+  try {
+    // Tempo ID issues the token after the request dispatches, so its lifetime counts from
+    // immediately before fetch, not from before `prepare` or signing.
+    const dispatchedAt = Date.now()
+    const response = await json<TokenResponse>(
+      await (auth.fetch ?? globalThis.fetch)(
+        new URL('/oauth2/token', auth.url),
+        {
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: options.refreshToken,
+            client_id: auth.clientId,
+            ...form,
+          }),
+          headers,
+          method: 'POST',
+          // A redirect would send the refresh token and the client authentication to another
+          // origin.
+          redirect: 'manual',
+          signal: controller.signal,
+        },
+      ).catch((error: unknown) => {
         throw new RequestError({
           cause: error,
           code: 'server_error',
@@ -877,16 +961,9 @@ export async function refresh(
             'The refresh received no response. Check the connection, and refresh again.',
           status: 0,
         })
-      })
-    }) satisfies typeof globalThis.fetch,
-  }
-  try {
-    return tokens(
-      await token(config, {
-        grant_type: 'refresh_token',
-        refresh_token: options.refreshToken,
       }),
     )
+    return tokens(response, { sentAt: dispatchedAt })
   } finally {
     clearTimeout(timer)
   }
@@ -894,13 +971,18 @@ export async function refresh(
 
 export declare namespace refresh {
   type Options = {
+    /**
+     * Called after the client assertion and the DPoP proof, before `sent` and the fetch. If it
+     * rejects, the refresh sends no request, and rejects with its error.
+     */
+    prepare?: (() => Promise<void>) | undefined
     /** The latest refresh token. */
     refreshToken: string
     /**
-     * Called when the fetch starts, after the client assertion and the DPoP proof. Returns the
+     * Called immediately before the fetch starts, after `prepare` and any re-signing. Returns the
      * milliseconds that the attempt waits for its response, or `undefined` for no deadline. If it
-     * throws, the refresh sends no request, and rejects with its error. Only a caller that resends an
-     * unanswered attempt sets a deadline, such as a refresh of the instance's session.
+     * throws, the refresh sends no request, and rejects with its error. Only a caller that resends
+     * an unanswered attempt sets a deadline, such as a refresh of the instance's session.
      */
     sent?: (() => number | undefined) | undefined
   }
@@ -991,17 +1073,19 @@ export function user(tokens: Tokens): User {
 
 /**
  * Reads a token response into `Tokens`. Its `expires_in` counts from `options.sentAt`, the start of
- * the request that issued the tokens, or from the read without it. A response without a string
- * `access_token` or a finite `expires_in` throws `server_error` with status 200.
+ * the request that issued the tokens, or from the read without it. A response that is no object, or
+ * without a string `access_token` or a finite `expires_in`, throws `server_error` with status 200.
  */
 export function tokens(
   response: TokenResponse,
   options: tokens.Options = {},
 ): Tokens {
-  // A success response without an access token or a lifetime, such as from a proxy, would save a
-  // session that sends no credential and never expires. The refusal quotes none of the response,
-  // which can hold a token, and has no `cause`.
+  // A success response without tokens, an access token, or a lifetime, such as from a proxy, would
+  // save a session that sends no credential and never expires. The refusal quotes none of the
+  // response, which can hold a token, and has no `cause`.
   if (
+    typeof response !== 'object' ||
+    response === null ||
     typeof response.access_token !== 'string' ||
     response.access_token === '' ||
     typeof response.expires_in !== 'number' ||
@@ -1034,6 +1118,20 @@ export declare namespace tokens {
      */
     sentAt?: number | undefined
   }
+}
+
+/**
+ * Reads the `tokens` of a headless response: a token response, or `Tokens` that the server read
+ * already. `Tokens` return as they are. Any other value goes through `tokens`, which refuses it unless
+ * it is a complete token response.
+ */
+export function headlessTokens(
+  value: Headless['tokens'],
+  options: tokens.Options = {},
+): Tokens {
+  if (typeof value === 'object' && value !== null && 'accessToken' in value)
+    return value
+  return tokens(value, options)
 }
 
 /**
@@ -1083,10 +1181,7 @@ export function withoutAccessKey(
   body: Omit<Headless, 'type'>,
   options: challengeSignature.Options & tokens.Options = {},
 ): WithoutAccessKey {
-  const tokens_ =
-    'accessToken' in body.tokens
-      ? body.tokens
-      : tokens(body.tokens, { sentAt: options.sentAt })
+  const tokens_ = headlessTokens(body.tokens, { sentAt: options.sentAt })
   return {
     ...tokens_,
     ...challengeSignature(body, options),

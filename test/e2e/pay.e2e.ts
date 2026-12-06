@@ -425,6 +425,78 @@ test.describe('pay', () => {
     })
   })
 
+  test('loads the payment page on the stored chain with `pay.preload` at the start of a page when `account` is passed without `chainId`, and keeps an explicit `chainId`', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    const key = await Web.enter_dialog(page, {
+      capture,
+      code,
+      email,
+      fund: false,
+      path: Apps.web.paths.chains,
+    })
+
+    await test.step('switches to the second chain so the store holds its selection', async () => {
+      const switched = await Playwright.run(page, {
+        name: 'Switch to the second chain',
+      })
+
+      expect(switched).toEqual({
+        state: 'fulfilled',
+        value: { chainId: Chain.second.chain.id },
+      })
+      await expect(page.locator('#chain')).toHaveText(
+        String(Chain.second.chain.id),
+      )
+      await capture('switched to the second chain')
+    })
+
+    const urls: URL[] = []
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      if (request.isNavigationRequest() && url.pathname === '/embed/pay')
+        urls.push(url)
+    })
+
+    await test.step('loads the payment page once at the load of the page, on the stored chain', async () => {
+      await page.goto(
+        Web.url({
+          path: Apps.web.paths.dialog,
+          payment: { account: key.account },
+        }),
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+
+      await expect.poll(() => urls.length).toBe(1)
+      expect(urls[0]?.searchParams.get('account')).toBe(key.account)
+      expect(urls[0]?.searchParams.get('chain_id')).toBe(
+        String(Chain.second.chain.id),
+      )
+      await Playwright.uncovered(page)
+      await capture('preloaded on the stored chain')
+    })
+
+    await test.step('keeps an explicit `chainId` when `pay.preload` passes both `account` and `chainId`', async () => {
+      urls.length = 0
+      await page.goto(
+        Web.url({
+          path: Apps.web.paths.dialog,
+          payment: { account: key.account, chainId: Chain.chain.id },
+        }),
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+
+      await expect.poll(() => urls.length).toBe(1)
+      expect(urls[0]?.searchParams.get('account')).toBe(key.account)
+      expect(urls[0]?.searchParams.get('chain_id')).toBe(String(Chain.chain.id))
+      await Playwright.uncovered(page)
+      await capture('preloaded on the explicit chain')
+    })
+  })
+
   test('rejects a payment that the user rejects on the payment page, or closes, and sends nothing', async ({
     capture,
     code,
