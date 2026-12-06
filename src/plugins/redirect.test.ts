@@ -662,6 +662,64 @@ describe('redirect', () => {
     `)
   })
 
+  test("sends no prompt=login from an instance whose sign-out another instance's sign-in on the same `Store.memory` already answered", async () => {
+    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const prompts: (string | null)[] = []
+    // Two instances of one page share the store, such as two of its components.
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The user signs in on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              prompts.push(params.get('prompt'))
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'https://app.example.com/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create()
+    const other = create()
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    // The first sign-in after the sign-out asks for a new login. The user then holds a new
+    // Tempo ID session in the browser, so a later sign-in of either instance reuses it.
+    await other.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+    await other.redirect.signIn({ accessKey: false })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+        null,
+      ]
+    `)
+  })
+
   test('requests prompt=login after a sign-out whose flag the store wrote, when the read of the flag fails', async () => {
     const memory = Store.memory()
     // The read of the sign-out flag fails, as a store that does not respond does.
@@ -1160,6 +1218,125 @@ describe('redirect', () => {
       Fs.rmSync(directory, { force: true, recursive: true })
     }
   }, 20_000)
+
+  test('loads the stored session on `session.status.subscribe` when `open` is provided, and leaves it pending without `open`', async () => {
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'session.json')
+    const store = Store.file(path)
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",42431]'
+    const now = Date.now()
+    const ousd = '0x20c0000000000000000000006a37DA5C996874BE'
+    try {
+      await store.setItem(name, {
+        state: {
+          session: Session.from({
+            accessKey: {
+              account: '0x1111111111111111111111111111111111111111',
+              chainId: 42431,
+              keyAuthorization: {
+                address: '0x2222222222222222222222222222222222222222',
+                chainId: '0xa5bf',
+                expiry: `0x${(Math.floor(now / 1000) + 86_400).toString(16)}`,
+                keyId: '0x2222222222222222222222222222222222222222',
+                keyType: 'secp256k1',
+                limits: [{ limit: '0x5f5e100', token: ousd }],
+                signature: {
+                  r: '0x1',
+                  s: '0x2',
+                  type: 'secp256k1',
+                  yParity: '0x0',
+                },
+              },
+              lifetime: 86_400,
+              privateKey:
+                '0x0000000000000000000000000000000000000000000000000000000000000001',
+            },
+            accessToken: 'access-token',
+            expiresAt: now + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      })
+      const requests: string[] = []
+      const withOpen = Accounts.create({
+        accessKey: () => ({
+          expiry: '1d',
+          limits: [{ limit: '100', token: 'ousd' }],
+        }),
+        chain: 'testnet',
+        clientId: 'tempo-example-mobile',
+        fetch: (input, init) => {
+          requests.push(String(input))
+          return globalThis.fetch(input, init)
+        },
+        plugins: [redirect({ open: () => Promise.resolve(undefined) })],
+        redirectUri: 'xyz.tempo.example.mobile:/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      const withOpenStatuses: string[] = []
+      withOpen.session.status.subscribe((status, previous) =>
+        withOpenStatuses.push(`${previous.status} > ${status.status}`),
+      )
+      await expect
+        .poll(() => withOpen.session.status.get().status, { timeout: 1_000 })
+        .toBe('signedIn')
+
+      const withoutOpen = Accounts.create({
+        chain: 'testnet',
+        clientId: 'tempo-example-mobile',
+        plugins: [redirect()],
+        redirectUri: 'https://app.example/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      const withoutOpenStatuses: string[] = []
+      withoutOpen.session.status.subscribe((status, previous) =>
+        withoutOpenStatuses.push(`${previous.status} > ${status.status}`),
+      )
+      await expect(
+        expect
+          .poll(() => withoutOpen.session.status.get().status, {
+            interval: 10,
+            timeout: 150,
+          })
+          .not.toBe('pending'),
+      ).rejects.toThrow()
+
+      expect({
+        requests,
+        withOpen: {
+          email: withOpen.session.status.get().session?.user.email,
+          status: withOpen.session.status.get().status,
+          statuses: withOpenStatuses,
+        },
+        withoutOpen: {
+          status: withoutOpen.session.status.get().status,
+          statuses: withoutOpenStatuses,
+        },
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [],
+          "withOpen": {
+            "email": "user@example.com",
+            "status": "signedIn",
+            "statuses": [
+              "pending > signedIn",
+            ],
+          },
+          "withoutOpen": {
+            "status": "pending",
+            "statuses": [],
+          },
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
 })
 
 /** A call of `open`: its options, and the redirect URI that its URL names. */
