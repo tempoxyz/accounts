@@ -201,6 +201,157 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('perf: setItem writes the value and its expiry in one round, and sets the alarm in a second', async () => {
+    const { result } = await run([
+      'const storage = this.ctx.storage',
+      // A round starts when a call starts while no other call runs.
+      'let running = 0',
+      'let rounds = 0',
+      'const count = (fn) => (...args) => {',
+      '  if (running === 0) rounds++',
+      '  running++',
+      '  return fn(...args).finally(() => running--)',
+      '}',
+      'const counted = DurableObjectStore.create({',
+      '  delete: count((keys) => storage.delete(keys)),',
+      '  get: count((key) => storage.get(key)),',
+      '  getAlarm: count(() => storage.getAlarm()),',
+      '  list: count((options) => storage.list(options)),',
+      '  put: count((...args) => storage.put(...args)),',
+      '  setAlarm: count((time) => storage.setAlarm(time)),',
+      '})',
+      'const expiresAt = Date.now() + 3_600_000',
+      "await counted.setItem('a', 'expiring', { expiresAt })",
+      'const expiring = rounds',
+      'rounds = 0',
+      "await counted.setItem('a', 'kept')",
+      'const kept = rounds',
+      'const keys = [...(await storage.list()).keys()]',
+      'return Response.json({',
+      '  alarm: (await storage.getAlarm()) === expiresAt,',
+      '  keys,',
+      '  rounds: { expiring, kept },',
+      "  value: await counted.getItem('a'),",
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+        "keys": [
+          "value:a",
+        ],
+        "rounds": {
+          "expiring": 2,
+          "kept": 2,
+        },
+        "value": "kept",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: setItem of a value that the storage refuses keeps the earlier value and its expiry', async () => {
+    const { result } = await run([
+      'const expiresAt = Date.now() + 3_600_000',
+      "await store.setItem('a', 'first', { expiresAt })",
+      'const refused = async (options) => {',
+      "  try { await store.setItem('a', () => {}, options) } catch (error) { return error.name }",
+      '}',
+      'const errors = [await refused({ expiresAt: expiresAt + 1 }), await refused(undefined)]',
+      'return Response.json({',
+      '  errors,',
+      "  expiry: (await this.ctx.storage.get('expires:a')) === expiresAt,",
+      "  value: await store.getItem('a'),",
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "DataCloneError",
+          "DataCloneError",
+        ],
+        "expiry": true,
+        "value": "first",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: setItem of an earlier expiry whose value the storage refuses keeps the alarm', async () => {
+    const { result } = await run([
+      'const expiresAt = Date.now() + 3_600_000',
+      "await store.setItem('a', 'first', { expiresAt })",
+      'let error',
+      "try { await store.setItem('b', () => {}, { expiresAt: expiresAt - 60_000 }) } catch (e) { error = e.name }",
+      'return Response.json({',
+      '  alarm: (await this.ctx.storage.getAlarm()) === expiresAt,',
+      '  error,',
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+        "error": "DataCloneError",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: overlapping setItem calls of a key keep the expiry of the last value', async () => {
+    const { result } = await run([
+      'const expiresAt = Date.now() + 3_600_000',
+      'await Promise.all([',
+      "  store.setItem('a', 'kept'),",
+      "  store.setItem('a', 'expiring', { expiresAt }),",
+      '])',
+      'return Response.json({',
+      "  expiry: (await this.ctx.storage.get('expires:a')) === expiresAt,",
+      "  value: await store.getItem('a'),",
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "expiry": true,
+        "value": "expiring",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: removeItem after an overlapping setItem of a key removes the value', async () => {
+    const { result } = await run([
+      "const pending = store.setItem('a', 'value')",
+      "await store.removeItem('a')",
+      'await pending',
+      "return Response.json({ value: (await store.getItem('a')) ?? null })",
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "value": null,
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: overlapping setItem calls of two keys keep the alarm at the earlier expiry', async () => {
+    const { result } = await run([
+      'const early = Date.now() + 3_600_000',
+      'const late = early + 86_400_000',
+      'const pending = [',
+      "  store.setItem('early', 'early', { expiresAt: early }),",
+      "  store.setItem('late', 'late', { expiresAt: late }),",
+      ']',
+      'await Promise.all(pending)',
+      'return Response.json({ alarm: (await this.ctx.storage.getAlarm()) === early })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+      }
+    `)
+  }, 30_000)
+
   test('behavior: alarm deletes every expired entry in one call to the storage, and keeps the alarm of the live one', async () => {
     const { result } = await run([
       'const deletes = []',
@@ -210,7 +361,7 @@ describe('Store.durableObject', () => {
       '  get: (key) => storage.get(key),',
       '  getAlarm: () => storage.getAlarm(),',
       '  list: (options) => storage.list(options),',
-      '  put: (key, value) => storage.put(key, value),',
+      '  put: (...args) => storage.put(...args),',
       '  setAlarm: (time) => storage.setAlarm(time),',
       '})',
       'const expiresAt = Date.now() - 1',
@@ -249,7 +400,7 @@ describe('Store.durableObject', () => {
       '  get: (key) => storage.get(key),',
       '  getAlarm: () => storage.getAlarm(),',
       '  list: (options) => storage.list(options),',
-      '  put: (key, value) => storage.put(key, value),',
+      '  put: (...args) => storage.put(...args),',
       '  setAlarm: (time) => storage.setAlarm(time),',
       '})',
       'const expiresAt = Date.now() - 1',
