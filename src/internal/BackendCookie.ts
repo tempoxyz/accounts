@@ -64,6 +64,27 @@ export const names = {
 export const hints = ['tempo-id-signed-in', 'tempo-id-account'] as const
 
 /**
+ * Returns whether a page at `options.host` receives the {@link hints} of the Tempo ID at
+ * `options.issuer`. Tempo ID sets them on its account hint domain, the parent of its own host, such as
+ * `tempo.xyz` for `id.tempo.xyz`. So only that domain and its subdomains read them. An issuer host
+ * with fewer than three labels has no such parent.
+ */
+export function readsHints(options: readsHints.Options) {
+  const parent = options.issuer.split('.').slice(1).join('.')
+  if (!parent.includes('.')) return false
+  return options.host === parent || options.host.endsWith(`.${parent}`)
+}
+
+export declare namespace readsHints {
+  type Options = {
+    /** The page's hostname. */
+    host: string
+    /** Tempo ID's hostname. */
+    issuer: string
+  }
+}
+
+/**
  * The session grant that Tempo ID sets on its account hint domain beside the presence mark. It seals
  * the browser's Tempo ID session, and only Tempo ID opens it. A first-party app's server exchanges it
  * for the user's tokens with `Actions.backend.session.signIn`.

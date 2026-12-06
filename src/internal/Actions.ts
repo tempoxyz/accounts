@@ -230,7 +230,7 @@ export declare namespace authorize {
      * `tempo-id-account`, in place of the check. Tempo ID sets them on its account hint domain, such
      * as `tempo.xyz`, while the browser holds a session. A page on `https:` under that domain then
      * sends the authorization alone with a hint cookie, and returns `undefined` with no request
-     * without one. A page on another site checks the session as before. Pass `false` for a Tempo ID that sets no hint cookies.
+     * without one. A page outside that domain checks the session as before. Pass `false` for a Tempo ID that sets no hint cookies.
      * Defaults to `true`.
      */
     hint?: boolean | undefined

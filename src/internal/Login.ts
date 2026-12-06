@@ -36,8 +36,12 @@ const defaultUrl = 'https://id.tempo.xyz'
 export function redirect(request: Request, options: redirect.Options = {}) {
   if (request.method !== 'GET') return undefined
   // A host on another site, such as `localhost`, reads no hint cookie, so each request would leave.
-  const host = new URL(request.url).hostname
-  if (domain(host) !== domain(new URL(options.url ?? defaultUrl).hostname))
+  if (
+    !BackendCookie.readsHints({
+      host: new URL(request.url).hostname,
+      issuer: new URL(options.url ?? defaultUrl).hostname,
+    })
+  )
     return undefined
   const destination = request.headers.get('sec-fetch-dest')
   if (destination !== null && destination !== 'document') return undefined
@@ -97,12 +101,4 @@ export declare namespace url {
     /** Tempo ID's URL, as `url` of `Accounts.create` names it. Defaults to `https://id.tempo.xyz`. */
     url?: string | undefined
   }
-}
-
-/**
- * Returns the last two labels of `hostname`, such as `tempo.xyz` for `wallet.tempo.xyz`. Tempo ID's
- * account hint domain is the parent of its own host.
- */
-function domain(hostname: string) {
-  return hostname.split('.').slice(-2).join('.')
 }

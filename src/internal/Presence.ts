@@ -12,7 +12,7 @@ import * as BackendCookie from './BackendCookie.js'
 /**
  * Returns what the page reads of the browser's Tempo ID session: `present` with a hint cookie,
  * `absent` without one, and `undefined` where the page cannot read the hint cookies. Those are a page
- * outside a browser, a page on another site than Tempo ID's, and a page or a Tempo ID on `http:`,
+ * outside a browser, a page outside Tempo ID's account hint domain, and a page or a Tempo ID on `http:`,
  * since Tempo ID sets the cookies with `Secure`.
  */
 export function read(auth: Config): 'absent' | 'present' | undefined {
@@ -23,7 +23,10 @@ export function read(auth: Config): 'absent' | 'present' | undefined {
     !issuer ||
     issuer.protocol !== 'https:' ||
     location.protocol !== 'https:' ||
-    domain(issuer.hostname) !== domain(location.hostname)
+    !BackendCookie.readsHints({
+      host: location.hostname,
+      issuer: issuer.hostname,
+    })
   )
     return undefined
 
@@ -33,13 +36,4 @@ export function read(auth: Config): 'absent' | 'present' | undefined {
   return BackendCookie.hints.some((name) => names.includes(name))
     ? 'present'
     : 'absent'
-}
-
-/**
- * Returns the last two labels of `hostname`, such as `tempo.xyz` for `wallet.tempo.xyz`. Tempo ID's
- * account hint domain is the parent of its own host, so a page whose last two labels differ is on
- * another site, which reads no hint cookie.
- */
-function domain(hostname: string) {
-  return hostname.split('.').slice(-2).join('.')
 }
