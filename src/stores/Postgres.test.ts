@@ -515,6 +515,37 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: an attempt that takes the lock and then fails gives the lock back', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      async query(text, values) {
+        const result = await database.query(text, [...values])
+        // The database takes the lock, and the connection loses the reply.
+        if (values[0] === 'session:lock' && text.startsWith('with updated'))
+          throw new Error('connection lost')
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!('session', () => {
+      ran = true
+      return Promise.resolve()
+    }).catch((error: Error) => error.message)
+    const { rows } = await database.query(
+      `select key from tempo_id_store where key = 'session:lock'`,
+    )
+
+    expect({ error, lock: rows.length, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "connection lost",
+        "lock": 0,
+        "ran": false,
+      }
+    `)
+  })
+
   test('behavior: a replica that waits for the lock of another replica sends one query per attempt', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

@@ -661,6 +661,43 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
+  test('behavior: an attempt that takes the lock and then fails gives the lock back', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    const store = Redis.create({
+      async sendCommand(args) {
+        const result = await client.call(...(args as [string, ...string[]]))
+        // Redis takes the lock, and the connection loses the reply.
+        if (args[0] === 'SET' && args[1] === 'key:lock')
+          throw new Error('connection lost')
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!('key', () => {
+      ran = true
+      return Promise.resolve()
+    }).catch((error: Error) => error.message)
+    const lock = await client.get('key:lock')
+    client.disconnect()
+    await container.stop()
+
+    expect({ error, lock, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "SET failed.",
+        "lock": null,
+        "ran": false,
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a hold that runs past the lease keeps the lock', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

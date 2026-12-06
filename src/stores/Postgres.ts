@@ -184,10 +184,20 @@ export function create(
           // rows that match, and the insert does nothing on a conflict. One statement runs both, so
           // each attempt of a waiter is one round trip. The insert runs only if the `update` took no
           // row.
+          // A failed attempt can still have taken the lock, such as one whose reply the connection
+          // lost, so it gives the lock back before it rejects, and no later hold waits on its lease.
           const taken = await query(
             `with updated as (update ${table} set value = ${value}, expires_at = null where key = $1 and coalesce((value::json->>'until')::bigint, 0) <= ${now} returning key), inserted as (insert into ${table} (key, value, expires_at) select $1, ${value}, null where not exists (select 1 from updated) on conflict (key) do nothing returning key) select key from updated union all select key from inserted`,
             [name, token, lease, holdLimit],
-          )
+          ).catch(async (error: unknown) => {
+            await client
+              .query(
+                `delete from ${table} where key = $1 and value::json->>'token' = $2`,
+                [name, token],
+              )
+              .catch(() => undefined)
+            throw error
+          })
           if (taken.rows.length > 0) break
           await new Promise((resolve) => setTimeout(resolve, 10))
         }

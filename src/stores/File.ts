@@ -344,6 +344,33 @@ function node() {
   return modules
 }
 
+/** The lock files that this process holds, by path, each with its token. */
+const held = new Map<string, string>()
+
+/**
+ * Registers, once per process, a listener of its `exit` that removes each lock file this process
+ * still holds. The listener runs synchronously, so it reads and removes the files with `node:fs`.
+ */
+function onExit() {
+  if (onExit.registered) return
+  const process = Reflect.get(globalThis, 'process') as
+    | Partial<Pick<NodeJS.Process, 'getBuiltinModule' | 'once'>>
+    | undefined
+  const Fs = process?.getBuiltinModule?.('node:fs')
+  if (!Fs || typeof process?.once !== 'function') return
+  onExit.registered = true
+  process.once('exit', () => {
+    for (const [lock, token] of held)
+      try {
+        // A lock that another process took over is that process's own.
+        if (Fs.readFileSync(lock, 'utf8') === token)
+          Fs.rmSync(lock, { force: true })
+      } catch {}
+    held.clear()
+  })
+}
+onExit.registered = false
+
 /**
  * Runs `fn` while this process holds the lock of the file at `target`: a file beside it, which an
  * exclusive create makes in one step, and which holds a token of its owner. `fn` calls `check`
@@ -404,6 +431,10 @@ async function locked<value>(
       // The renewal keeps no process alive, such as a CLI whose last fill was never signed, so the
       // process exits once `fn` waits on nothing else.
       ;(renewal as { unref?: () => void } | undefined)?.unref?.()
+      // A process that exits during the hold, such as a CLI whose last fill was never signed, removes
+      // its lock file on exit, so its next run waits on no stale lock.
+      held.set(lock, token)
+      onExit()
       try {
         return await fn(async () => {
           if (!(await owned())) throw new LockLostError()
@@ -415,6 +446,7 @@ async function locked<value>(
         clearInterval(renewal)
         // A lock that another process took over is that process's own.
         if (await owned()) await Fs.rm(lock, { force: true })
+        held.delete(lock)
       }
     }
 

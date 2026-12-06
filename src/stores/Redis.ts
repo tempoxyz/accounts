@@ -104,9 +104,16 @@ export function create(client: create.Client): Store.Store {
     const token = crypto.randomUUID()
     // A waiter that gave up takes no lock, and sends no further attempt.
     options?.signal?.throwIfAborted()
-    while (
-      (await send(['SET', name, token, 'NX', 'PX', String(lease)])) !== 'OK'
-    ) {
+    // A failed attempt can still have taken the lock, such as one whose reply the connection lost,
+    // so it gives the lock back before it rejects, and no later hold waits on its lease.
+    const attempt = () =>
+      send(['SET', name, token, 'NX', 'PX', String(lease)]).catch(
+        async (error: unknown) => {
+          await send(['EVAL', release, '1', name, token]).catch(() => undefined)
+          throw error
+        },
+      )
+    while ((await attempt()) !== 'OK') {
       await new Promise((resolve) => setTimeout(resolve, 10))
       options?.signal?.throwIfAborted()
     }

@@ -407,6 +407,62 @@ describe('Store.file', () => {
     await Fs.rm(directory, { force: true, recursive: true })
   })
 
+  test('behavior: a process that exits while it holds a lock removes its lock file', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'store.json')
+    // The process holds the lock of a key with a hold that never settles, such as a fill whose
+    // transaction was never signed, and exits once nothing else keeps it alive.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as File from './File.ts'",
+          `const store = File.create(${JSON.stringify(path)})`,
+          "void store.lock('key', () => new Promise(() => {}))",
+          'await new Promise((resolve) => setTimeout(resolve, 100))',
+          "console.log((await import('node:fs')).readdirSync(" +
+            JSON.stringify(directory) +
+            ").filter((name) => name.endsWith('.lock')).length)",
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const held = await new Promise<string>((resolve, reject) => {
+      const child = ChildProcess.spawn(process.execPath, [
+        '--input-type=module',
+      ])
+      let stderr = ''
+      let stdout = ''
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdout += chunk.toString()
+      })
+      child.on('close', (code) => {
+        if (code === 0) resolve(stdout.trim())
+        else reject(new Error(stderr))
+      })
+      child.stdin.end(output.outputFiles[0]!.text)
+    })
+    const locks = (await Fs.readdir(directory)).filter((name) =>
+      name.endsWith('.lock'),
+    )
+    await Fs.rm(directory, { force: true, recursive: true })
+    // The process held one lock file before it exited, and left none.
+    expect({ held, locks }).toMatchInlineSnapshot(`
+      {
+        "held": "1",
+        "locks": [],
+      }
+    `)
+  })
+
   test('behavior: sends one refresh for two processes on one file, whose Web Locks span one process', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'store.json')
