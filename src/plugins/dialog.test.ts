@@ -45,6 +45,45 @@ describe('dialog', () => {
       ]
     `)
   })
+
+  test('preserves private-field receivers on parameters', async () => {
+    const page = Accounts.create({
+      accessKey: { expiry: '1d', limits: [{ limit: '10', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'https://app.example',
+      plugins: [dialog()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    class PrivateMessage {
+      #value = 'Approve'
+      get message() {
+        return this.#value
+      }
+    }
+    let readMessage: string | undefined
+    class ObservedMessage extends PrivateMessage {
+      override get message() {
+        readMessage = super.message
+        return readMessage
+      }
+    }
+
+    const signMessagePrivate = await page.dialog
+      .signMessage(new ObservedMessage())
+      .catch((error: Error) => error.name)
+
+    expect({
+      readMessage,
+      signMessagePrivate,
+    }).toMatchInlineSnapshot(`
+      {
+        "readMessage": "Approve",
+        "signMessagePrivate": "Actions.dialog.PageRequiredError",
+      }
+    `)
+  })
 })
 
 describe('machines.preload', () => {

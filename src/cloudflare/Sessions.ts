@@ -37,10 +37,11 @@ const maxNameSize = 1024
  * sign-in of `handler.authenticate` may show Tempo ID's sign-in page. Deploy the object before a
  * page that runs `authenticate` in `silent` mode.
  *
- * A session ID whose object name exceeds 1024 bytes, such as the value of a crafted cookie, names
- * no session. `get`, `headers`, `end`, and `take` then return without a call, and `complete`
- * throws `Accounts.PendingNotFoundError`, as for any other unknown ID. The plugin's `start` and
- * `save` refuse an `id` that is no session ID before they call an object.
+ * A value that is no session ID, or whose object name exceeds 1024 bytes, such as the value of a
+ * crafted cookie, names no session, since no object stores one under it. `get`, `headers`,
+ * `end`, and `take` then return without a call, and `complete` throws
+ * `Accounts.PendingNotFoundError`, as for any other unknown ID. The plugin's `start` and `save`
+ * refuse such an `id` before they call an object.
  *
  * @throws {Accounts.PendingNotFoundError} From a returned operation, when an object returns it.
  * @throws {Accounts.RedirectUriRequiredError} From `start`, when neither the call nor the instance
@@ -89,14 +90,17 @@ export function durableObject(
       namespace.getByName(Rpc.name({ clientId: app.clientId, id }))
     const index = (sid: string) =>
       namespace.getByName(Rpc.indexName({ clientId: app.clientId, sid }))
-    /** Returns whether the object of the session `id` can read its name, and so hold a session. */
+    /**
+     * Returns whether the object of `id` can hold a session: `id` is a session ID, which the
+     * object's `start` and `save` require, and the object can read its name.
+     */
     const named = (id: string) =>
+      BackendSessions.validId(id) &&
       new TextEncoder().encode(Rpc.name({ clientId: app.clientId, id }))
         .byteLength <= maxNameSize
     return {
       async complete(options) {
-        if (!BackendSessions.validId(options.id) || !named(options.id))
-          throw new PendingNotFoundError()
+        if (!named(options.id)) throw new PendingNotFoundError()
         const { pending, ...rest } = options
         const call = { ...rest, jkt, scope, tempoIdUrl }
         // An object of an earlier release reads no `pending`, and would find no sign-in in its

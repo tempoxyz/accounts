@@ -448,7 +448,7 @@ export async function upgradeAccount(
   if (current)
     // Another tab can refresh the tokens during the upgrade, so the account merges into the latest
     // stored session of the same user, under the lock that a refresh holds.
-    await context.session.exclusive(async () => {
+    await context.session.exclusive(async (hold) => {
       const latest = await context.session.reload()
       // An account belongs to one chain, so a switch during the upgrade keeps the session's account.
       if (context.chain.get() !== chainId) return
@@ -457,7 +457,7 @@ export async function upgradeAccount(
       const address =
         latest.accessKey?.account ?? latest.account?.address ?? latest.address
       if (address && !Address.isEqual(address, upgraded.address)) return
-      const change = context.session.change({ update: true })
+      const change = context.session.change({ hold, update: true })
       await change.commit({ ...latest, account: upgraded })
     })
   return upgraded
