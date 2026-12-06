@@ -218,7 +218,7 @@ function sited(url: string) {
 }
 
 /** Returns `document.cookie`, or an empty string where reading it throws, such as a sandboxed frame. */
-function read() {
+export function read() {
   try {
     return document.cookie
   } catch {

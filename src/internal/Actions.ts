@@ -130,8 +130,7 @@ export async function authorize<
   // With `passkey`, a passkey that owns the account signs the access key on the page. Tempo ID
   // issues the tokens during the request that returns them, so their lifetime counts from its start.
   // The states that the authorization sends, read at the same moment as its header.
-  const sent =
-    typeof document === 'undefined' ? [] : Login.states(document.cookie)
+  const sent = typeof document === 'undefined' ? [] : Login.states(Login.read())
   const { response, sentAt } = await Headless.post(answered, {
     getFn: options.getFn,
     json: {
