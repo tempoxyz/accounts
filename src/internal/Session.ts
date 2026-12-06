@@ -51,6 +51,12 @@ export type ChangeOptions = {
    */
   locked?: boolean | undefined
   /**
+   * Runs synchronously right before `commit` sets a non-empty session in the actor, so subscribers
+   * observe any side effect it performs. Any returned promise is awaited beside the commit's store
+   * writes, and its rejection is ignored. Runs only when the change is not overtaken.
+   */
+  onSet?: ((session: Session.Any) => Promise<void> | void) | undefined
+  /**
    * Whether the change restores the session of the browser's Tempo ID session, such as
    * `authorize`, which a sign-in that completes first overtakes too.
    */
@@ -264,9 +270,10 @@ export type Change = {
    */
   unsent: () => Promise<void>
   /**
-   * Removes the record of `prepare` in a conditional write, while the store holds it, for a change
-   * that sends no request. The record stays without `update`, when `prepare` replaced another
-   * context's pending record, and after a failed write. Never rejects.
+   * Removes the record of `prepare` while the store holds it, for a change that sends no request:
+   * in a conditional write when the store exposes `update`, or directly on a local store or a
+   * browser store serialized by Web Locks. The record stays on other stores without `update`, when
+   * `prepare` replaced another context's pending record, and after a failed write. Never rejects.
    */
   withdraw: () => Promise<void>
 }
@@ -2123,6 +2130,10 @@ export function create(options: create.Options): create.ReturnType {
             if (!session) return
             // A sign-in clears the signed-out mark, as `change.commit` clears the machine's.
             if (!options.update) markedLocal = false
+            // A throw of `onSet`, synchronous or not, never discards the tokens of the commit.
+            await (async () => options.onSet?.(session))().catch(
+              () => undefined,
+            )
             const queue = options.hold ? deferred.get(options.hold) : undefined
             if (queue) queue.push(() => runSignIn(session))
             else await runSignIn(session)
@@ -2558,6 +2569,16 @@ export function create(options: create.Options): create.ReturnType {
           // A restore, such as `authorize`, reads the same Tempo ID session, so it overtakes none.
           // An update of the session that the store holds writes nothing, so the other instances on
           // the store read no message, and take no lock to read the store again.
+          // A synchronous throw of `onSet` never discards the tokens that Tempo ID already issued, as
+          // a rejection of its promise never does.
+          const afterSet = (() => {
+            if (!kept) return undefined
+            try {
+              return options.onSet?.(kept)
+            } catch {
+              return undefined
+            }
+          })()
           set(kept, {
             saved: !!options.update && !!options.stored && !writes?.failed(),
             signIn,
@@ -2590,6 +2611,9 @@ export function create(options: create.Options): create.ReturnType {
             ),
             clears ? mark(false) : undefined,
             rotation,
+            afterSet
+              ? Promise.resolve(afterSet).catch(() => undefined)
+              : undefined,
           ])
           if (saved) {
             // A failed save rejects the sign-in, so the instance holds none of its session, unless a
@@ -2773,6 +2797,18 @@ export function create(options: create.Options): create.ReturnType {
               decision.sentAt === undefined ? Date.now() : undefined
             // Without a conditional write, such as after a failed one, another context's record can
             // be lost, so the record is contested.
+            // On a local store or a browser store serialized by Web Locks, `exclusive` serializes
+            // every context on the store, so `known` holds the latest list even without `update`.
+            // Without that serialization or a conditional write, another context's record can be
+            // lost, so the record is contested.
+            const spansContexts =
+              typeof indexedDB !== 'undefined' &&
+              !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks
+            const contested =
+              atomic && !store.update && (store.local === true || spansContexts)
+                ? known === undefined ||
+                  known.some((entry) => entry.from === key)
+                : true
             const entries = await rotations
               .write(known, {
                 from: sent,
@@ -2785,11 +2821,11 @@ export function create(options: create.Options): create.ReturnType {
               })
             sending = 'possible'
             history = Promise.resolve(entries)
-            recorded = undefined
+            recorded = contested ? undefined : id
             const entry = entries.find((entry) => entry.id === id)!
             opened = openedAt !== undefined ? entry : undefined
             return {
-              contested: true,
+              contested,
               earlier: decision.earlier,
               entry,
               openedAt,
@@ -2852,34 +2888,38 @@ export function create(options: create.Options): create.ReturnType {
           opened = undefined
           const id = recorded
           recorded = undefined
-          if (!id || !store?.update) return
-          await store
-            .update(`${name}:rotated`, (value) => {
-              const entries = Array.isArray(value)
-                ? (value as readonly Rotation[])
-                : []
-              if (!entries.some((entry) => entry.id === id))
-                return { result: undefined, value }
-              // The list keeps its mark of missing rotations, also of an entry that the record
-              // pushed out of a full list. A list that would hold no entry for the mark keeps the
-              // record.
-              const truncated =
-                entries.length >= rotationLimit ||
-                entries.some((entry) => entry.truncated)
-              const [first, ...rest] = entries.filter(
-                (entry) => entry.id !== id,
-              )
-              if (!first)
-                return { result: undefined, value: truncated ? value : [] }
-              return {
+          if (!id || !store) return
+          const remove = (value: unknown) => {
+            const entries = Array.isArray(value)
+              ? (value as readonly Rotation[])
+              : []
+            if (!entries.some((entry) => entry.id === id)) return undefined
+            // The list keeps its mark of missing rotations, also of an entry that the record
+            // pushed out of a full list. A list that would hold no entry for the mark keeps the
+            // record.
+            const truncated =
+              entries.length >= rotationLimit ||
+              entries.some((entry) => entry.truncated)
+            const [first, ...rest] = entries.filter((entry) => entry.id !== id)
+            if (!first) return truncated ? entries : []
+            return [
+              { ...first, ...(truncated ? { truncated: true } : {}) },
+              ...rest,
+            ]
+          }
+          if (store.update) {
+            await store
+              .update(`${name}:rotated`, (value) => ({
                 result: undefined,
-                value: [
-                  { ...first, ...(truncated ? { truncated: true } : {}) },
-                  ...rest,
-                ],
-              }
-            })
-            .catch(() => undefined)
+                value: remove(value) ?? value,
+              }))
+              .catch(() => undefined)
+            return
+          }
+          const entries = await rotations.read()
+          const next = entries ? remove(entries) : undefined
+          if (next)
+            await store.setItem(`${name}:rotated`, next).catch(() => undefined)
         },
       }
     },

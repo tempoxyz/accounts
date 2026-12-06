@@ -3407,6 +3407,45 @@ describe('create', () => {
     `)
   })
 
+  test('keeps the committed tokens when `onSet` throws synchronously', async () => {
+    const store = Store.memory()
+    const session = Session.from({
+      accessToken: 'access-1',
+      expiresAt: Date.now() + 3_600_000,
+      refreshToken: 'refresh-1',
+      user: { email: 'tempo-id-test@example.org', id: 'user_1' },
+    })
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store,
+    })
+
+    const result = await instance
+      .change({
+        onSet() {
+          throw new Error('onSet')
+        },
+      })
+      .commit(session)
+      .then(
+        () => 'committed',
+        (error: Error) => error.message,
+      )
+
+    expect({
+      result,
+      session: instance.get()?.refreshToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "result": "committed",
+        "session": "refresh-1",
+      }
+    `)
+  })
+
   test("overtakes a restore at another instance's sign-in of the same user for another Tempo Account", async () => {
     const store = Store.memory()
     const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
