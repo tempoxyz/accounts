@@ -49,6 +49,7 @@ import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import { attach, RetryClosedError, settings, viem } from '../plugins/viem.js'
 import * as Session from '../Session.js'
+import type * as Store from '../Store.js'
 
 /**
  * The Tempo Account holds less of a subscription's token than its first period costs, so no dialog
@@ -949,7 +950,7 @@ export function mpp(options: mpp.Options = {}) {
           // account, or starts again, in this tab or another process, as the access key's payer below
           // does.
           const started = ends
-          const reads = !messaged()
+          const reads = !messaged(instance.config.store)
           const ended = () =>
             ends !== started ||
             !Guest.active({ current: context.session.get(), started: guest })
@@ -1049,9 +1050,10 @@ export function mpp(options: mpp.Options = {}) {
         // message to this one, so a charge of the instance's session reads the store before the
         // access key signs. A failed read, such as a store's timeout, keeps the held session, as
         // the core actions' reloads do. A browser's tabs receive each sign-out as a message, whose
-        // handler also runs the plugins' hooks, so a tab reads nothing.
+        // handler also runs the plugins' hooks, so a tab reads nothing. The instances on a `local`
+        // store with `connect`, such as `Store.durableObject`, receive it as a message too.
         const held = overrides.session ? undefined : context.session.get()
-        const reads = held !== undefined && !messaged()
+        const reads = held !== undefined && !messaged(instance.config.store)
         // A sign-out ends the payer for good, so a later sign-in of the same user does not resume
         // its access key for a request that started before the sign-out.
         const started = ends
@@ -1441,7 +1443,9 @@ export function mpp(options: mpp.Options = {}) {
        * Returns a session manager of the instance's session, which pays nothing once the session
        * ends, names another user or Tempo Account, or its access key expires. Its requests, streams,
        * and top-ups throw `Accounts.SignedOutError` before any request. Each one reads the store
-       * first outside a browser, so a sign-out of another instance on the store also ends the manager. A failed read
+       * first outside a browser, so a sign-out of another instance on the store also ends the manager. On a
+       * `local` store with `connect`, such as `Store.durableObject`, each sign-out arrives as a message, so
+       * it reads nothing. A failed read
        * keeps the instance's session. Its access key also refuses each signature after this
        * instance's sign-out, so a payment that a request started before it, such as a voucher that a
        * stream requests, signs nothing. A new access key of the same user, such as a limit's
@@ -1504,11 +1508,11 @@ export function mpp(options: mpp.Options = {}) {
         // message to this one, so each request reads the store first. A sign-out there empties
         // this instance's session, which ends the manager. A failed read, such as a store's
         // timeout, keeps the instance's session, as the core actions' reloads do. A browser's
-        // tabs receive each sign-out as a message, whose handler also runs the plugins' hooks, so
-        // a tab reads nothing.
+        // tabs, and the instances on a `local` store with `connect`, receive each sign-out as a
+        // message, whose handler also runs the plugins' hooks, so they read nothing.
         const checkStored = async () => {
           check()
-          if (messaged()) return
+          if (messaged(instance.config.store)) return
           if (fresh) {
             fresh = false
             return
@@ -1839,8 +1843,9 @@ export declare namespace mpp {
      * each charge offer on another chain, and pays the first offer on the access key's chain. A 402
      * response without such an offer rejects before the access key signs. Without a fixed
      * `session`, it loads the instance's stored session first, and, outside a browser, reads the
-     * store again before the access key signs a charge. A browser's tabs receive each sign-out as a
-     * message. If the session ends while the request waits for its 402 challenge, the access key
+     * store again before the access key signs a charge. A browser's tabs, and the instances on a
+     * `local` store with `connect`, such as `Store.durableObject`, receive each sign-out as a message, and
+     * read nothing. If the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs
      * out and signs the same user in again before this one reads the store, such as at the message
      * of the sign-out, the change counts as a renewal, as for `session`.
@@ -2127,13 +2132,14 @@ function paid(request: Request) {
 
 /**
  * Returns whether the instance's session receives the changes of the store's other contexts as
- * messages, as a browser's tabs do. A read of the store before the message would apply another
- * tab's sign-out without the plugins' hooks, which the message's handler runs.
+ * messages: in a browser's tabs, and on a `local` store with `connect`, such as `Store.durableObject`, which
+ * no other process reads. A read of the store before the message would apply another tab's
+ * sign-out without the plugins' hooks, which the message's handler runs.
  */
-function messaged() {
-  return (
-    typeof document !== 'undefined' && typeof BroadcastChannel !== 'undefined'
-  )
+function messaged(store: Store.Store | undefined) {
+  if (typeof document !== 'undefined')
+    return typeof BroadcastChannel !== 'undefined'
+  return store?.local === true && store.connect !== undefined
 }
 
 /**

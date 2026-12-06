@@ -467,8 +467,77 @@ describe('mpp', () => {
     expect(reads.length).toMatchInlineSnapshot(`1`)
   })
 
-  test('refuses the first charge of `fetch` of a new instance with Accounts.SignedOutError, before the access key signs, once another instance on the store signs out during the wait for its 402', async () => {
+  test('reads no stored session before a charge of an instance on a `local` store with `connect`, such as `Store.memory` or `Store.durableObject`', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      getItem: (key) => {
+        if (key === name) reads.push(key)
+        return memory.getItem(key)
+      },
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const endpoint = server()
+    const accounts = instance({ fetch: endpoint.fetch, store })
+    await accounts.session.get()
+    reads.length = 0
+
+    // Nothing listens at the chain's URL, so the charge rejects after the access key signs.
+    await accounts.fetch('http://mpp.test/proof').catch(() => undefined)
+
+    expect({
+      credentials: endpoint.credentials.slice(0, 2),
+      reads: reads.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+          true,
+        ],
+        "reads": 0,
+      }
+    `)
+  })
+
+  test('refuses a charge with Accounts.SignedOutError, before the access key signs, once another instance on the same `local` store with `connect` signs out during the wait for its 402', async () => {
     const store = Store.memory()
+    const endpoint = server()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const second = instance({ store })
+    const first = instance({
+      fetch: async (input, init) => {
+        if (endpoint.credentials.length === 0)
+          await second.signOut().catch(() => undefined)
+        return endpoint.fetch(input, init)
+      },
+      store,
+    })
+    await Promise.all([first.session.get(), second.session.get()])
+
+    const error = await first
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({ credentials: endpoint.credentials, error }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test('refuses the first charge of `fetch` of a new instance with Accounts.SignedOutError, before the access key signs, once another instance on the store signs out during the wait for its 402', async () => {
+    // Processes share the store, as they share `Store.redis`.
+    const store = Store.from({ ...Store.memory(), local: false })
     const endpoint = server()
     // Another process on the same entries, whose messages never reach the first instance.
     const second = instance({
@@ -508,7 +577,8 @@ describe('mpp', () => {
   })
 
   test('refuses a later charge of `fetch` of a new instance with Accounts.SignedOutError, before the access key signs, once another instance on the store signs out after a first request that the endpoint served without a charge', async () => {
-    const store = Store.memory()
+    // Processes share the store, as they share `Store.redis`.
+    const store = Store.from({ ...Store.memory(), local: false })
     const endpoint = server()
     const second = instance({
       store: Store.from({
@@ -822,7 +892,8 @@ describe('mpp', () => {
   })
 
   test('refuses a payment with Accounts.SignedOutError, before the access key signs, once another instance on the store signs out', async () => {
-    const store = Store.memory()
+    // Processes share the store, as they share `Store.redis`.
+    const store = Store.from({ ...Store.memory(), local: false })
     const endpoint = server()
     const first = instance({ fetch: endpoint.fetch, store })
     // Another process on the same entries, whose messages never reach the first instance.
@@ -892,6 +963,7 @@ describe('mpp', () => {
         controller.abort(new Error('The request timed out.'))
         return new Promise(() => {})
       },
+      local: false,
     })
     await store.setItem(name, {
       state: { session: session({ expiry: 3600 }) },
