@@ -239,7 +239,7 @@ test.describe('wagmi', () => {
       })
     })
 
-    test('renews the access key with no dialog at a reconnection and at a connection after its expiry', async ({
+    test('renews the access key with no dialog at a reconnection after its expiry', async ({
       capture,
       code,
       email,
@@ -266,25 +266,6 @@ test.describe('wagmi', () => {
         expect(session.key.account).toBe(account)
         expect(session.key.id).not.toBe(first.key.id)
         await capture('reconnected with a new access key')
-      })
-
-      await test.step('connects after the expiry ends the connection with a new access key, and opens no dialog', async () => {
-        const second = (await Playwright.run(page, { name: 'Session' })).value
-        await expect
-          .poll(() => Chain.time(), { timeout: 30_000 })
-          .toBeGreaterThan(second.key.expiry)
-        await expect(status(page)).toHaveText('disconnected')
-        const connected = await Playwright.run(page, { name: 'Connect' })
-
-        expect(connected).toEqual({
-          state: 'fulfilled',
-          value: { accounts: [account], chainId: Chain.chain.id },
-        })
-        await expect(status(page)).toHaveText('connected')
-        await Playwright.uncovered(page)
-        const session = (await Playwright.run(page, { name: 'Session' })).value
-        expect(session.key.id).not.toBe(second.key.id)
-        await capture('connected with a new access key')
       })
     })
 
