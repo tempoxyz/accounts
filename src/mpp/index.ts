@@ -655,7 +655,7 @@ export function mpp(options: mpp.Options = {}) {
               // A payment without an account, such as one after a sign-out, shows no screen.
               if (!address) throw error
               try {
-                await retry.fix(failure, {
+                return await retry.fix(failure, {
                   address,
                   chainId,
                   error,
