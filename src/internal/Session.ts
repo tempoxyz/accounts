@@ -1739,13 +1739,22 @@ export function create(options: create.Options): create.ReturnType {
    * after `authorizeWait`, so a passkey prompt in another tab holds no restore. An uncontended
    * authorization reads nothing more. Without Web Locks, `fn` runs as it is.
    */
-  function serialized<value>(fn: () => Promise<value>): Promise<value> {
+  function serialized<value>(
+    fn: () => Promise<value>,
+    options: { contended?: boolean | undefined } = {},
+  ): Promise<value> {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
     if (!locks || !writes) return fn()
     const key = `${name}:authorize`
     return locks.request(key, { ifAvailable: true }, async (held) => {
-      if (held) return await fn()
+      if (held) {
+        // A preflight saw another authorization hold the lock, which it released before this
+        // request, so its session can be saved: read it as after a wait.
+        if (options.contended)
+          await reload({ hooks: true }).catch(() => undefined)
+        return await fn()
+      }
       // A saved session that holds needs no authorization, so its read waits for no other one. The
       // read is the store's first, which `fn` reads anyway.
       await hydrate().catch(() => undefined)
@@ -1833,8 +1842,10 @@ export function create(options: create.Options): create.ReturnType {
         // The machine counts `before` too, so a read without a session, such as of the access
         // token, waits for it, and then for the authorization that follows it.
         actor.send({ type: 'preflight.start' })
+        let busy = !first
         try {
-          await before({ contended: !first || (await contended()) })
+          busy = busy || (await contended())
+          await before({ contended: busy })
         } catch (error) {
           authorizations.delete(entry)
           actor.send({ type: 'preflight.end' })
@@ -1843,7 +1854,7 @@ export function create(options: create.Options): create.ReturnType {
         }
         // The authorization replaces the entry in the same turn, so `settled` waits on. It
         // starts before the preflight ends, so the machine is never idle between them.
-        const result = run()
+        const result = run(busy)
         actor.send({ type: 'preflight.end' })
         authorizations.delete(entry)
         void result.then(settle, settle)
@@ -1851,9 +1862,9 @@ export function create(options: create.Options): create.ReturnType {
       }
       return await run()
 
-      async function run() {
+      async function run(contended?: boolean) {
         actor!.send({ type: 'authorize.start' })
-        const promise = first && lock ? serialized(fn) : fn()
+        const promise = first && lock ? serialized(fn, { contended }) : fn()
         const entry = promise.then(
           () => undefined,
           () => undefined,
