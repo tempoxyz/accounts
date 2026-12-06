@@ -3287,11 +3287,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // the error of a payment above the access key's known limits, since a sign-in for another
           // access key fixes it. A low balance, and the instance's own errors, reject as they are.
           const name = retry.errorName(error)
-          // A revoked access key sends no payment of any amount, such as after a revocation on Tempo
-          // ID's connections page, so the error names the access key, as a charge of `mpp` does.
-          if (name === 'KeyAlreadyRevoked')
-            throw new AccessKeyRequiredError({ cause: error })
           const kind = retry.classify(error)?.kind
+          // An access key that the chain holds revoked or expired, or does not hold, sends no payment
+          // of any amount, such as after a revocation on Tempo ID's connections page, or on a device
+          // whose clock is behind the chain's. So the error names the access key, not a limit.
+          if (name !== undefined && kind === 'accessKey')
+            throw new AccessKeyRequiredError({ cause: error })
           const signIn =
             limited ||
             (name !== undefined &&
