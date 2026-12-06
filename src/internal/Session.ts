@@ -35,6 +35,12 @@ export type ChangeOptions = {
    */
   chainId?: number | undefined
   /**
+   * The lock hold of an enclosing `exclusive` run. When present, `commit` defers `onSignIn` hooks
+   * until after the lock releases so hooks that call other instances sharing the lock do not
+   * deadlock waiting for it.
+   */
+  hold?: Hold | undefined
+  /**
    * The read of the stored chain selection that the request waits for. Once it settles, the change
    * starts on the instance's chain then, not at the call.
    */
@@ -258,7 +264,8 @@ export function create(options: create.Options): create.ReturnType {
     void (async () => {
       // An adoption sends no request, and the message came from a context that the Web Lock spans,
       // so it waits for no lock of other processes, such as the lock of `Store.postgres`.
-      const hooks = await (options.signOut && exclusives === 0
+      const hooks = await (options.signOut &&
+      (actor?.getSnapshot().context.exclusives ?? 0) === 0
         ? adopt(options)
         : exclusive(() => adopt(options), { local: true }))
       await hooks?.()
@@ -340,9 +347,22 @@ export function create(options: create.Options): create.ReturnType {
   /** Returns the machine's context. */
   const context = () => actor!.getSnapshot().context
 
+  /** Runs `onSignIn` hooks while tracking active runs in the session machine. */
+  async function runSignIn(session: Session.Any) {
+    if (!onSignIn) return
+    actor?.send({ type: 'signInHooks.start' })
+    try {
+      await onSignIn(session)
+    } finally {
+      actor?.send({ type: 'signInHooks.end' })
+    }
+  }
+
   // The read of `replaceLapsed` in progress, and the version it started at, which a load at the same
   // version shares.
   let lapsed: { run: Promise<void>; version: number } | undefined
+  // Deferred `onSignIn` hooks collected per active `exclusive` hold, run once the lock releases.
+  const deferred = new WeakMap<Hold, Array<() => Promise<void>>>()
   // The read of `signedOut` in progress for a marked instance, which overlapping calls share.
   let marking: Promise<void> | undefined
   // The last mark of a run without the store's lock that a hold read, and when this instance first
@@ -399,7 +419,7 @@ export function create(options: create.Options): create.ReturnType {
         // The plugins' hooks run for a session that the instance adopts in place of none, as for
         // another tab's message. They run beside the load, since a caller of the load can hold the
         // lock that a hook takes.
-        void (async () => onSignIn?.(stored))().catch(() => undefined)
+        void runSignIn(stored).catch(() => undefined)
       }
       return
     }
@@ -450,8 +470,6 @@ export function create(options: create.Options): create.ReturnType {
   // The failed read of a `preload` that no `hydrate` took, such as after a restore hook threw. The
   // next `preload` reads again in its place.
   let unclaimed: Promise<Session.Any | undefined> | undefined
-  // The number of runs of `exclusive` in this instance that hold the lock or wait for it.
-  let exclusives = 0
   // The run of the latest sign-out, which a call that joins it returns, and the next one follows.
   // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise.
   let latest: Promise<void> | undefined
@@ -577,14 +595,39 @@ export function create(options: create.Options): create.ReturnType {
     const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
       ?.locks
     const counts = options.counted !== false
+    let hooks: Array<() => Promise<void>> | undefined
+    let entered = false
     /** Returns the run of `fn` that holds `hold`. */
     const counted = (hold: Hold) => async () => {
-      if (!counts) return await fn(hold)
-      exclusives += 1
+      const collected: Array<() => Promise<void>> = []
+      deferred.set(hold, collected)
+      if (counts) {
+        entered = true
+        actor?.send({ type: 'exclusive.start' })
+      }
       try {
-        return await fn(hold)
+        const result = await fn(hold)
+        if (collected.length > 0) hooks = collected
+        return result
       } finally {
-        exclusives -= 1
+        deferred.delete(hold)
+        if (entered && !hooks) {
+          entered = false
+          actor?.send({ type: 'exclusive.end' })
+        }
+      }
+    }
+    /** Runs deferred `onSignIn` hooks after the lock releases, keeping `exclusives` active on this instance. */
+    async function finish(pending: Promise<value>): Promise<value> {
+      try {
+        const result = await pending
+        if (hooks) for (const hook of hooks) await hook().catch(() => undefined)
+        return result
+      } finally {
+        if (entered) {
+          entered = false
+          actor?.send({ type: 'exclusive.end' })
+        }
       }
     }
     const unheld = counted({ store: false })
@@ -660,7 +703,30 @@ export function create(options: create.Options): create.ReturnType {
     // rejects before the run, such as a folder that refuses the lock file, the run holds the lock
     // in memory alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
     if (!locks && fallback)
-      return fallback(key, async () => {
+      return finish(
+        fallback(key, async () => {
+          let started = false
+          const run = (check?: () => Promise<void>) => {
+            started = true
+            return held(check)
+          }
+          return await lock(key, run).catch((error: unknown) => {
+            if (started) throw error
+            return bypass()
+          })
+        }),
+      )
+    // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
+    if (!locks) return finish(lock(key, unheld))
+    if (!store?.lock || store.local || options.local)
+      return finish(locks.request(`${name}:exclusive`, unheld))
+    // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
+    // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
+    // token once. The Web Lock orders the runs within the process first, so they wait in order.
+    // If the store's lock rejects before the run, such as a Redis that refuses writes, the run
+    // holds the Web Lock alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
+    return finish(
+      locks.request(`${name}:exclusive`, async () => {
         let started = false
         const run = (check?: () => Promise<void>) => {
           started = true
@@ -670,27 +736,8 @@ export function create(options: create.Options): create.ReturnType {
           if (started) throw error
           return bypass()
         })
-      })
-    // Without a `lock` of the store's own, the lock in memory orders only this process's runs.
-    if (!locks) return lock(key, unheld)
-    if (!store?.lock || store.local || options.local)
-      return locks.request(`${name}:exclusive`, unheld)
-    // Web Locks span one browser or one Node process only, so a shared store's own lock, such as
-    // `Store.redis`'s, also serializes the runs of other processes, which then rotate its refresh
-    // token once. The Web Lock orders the runs within the process first, so they wait in order.
-    // If the store's lock rejects before the run, such as a Redis that refuses writes, the run
-    // holds the Web Lock alone, so a sign-out still revokes its tokens. An error of `fn` rejects.
-    return locks.request(`${name}:exclusive`, async () => {
-      let started = false
-      const run = (check?: () => Promise<void>) => {
-        started = true
-        return held(check)
-      }
-      return await lock(key, run).catch((error: unknown) => {
-        if (started) throw error
-        return bypass()
-      })
-    })
+      }),
+    )
   }
 
   /**
@@ -773,7 +820,7 @@ export function create(options: create.Options): create.ReturnType {
     // the reload can hold the lock that a hook takes.
     const session = context().session
     if (options.hooks && machines.signsIn({ current, session }))
-      void (async () => onSignIn?.(session!))().catch(() => undefined)
+      void runSignIn(session!).catch(() => undefined)
     // Another context's sign-out emptied the session. Its message then finds no session here, so the
     // reload runs the sign-out hooks. An expired session that the reload keeps for its renewal is no
     // sign-out.
@@ -908,7 +955,7 @@ export function create(options: create.Options): create.ReturnType {
     // A session that the first read set came from the store too, so its drop revokes it as before.
     revokeDropped(current, { since })
     return machines.signsIn({ current: held, session })
-      ? async () => onSignIn?.(session!)
+      ? () => runSignIn(session!)
       : undefined
   }
 
@@ -1765,7 +1812,9 @@ export function create(options: create.Options): create.ReturnType {
             if (!session) return
             // A sign-in clears the signed-out mark, as `change.commit` clears the machine's.
             if (!options.update) markedLocal = false
-            await onSignIn?.(session)
+            const queue = options.hold ? deferred.get(options.hold) : undefined
+            if (queue) queue.push(() => runSignIn(session))
+            else await runSignIn(session)
           },
           fail: (error) => Promise.reject(error),
           overtaken: () => false,
@@ -2081,7 +2130,11 @@ export function create(options: create.Options): create.ReturnType {
                 await yieldTo(overwritten, { kept, replaced, since: readAt })
               else await revokeReplaced(overwritten, readAt)
             })
-          if (kept) await onSignIn?.(kept)
+          if (kept) {
+            const queue = options.hold ? deferred.get(options.hold) : undefined
+            if (queue) queue.push(() => runSignIn(kept))
+            else await runSignIn(kept)
+          }
           if (kept && unread) onMoved?.(kept)
         },
         fail: async (error, failure = {}) => {
@@ -2259,6 +2312,8 @@ export function create(options: create.Options): create.ReturnType {
         actor.send({ type: 'read.end' })
       }
     },
+    refreshBlocked: () =>
+      actor ? machines.refreshBlocked(actor.getSnapshot()) : false,
     reload,
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
@@ -2814,6 +2869,11 @@ export declare namespace create {
      * any deferred subscription load runs then.
      */
     read: <value>(fn: () => Promise<value>) => Promise<value>
+    /**
+     * Returns whether a nested refresh would deadlock with an exclusive lock run whose commit is
+     * awaiting `onSignIn` hooks.
+     */
+    refreshBlocked: () => boolean
     /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
@@ -3383,6 +3443,14 @@ export namespace machines {
         signedOut: args.context.version + 1,
         version: args.context.version + 1,
       })),
+      /** Counts an exclusive lock run that settled. */
+      exclusiveEnd: assign((args) => ({
+        exclusives: Math.max(0, args.context.exclusives - 1),
+      })),
+      /** Counts an exclusive lock run that acquired the lock. */
+      exclusiveStart: assign((args) => ({
+        exclusives: args.context.exclusives + 1,
+      })),
       /**
        * Marks the session whose access keys expired while the instance held it. The instance keeps
        * it, so a read empties it and a transaction's retry renews it, as before its expiry.
@@ -3543,6 +3611,14 @@ export namespace machines {
           },
         }
       }),
+      /** Counts a run of `onSignIn` hooks that settled. */
+      signInHooksEnd: assign((args) => ({
+        signInHooks: Math.max(0, args.context.signInHooks - 1),
+      })),
+      /** Counts a run of `onSignIn` hooks that started. */
+      signInHooksStart: assign((args) => ({
+        signInHooks: args.context.signInHooks + 1,
+      })),
       /**
        * Empties the session at a sign-out, which overtakes every change that started before it. It
        * ends the expired session too, so no authorization shows it again.
@@ -3635,6 +3711,7 @@ export namespace machines {
       checked: undefined,
       deferred: false,
       delegations: 0,
+      exclusives: 0,
       expired: undefined,
       loaded: false,
       logouts: { remote: 0, running: 0, started: 0, succeeded: 0, unknown: 0 },
@@ -3647,6 +3724,7 @@ export namespace machines {
       session: undefined,
       signedOut: undefined,
       signingOut: undefined,
+      signInHooks: 0,
       signIns: 0,
       signOuts: 0,
       version: 0,
@@ -3670,6 +3748,8 @@ export namespace machines {
       'change.refuse': { actions: 'refuse', target: '.settling' },
       'delegate.end': { actions: 'delegated' },
       'delegate.start': { actions: 'delegate' },
+      'exclusive.end': { actions: 'exclusiveEnd' },
+      'exclusive.start': { actions: 'exclusiveStart' },
       hydrate: { actions: 'hydrate', target: '.settling' },
       'hydrate.defer': { actions: 'defer', guard: 'deferring' },
       'lapsed.checked': { actions: 'check' },
@@ -3692,6 +3772,8 @@ export namespace machines {
         { actions: 'set', guard: 'saved', target: '.settling' },
         { actions: ['set', 'save'], target: '.settling' },
       ],
+      'signInHooks.end': { actions: 'signInHooksEnd' },
+      'signInHooks.start': { actions: 'signInHooksStart' },
       signOut: { actions: ['signOut', 'advance', 'save'], target: '.settling' },
       'signOut.empty': { actions: ['empty', 'save'], target: '.settling' },
       'signOut.finish': { actions: 'finish' },
@@ -3759,6 +3841,8 @@ export namespace machines {
        * no more, since the authorization waits for the callback.
        */
       delegations: number
+      /** The number of counted `exclusive` runs holding the lock on this instance. */
+      exclusives: number
       /**
        * The session whose access keys expired while the instance held it, which the status shows as
        * signed out. A load empties it. Another session in `session` leaves it stale.
@@ -3839,6 +3923,8 @@ export namespace machines {
             runs: number
           }
         | undefined
+      /** The number of `onSignIn` hook runs in progress on this instance. */
+      signInHooks: number
       /** The number of sign-ins, which overtake a restore that started before them. */
       signIns: number
       /** The number of sign-outs, which overtake every change that started before them. */
@@ -3891,6 +3977,14 @@ export namespace machines {
       | {
           /** A refusal marked `signedIn` emptied the session that the change started from. */
           type: 'change.refuse'
+        }
+      | {
+          /** A counted `exclusive` run released the lock. */
+          type: 'exclusive.end'
+        }
+      | {
+          /** A counted `exclusive` run acquired the lock. */
+          type: 'exclusive.start'
         }
       | {
           /**
@@ -3974,6 +4068,14 @@ export namespace machines {
           signIn?: boolean | undefined
           /** A change set the session. */
           type: 'set'
+        }
+      | {
+          /** A run of `onSignIn` hooks settled. */
+          type: 'signInHooks.end'
+        }
+      | {
+          /** A run of `onSignIn` hooks started. */
+          type: 'signInHooks.start'
         }
       | {
           /** A sign-out emptied the session, and overtakes every change that started before it. */
@@ -5016,6 +5118,14 @@ export namespace machines {
    */
   export function hydrates(snapshot: machines.session.Snapshot): boolean {
     return !snapshot.context.loaded && snapshot.context.reads === 0
+  }
+
+  /**
+   * Returns whether a nested refresh would deadlock with an exclusive lock run whose commit is
+   * awaiting `onSignIn` hooks.
+   */
+  export function refreshBlocked(snapshot: machines.session.Snapshot): boolean {
+    return snapshot.context.exclusives > 0 && snapshot.context.signInHooks > 0
   }
 
   /**
