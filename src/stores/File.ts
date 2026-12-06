@@ -344,7 +344,10 @@ function node() {
   return modules
 }
 
-/** The lock files that this process holds, by path, each with its token. */
+/**
+ * The lock files that this process holds, by token. A hold that another hold of this process took
+ * over removes only its own entry, so the exit still removes the lock of the later hold.
+ */
 const held = new Map<string, string>()
 
 /**
@@ -360,11 +363,18 @@ function onExit() {
   if (!Fs || typeof process?.once !== 'function') return
   onExit.registered = true
   process.once('exit', () => {
-    for (const [lock, token] of held)
+    for (const [token, lock] of held)
       try {
-        // A lock that another process took over is that process's own.
-        if (Fs.readFileSync(lock, 'utf8') === token)
-          Fs.rmSync(lock, { force: true })
+        // The lock moves aside before its read, as in a takeover, so a lock that another process
+        // creates between the read and the removal stays. A lock that another process took over is
+        // that process's own, and goes back, unless a third process holds the lock already.
+        const moved = `${lock}.${crypto.randomUUID()}`
+        Fs.renameSync(lock, moved)
+        if (Fs.readFileSync(moved, 'utf8') !== token)
+          try {
+            Fs.linkSync(moved, lock)
+          } catch {}
+        Fs.rmSync(moved, { force: true })
       } catch {}
     held.clear()
   })
@@ -433,7 +443,7 @@ async function locked<value>(
       ;(renewal as { unref?: () => void } | undefined)?.unref?.()
       // A process that exits during the hold, such as a CLI whose last fill was never signed, removes
       // its lock file on exit, so its next run waits on no stale lock.
-      held.set(lock, token)
+      held.set(token, lock)
       onExit()
       try {
         return await fn(async () => {
@@ -446,7 +456,7 @@ async function locked<value>(
         clearInterval(renewal)
         // A lock that another process took over is that process's own.
         if (await owned()) await Fs.rm(lock, { force: true })
-        held.delete(lock)
+        held.delete(token)
       }
     }
 

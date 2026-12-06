@@ -274,13 +274,14 @@ describe('viem', () => {
     `)
   })
 
-  test('waits for the lock of a registration that another process holds for longer than a turn, and fills only once it ends the lock', async () => {
+  test('waits for the lock of a registration that another process holds, and fills only once it ends the lock', async () => {
     const { accounts, hold } = await stalled()
     const release = await hold()
 
     const sent = accounts.viem.sendTransactionSync(transaction)
-    // The other process's hold lasts its fill, the wait for its signature, and its send.
-    await new Promise((resolve) => setTimeout(resolve, 8_000))
+    // The machine tests of `machines.hold` show that the wait outlasts a turn, up to the longest
+    // hold of another process.
+    await expect.poll(() => log(accounts)).toContain('a:lock')
     const before = [...log(accounts)]
     await release()
     await sent
@@ -309,7 +310,9 @@ describe('viem', () => {
       accounts.viem.sendTransactionSync(transaction),
       accounts.viem.sendTransactionSync(transaction),
     ]
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    // A second fill that took the lock of the store too would log its own `a:lock` before the
+    // first fill holds the lock, which the log after the release shows.
+    await expect.poll(() => log(accounts)).toContain('a:lock')
     const before = [...log(accounts)]
     await release()
     await Promise.all(sent)
@@ -339,26 +342,18 @@ describe('viem', () => {
     const { accounts, hold } = await stalled()
     const release = await hold()
 
-    const start = Date.now()
+    // The machine tests of `machines.hold` show when the wait ends, and the tests of `Store.file`
+    // that a waiter that gave up takes no lock.
     await accounts.viem.sendTransactionSync(transaction)
-    const waited = Date.now() - start
     await release()
-    // A waiter that kept polling would take the lock once the other process ends it.
-    await new Promise((resolve) => setTimeout(resolve, 500))
 
-    expect({
-      log: log(accounts),
-      waited: waited >= 11_000 && waited < 16_000,
-    }).toMatchInlineSnapshot(`
-      {
-        "log": [
-          "a:lock",
-          "a:fill:authorization",
-          "a:send",
-          "a:receipt",
-        ],
-        "waited": true,
-      }
+    expect(log(accounts)).toMatchInlineSnapshot(`
+      [
+        "a:lock",
+        "a:fill:authorization",
+        "a:send",
+        "a:receipt",
+      ]
     `)
   }, 30_000)
 
@@ -3011,6 +3006,8 @@ describe('machines.hold', () => {
       registered: step(locking, { type: 'registered' }).value,
       taken: step(locking, { type: 'lock.taken' }).value,
       timedOut: step(locking, expiries.locking).value,
+      // The wait outlasts a turn of another fill.
+      turn: step(locking, expiries.filling, expiries.sending).value,
       // A lock that the wait takes after its expiry changes no later state.
       late: step(locking, expiries.locking, { type: 'lock.taken' }).value,
     }).toMatchInlineSnapshot(`
@@ -3023,6 +3020,7 @@ describe('machines.hold', () => {
         "registered": "free",
         "taken": "filling",
         "timedOut": "filling",
+        "turn": "locking",
       }
     `)
   })
