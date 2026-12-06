@@ -17,7 +17,7 @@ const defaultUrl = 'https://id.tempo.xyz'
 /**
  * Returns whether a cookie string, such as `document.cookie` or a request's `Cookie` header, holds
  * one of Tempo ID's hint cookies, `tempo-id-signed-in` and `tempo-id-account`, which mark a browser
- * with a Tempo ID session. An entry without `=` names no cookie.
+ * with a Tempo ID session. An entry without `=` names no cookie, and an empty value marks no session.
  *
  * @example
  * ```ts
@@ -31,6 +31,7 @@ export function hinted(cookie: string) {
     const index = part.indexOf('=')
     return (
       index > 0 &&
+      part.slice(index + 1).trim() !== '' &&
       (BackendCookie.hints as readonly string[]).includes(
         part.slice(0, index).trim(),
       )

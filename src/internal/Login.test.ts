@@ -39,6 +39,9 @@ describe('Login.redirect', () => {
       noMetadata: status({ accept: 'text/html,application/xhtml+xml' }),
       post: status(navigation, { method: 'POST' }),
       presence: status(navigation, { cookie: 'tempo-id-signed-in=x' }),
+      presenceEmpty: status(navigation, {
+        cookie: 'tempo-id-signed-in=; tempo-id-account= ',
+      }),
       presenceWithoutValue: status(navigation, {
         cookie: 'tempo-id-signed-inX',
       }),
@@ -55,6 +58,7 @@ describe('Login.redirect', () => {
         "noMetadata": undefined,
         "post": undefined,
         "presence": undefined,
+        "presenceEmpty": 302,
         "presenceWithoutValue": 302,
         "suffixOfPresence": 302,
       }
