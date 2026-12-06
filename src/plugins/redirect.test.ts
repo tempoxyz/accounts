@@ -662,6 +662,64 @@ describe('redirect', () => {
     `)
   })
 
+  test("sends no prompt=login from an instance whose sign-out another instance's sign-in on the same `Store.memory` already answered", async () => {
+    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const prompts: (string | null)[] = []
+    // Two instances of one page share the store, such as two of its components.
+    const store = Store.memory()
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The user signs in on Tempo ID's page, which returns a code.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              prompts.push(params.get('prompt'))
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'https://app.example.com/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create()
+    const other = create()
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    // The first sign-in after the sign-out asks for a new login. The user then holds a new
+    // Tempo ID session in the browser, so a later sign-in of either instance reuses it.
+    await other.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+    await other.redirect.signIn({ accessKey: false })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+        null,
+      ]
+    `)
+  })
+
   test('requests prompt=login after a sign-out whose flag the store wrote, when the read of the flag fails', async () => {
     const memory = Store.memory()
     // The read of the sign-out flag fails, as a store that does not respond does.
@@ -1006,6 +1064,103 @@ describe('redirect', () => {
       {
         "opened": 1,
         "session": undefined,
+      }
+    `)
+  })
+
+  test('redeems no code of a sign-in that a sign-out overtook while open was pending, and logs out again after one with everywhere only for a code', async () => {
+    // Port 9 refuses each connection, so the sign-out completes offline, and a redemption fails.
+    const url = 'http://127.0.0.1:9'
+    const results: Record<string, { result: string; requests: string[] }> = {}
+    for (const [name, { options, query, silent }] of Object.entries({
+      everywhere: {
+        options: { everywhere: true },
+        query: 'code=code',
+        silent: false,
+      },
+      // A browser without a Tempo ID session refuses a silent sign-in, which leaves no session to log out of.
+      everywhereRefused: {
+        options: { everywhere: true },
+        query: 'error=login_required',
+        silent: true,
+      },
+      local: { options: {}, query: 'code=code', silent: false },
+    })) {
+      const requests: string[] = []
+      const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+      const store = Store.file(Path.join(directory, 'session.json'))
+      await store.setItem(
+        `tempo-id:session:["${url}","example-mobile",42431]`,
+        {
+          state: {
+            session: Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          requests.push(new URL(new Request(input, init).url).pathname)
+          return fetch(input, init)
+        },
+        plugins: [
+          redirect({
+            // The user signs out in the app while the system browser shows the sign-in. The offline
+            // sign-out ends the session, keeps the refresh token to revoke later, and throws.
+            async open(sent) {
+              await accounts.signOut(options).catch(() => undefined)
+              const state = new URL(sent).searchParams.get('state')
+              return `com.example.app:/callback?${query}&state=${state}`
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url,
+      })
+      await accounts.session.get()
+
+      const result = await accounts.redirect
+        .signIn(
+          silent ? { accessKey: false, prompt: 'none' } : { accessKey: false },
+        )
+        .then(
+          (session) => String(session),
+          (error: unknown) => (error as Error).name,
+        )
+      results[name] = { requests, result }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "everywhere": {
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+            "/v1/auth/logout",
+          ],
+          "result": "Accounts.RequestError",
+        },
+        "everywhereRefused": {
+          "requests": [
+            "/oauth2/revoke",
+            "/v1/auth/logout",
+          ],
+          "result": "undefined",
+        },
+        "local": {
+          "requests": [
+            "/oauth2/revoke",
+          ],
+          "result": "Accounts.SupersededError",
+        },
       }
     `)
   })
