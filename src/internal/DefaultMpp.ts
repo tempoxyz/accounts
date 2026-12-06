@@ -76,13 +76,11 @@ export function plugin(): Mpp {
           const own = !overrides?.session && !overrides?.account
           if (own) await context.session.load()
           const held = own ? context.session.get() : undefined
-          const keyId = held?.accessKey?.keyAuthorization.keyId
           const started = ends
           const payer = await get()
-          const active =
-            context.session.get()?.accessKey?.keyAuthorization.keyId
-          if (held && (ends !== started || active !== keyId))
-            throw new Accounts.SignedOutError()
+          // Only an end counts: a chain switch replaces the access key of the same session, which
+          // still pays.
+          if (held && ends !== started) throw new Accounts.SignedOutError()
           return payer
         }
         return {
