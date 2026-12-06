@@ -1538,7 +1538,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         .catch(() => context!.session.get())
       // A failed authorization keeps the expired session, so it renews once.
       if (!renewed) declined = expired
-      return renewed
+      // A sign-out can overtake the renewal's commit, so the instance's held session decides.
+      return renewed ? context!.session.get() : undefined
     }
 
     /** The expired session whose renewal failed, which no later read renews again. */
@@ -1546,7 +1547,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /**
      * Returns whether a read renews a saved session whose access key expired. Only a first-party
-     * app's page holds the browser's Tempo ID session. A page load empties a store that sets
+     * app's page holds the browser's Tempo ID session, and only a Tempo ID session renews through
+     * it, so a local or guest session stays expired. A page load empties a store that sets
      * `local`, with the signed-out mark of a sign-out, so a renewal there could sign the user in
      * again.
      */
@@ -1555,7 +1557,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       const { clientId, store } = getInstance().config
       if (store?.local || ClientId.thirdParty(clientId)) return false
       const expired = context!.session.renewing()
-      return expired !== undefined && expired !== declined
+      if (!expired || expired === declined) return false
+      return Session.tempoId(expired)
     }
 
     /**
