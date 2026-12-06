@@ -3498,7 +3498,9 @@ export function create<
                     .catch(() => undefined)
                   if (!stored?.accessToken || stored.accessToken === token)
                     return true
-                  return Api.unbound(config, { accessToken: stored.accessToken })
+                  return Api.unbound(config, {
+                    accessToken: stored.accessToken,
+                  })
                 }
               }
               return refresh().then(
