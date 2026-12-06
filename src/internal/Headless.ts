@@ -337,7 +337,7 @@ export async function post(
   const sentAt = Date.now()
   const response = await Api.post(auth, '/v1/authorize', {
     // The states of the page's handoffs take the session that a handoff's finish kept pending.
-    headers: { ...(await redemption(auth)), ...Login.header() },
+    headers: { ...(await redemption(auth)), ...Login.header(auth.url) },
     json: {
       ...json,
       ...(passkey && steps(json, { getFn }) ? { passkey: true } : {}),

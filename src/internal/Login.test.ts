@@ -85,10 +85,16 @@ describe('Login.redirect', () => {
     const state = pair.slice(pair.indexOf('=') + 1)
     const digest = Crypto.createHash('sha256').update(state).digest('hex')
     const location = new URL(first?.headers.get('location') ?? '')
-    // A cross-host return could not send the state from this host.
+    // A cross-host return could not send the state from this host, and a Tempo ID on another port
+    // has no site.
     const other = Login.redirect(request, {
       returnTo: 'https://dashboard.tempo.xyz/',
     })
+    const port = Login.redirect(request, { url: 'https://id.tempo.xyz:8443' })
+    // A page with a state may hold a pending session, which its authorization takes.
+    const pending = Login.redirect(
+      new Request(request, { headers: { ...navigation, cookie: pair } }),
+    )
 
     expect({
       attributes,
@@ -104,6 +110,8 @@ describe('Login.redirect', () => {
         cookie: other?.headers.get('set-cookie'),
         location: other?.headers.get('location'),
       },
+      pending: pending?.status,
+      port: port?.headers.get('location'),
       // The page's script reads the slots for its authorization.
       states: Login.states(`a=b; ${pair}; __Host-tempo-id-login.1=short`).map(
         (value) => (value === state ? '<state>' : value),
@@ -126,6 +134,8 @@ describe('Login.redirect', () => {
           "cookie": null,
           "location": "https://id.tempo.xyz/i/session/handoff?return_to=https%3A%2F%2Fdashboard.tempo.xyz%2F",
         },
+        "pending": undefined,
+        "port": "https://id.tempo.xyz:8443/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity%3Ftab%3D1",
         "states": [
           "<state>",
         ],

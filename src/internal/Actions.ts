@@ -163,7 +163,11 @@ export async function authorize<
       .clone()
       .json()
       .catch(() => ({}))) as Partial<Api.ErrorBody>
-    if (refused.reason === 'session_required') return undefined
+    if (refused.reason === 'session_required') {
+      // No pending session took the page's states, so the next page request starts a new handoff.
+      if (typeof document !== 'undefined') Login.forget()
+      return undefined
+    }
   }
   const body = await Api.json<Api.Headless>(response)
   const [first] = body.tempo ?? []

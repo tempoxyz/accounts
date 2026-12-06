@@ -61,7 +61,11 @@ export function read(
     }
   })()
   if (cookie === undefined) return undefined
-  return Login.hinted(cookie) ? 'present' : 'absent'
+  // A handoff's state of the page's own host may hold a pending session, which the authorization
+  // takes.
+  return Login.hinted(cookie) || Login.states(cookie).length > 0
+    ? 'present'
+    : 'absent'
 }
 
 export declare namespace read {

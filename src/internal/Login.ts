@@ -18,7 +18,7 @@ import * as BackendCookie from './BackendCookie.js'
 /** The Tempo ID that a call without `url` signs in at. */
 const defaultUrl = 'https://id.tempo.xyz'
 
-/** The site proxy's sign-in page of each Tempo ID that has one, by the Tempo ID's host. */
+/** The site proxy's sign-in page of each Tempo ID that has one, by the Tempo ID's host and port. */
 const sites: Readonly<Record<string, string>> = {
   'id.tempo.xyz': 'https://tempo.com/login',
 }
@@ -107,10 +107,12 @@ export function redirect(request: Request, options: redirect.Options = {}) {
     request.headers.get('sec-fetch-mode') !== 'navigate'
   )
     return undefined
-  if (hinted(request.headers.get('cookie') ?? '')) return undefined
+  // A page with a handoff's state may hold a pending session, which its authorization takes.
+  const cookie = request.headers.get('cookie') ?? ''
+  if (hinted(cookie) || states(cookie).length > 0) return undefined
 
   const returnTo = options.returnTo ?? request.url
-  const site = sites[issuer.hostname]
+  const site = sites[issuer.host]
   // Only the page's own host reads the state, so a page on another host returns through the
   // handoff on Tempo ID's origin, which keeps the state there.
   if (!site || URL.parse(returnTo)?.origin !== page.origin)
@@ -156,21 +158,37 @@ export declare namespace redirect {
 }
 
 /**
- * Returns the header of an authorization from the page with the states of the page's own state
- * cookie, in {@link loginHeader}, or no header. Tempo ID's finish keeps the session of a handoff
- * that `redirect` started pending, and the authorization with the handoff's state takes it.
+ * Returns the header of an authorization from the page to the Tempo ID at `url`, with the states of
+ * the page's own state cookies, in {@link loginHeader}, or no header. Tempo ID's finish keeps the
+ * session of a handoff that `redirect` started pending, and the authorization with the handoff's
+ * state takes it. Only a Tempo ID with a site proxy, whose handoff `redirect` starts, receives them.
  */
-export function header(): Record<string, string> {
-  if (typeof document === 'undefined') return {}
-  const cookie = (() => {
-    try {
-      return document.cookie
-    } catch {
-      return ''
-    }
-  })()
-  const kept = states(cookie)
+export function header(url: string): Record<string, string> {
+  if (typeof document === 'undefined' || !sites[URL.parse(url)?.host ?? ''])
+    return {}
+  const kept = states(read())
   return kept.length > 0 ? { [loginHeader]: kept.join('.') } : {}
+}
+
+/**
+ * Deletes the page's own state cookies, after an authorization that found no session took none.
+ * The next page request then starts a new handoff.
+ */
+export function forget() {
+  for (const part of read().split(';')) {
+    const name = part.trim().split('=')[0] ?? ''
+    if (name.startsWith(`${BackendCookie.login}.`))
+      document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
+  }
+}
+
+/** Returns `document.cookie`, or an empty string where reading it throws, such as a sandboxed frame. */
+function read() {
+  try {
+    return document.cookie
+  } catch {
+    return ''
+  }
 }
 
 /**
