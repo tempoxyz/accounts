@@ -129,6 +129,9 @@ export async function authorize<
   const lifetime = Headless.lifetime(json)
   // With `passkey`, a passkey that owns the account signs the access key on the page. Tempo ID
   // issues the tokens during the request that returns them, so their lifetime counts from its start.
+  // The states that the authorization sends, read at the same moment as its header.
+  const sent =
+    typeof document === 'undefined' ? [] : Login.states(document.cookie)
   const { response, sentAt } = await Headless.post(answered, {
     getFn: options.getFn,
     json: {
@@ -141,7 +144,7 @@ export async function authorize<
   })
   // The browser holds a live session now, so the page's handoff states go.
   if (response.ok && typeof document !== 'undefined')
-    Login.forget(response.url || auth.url)
+    Login.forget(response.url || auth.url, { sent })
   // A session that the authorization took from a handoff's finish can continue on Tempo ID first,
   // such as at a new user's wallet step. The page leaves, so the call never settles.
   // Only a page of Tempo ID's own origin continues it.

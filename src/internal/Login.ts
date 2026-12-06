@@ -187,12 +187,21 @@ export function header(url: string): Record<string, string> {
  * The browser then holds a live session, which Tempo ID keeps over any other pending one, so no
  * state of another tab's handoff still matters.
  */
-export function forget(url: string) {
-  if (!sited(url)) return
+export function forget(url: string, options: forget.Options) {
+  const { sent } = options
+  if (!sited(url) || sent.length === 0) return
   for (const part of read().split(';')) {
-    const name = part.trim().split('=')[0] ?? ''
-    if (name.startsWith(`${BackendCookie.login}.`))
+    const [name = '', value = ''] = part.trim().split('=')
+    // A state that `redirect` set during the request stays, for its own handoff.
+    if (name.startsWith(`${BackendCookie.login}.`) && sent.includes(value))
       document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
+  }
+}
+
+export declare namespace forget {
+  type Options = {
+    /** The states that the authorization sent, from {@link states}. */
+    sent: readonly string[]
   }
 }
 
