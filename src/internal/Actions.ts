@@ -85,7 +85,10 @@ export async function authorize<
   // check, the authorization's own `session_required` refusal returns no session.
   const [session, generated] = await Promise.all([
     (async () => {
-      if (!check) return { user: true }
+      // A page with handoff states sends the authorization alone, which takes a pending session and
+      // names its wallet step. A check would take the session and lose the step.
+      if (!check || Object.keys(Login.header(auth.url)).length > 0)
+        return { user: true }
       // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer
       // covers the response's body too. A check that it aborts throws as one without a response.
       const controller = new AbortController()
@@ -94,9 +97,6 @@ export async function authorize<
         return await Api.json<{ user: unknown }>(
           await answered.fetch!(new URL('/v1/auth/session', auth.url), {
             credentials: 'include',
-            // The states let the check take a pending session of a handoff's finish, as the
-            // authorization does.
-            headers: Login.header(auth.url),
             // A redirect would send the session cookie's request to another origin.
             redirect: 'manual',
             signal: controller.signal,
