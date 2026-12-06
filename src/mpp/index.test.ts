@@ -13,7 +13,7 @@ import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Address, type Hex, Secp256k1 } from 'ox'
+import { Address, Base64, Bytes, Hash, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress } from 'ox/tempo'
 import {
   createClient,
@@ -2453,6 +2453,123 @@ describe('mpp', () => {
     `)
   })
 
+  test('sends a request to an origin of `identity.scope` once more with the nonce of a `use_dpop_nonce` refusal of a DPoP token, and sends the nonce of each later `DPoP-Nonce` header in the next proof', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const accounts = instance({
+      dpop,
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const first = await accounts.mpp().fetch('https://api.example.com/notes', {
+      body: 'note',
+      method: 'POST',
+    })
+    const second = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({
+      requests: api.requests,
+      statuses: [first.status, second.status],
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          {
+            "body": "note",
+            "nonce": undefined,
+            "verified": true,
+          },
+          {
+            "body": "note",
+            "nonce": "nonce-1",
+            "verified": true,
+          },
+          {
+            "body": "",
+            "nonce": "nonce-2",
+            "verified": true,
+          },
+        ],
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
+  test('sends the requests of a payer with `identity.scope` through the fetch that an mppx fetch wrapper wraps, as mppx does without `identity.scope`', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    // A payment-aware fetch, such as the one of `Mppx.create`, pays a 402 with its own signer.
+    const wrapped = Object.assign(
+      (): Promise<Response> =>
+        Promise.reject(new Error('The mppx fetch wrapper received a request.')),
+      { [Symbol.for('mppx.fetch.wrapper')]: api.fetch },
+    )
+    const accounts = instance({
+      dpop,
+      fetch: wrapped,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const response = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({
+      nonces: api.requests.map((request) => request.nonce),
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "nonces": [
+          undefined,
+          "nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('returns the response of a request to an origin of `identity.scope` whose `DPoP-Nonce` it reads where the getter of `location` throws, as in Deno without `--location`', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const accounts = instance({
+      dpop,
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+    Object.defineProperty(globalThis, 'location', {
+      configurable: true,
+      get() {
+        throw new ReferenceError(
+          'Access to "location", run again with --location <href>.',
+        )
+      },
+    })
+
+    const response = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes')
+      .finally(() => {
+        delete (globalThis as { location?: unknown }).location
+      })
+
+    expect({
+      nonces: api.requests.map((request) => request.nonce),
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "nonces": [
+          undefined,
+          "nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
   test('sends the paid retry without identity once the session can no longer read its access token', async () => {
     const owner = Secp256k1.randomPrivateKey()
     const store = Store.memory()
@@ -2838,6 +2955,131 @@ function instance(
  * carries a credential. Nothing listens at its chain's URL, so it refuses each credential, after the
  * access key signed it.
  */
+/**
+ * Returns a DPoP key, and a store that holds a session whose access token is a DPoP token of the
+ * key, which names its thumbprint in `cnf.jkt`.
+ */
+async function dpopSession() {
+  const dpop = await Dpop.create()
+  const accessToken = [
+    { alg: 'RS256', typ: 'at+jwt' },
+    {
+      cnf: { jkt: Dpop.thumbprint(dpop) },
+      exp: Math.floor(Date.now() / 1000) + 3600,
+      sub: 'user_1',
+    },
+  ]
+    .map((part) =>
+      Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+    )
+    .concat('signature')
+    .join('.')
+  const store = Store.memory()
+  await store.setItem(name, {
+    state: { session: { ...session({ expiry: 3600 }), accessToken } },
+    version: 0,
+  })
+  return { dpop, store }
+}
+
+/**
+ * Returns an API that verifies each DPoP proof and its DPoP token (RFC 9449 §7.1), and requires a
+ * nonce (§9). Each response names the nonce of the next proof in `DPoP-Nonce`, so the nonce
+ * rotates at each request. `requests` records the body and the proof's nonce of each request, and
+ * whether its proof verified.
+ */
+function nonceApi() {
+  let count = 0
+  let current: string | undefined
+  const requests: {
+    body: string
+    nonce: string | undefined
+    verified: boolean
+  }[] = []
+
+  async function verify(request: Request) {
+    const proof = request.headers.get('dpop')
+    const [scheme, accessToken] = (
+      request.headers.get('authorization') ?? ''
+    ).split(' ')
+    if (!proof || scheme !== 'DPoP' || !accessToken) return undefined
+    const [header = '', payload = '', signature = ''] = proof.split('.')
+    const { alg, jwk, typ } = JSON.parse(Base64.toString(header)) as {
+      alg: string
+      jwk: JsonWebKey
+      typ: string
+    }
+    const claims = JSON.parse(Base64.toString(payload)) as {
+      ath?: string | undefined
+      htm?: string | undefined
+      htu?: string | undefined
+      nonce?: string | undefined
+    }
+    const token = JSON.parse(
+      Base64.toString(accessToken.split('.')[1] ?? ''),
+    ) as { cnf?: { jkt?: string | undefined } | undefined }
+    const key = await crypto.subtle.importKey(
+      'jwk',
+      jwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify'],
+    )
+    const signed = await crypto.subtle.verify(
+      { hash: 'SHA-256', name: 'ECDSA' },
+      key,
+      new Uint8Array(Base64.toBytes(signature)),
+      new Uint8Array(Bytes.fromString(`${header}.${payload}`)),
+    )
+    const digest = (value: string) =>
+      Base64.fromBytes(Hash.sha256(Bytes.fromString(value)), {
+        pad: false,
+        url: true,
+      })
+    // The thumbprint of an EC key hashes its required members in this order (RFC 7638 §3.2).
+    const { crv, kty, x, y } = jwk
+    const url = new URL(request.url)
+    if (
+      alg !== 'ES256' ||
+      typ !== 'dpop+jwt' ||
+      !signed ||
+      claims.ath !== digest(accessToken) ||
+      claims.htm !== request.method ||
+      claims.htu !== `${url.origin}${url.pathname}` ||
+      token.cnf?.jkt !== digest(JSON.stringify({ crv, kty, x, y }))
+    )
+      return undefined
+    return { nonce: claims.nonce }
+  }
+
+  async function fetch(input: RequestInfo | URL, init?: RequestInit) {
+    const request = new Request(input, init)
+    const proof = await verify(request)
+    requests.push({
+      body: await request.text(),
+      nonce: proof?.nonce,
+      verified: proof !== undefined,
+    })
+    const accepted = current !== undefined && proof?.nonce === current
+    current = `nonce-${++count}`
+    if (accepted)
+      return new Response('free', { headers: { 'dpop-nonce': current } })
+    const error = proof ? 'use_dpop_nonce' : 'invalid_dpop_proof'
+    return Response.json(
+      { error },
+      {
+        headers: {
+          'dpop-nonce': current,
+          'www-authenticate': `DPoP error="${error}"`,
+        },
+        status: 401,
+      },
+    )
+  }
+
+  return { fetch, requests }
+}
+
 function server(
   options: {
     /** The amount of the charge, in the units of its token. Defaults to `'0'`, a proof. */
