@@ -1622,6 +1622,8 @@ export type Accounts<
        * also in other tabs, send one request, and each returns the same session, unless its access
        * token expired while the call waited. A sign-out during the refresh, also in another tab,
        * makes it return `undefined` and revoke the new tokens, so the status stays `signedOut`.
+       * If the session's access keys expire during the refresh, the session empties for renewal,
+       * the new refresh token is revoked, and the call returns `undefined`.
        *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
@@ -2216,6 +2218,9 @@ export function create<
       // The preloaded payment frame shows the payment of the session that loaded it.
       discardPay()
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
+    },
+    onUnanswered(error) {
+      if (typeof error === 'object' && error) unanswered.add(error)
     },
     // The revocation ends the app's session, and keeps the user's Tempo ID session unless `logout`.
     // It runs before the logout, since a revocation of a token that the logout already revoked
@@ -3805,7 +3810,7 @@ export function create<
         if (!latest || Session.guest(latest) || !keeps(latest)) return
         if (stored !== chainId) return
         await session
-          .change({ hold, update: true })
+          .change({ hold, locked: true, update: true })
           .commit({ ...latest, account })
       })
       .catch(() => undefined)
@@ -3856,7 +3861,7 @@ export function create<
         )
           return
         await session
-          .change({ hold, update: true })
+          .change({ hold, locked: true, update: true })
           .commit({ ...latest, account })
       })
     })().catch(() => undefined)
@@ -3934,14 +3939,26 @@ export function create<
             })()
             if (next === latest) return
             await session
-              .change({ hold, update: true })
+              .change({ hold, locked: true, update: true })
               .commit(next)
               .catch(async (error: unknown) => {
                 // A session that replaced the moved one during the save, such as a sign-in, holds
-                // the selected chain, so the selection stays with it.
+                // the selected chain, so the selection stays with it. An expired-update commit
+                // moves the session to `renewing` before its failed empty write, which still rolls
+                // back the selection.
                 const current = session.get()
+                if (!current) {
+                  const renewing = session.renewing()
+                  if (
+                    renewing &&
+                    renewing.accessToken === next.accessToken &&
+                    renewing.accessKey?.keyAuthorization.keyId ===
+                      next.accessKey?.keyAuthorization.keyId
+                  )
+                    throw error
+                  return
+                }
                 if (
-                  !current ||
                   current.accessToken !== next.accessToken ||
                   current.accessKey?.keyAuthorization.keyId !==
                     next.accessKey?.keyAuthorization.keyId
@@ -3950,7 +3967,7 @@ export function create<
                 // The commit sets the moved session before its save, so the instance takes the
                 // earlier session back, beside the earlier selection.
                 await session
-                  .change({ hold, update: true })
+                  .change({ hold, locked: true, update: true })
                   .commit(latest)
                   .catch(() => undefined)
                 throw error

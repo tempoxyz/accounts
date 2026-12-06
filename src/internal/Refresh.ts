@@ -16,6 +16,8 @@ import * as InternalSession from './Session.js'
  * the refresh token while the call waited for the lock, and its access token holds. If a sign-out
  * in this instance empties the session while the call reads the store, the call sends no request
  * and returns the instance's session.
+ * If the session's access keys expire while the refresh runs, the session empties for renewal, the
+ * new refresh token is revoked, and the call returns `undefined`.
  */
 export async function refresh(
   context: Plugin.Context,
@@ -68,7 +70,7 @@ export async function refresh(
     const adopted = current !== loaded
     if (margin !== undefined && current.expiresAt - margin > Date.now()) {
       await context.session
-        .change({ hold, stored: adopted, update: true })
+        .change({ hold, locked: true, stored: adopted, update: true })
         .commit(current)
       committed = true
       return context.session.get()
@@ -89,7 +91,7 @@ export async function refresh(
       })
     ) {
       await context.session
-        .change({ hold, stored: adopted, update: true })
+        .change({ hold, locked: true, stored: adopted, update: true })
         .commit(current)
       committed = true
       return context.session.get()
@@ -104,6 +106,7 @@ export async function refresh(
         : context.session.rotations()
     const change = context.session.change({
       hold,
+      locked: true,
       rotations: reread,
       sent: refreshToken,
       update: true,

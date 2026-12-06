@@ -10758,14 +10758,14 @@ describe('switchChain', () => {
   }
 
   /** Returns an access key of `owner` on `chainId`. */
-  async function createAccessKey(chainId: number) {
+  async function createAccessKey(chainId: number, expiry?: number) {
     return {
       account: owner.address,
       chainId,
       keyAuthorization: KeyAuthorization.toRpc(
         await owner.signKeyAuthorization(
           { address: accessKey.address, type: 'secp256k1' },
-          { chainId: BigInt(chainId) },
+          { chainId: BigInt(chainId), ...(expiry ? { expiry } : {}) },
         ),
       ),
     }
@@ -10836,6 +10836,44 @@ describe('switchChain', () => {
         ],
       }
     `)
+  })
+
+  test('rolls back the chain and rejects when the session write fails after access keys expire mid-switch', async () => {
+    const memory = Store.memory()
+    let initial: Session.Any | undefined
+    const expiry = Math.floor(Date.now() / 1_000) + 2
+    const expiryMs = expiry * 1_000
+    const store: Store.Store = {
+      async getItem(key) {
+        // Cross the access-key expiry boundary during reload, before the expiry timer fires, so
+        // switchChain enters commit(next) with expired access keys.
+        if (initial && key === name) while (Date.now() < expiryMs) {}
+        return await memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => {
+        if (key === name) return Promise.reject(new Error('disk full'))
+        return memory.setItem(key, value)
+      },
+    }
+    const accounts = Accounts.create({ ...options, store })
+    await save(memory, {
+      accessKey: await createAccessKey(4217, expiry),
+      accessKeys: [await createAccessKey(42431, expiry)],
+    })
+    initial = await accounts.session.get()
+    expect(initial).toBeDefined()
+    await expect
+      .poll(() => expiryMs - Date.now() <= 100, {
+        interval: 10,
+        timeout: 5_000,
+      })
+      .toBe(true)
+
+    await expect(
+      accounts.switchChain({ chainId: 42431 }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(`[Error: disk full]`)
+    expect(accounts.config.chainId).toMatchInlineSnapshot(`4217`)
   })
 
   test("keeps the session's access key on the selected chain after another context on the earlier chain saves a refresh", async () => {
