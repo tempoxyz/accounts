@@ -529,4 +529,85 @@ describe('email', () => {
 
     expect(error instanceof Accounts.RequestError).toMatchInlineSnapshot(`true`)
   })
+  test('signIn on an instance that loaded the stored refusals sends no chain that another instance on the same store refused since', async () => {
+    // Tempo ID refuses the chain of the account's view as unlisted, and signs in without it.
+    const verifies: string[] = []
+    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const idToken = [
+      'e30',
+      Buffer.from(JSON.stringify(claims)).toString('base64url'),
+      'c2ln',
+    ].join('.')
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+        const json = JSON.parse(body) as { account?: { chain: number } }
+        verifies.push(json.account ? 'chain' : 'no chain')
+        if (json.account) {
+          response.statusCode = 400
+          return response.end(
+            JSON.stringify({
+              error: 'invalid_request',
+              field: 'account.chain',
+              reason: 'invalid_field',
+            }),
+          )
+        }
+        response.end(
+          JSON.stringify({
+            result: {
+              authorization: {
+                tokens: {
+                  access_token: crypto.randomUUID(),
+                  expires_in: 3600,
+                  id_token: idToken,
+                  refresh_token: crypto.randomUUID(),
+                },
+                type: 'tokens',
+              },
+              type: 'authorization',
+            },
+            user: { id: claims.sub },
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const [first, second] = [0, 1].map(() =>
+      Accounts.create({
+        accessKey: false,
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store,
+        url: `http://127.0.0.1:${port}`,
+      }),
+    )
+    try {
+      // Both instances load the stored refusals at the code request, before either sign-in.
+      await Promise.all(
+        [first!, second!].map((accounts) =>
+          accounts.email.sendCode({ email: claims.email }),
+        ),
+      )
+      await first!.email.signIn({ code: '123456', email: claims.email })
+      verifies.length = 0
+
+      await second!.email.signIn({ code: '123456', email: claims.email })
+
+      expect(verifies).toMatchInlineSnapshot(`
+        [
+          "no chain",
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
 })
