@@ -459,18 +459,28 @@ export function create(
         const expiresAt = Date.now() + pendingLifetime * 2
         // A delayed delivery of an earlier token keeps the latest issue, as the index does. A close
         // without `issuedAt` removes it, so every session of the `sid` ends.
-        const latest = await (async () => {
+        const latest = (stored: unknown) => {
           if (issuedAt === undefined) return undefined
-          const stored = await store.getItem(logoutIssuedAtKey(sid))
           return typeof stored === 'number'
             ? Math.max(stored, issuedAt)
             : issuedAt
-        })()
+        }
         // The cutoff lands before the marker, so a `link` of another process that reads the marker
-        // reads its cutoff too, and keeps a sign-in that Tempo ID issued after the token.
-        await (latest === undefined
-          ? store.removeItem(logoutIssuedAtKey(sid))
-          : store.setItem(logoutIssuedAtKey(sid), latest, { expiresAt }))
+        // reads its cutoff too, and keeps a sign-in that Tempo ID issued after the token. The queue
+        // holds no `lock` for a store with `update`, so `update` keeps a close of another process
+        // from lowering the cutoff.
+        if (store.update)
+          await store.update(logoutIssuedAtKey(sid), (stored) => ({
+            expiresAt,
+            result: undefined,
+            value: latest(stored),
+          }))
+        else {
+          const value = latest(await store.getItem(logoutIssuedAtKey(sid)))
+          await (value === undefined
+            ? store.removeItem(logoutIssuedAtKey(sid))
+            : store.setItem(logoutIssuedAtKey(sid), value, { expiresAt }))
+        }
         await store.setItem(logoutKey(sid), true, { expiresAt })
         return rewriteIndex(sid, (index) => {
           // A close without `issuedAt`, also of an earlier release, ends every session of the `sid`.

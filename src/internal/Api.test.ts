@@ -150,6 +150,75 @@ describe('authorization', () => {
       }
     `)
   })
+
+  test('throws server_error with status 200 for a response without tokens', () => {
+    const privateKey = Secp256k1.randomPrivateKey()
+    const signature = Signature.toRpc(
+      Secp256k1.sign({ payload: Hex.random(32), privateKey }),
+    )
+    const body = {
+      account: '0x000000000000000000000000000000000000dEaD',
+      key_authorization: {
+        chainId: '0x539',
+        expiry: null,
+        keyId: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
+        keyType: 'secp256k1',
+        signature: { type: 'secp256k1', ...signature },
+      },
+    } as unknown as Parameters<typeof ApiAccount.authorization>[0]
+
+    const error = (() => {
+      try {
+        return ApiAccount.authorization(body, { material: { privateKey } })
+      } catch (error) {
+        return error
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: Invalid response: the token response holds no access token or no lifetime. Check the instance's \`url\`, then retry the request.]`,
+    )
+    expect({
+      cause: (error as Error).cause,
+      code: (error as RequestError).code,
+      status: (error as RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "code": "server_error",
+        "status": 200,
+      }
+    `)
+  })
+})
+
+describe('withoutAccessKey', () => {
+  test('throws server_error with status 200 for a response without tokens', () => {
+    const body = {} as unknown as Parameters<typeof Api.withoutAccessKey>[0]
+
+    const error = (() => {
+      try {
+        return Api.withoutAccessKey(body)
+      } catch (error) {
+        return error
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: Invalid response: the token response holds no access token or no lifetime. Check the instance's \`url\`, then retry the request.]`,
+    )
+    expect({
+      cause: (error as Error).cause,
+      code: (error as RequestError).code,
+      status: (error as RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "code": "server_error",
+        "status": 200,
+      }
+    `)
+  })
 })
 
 describe('challengeSignature', () => {
@@ -807,6 +876,30 @@ describe('tokens', () => {
           "status": 200,
         },
       ]
+    `)
+  })
+
+  test('throws server_error with status 200 for a response with an accessToken key but no access_token', () => {
+    const response = {
+      accessToken: 'access-token',
+      refresh_token: 'refresh-token',
+    } as unknown as Api.TokenResponse
+
+    const error = (() => {
+      try {
+        return Api.tokens(response)
+      } catch (error) {
+        const { cause, code, status } = error as RequestError
+        return { cause, code, status }
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "code": "server_error",
+        "status": 200,
+      }
     `)
   })
 })

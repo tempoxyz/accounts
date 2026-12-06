@@ -5,6 +5,7 @@
  * passkey owner of a coordinated transaction, the machine of a retry's screen, and the machine of the hold of a registration.
  * @module
  */
+import * as Http from 'node:http'
 import { Address, Base64, P256, Secp256k1 } from 'ox'
 import { KeyAuthorization, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -19,7 +20,7 @@ import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions, Addresses } from 'viem/tempo'
 import { tempo } from 'viem/tempo/chains'
 import * as Tokens from 'viem/tokens'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import {
   createActor,
   fromPromise,
@@ -335,6 +336,304 @@ describe('viem', () => {
     `)
   })
 
+  test('starts the device funding retry with the reverted required balance when the RPC balance read fails', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const deviceRequests: Record<string, string>[] = []
+    const tempoId = Http.createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk: Buffer) => chunks.push(chunk))
+      request.on('end', () => {
+        if (request.url === '/device/code') {
+          const params = new URLSearchParams(
+            Buffer.concat(chunks).toString('utf8'),
+          )
+          deviceRequests.push(Object.fromEntries(params.entries()))
+          response.writeHead(400, { 'Content-Type': 'application/json' })
+          response.end(
+            JSON.stringify({
+              error: 'invalid_request',
+              error_description: 'This client cannot request funding.',
+              reason: 'funding_not_allowed',
+            }),
+          )
+          return
+        }
+        response.writeHead(404)
+        response.end()
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [{ limit: 10_000_000n, token }],
+              owner,
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom({
+            request(args: { method: string }) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0xa5bf')
+              if (args.method === 'eth_fillTransaction')
+                return Promise.reject(
+                  Object.assign(new Error('execution reverted'), {
+                    code: 3,
+                    data: encodeErrorResult({
+                      abi: Abis.tip20,
+                      args: [0n, 1_000_000n, token],
+                      errorName: 'InsufficientBalance',
+                    }),
+                  }),
+                )
+              if (args.method === 'eth_call')
+                return Promise.reject(new Error('rpc unavailable'))
+              return Promise.reject(
+                new Error(`Unexpected request: ${args.method}`),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.viem.token
+      .transferSync({
+        amount: 1_000_000n,
+        feeToken: token,
+        to: '0x00000000000000000000000000000000000000b0',
+        token,
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      code: error instanceof Accounts.RequestError ? error.code : undefined,
+      fundingHint: deviceRequests[0]?.funding_hint,
+      fundingToken: deviceRequests[0]?.funding_token,
+      name: error instanceof Error ? error.name : undefined,
+      reason: error instanceof Accounts.RequestError ? error.reason : undefined,
+      requests: deviceRequests.length,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_request",
+        "fundingHint": "1.1",
+        "fundingToken": "0x20C0000000000000000000000000000000000001",
+        "name": "Accounts.RequestError",
+        "reason": "funding_not_allowed",
+        "requests": 1,
+      }
+    `)
+  })
+
+  test('skips the device funding retry for a batch call when the RPC balance read fails', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    let deviceRequests = 0
+    const tempoId = Http.createServer((request, response) => {
+      if (request.url === '/device/code') deviceRequests++
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    await store.setItem(
+      'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [{ limit: 10_000_000n, token }],
+              owner,
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom({
+            request(args: { method: string }) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0xa5bf')
+              if (args.method === 'eth_fillTransaction')
+                return Promise.reject(
+                  Object.assign(new Error('execution reverted'), {
+                    code: 3,
+                    data: encodeErrorResult({
+                      abi: Abis.tip20,
+                      args: [1_000_000n, 3_000_000n, token],
+                      errorName: 'InsufficientBalance',
+                    }),
+                  }),
+                )
+              if (args.method === 'eth_call')
+                return Promise.reject(new Error('rpc unavailable'))
+              return Promise.reject(
+                new Error('Unexpected request: ' + args.method),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.viem
+      .sendTransactionSync({
+        calls: [
+          { data: '0x', to: '0x00000000000000000000000000000000000000b0' },
+          { data: '0x', to: '0x00000000000000000000000000000000000000b1' },
+        ],
+        feeToken: token,
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      name: error instanceof Error ? error.name : undefined,
+      requests: deviceRequests,
+    }).toMatchInlineSnapshot(`
+      {
+        "name": "ContractFunctionExecutionError",
+        "requests": 0,
+      }
+    `)
+  })
+
+  test('skips the device funding retry for an arbitrary contract call when the RPC balance read fails', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    let deviceRequests = 0
+    const tempoId = Http.createServer((request, response) => {
+      if (request.url === '/device/code') deviceRequests++
+      response.writeHead(404)
+      response.end()
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url =
+      'http://127.0.0.1:' + (tempoId.address() as { port: number }).port
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    await store.setItem(
+      'tempo-id:session:' + JSON.stringify([url, 'cli:acme-example', 42431]),
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [{ limit: 10_000_000n, token }],
+              owner,
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom({
+            request(args: { method: string }) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0xa5bf')
+              if (args.method === 'eth_fillTransaction')
+                return Promise.reject(
+                  Object.assign(new Error('execution reverted'), {
+                    code: 3,
+                    data: encodeErrorResult({
+                      abi: Abis.tip20,
+                      args: [1_000_000n, 3_000_000n, token],
+                      errorName: 'InsufficientBalance',
+                    }),
+                  }),
+                )
+              if (args.method === 'eth_call')
+                return Promise.reject(new Error('rpc unavailable'))
+              return Promise.reject(
+                new Error('Unexpected request: ' + args.method),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    const error = await accounts.viem
+      .sendTransactionSync({
+        data: '0x12345678',
+        feeToken: token,
+        to: '0x00000000000000000000000000000000000000b0',
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      name: error instanceof Error ? error.name : undefined,
+      requests: deviceRequests,
+    }).toMatchInlineSnapshot(`
+      {
+        "name": "ContractFunctionExecutionError",
+        "requests": 0,
+      }
+    `)
+  })
+
   test('pay rejects with the RequestError of the device grant that its retry of a spent limit starts outside a page', async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
@@ -398,6 +697,83 @@ describe('viem', () => {
     expect(error).toMatchInlineSnapshot(
       `[Accounts.RequestError: The code request received no response. Check the connection, and request a new code.]`,
     )
+  })
+
+  test('pay rejects with AccessKeyRequiredError outside a page for an access key that the chain holds expired or does not hold, as for a revoked one', async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const token = Tokens.ousd(4217).address
+    const errors: Record<string, string | undefined> = {}
+
+    for (const name of ['KeyAlreadyRevoked', 'KeyExpired', 'KeyNotFound']) {
+      const store = Store.memory()
+      // The device's clock reads the access key as live, while the chain refuses it.
+      await store.setItem(
+        'tempo-id:session:["http://127.0.0.1:9","tempo-example-mobile",4217]',
+        {
+          state: {
+            session: Session.from({
+              accessKey: createAccessKey({
+                chainId: 4217,
+                limits: [{ limit: 100_000_000n, token }],
+                owner,
+              }),
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 4217,
+        clientId: 'tempo-example-mobile',
+        plugins: [
+          viem({
+            transport: custom(
+              {
+                request(args) {
+                  if (args.method === 'eth_chainId')
+                    return Promise.resolve('0x1079')
+                  return Promise.reject(
+                    Object.assign(
+                      new Error(
+                        `execution reverted: Account keychain error: ${name}(${name})`,
+                      ),
+                      { code: 3 },
+                    ),
+                  )
+                },
+              },
+              { retryCount: 0 },
+            ),
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+      await accounts.session.get()
+
+      const error = await accounts
+        .pay({
+          amount: '1',
+          to: '0x000000000000000000000000000000000000dEaD',
+          token: 'ousd',
+        })
+        .then(
+          () => undefined,
+          (error: Error) => error,
+        )
+      errors[name] = error?.name
+    }
+
+    expect(errors).toMatchInlineSnapshot(`
+      {
+        "KeyAlreadyRevoked": "Accounts.AccessKeyRequiredError",
+        "KeyExpired": "Accounts.AccessKeyRequiredError",
+        "KeyNotFound": "Accounts.AccessKeyRequiredError",
+      }
+    `)
   })
 
   test('ignores a falsy client feeToken of 0n when raising the limit of a retried standalone transfer', async () => {
@@ -2081,6 +2457,119 @@ describe('viem', () => {
     await Promise.all(written)
 
     await expect.poll(() => memory.getItem(name)).toBeUndefined()
+  })
+
+  test('passes background registration mark writes and sign-out deletions to keySet.defer', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKey = createAccessKey({ chainId: 4217, owner })
+    const address = KeyAuthorization.fromRpc(accessKey.keyAuthorization).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, accessKey.account.toLowerCase(), address.toLowerCase()])}`
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const deferred: Promise<unknown>[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      keySet: {
+        defer(promise) {
+          deferred.push(promise)
+        },
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    const { keyAuthorizationManager } = accounts.viem
+      .account as Account.AccessKeyAccount
+
+    await keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: accessKey.account,
+      chainId: 4217,
+    })
+    const countAfterMark = deferred.length
+    await Promise.all(deferred)
+    const storedAfterMark = Boolean(await store.getItem(name))
+
+    await accounts.signOut()
+    const countAfterSignOut = deferred.length
+    await Promise.all(deferred)
+    const storedAfterSignOut = Boolean(await store.getItem(name))
+
+    expect({
+      countAfterMark,
+      countAfterSignOut,
+      storedAfterMark,
+      storedAfterSignOut,
+    }).toMatchInlineSnapshot(`
+      {
+        "countAfterMark": 1,
+        "countAfterSignOut": 2,
+        "storedAfterMark": true,
+        "storedAfterSignOut": false,
+      }
+    `)
+  })
+
+  test('ignores a synchronous throw from keySet.defer while writing or deleting a registration mark', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const accessKey = createAccessKey({ chainId: 4217, owner })
+    const address = KeyAuthorization.fromRpc(accessKey.keyAuthorization).address
+    const name = `tempo-id:registered:${JSON.stringify([4217, accessKey.account.toLowerCase(), address.toLowerCase()])}`
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      keySet: {
+        defer() {
+          throw new Error('outside request scope')
+        },
+      },
+      plugins: [viem()],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    const { keyAuthorizationManager } = accounts.viem
+      .account as Account.AccessKeyAccount
+
+    await keyAuthorizationManager!.remove({
+      accessKey: address,
+      address: accessKey.account,
+      chainId: 4217,
+    })
+    await expect.poll(() => store.getItem(name)).toBeDefined()
+
+    await accounts.signOut()
+    await expect.poll(() => store.getItem(name)).toBeUndefined()
   })
 
   test("drops the registration mark of a saved session's access key that expired before the instance started", async () => {

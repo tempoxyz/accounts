@@ -4,6 +4,9 @@
  * @module
  */
 
+/** The key of `accounts.viem` that wires an instance's session and device hooks. */
+export const attach = Symbol('viem.attach')
+
 /** The key of `accounts.viem` that returns the plugin settings. */
 export const settings = Symbol('viem.settings')
 
