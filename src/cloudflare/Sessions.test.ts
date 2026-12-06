@@ -612,6 +612,28 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
       ]
     `)
   })
+
+  test('behavior: a sign-out keeps the entry of a session that a sign-in saves again under the ID before the index drops the ended one', async () => {
+    const result = await run([
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
+      "const index = env.SESSIONS.getByName(JSON.stringify(['app', 'sid_1', 'sid']))",
+      'const entries = async () => ((await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []).length',
+      'const { id } = await accounts.backend.save({ session })',
+      "const ended = (await env.SESSIONS.getByName(JSON.stringify(['app', id])).end({ id })).value",
+      'await accounts.backend.save({ id, session })',
+      'await index.unlink({ ids: [id], sid: ended.sid, tag: ended.tag })',
+      'return Response.json({ entries: await entries(), sid: ended.sid, tag: typeof ended.tag })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "entries": 1,
+        "sid": "sid_1",
+        "tag": "string",
+      }
+    `)
+  })
 })
 
 /** Returns a new P-256 private key as a JWK, which a test Worker imports as a DPoP key. */

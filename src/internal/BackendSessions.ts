@@ -810,7 +810,7 @@ export function create(
             'sid' in stored &&
             stored.sid
           )
-            return { issuedAt: storedIssuedAt, sid: stored.sid }
+            return { sid: stored.sid }
           return undefined
         })().finally(() => {
           ending.delete(id)
@@ -860,7 +860,7 @@ export function create(
       const { id, sid } = options
       // Each `link` writes a tag of its own, so an `end` removes only the entry that it read before
       // the deletion, and never drops a same-ID replacement's entry.
-      const tag = crypto.randomUUID()
+      const tag = options.tag ?? crypto.randomUUID()
       // A closed index keeps the ID too, so a retry of the logout token finds it until its end
       // succeeds and `unlink` removes it.
       const linked = await updateIndex<link.ReturnType>(sid, (index) => ({
@@ -929,10 +929,11 @@ export function create(
       return updateIndex(options.sid, (index) => ({
         index: {
           ...index,
-          entries: index.entries.filter(
-            (entry) =>
-              !ids.has(entry.id) ||
-              issuedAfter(entry.issuedAt, options.issuedAt),
+          entries: index.entries.filter((entry) =>
+            options.tag === undefined
+              ? !ids.has(entry.id) ||
+                issuedAfter(entry.issuedAt, options.issuedAt)
+              : !ids.has(entry.id) || entry.tag !== options.tag,
           ),
         },
         result: undefined,
@@ -1163,6 +1164,11 @@ export declare namespace link {
     issuedAt?: number | undefined
     /** The Tempo ID session that signed the user in, as the ID token's `sid`. */
     sid: string
+    /**
+     * The tag of the entry, which an `unlink` with `tag` matches. A `link` again of the ID replaces
+     * it. Defaults to a random UUID.
+     */
+    tag?: string | undefined
   }
 }
 
@@ -1177,6 +1183,12 @@ export declare namespace unlink {
     issuedAt?: number | undefined
     /** The ended Tempo ID session, which a logout token names as `sid`. */
     sid: string
+    /**
+     * The tag that the `link` of the ended session wrote. Present, only an entry of `ids` that
+     * holds it goes, whatever its `issuedAt`, so a session that a `link` adds again under its ID
+     * stays.
+     */
+    tag?: string | undefined
   }
 }
 
@@ -1217,14 +1229,12 @@ export declare namespace end {
   }
 
   /**
-   * The `sid` of the session that `end_unlink` deleted, and when Tempo ID issued its tokens, in
-   * milliseconds. Present only for a store without `indexes`, and for a call without `sid`, so the
-   * caller removes the session ID from the index of the `sid` that it keeps elsewhere.
+   * The `sid` of the session that `end_unlink` deleted. Present only for a store without
+   * `indexes`, and for a call without `sid`, so the caller removes the session ID from the index of
+   * the `sid` that it keeps elsewhere.
    */
   type ReturnType =
     | {
-        /** When Tempo ID issued the session's tokens. Absent for a token without `iat`. */
-        issuedAt: number | undefined
         /** The Tempo ID session that the session named. */
         sid: string
       }

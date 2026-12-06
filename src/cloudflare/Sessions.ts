@@ -27,10 +27,13 @@ const maxNameSize = 1024
  * of the two that its `config` does not name. The object signs each DPoP proof with the `dpop` of
  * its `config`, since no `CryptoKey` crosses RPC. Each call thus names the thumbprint of the
  * instance's DPoP key, and the object refuses a call that issues or uses tokens if `config` holds
- * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass. `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the
- * index of its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
- * `discard`. `end` without `sid` then calls `unlink` on the object of the ended session's `sid`, so
- * each sign-in again leaves no entry in its index. Its `store` keeps each entry in the object that the entry's key names, so every
+ * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass.
+ * `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the index of
+ * its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
+ * `discard`. `end` without `sid` then calls `unlink` on the object of the ended session's `sid`
+ * with the tag that `save` or `complete` gave its entry, so each sign-in again leaves no entry in
+ * the index, and a session that a sign-in saves again under the ID keeps its own. Its `store` keeps
+ * each entry in the object that the entry's key names, so every
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
  * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
@@ -99,11 +102,17 @@ export function durableObject(
       BackendSessions.validId(id) &&
       new TextEncoder().encode(Rpc.name({ clientId: app.clientId, id }))
         .byteLength <= maxNameSize
+    // The tag of each session ID that `complete` or `save` stored, which the next `link` of the ID
+    // writes to its entry. The object of the session keeps the tag, and `end` returns it, so
+    // `unlink` removes only the entry of the ended session.
+    const tags = new Map<string, string>()
     return {
       async complete(options) {
         if (!named(options.id)) throw new PendingNotFoundError()
         const { pending, ...rest } = options
-        const call = { ...rest, jkt, scope, tempoIdUrl }
+        const tag = crypto.randomUUID()
+        tags.set(options.id, tag)
+        const call = { ...rest, jkt, scope, tag, tempoIdUrl }
         // An object of an earlier release reads no `pending`, and would find no sign-in in its
         // store. It has no `redeem`, so a sealed sign-in's call throws there instead.
         return current(
@@ -144,18 +153,18 @@ export function durableObject(
               ? await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl })
               : await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
           )
-          // The object of the `sid` drops the ID, so each sign-in again of the `sid` leaves no
-          // entry. An entry that a sign-in links under the ID with later tokens stays. A failed write
-          // keeps the entry, which a logout token drops, and `end` still resolves. An object of an
-          // earlier release returns no `sid`.
+          // The object of the `sid` drops the entry of the tag, so each sign-in again of the `sid`
+          // leaves no entry. An entry that a sign-in links again under the ID holds another tag, and
+          // stays. A failed write keeps the entry, which a logout token drops, and `end` still
+          // resolves. An object of an earlier release returns no tag.
           if (ended)
             await index(ended.sid)
               .unlink({
                 ids: [id],
-                issuedAt: ended.issuedAt,
                 jkt,
                 scope,
                 sid: ended.sid,
+                tag: ended.tag,
                 tempoIdUrl,
               })
               .then(Rpc.unwrap)
@@ -196,18 +205,29 @@ export function durableObject(
         )
       },
       async link(options) {
+        const tag = tags.get(options.id)
+        tags.delete(options.id)
         return Rpc.unwrap(
-          await index(options.sid).link({ ...options, jkt, scope, tempoIdUrl }),
+          await index(options.sid).link({
+            ...options,
+            jkt,
+            scope,
+            ...(tag ? { tag } : {}),
+            tempoIdUrl,
+          }),
         )
       },
       async save(options) {
         const { session } = options
+        const tag = crypto.randomUUID()
+        tags.set(options.id, tag)
         const saved = Rpc.unwrap(
           await stub(options.id).save({
             id: options.id,
             jkt,
             scope,
             session: Rpc.toWire(session),
+            tag,
             tempoIdUrl,
           }),
         )
