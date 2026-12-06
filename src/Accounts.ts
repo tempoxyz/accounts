@@ -874,7 +874,7 @@ export type Accounts<
      *   - `invalid_origin`: The request came from an origin other than the redirect URI's.
      *   - `rejected`: Tempo ID refused the app or its request, or the user holds no Tempo Account
      *     and the app's first realm creates none. A third-party client ID, such as an origin,
-     *     rejects with status 400 before any authorization request. Sign in with `dialog.signIn`
+     *     rejects with status 400 before any authorization request, and `session.status` stays. Sign in with `dialog.signIn`
      *     or `redirect.signIn`, or from a `cli:` client ID with `device.signIn`.
      *   - `webauthn_required`: A passkey owns the Tempo Account, and the call has no `passkey`,
      *     the passkey's relying party does not cover the page, or the ceremony failed, with its
@@ -1514,8 +1514,9 @@ export type Accounts<
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
-       * A session without a refresh token, a failed refresh, and a sign-in of another user or for
-       * another resource return the first response. A refused refresh token ends the session.
+       * If the tokens refresh beside the request, the refusal waits for that refresh, and sends no
+       * other. A session without a refresh token, a failed refresh, and a sign-in of another user or
+       * for another resource return the first response. A refused refresh token ends the session.
        *
        * A cross-origin API that answers with no such body must list `WWW-Authenticate` in
        * `Access-Control-Expose-Headers`. Without it, the page cannot read the challenge, and the
@@ -1566,9 +1567,11 @@ export type Accounts<
        * one call, so they send one authorization, and each returns its session. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
-       * One authorization spans the restore, so `session.status` is `pending` throughout, or
-       * `reauthorizing` with the expired session. The result holds no `upgradeAvailable`. A
-       * function can call `authorize` itself to read it.
+       * If an authorization runs, it spans the restore, so `session.status` is `pending`
+       * throughout, or `reauthorizing` with the expired session. If no authorization can run, as
+       * the next paragraph describes, the status keeps its value, such as `signedOut`. If another
+       * instance on the store authorizes then, such as another tab, the call waits for its session.
+       * The result holds no `upgradeAvailable`. A function can call `authorize` itself to read it.
        *
        * With `true` or an object, a refusal that only an interactive sign-in resolves
        * (`upgrade_required` or `webauthn_required`) returns `undefined`, so the page shows its
@@ -1619,6 +1622,8 @@ export type Accounts<
        * also in other tabs, send one request, and each returns the same session, unless its access
        * token expired while the call waited. A sign-out during the refresh, also in another tab,
        * makes it return `undefined` and revoke the new tokens, so the status stays `signedOut`.
+       * If the session's access keys expire during the refresh, the session empties for renewal,
+       * the new refresh token is revoked, and the call returns `undefined`.
        *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
@@ -1785,7 +1790,10 @@ export type Accounts<
      * on the selected chain reads its account there before the selection, with the session's access
      * token, since an account's owners, and its address, can differ by chain. A third-party client ID,
      * such as an origin, sends no read, since Tempo ID returns the account only to a first-party app. A failed read rejects
-     * with its error, and selects nothing. A sign-in that a switch overtook keeps its access key in
+     * with its error, and selects nothing. If Tempo ID refuses the session's live access token with
+     * `invalid_token`, and the token targets Tempo ID alone, the call refreshes the tokens once and
+     * reads again. If Tempo ID refuses the refresh token too, the session ends, and the status is
+     * `signedOut`. A sign-in that a switch overtook keeps its access key in
      * `accessKeys`, and drops an account without one. A sign-in whose `accessKey` names another
      * chain on purpose keeps that access key as `accessKey`. If a stored selection no longer
      * restores, such as after `chains` narrows, the restored session uses its access key on the
@@ -1815,6 +1823,15 @@ export type Accounts<
      *
      * @throws {ChainInvalidError} For a chain ID outside the instance's `chains`. The call selects
      *   nothing.
+     * @throws {SignedOutError} When Tempo ID refuses the session's access token and its refresh
+     *   token (with the refresh's `RequestError` as `cause`), when the session ends during the
+     *   refresh (with the read's refusal as `cause`), when another call replaces the refused
+     *   token with an expiring one and the session holds no refresh token (with `expired: true`),
+     *   or when another user signs in during the refresh.
+     * @throws {RequestError} When Tempo ID refuses the account read (including `invalid_token`
+     *   when the session holds no refresh token, the token targets an external `resource`, or the
+     *   renewed token does not replace it), or when the refresh after `invalid_token` fails
+     *   without ending the session, with the refresh's error as `session.refresh` throws it.
      *
      * @example
      * ```ts
@@ -2214,6 +2231,9 @@ export function create<
       discardPay()
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
+    onUnanswered(error) {
+      if (typeof error === 'object' && error) unanswered.add(error)
+    },
     // The revocation ends the app's session, and keeps the user's Tempo ID session unless `logout`.
     // It runs before the logout, since a revocation of a token that the logout already revoked
     // counts as a reuse, which revokes the app's tokens of the user's other sessions. A refused
@@ -2383,6 +2403,8 @@ export function create<
   // The refresh in progress for an access token that expires, which every caller in the meantime
   // awaits, so concurrent requests rotate the refresh token once.
   let refreshing: Promise<Session.Any | undefined> | undefined
+  // The access token that `refreshing` replaces.
+  let refreshingFor: string | undefined
   // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let rotating: Promise<Session.Any | undefined> | undefined
@@ -2574,7 +2596,17 @@ export function create<
     return (await accessTokenSessionFor(captured)).token
   }
 
-  async function accessTokenSessionFor(captured?: Session.Any) {
+  /**
+   * Returns a live access token of `captured`, or else of the instance's session, with its session,
+   * as {@link accessToken} does. `options.beside` receives the refresh that runs beside a token that
+   * expires within 30 seconds, so a refusal of that token waits for it.
+   */
+  async function accessTokenSessionFor(
+    captured?: Session.Any,
+    options: {
+      beside?: ((refresh: Promise<Session.Any | undefined>) => void) | undefined
+    } = {},
+  ) {
     await context.session.load()
     const renewing = captured ?? context.session.renewing()
     // An authorization in progress, such as the renewal of an expired access key, sets the session,
@@ -2597,9 +2629,12 @@ export function create<
       const pending =
         refreshing ??
         (() => {
+          refreshingFor = current.accessToken
           const run = Refresh.refresh(context, { margin: 30_000 }).finally(
             () => {
-              if (refreshing === run) refreshing = undefined
+              if (refreshing !== run) return
+              refreshing = undefined
+              refreshingFor = undefined
             },
           )
           refreshing = run
@@ -2609,6 +2644,9 @@ export function create<
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
         pending.catch(() => undefined)
+        // A refresh of an earlier token, which saved this token and has not settled yet, replaces
+        // none of it, so the call reports only a refresh of its own token.
+        if (refreshingFor === current.accessToken) options.beside?.(pending)
         return { session: current, token: current.accessToken }
       }
       // The refresh reloads the store, so without new tokens the instance holds the session that
@@ -2867,20 +2905,62 @@ export function create<
       session.read(() =>
         // Enter the authorization synchronously before loading `Core`, so `session.settled()` and
         // `session.status` observe it at once.
-        context.session.authorize(async () => {
-          await context.session.load()
-          const change = context.session.change({ restore: true })
-          const Core = await loadCore().catch((error: unknown) =>
-            Api.unloaded(error, { noun: 'authorization' }),
-          )
-          const result = await Core.runAuthorize(context, {
-            ...parameters,
-            change,
-            renew: accessKey_option === undefined && merged.account !== false,
-          })
-          if (result instanceof RequestError) throw result
-          return result
-        }),
+        session.authorize(
+          async () => {
+            await context.session.load()
+            const change = context.session.change({ restore: true })
+            const Core = await loadCore().catch((error: unknown) =>
+              Api.unloaded(error, { noun: 'authorization' }),
+            )
+            const result = await Core.runAuthorize(context, {
+              ...parameters,
+              change,
+              renew: accessKey_option === undefined && merged.account !== false,
+            })
+            if (result instanceof RequestError) throw result
+            return result
+          },
+          {
+            // Tempo ID refuses the headless authorization of a third-party app, so the call rejects
+            // before the status of the authorization, and `session.status` shows no `pending`. The
+            // load settles a status that no read settled yet. An instance or a session for a
+            // resource sends no authorization, and `Core.runAuthorize` returns its held session.
+            // The load keeps an expired session, also one that expired after an earlier load, so
+            // the authorization renews it, and refuses the renewal of an access key without a
+            // signer with `missing_key`. A read that found the session expired keeps it as the
+            // renewing session, which renews the same way. A session or a renewing session in
+            // memory needs no load, so the authorization's load is the only read of the store. An
+            // authorization in progress, such as another tab's, can commit a session for a
+            // resource, so the call then waits for it as on any other client ID.
+            before:
+              ClientId.thirdParty(config.clientId) &&
+              [config.resource ?? []].flat().length === 0
+                ? async ({ contended }) => {
+                    if (contended) return
+                    // A page's startup read sets the stored session without settling the status,
+                    // so only a renewing session or a loaded one skips the load.
+                    const loaded =
+                      session.actor?.getSnapshot().context.loaded === true
+                    if (!session.renewing() && !(loaded && session.get()))
+                      await session.load({ expired: 'keep' })
+                    const current = session.get() ?? session.renewing()
+                    const renews =
+                      current !== undefined && Session.expired(current)
+                    const scoped =
+                      current?.accessToken !== undefined &&
+                      Api.grant(config, current.accessToken).resource !==
+                        undefined
+                    if (!renews && !scoped)
+                      throw new RequestError({
+                        code: 'invalid_request',
+                        message: ClientId.refusal(config.clientId),
+                        reason: 'rejected',
+                        status: 400,
+                      })
+                  }
+                : undefined,
+          },
+        ),
       ),
     chain: { get: chain.get, subscribe: chain.subscribe },
     config,
@@ -3476,7 +3556,15 @@ export function create<
             Api.unloaded(error, { noun: 'request' }),
           ),
         )
-        const initial = await until(accessTokenSessionFor(captured))
+        // The refresh beside the request, for an access token that expires within 30 seconds.
+        let beside: Promise<Session.Any | undefined> | undefined
+        const initial = await until(
+          accessTokenSessionFor(captured, {
+            beside(refresh) {
+              beside = refresh
+            },
+          }),
+        )
         const token = initial.token
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
@@ -3495,12 +3583,40 @@ export function create<
         const current = context.session.get()
         if (!current?.refreshToken) return response
         if (current.accessToken === token) {
-          // A refused refresh token ends the session, and the call returns the first response.
+          // A refused refresh token ends the session, and the call returns the first response. The
+          // refresh beside the request replaces the refused token too, so the call waits for it,
+          // and a failed one sends no second refresh. A refresh beside it that replaced no token,
+          // such as one whose locked read found the token outside its margin, leaves the call to
+          // refresh, and one that saved a token before it failed leaves that token to resend.
           const failed = await until(
-            refresh().then(
-              () => false,
-              () => true,
-            ),
+            (async () => {
+              if (beside) {
+                const failed = await beside.then(
+                  () => false,
+                  () => true,
+                )
+                if (context.session.get()?.accessToken !== token) return false
+                if (failed) {
+                  // Another context can save new tokens while the refresh fails, so the call reads
+                  // the store before it gives up on the refused token.
+                  // An adopted session of another user runs the plugins' sign-in hooks, as a
+                  // restore does. A stored token that another DPoP key binds cannot authenticate
+                  // the resend, so the call returns the first response.
+                  const stored = await context.session
+                    .reload({ hooks: true })
+                    .catch(() => undefined)
+                  if (!stored?.accessToken || stored.accessToken === token)
+                    return true
+                  return Api.unbound(config, {
+                    accessToken: stored.accessToken,
+                  })
+                }
+              }
+              return refresh().then(
+                () => false,
+                () => true,
+              )
+            })(),
           )
           if (failed) return response
         }
@@ -3565,14 +3681,46 @@ export function create<
                 await context.session.load().catch(() => undefined)
                 throw error
               })
+            // A third-party app signs in only on an approval page, so the visitor stays signed out,
+            // and the page shows its sign-in. Outside a browser without `redirectUri`, such as a CLI
+            // or a server, no page origin can serve as the redirect URI, so Tempo ID would refuse the
+            // authorization. The program signs in again, such as with the device grant. `Api.page`
+            // counts a `location` getter that throws, as in Deno without `--location`, as no page. A
+            // redirect URI without a web origin, such as `myapp://callback`, names a native app,
+            // whose headless authorization Tempo ID refuses without a client attestation, which the
+            // instance never sends. The app signs in again in an authentication sheet. The read then
+            // runs no authorization, so the status shows no `pending` that no request follows.
+            const unauthorized =
+              typeof reauthorize !== 'function' &&
+              (ClientId.thirdParty(context.config.clientId) ||
+                (Api.page() === undefined &&
+                  (context.config.redirectUri === undefined ||
+                    Callback.native(context.config.redirectUri))))
             // An authorization that runs now, such as `accounts.authorize` beside a sign-in, sets
             // the session that the read returns, so a read without a session waits for it, in place
             // of a second authorization.
-            if (!reauthorize) {
+            if (!reauthorize || unauthorized) {
               await restore()
               const loaded = await context.session.load()
-              if (loaded || !(await context.session.settled())) return loaded
-              return await context.session.load()
+              if (loaded) return loaded
+              if (await context.session.settled())
+                return await context.session.load()
+              // If another instance on the store authorizes, such as another tab, the read waits for
+              // its session in the authorization's Web Lock, as a read that authorizes does. The
+              // check follows the read of the store, as the lock's request does there. A signed-out
+              // instance waits for no other authorization, so its status stays `signedOut`.
+              if (
+                !unauthorized ||
+                (session.actor !== undefined &&
+                  InternalSession.machines.declined(
+                    session.actor.getSnapshot(),
+                  )) ||
+                !(await session.contended())
+              )
+                return undefined
+              return await context.session.authorize(() =>
+                context.session.load(),
+              )
             }
 
             const fn = (() => {
@@ -3581,23 +3729,6 @@ export function create<
               const authorizeParameters =
                 reauthorize === true ? {} : reauthorize
               return async () => {
-                // A third-party app signs in only on an approval page, so the visitor stays signed
-                // out, and the page shows its sign-in.
-                if (ClientId.thirdParty(context.config.clientId))
-                  return undefined
-                // Outside a browser without `redirectUri`, such as a CLI or a server, no page origin
-                // can serve as the redirect URI, so Tempo ID would refuse the authorization. The
-                // program signs in again, such as with the device grant. `Api.page` counts a
-                // `location` getter that throws, as in Deno without `--location`, as no page. A
-                // redirect URI without a web origin, such as `myapp://callback`, names a native app,
-                // whose headless authorization Tempo ID refuses without a client attestation, which
-                // the instance never sends. The app signs in again in an authentication sheet.
-                if (
-                  Api.page() === undefined &&
-                  (context.config.redirectUri === undefined ||
-                    Callback.native(context.config.redirectUri))
-                )
-                  return undefined
                 const change = context.session.change({ restore: true })
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'authorization' }),
@@ -3741,7 +3872,7 @@ export function create<
         if (!latest || Session.guest(latest) || !keeps(latest)) return
         if (stored !== chainId) return
         await session
-          .change({ hold, update: true })
+          .change({ hold, locked: true, update: true })
           .commit({ ...latest, account })
       })
       .catch(() => undefined)
@@ -3792,7 +3923,7 @@ export function create<
         )
           return
         await session
-          .change({ hold, update: true })
+          .change({ hold, locked: true, update: true })
           .commit({ ...latest, account })
       })
     })().catch(() => undefined)
@@ -3830,13 +3961,87 @@ export function create<
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
             ? await (async () => {
-                const token = await accessToken()
+                const token = await accessTokenFor(held)
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'account read' }),
                 )
-                return await Core.getAccount(context, {
-                  accessToken: token,
-                  chainId,
+                const subject = Session.subject(held)
+                const read = (accessToken: string) =>
+                  Core.getAccount(context, {
+                    accessToken,
+                    chainId,
+                  })
+                return await read(token).catch(async (error: unknown) => {
+                  // Tempo ID refuses a live access token when the device clock lags or the user's
+                  // Tempo ID session ended elsewhere. One refresh separates the two cases, as
+                  // `account.get` does.
+                  if (
+                    !(error instanceof RequestError) ||
+                    error.reason !== 'invalid_token'
+                  )
+                    throw error
+                  const current = context.session.get()
+                  const ended = await (async () => {
+                    if (!current) return { cause: error }
+                    if (Session.subject(current) !== subject)
+                      throw new SignedOutError()
+                    // A token issued for an external resource is always refused on Tempo ID's own
+                    // routes, and a refreshed token keeps the same audience. Reload the store first
+                    // so a Tempo ID session that another context saved for the same user can still
+                    // replace it.
+                    if (
+                      current.accessToken &&
+                      Api.grant(config, current.accessToken).resource
+                    ) {
+                      const latest = await context.session
+                        .reload({ hooks: true })
+                        .catch(() => current)
+                      if (!latest) return { cause: error }
+                      if (Session.subject(latest) !== subject)
+                        throw new SignedOutError()
+                      if (!latest.accessToken || latest.accessToken === token)
+                        throw error
+                      if (Api.grant(config, latest.accessToken).resource)
+                        throw error
+                      if (
+                        latest.expiresAt === undefined ||
+                        latest.expiresAt - 5_000 > Date.now()
+                      )
+                        return undefined
+                      if (!latest.refreshToken)
+                        throw new SignedOutError({ expired: true })
+                    } else if (current.accessToken !== token) {
+                      if (current.expiresAt === undefined) return undefined
+                      if (current.expiresAt - 5_000 > Date.now())
+                        return undefined
+                      if (!current.refreshToken)
+                        throw new SignedOutError({ expired: true })
+                    } else if (!current.refreshToken) {
+                      throw error
+                    }
+                    const refusal = await refresh().then(
+                      () => undefined,
+                      (refusal: unknown) => refusal,
+                    )
+                    if (refusal === undefined)
+                      return context.session.get()
+                        ? undefined
+                        : { cause: error }
+                    if (!endedBy(refusal)) throw refusal
+                    return { cause: refusal }
+                  })()
+                  if (ended) throw new SignedOutError(ended)
+                  const latest = context.session.get()
+                  if (!latest || Session.subject(latest) !== subject)
+                    throw new SignedOutError()
+                  const renewed = latest.accessToken
+                  if (
+                    !renewed ||
+                    renewed === token ||
+                    Api.grant(config, renewed).resource
+                  )
+                    throw error
+                  return await read(renewed)
                 })
               })()
             : undefined
@@ -3870,14 +4075,26 @@ export function create<
             })()
             if (next === latest) return
             await session
-              .change({ hold, update: true })
+              .change({ hold, locked: true, update: true })
               .commit(next)
               .catch(async (error: unknown) => {
                 // A session that replaced the moved one during the save, such as a sign-in, holds
-                // the selected chain, so the selection stays with it.
+                // the selected chain, so the selection stays with it. An expired-update commit
+                // moves the session to `renewing` before its failed empty write, which still rolls
+                // back the selection.
                 const current = session.get()
+                if (!current) {
+                  const renewing = session.renewing()
+                  if (
+                    renewing &&
+                    renewing.accessToken === next.accessToken &&
+                    renewing.accessKey?.keyAuthorization.keyId ===
+                      next.accessKey?.keyAuthorization.keyId
+                  )
+                    throw error
+                  return
+                }
                 if (
-                  !current ||
                   current.accessToken !== next.accessToken ||
                   current.accessKey?.keyAuthorization.keyId !==
                     next.accessKey?.keyAuthorization.keyId
@@ -3886,7 +4103,7 @@ export function create<
                 // The commit sets the moved session before its save, so the instance takes the
                 // earlier session back, beside the earlier selection.
                 await session
-                  .change({ hold, update: true })
+                  .change({ hold, locked: true, update: true })
                   .commit(latest)
                   .catch(() => undefined)
                 throw error

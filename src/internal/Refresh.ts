@@ -17,6 +17,8 @@ import * as InternalSession from './Session.js'
  * `refreshToken`, returns the session without a request when it holds another refresh token. If a
  * sign-out in this instance empties the session while the call reads the store, the call sends no
  * request and returns the instance's session.
+ * If the session's access keys expire while the refresh runs, the session empties for renewal, the
+ * new refresh token is revoked, and the call returns `undefined`.
  */
 export async function refresh(
   context: Plugin.Context,
@@ -68,7 +70,7 @@ export async function refresh(
       refreshToken !== options.refreshToken
     ) {
       await context.session
-        .change({ hold, stored: adopted, update: true })
+        .change({ hold, locked: true, stored: adopted, update: true })
         .commit(current)
       committed = true
       return context.session.get()
@@ -82,7 +84,7 @@ export async function refresh(
     // copy. It runs the plugins' `afterSignIn` hooks, as a refresh's commit does.
     if (margin !== undefined && current.expiresAt - margin > Date.now()) {
       await context.session
-        .change({ hold, stored: adopted, update: true })
+        .change({ hold, locked: true, stored: adopted, update: true })
         .commit(current)
       committed = true
       return context.session.get()
@@ -103,7 +105,7 @@ export async function refresh(
       })
     ) {
       await context.session
-        .change({ hold, stored: adopted, update: true })
+        .change({ hold, locked: true, stored: adopted, update: true })
         .commit(current)
       committed = true
       return context.session.get()
@@ -119,6 +121,7 @@ export async function refresh(
     const change = context.session.change({
       onSet: after,
       hold,
+      locked: true,
       rotations: reread,
       sent: refreshToken,
       update: true,
