@@ -152,8 +152,9 @@ export async function runAuthorize(
   // The authorization reads the browser's Tempo ID session, which a sign-in that completes first
   // replaces, so that sign-in overtakes it.
   const change = parameters.change ?? context.session.change({ restore: true })
-  // Whether the authorization sends a handoff state of the page, which it reads before the request.
-  const stated = Login.states(Login.read()).length > 0
+  // Whether the authorization sends a handoff state of the page, read as its request reads it. A
+  // Tempo ID without a site receives no state, so its refusal ends the held session as before.
+  const stated = Object.keys(Login.header(config.url)).length > 0
   // The renewal of an access key that the sign-in named requests its permissions again, for the
   // same lifetime, so the session keeps an access key. It names the expired access key's account,
   // so Tempo ID refuses it for another user, and a renewal for another account requests none.

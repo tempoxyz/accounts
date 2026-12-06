@@ -39,6 +39,7 @@ import type * as Core from './internal/Core.js'
 import * as Refresh from './internal/Refresh.js'
 import * as DefaultStore from './internal/DefaultStore.js'
 import * as Hint from './internal/Hint.js'
+import * as Login from './internal/Login.js'
 import * as InstanceChain from './internal/InstanceChain.js'
 import * as InternalSession from './internal/Session.js'
 import type * as KeySet from './internal/KeySet.js'
@@ -3450,19 +3451,21 @@ export function create<
               // A page that returns from Tempo ID's sign-in holds the state of its handoff, and only
               // the authorization takes that sign-in's session. So it runs over a saved session and
               // the sign-out mark, or each load of the page would start the sign-in again.
-              const handoff = (() => {
-                try {
-                  return BackendCookie.logins(document.cookie).length > 0
-                } catch {
-                  return false
-                }
-              })()
+              // Only a Tempo ID with a site receives the states, as `Core.runAuthorize` reads them.
+              const handoff =
+                Object.keys(Login.header(context.config.url)).length > 0
               const loaded = await context.session.load()
               if (loaded) {
                 if (!handoff) return loaded
                 // A stale state, whose sign-in Tempo ID no longer holds, keeps the saved session,
-                // since an authorization that sends a state and finds no session empties none.
-                return (await fn().catch(() => undefined)) ?? loaded
+                // since an authorization that sends a state and finds no session empties none. A
+                // sign-out or another sign-in that overtakes the authorization still wins, so the
+                // fallback reads the current session, not the one loaded before.
+                const next = await fn().catch((error: unknown) => {
+                  if (error instanceof SupersededError) throw error
+                  return undefined
+                })
+                return next ?? (await context.session.load())
               }
               // The mark is read after the restore, so a sign-out during a slow hook still applies.
               if (!handoff && (await session.signedOut())) return undefined
@@ -3742,8 +3745,8 @@ export function create<
     discardPay()
     // A handoff state from before the sign-out belongs to no later sign-in, so no restore
     // authorizes it over the signed-out mark.
-    const cookie = typeof document === 'undefined' ? '' : document.cookie
-    for (const { name } of BackendCookie.logins(cookie))
+    // `Login.read` returns no cookie where the context has no cookie access, such as a sandboxed frame.
+    for (const { name } of BackendCookie.logins(Login.read()))
       document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
