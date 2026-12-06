@@ -1382,6 +1382,62 @@ describe('wrap', () => {
     `)
   })
 
+  test('ends the hold of the fix with only the async hashes that the call returned, not those of other calls of the transport', async () => {
+    const retry = Retry.create()
+    const hashes = {
+      '0x01': `0x${'aa'.repeat(32)}`,
+      '0x02': `0x${'bb'.repeat(32)}`,
+    } as const
+    const transport = retry.transport(
+      // An RPC that answers each raw transaction with its hash.
+      custom(
+        {
+          request(args) {
+            const [raw] = args.params as readonly (keyof typeof hashes)[]
+            return Promise.resolve(hashes[raw!])
+          },
+        },
+        { retryCount: 0 },
+      ),
+    )
+    const send = sending(transport)
+    const released: (readonly string[] | undefined)[] = []
+    let fixed = false
+    const client = retry.wrap(
+      {
+        account: undefined,
+        // An action of one transaction, beside which another call sends through the transport.
+        transfer: async () => {
+          if (!fixed) throw new AccessKeyRequiredError()
+          await send('0x02')
+          return await send('0x01')
+        },
+      },
+      {
+        ...fixing([], transport),
+        fix: () => {
+          fixed = true
+          return Promise.resolve(
+            (pending?: readonly string[]) => void released.push(pending),
+          )
+        },
+      },
+    )
+
+    const hash = await client.transfer()
+
+    expect({ hash, released }).toMatchInlineSnapshot(`
+      {
+        "hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "released": [
+          [
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          ],
+        ],
+      }
+    `)
+  })
+
   test('rejects a failure of a target without the transport that it sends through, without a fix', async () => {
     const retry = Retry.create()
     const fixes: Retry.Kind[] = []

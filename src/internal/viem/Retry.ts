@@ -317,7 +317,12 @@ export function create(): create.ReturnType {
             sent && sent.taken() === started ? classify(error) : undefined,
           enabled,
           fix: (failure, error) => fix(failure, error, args[0], state),
-          pending: () => sent?.asyncSince(startedAsync),
+          // Only the hashes that the call returned are its own: other calls of the client send
+          // through the same transport at the same time.
+          pending: (result) =>
+            sent
+              ?.asyncSince(startedAsync)
+              .filter((hash) => returned(result, hash)),
           signal,
           surface,
         },
@@ -496,7 +501,16 @@ export function attempt<value>(
     }
     if (!(result instanceof Promise)) return result
     return result
-      .finally(() => release?.(pending?.()))
+      .then(
+        (value) => {
+          release?.(pending?.(value))
+          return value
+        },
+        (error: unknown) => {
+          release?.()
+          throw error
+        },
+      )
       .catch(async (error: unknown) => {
         const failure = classify(error)
         if (!failure || tried.has(failure.kind) || !enabled(failure.kind))
@@ -536,8 +550,11 @@ export declare namespace attempt {
      * of its hold of that send. Absent, the fix holds nothing. Rejects when the user closes it.
      */
     fix: (failure: Failure, error: unknown) => Promise<Held | undefined | void>
-    /** Returns unconfirmed async transaction hashes sent during the latest attempt, if any. */
-    pending?: (() => readonly Hex[] | undefined) | undefined
+    /**
+     * Returns the unconfirmed async transaction hashes that the latest attempt sent and resolved
+     * with, as `result`, if any.
+     */
+    pending?: ((result: unknown) => readonly Hex[] | undefined) | undefined
     /** Rejects a call that waits for a fix with the signal's reason, before it sends again. */
     signal: AbortSignal | undefined
     /**
@@ -1148,6 +1165,8 @@ type ResendActor = ActorRefFrom<typeof resendMachine>
 
 export function resends(): resends.ReturnType {
   const actors = new Map<string, ResendActor>()
+  // Ids of checks and holds. React Native's shim provides `getRandomValues` only, not `randomUUID`.
+  let ids = 0
 
   function actorOf(key: string): ResendActor {
     let actor = actors.get(key)
@@ -1175,7 +1194,7 @@ export function resends(): resends.ReturnType {
     if (signal?.aborted) throw aborted(signal)
     const key = accessKey.toLowerCase()
     const actor = actorOf(key)
-    const id = crypto.randomUUID()
+    const id = String(++ids)
     actor.send({ id, type: 'check.enqueue' })
     if (actor.getSnapshot().context.active !== id) {
       try {
@@ -1229,7 +1248,7 @@ export function resends(): resends.ReturnType {
   function hold(accessKey: string, options?: resends.HoldOptions): Release {
     const key = accessKey.toLowerCase()
     const actor = actorOf(key)
-    const id = crypto.randomUUID()
+    const id = String(++ids)
     actor.send({ id, spend: options?.spend, type: 'hold.start' })
     return (hashes) => {
       actor.send({ at: Date.now(), hashes, id, type: 'hold.end' })
@@ -1388,6 +1407,18 @@ declare namespace follows {
  * if (signal.aborted) throw Retry.aborted(signal)
  * ```
  */
+/**
+ * Returns whether a call resolved with `hash`: as its result, or as a value of its result, such as
+ * the `hash` of a token action's result.
+ */
+function returned(result: unknown, hash: Hex): boolean {
+  const matches = (value: unknown) =>
+    typeof value === 'string' && value.toLowerCase() === hash.toLowerCase()
+  if (matches(result)) return true
+  if (!result || typeof result !== 'object') return false
+  return Object.values(result).some(matches)
+}
+
 export function aborted(signal: AbortSignal): unknown {
   if (signal.reason !== undefined) return signal.reason
   return Object.assign(new Error('The operation was aborted.'), {

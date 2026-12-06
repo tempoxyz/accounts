@@ -1920,7 +1920,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
 
       /**
        * Returns the limit of `options.token` that `accessKey` has left on the chain of
-       * `options.chainId`, read through `options.transport` in one round alongside receipts for any
+       * `options.chainId`, read through `options.transport` after the receipts of any
        * unconfirmed async sends on `accessKey`. Confirmed async sends are pruned; still-pending
        * async sends deduct their spend so a joined retry does not overspend before block inclusion.
        */
@@ -1942,22 +1942,32 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         )
         const signedLimit =
           signedEntry !== undefined ? BigInt(signedEntry.limit) : undefined
+        const limit = () =>
+          Actions.accessKey.getRemainingLimit(client, {
+            accessKey: keyId,
+            account: accessKey.account,
+            token,
+          })
+        // A receipt clears its reservation only from a limit read after it, so the limit holds its
+        // spend. Without unconfirmed sends, both reads run in one round.
+        const receipts = Promise.all(
+          pending.map((entry) =>
+            getTransactionReceipt(client, { hash: entry.hash }).catch(
+              () => null,
+            ),
+          ),
+        )
         const query = Promise.all([
           Actions.accessKey.getMetadata(client, {
             accessKey: keyId,
             account: accessKey.account,
           }),
-          Actions.accessKey.getRemainingLimit(client, {
-            accessKey: keyId,
-            account: accessKey.account,
-            token,
-          }),
-          ...pending.map((entry) =>
-            getTransactionReceipt(client, { hash: entry.hash }).catch(
-              () => null,
-            ),
-          ),
-        ])
+          pending.length ? receipts.then(limit) : limit(),
+          receipts,
+        ]).then(
+          ([metadata, limit, receipts]) =>
+            [metadata, limit, ...receipts] as const,
+        )
         // Prevent an unhandled rejection if `signal` aborts before the RPC calls settle.
         void query.catch(() => undefined)
         const read = await Retry.abortable(query, { signal }).catch(
@@ -2428,6 +2438,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   },
                 }
               : session
+          // The commit of the new access key's session, once it started. A call that leaves after it
+          // started keeps that session, which the store and the instance already hold.
+          let committing: Promise<void> | undefined
           /** Commits the session of the new access key. */
           const commit = async () => {
             if (signal?.aborted) {
@@ -2455,7 +2468,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             )
             // An access key on another chain than the instance's leaves the account that the
             // instance read on its own chain in place.
-            await change.commit(
+            committing = change.commit(
               moved.accessKey ||
                 moved === next ||
                 Session.guest(moved) ||
@@ -2465,6 +2478,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 ? moved
                 : { ...moved, account: latest.account },
             )
+            await committing
           }
           // A send that a check let the replaced access key send again signs with the access key
           // that the session holds at its preparation. So the commit waits for those sends, up to
@@ -2486,7 +2500,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               },
               { signal },
             )
-            .catch((reason: unknown) => {
+            .catch(async (reason: unknown) => {
+              if (committing) return await committing
               if (signal?.aborted) {
                 context.session.discard(next)
                 return change.fail(Retry.aborted(signal))
@@ -2696,18 +2711,33 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           if (before && !holds(context.session.get(), before, { chainId }))
             throw new RetryAccountError({ cause: error, kind: failure.kind })
         }
+        // Whether the token of the named spend pays the call's fees, once read. The read starts here
+        // and settles before a hold, which follows a read of the limit or a sign-in. Unread, a hold
+        // reserves the fee allowance.
+        let charged: boolean | undefined
+        if (named && !sponsored && !feeToken)
+          void (paying ??= pays(named.token, {
+            account: address,
+            chainId,
+            transport,
+          }).catch(() => false)).then((value) => {
+            charged = value
+          })
         // The spend recorded on a resend hold if the retried send is an async transaction.
-        const holdSpend: Retry.Spend | undefined = named
-          ? {
-              amount:
-                named.amount +
-                (!sponsored &&
-                (!feeToken || Address.isEqual(feeToken, named.token))
-                  ? Retry.fees
-                  : 0n),
-              token: named.token,
-            }
-          : undefined
+        const holdSpend = (): Retry.Spend | undefined =>
+          named
+            ? {
+                amount:
+                  named.amount +
+                  (!sponsored &&
+                  (feeToken
+                    ? Address.isEqual(feeToken, named.token)
+                    : charged !== false)
+                    ? Retry.fees
+                    : 0n),
+                token: named.token,
+              }
+            : undefined
         // Holds the call's send with the session's access key, once the checks of that access key
         // before it settled, and returns the end of the hold. With `checks`, a named spend of a
         // refused limit waits for the sends that hold the access key, such as that of the call that
@@ -2767,7 +2797,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   !Address.isEqual(latest.keyAuthorization.keyId, keyId)
                 )
                   return { status: 'replaced' as const }
-                const release = resends.hold(keyId, { spend: holdSpend })
+                // A check that timed out rejected already, so nothing would end its hold.
+                if (checkSignal.aborted) throw checkSignal.reason
+                const release = resends.hold(keyId, { spend: holdSpend() })
                 const pinnedAccount = latestSession
                   ? pin(latestSession, chainId, { renews })
                   : undefined
@@ -2790,7 +2822,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               if (!latest)
                 return { held: () => undefined, status: 'ok' as const }
               const release = resends.hold(latest.keyAuthorization.keyId, {
-                spend: holdSpend,
+                spend: holdSpend(),
               })
               const pinnedAccount = latestSession
                 ? pin(latestSession, chainId, { renews })
@@ -2989,7 +3021,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                                 })?.keyAuthorization.keyId
                                 if (!grantedKey) return
                                 const release = resends.hold(grantedKey, {
-                                  spend: holdSpend,
+                                  spend: holdSpend(),
                                 })
                                 const pinnedAccount = pin(
                                   grantedSession,
