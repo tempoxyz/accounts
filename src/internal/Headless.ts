@@ -10,6 +10,7 @@ import type { WithAccount } from '../Permissions.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
+import * as Login from './Login.js'
 import { request } from './Request.js'
 import type { Tokens } from './Tokens.js'
 
@@ -335,7 +336,8 @@ export async function post(
   const { getFn, json, passkey = true } = options
   const sentAt = Date.now()
   const response = await Api.post(auth, '/v1/authorize', {
-    headers: await redemption(auth),
+    // The states of the page's handoffs take the session that a handoff's finish kept pending.
+    headers: { ...(await redemption(auth)), ...Login.header() },
     json: {
       ...json,
       ...(passkey && steps(json, { getFn }) ? { passkey: true } : {}),

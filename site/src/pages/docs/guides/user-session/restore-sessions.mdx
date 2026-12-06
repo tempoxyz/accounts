@@ -311,7 +311,7 @@ export const accounts = Accounts.create({
 
 ### Send signed-out visitors to Tempo ID
 
-A first-party app on Tempo ID's site, such as `wallet.tempo.xyz` for `id.tempo.xyz`, can leave its sign-in to Tempo ID. Its server answers a signed-out page request with <SourceLink name="redirect" path="src/internal/Login.ts">`Login.redirect`</SourceLink> of `accounts/hint`. It reads Tempo ID's hint cookies, and redirects a browser without them to Tempo ID's sign-in, which returns to the page with a session. The page then restores the session through it, with no session check.
+A first-party app on Tempo ID's site, such as `wallet.tempo.xyz` for `id.tempo.xyz`, can leave its sign-in to Tempo ID. Its server answers a signed-out page request with <SourceLink name="redirect" path="src/internal/Login.ts">`Login.redirect`</SourceLink> of `accounts/hint`. It reads Tempo ID's hint cookies, and redirects a browser without them to Tempo ID's sign-in, which returns to the page with a pending session. The page's first `Actions.authorize` sends the state that the server kept in a cookie of the page's own host, which takes the session, with no session check. A new user's session then continues at the wallet step on Tempo ID, and the page navigates there.
 
 ```ts [server.ts]
 import { Login } from 'accounts/hint'

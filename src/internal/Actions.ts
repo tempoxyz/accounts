@@ -12,6 +12,7 @@ import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
 import * as Headless from './Headless.js'
+import * as Login from './Login.js'
 import * as Presence from './Presence.js'
 import { permissions, request } from './Request.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
@@ -135,6 +136,13 @@ export async function authorize<
     },
     passkey: options.passkey ?? false,
   })
+  // A session that the authorization took from a handoff's finish can continue on Tempo ID first,
+  // such as at a new user's wallet step. The page leaves, so the call never settles.
+  const next = response.headers.get(Login.continueHeader)
+  if (next && typeof location !== 'undefined') {
+    location.replace(next)
+    return await new Promise<never>(() => {})
+  }
   // Without the check, `session_required` means no session. With it, the session can end between
   // the two requests. Any other 401 throws its reason.
   if (response.status === 401) {

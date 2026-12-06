@@ -99,6 +99,13 @@ export declare namespace readsHints {
 export const handoff = '__Secure-tempo-id-handoff'
 
 /**
+ * The cookie on the app's own host that holds the states of the handoffs that `Login.redirect`
+ * started, joined by `.`. No other host reads or sets it. The page sends them with its
+ * authorization, which takes the session that the handoff's finish kept pending.
+ */
+export const login = '__Host-tempo-id-login'
+
+/**
  * The session grant that Tempo ID sets on its account hint domain beside the presence mark. It seals
  * the browser's Tempo ID session, and only Tempo ID opens it. A first-party app's server exchanges it
  * for the user's tokens with `Actions.backend.session.signIn`.
@@ -133,6 +140,7 @@ const defaultStart = `__Host-${defaultScope.prefix}.`
 export type Name =
   | typeof grant
   | `${typeof handoff}.${string}`
+  | typeof login
   | (typeof hints)[number]
   | (typeof names)[keyof typeof names]
   | `${typeof pendingPrefix}${string}`

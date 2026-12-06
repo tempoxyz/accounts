@@ -75,19 +75,20 @@ describe('Login.redirect', () => {
     const names = new Set(
       Array.from(
         { length: 256 },
-        () => Login.redirect(request)?.headers.get('set-cookie')?.split('=')[0],
+        () => Login.redirect(request)?.headers.getSetCookie()[0]?.split('=')[0],
       ),
     )
     const read = (response: Response | undefined) => {
       const location = new URL(response?.headers.get('location') ?? '')
-      const [pair = '', ...attributes] = (
-        response?.headers.get('set-cookie') ?? ''
-      ).split('; ')
+      const [finish = '', page = ''] = response?.headers.getSetCookie() ?? []
+      const [pair = '', ...attributes] = finish.split('; ')
       const name = pair.slice(0, pair.indexOf('='))
       const state = pair.slice(pair.indexOf('=') + 1).split('~')[0] ?? ''
       const digest = Crypto.createHash('sha256').update(state).digest('hex')
       return {
         attributes,
+        // The page's own host keeps the state too, for the authorization that takes the session.
+        page: page.replace(state, '<state>'),
         cacheControl: response?.headers.get('cache-control'),
         digest: location.searchParams.get('handoff') === digest,
         location: `${location.origin}${location.pathname}?return_to=${location.searchParams.get('return_to')}`,
@@ -99,10 +100,25 @@ describe('Login.redirect', () => {
       }
     }
 
+    // A start keeps the page's latest four states, so a sign-in in another tab keeps this one's.
+    const earlier = Array.from({ length: 4 }, () => 'a'.repeat(43)).join('.')
+    const kept = Login.redirect(
+      new Request(request, {
+        headers: { ...navigation, cookie: `__Host-tempo-id-login=${earlier}` },
+      }),
+    )
+      ?.headers.getSetCookie()[1]
+      ?.split(';')[0]
+      ?.split('=')[1]
+      ?.split('.')
+
     expect({
       // Requests, such as one per tab, spread over eight slots, so the cookies stay bounded.
       names: names.size,
       first: read(first),
+      kept: kept?.map((value) =>
+        value === 'a'.repeat(43) ? 'earlier' : 'new',
+      ),
     }).toMatchInlineSnapshot(`
       {
         "first": {
@@ -118,9 +134,16 @@ describe('Login.redirect', () => {
           "digest": true,
           "location": "https://tempo.com/login?return_to=https://wallet.tempo.xyz/activity?tab=1",
           "name": true,
+          "page": "__Host-tempo-id-login=<state>; Path=/; Max-Age=3600; Secure; SameSite=Lax",
           "state": true,
           "status": 302,
         },
+        "kept": [
+          "earlier",
+          "earlier",
+          "earlier",
+          "new",
+        ],
         "names": 8,
       }
     `)
