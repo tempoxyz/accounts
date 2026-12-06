@@ -188,7 +188,7 @@ export async function refresh(
     // rejects, the pending rotation is withdrawn and no request is sent; its error rejects as it
     // is unless overtaken, since Tempo ID refused no token and the session stays.
     if (before)
-      await before().catch(async (error: unknown) => {
+      await (async () => before())().catch(async (error: unknown) => {
         await change.withdraw()
         if (change.overtaken()) await change.fail(error)
         throw error

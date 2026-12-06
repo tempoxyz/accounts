@@ -1836,7 +1836,8 @@ export function create(options: create.Options): create.ReturnType {
             if (!session) return
             // A sign-in clears the signed-out mark, as `change.commit` clears the machine's.
             if (!options.update) markedLocal = false
-            await Promise.resolve(options.onSet?.(session)).catch(
+            // A throw of `onSet`, synchronous or not, never discards the tokens of the commit.
+            await (async () => options.onSet?.(session))().catch(
               () => undefined,
             )
             const queue = options.hold ? deferred.get(options.hold) : undefined
@@ -2097,7 +2098,16 @@ export function create(options: create.Options): create.ReturnType {
           // A restore, such as `authorize`, reads the same Tempo ID session, so it overtakes none.
           // An update of the session that the store holds writes nothing, so the other instances on
           // the store read no message, and take no lock to read the store again.
-          const afterSet = kept ? options.onSet?.(kept) : undefined
+          // A synchronous throw of `onSet` never discards the tokens that Tempo ID already issued, as
+          // a rejection of its promise never does.
+          const afterSet = (() => {
+            if (!kept) return undefined
+            try {
+              return options.onSet?.(kept)
+            } catch {
+              return undefined
+            }
+          })()
           set(kept, {
             saved: !!options.update && !!options.stored && !writes?.failed(),
             signIn,
