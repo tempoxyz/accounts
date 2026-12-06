@@ -277,6 +277,26 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: setItem of an earlier expiry whose value the storage refuses keeps the alarm', async () => {
+    const { result } = await run([
+      'const expiresAt = Date.now() + 3_600_000',
+      "await store.setItem('a', 'first', { expiresAt })",
+      'let error',
+      "try { await store.setItem('b', () => {}, { expiresAt: expiresAt - 60_000 }) } catch (e) { error = e.name }",
+      'return Response.json({',
+      '  alarm: (await this.ctx.storage.getAlarm()) === expiresAt,',
+      '  error,',
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+        "error": "DataCloneError",
+      }
+    `)
+  }, 30_000)
+
   test('behavior: overlapping setItem calls of a key keep the expiry of the last value', async () => {
     const { result } = await run([
       'const expiresAt = Date.now() + 3_600_000',

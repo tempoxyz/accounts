@@ -129,19 +129,19 @@ export function create(storage: create.Storage): create.ReturnType {
         }
 
         // One `put` writes the value and its expiry, so the storage commits both or neither. The
-        // alarm needs neither write, so it runs beside the `put`.
-        await Promise.all([
-          storage.put({
-            [`${expiryPrefix}${key}`]: expiresAt,
-            [`${valuePrefix}${key}`]: entry,
-          }),
-          alarms('alarm', async () => {
-            const alarm = await storage.getAlarm()
-            // An earlier alarm stays, since it sets the next alarm when it runs.
-            if (alarm === null || expiresAt < alarm)
-              await storage.setAlarm(expiresAt)
-          }),
-        ])
+        // alarm read runs beside the `put`, and the alarm is set only once the `put` succeeds.
+        const put = storage.put({
+          [`${expiryPrefix}${key}`]: expiresAt,
+          [`${valuePrefix}${key}`]: entry,
+        })
+        // The lock below awaits `put`, so its rejection reaches the caller.
+        put.catch(() => {})
+        await alarms('alarm', async () => {
+          const [alarm] = await Promise.all([storage.getAlarm(), put])
+          // An earlier alarm stays, since it sets the next alarm when it runs.
+          if (alarm === null || expiresAt < alarm)
+            await storage.setAlarm(expiresAt)
+        })
       })
     },
     // The object is the only writer of its storage, and `writes` runs the calls of a key one at a
