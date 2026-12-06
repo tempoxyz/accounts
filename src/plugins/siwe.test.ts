@@ -746,8 +746,8 @@ describe('siwe.complete', () => {
   })
 
   test("refuses an access key's keychain envelope that does not parse before any request", async () => {
-    // The chain answers each call with `true`, as an account's code that accepts any signature.
-    const { sent, transport } = node({ answer: () => one })
+    // No node listens, so a refusal before any request leaves `sent` empty.
+    const { sent, transport } = closed()
     const { accounts } = instance({ transport })
     const account = privateKeyToAccount(generatePrivateKey())
     const attempt = async (typeId: '0x03' | '0x04', clientDataJSON: string) => {
