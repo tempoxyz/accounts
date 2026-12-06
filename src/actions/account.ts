@@ -525,7 +525,7 @@ export async function pay<const options extends pay.Options>(
   auth: Config,
   options: options,
 ): Promise<pay.ReturnType<options>> {
-  const reserved = PopupWindow.read(options)
+  const reserved = PopupWindow.take(options)
   let handed = false
   try {
     const { account, attempt, challenge, note, to, token } = options
@@ -610,7 +610,7 @@ export async function pay<const options extends pay.Options>(
       transaction,
     } as pay.ReturnType<options>
   } finally {
-    if (!handed) reserved?.popup?.close()
+    if (!handed) reserved?.popup.close()
   }
 }
 
@@ -945,7 +945,7 @@ export async function pay_guest(
   auth: Config,
   options: pay_guest.Options,
 ): Promise<pay_guest.ReturnType> {
-  const reserved = PopupWindow.read(options)
+  const reserved = PopupWindow.take(options)
   let handed = false
   try {
     const { note, to, token } = options
@@ -1052,7 +1052,7 @@ export async function pay_guest(
     if (!address) throw missing('account')
     return { address, transaction }
   } finally {
-    if (!handed) reserved?.popup?.close()
+    if (!handed) reserved?.popup.close()
   }
 }
 
@@ -1170,7 +1170,7 @@ export async function revokeAccessKey<
   // The type parameter follows the caller's `mode`. The union of every mode narrows on it.
   const delivery: revokeAccessKey.Options = options
 
-  const reserved = PopupWindow.read(options)
+  const reserved = PopupWindow.take(options)
   if (
     delivery.mode === 'iframe' ||
     delivery.mode === 'popup' ||
@@ -1212,10 +1212,10 @@ export async function revokeAccessKey<
         transaction: transactionOf(url, { redirectUri }) ?? null,
       } as revokeAccessKey.ReturnType<mode>
     } finally {
-      if (!handed) reserved?.popup?.close()
+      if (!handed) reserved?.popup.close()
     }
   }
-  reserved?.popup?.close()
+  reserved?.popup.close()
   const { accessToken } = delivery
 
   const shared = { account, chainId, client_id: auth.clientId }
@@ -1672,7 +1672,7 @@ export async function updateAccessKey<
   auth: Config,
   options: updateAccessKey.Options<mode>,
 ): Promise<updateAccessKey.ReturnType<mode>> {
-  const reserved = PopupWindow.read(options)
+  const reserved = PopupWindow.take(options)
   let handed = false
   try {
     const { accessKey, account, chainId } = options
@@ -1780,7 +1780,7 @@ export async function updateAccessKey<
       body.receipt,
     ) as updateAccessKey.ReturnType<mode>
   } finally {
-    if (!handed) reserved?.popup?.close()
+    if (!handed) reserved?.popup.close()
   }
 }
 
@@ -1958,7 +1958,7 @@ async function approve<held = never>(
   const release = () => {
     if (consumed) return
     consumed = true
-    reserved?.popup?.close()
+    reserved?.popup.close()
   }
   try {
     const redirectUri = query.redirect_uri
@@ -2116,7 +2116,7 @@ async function approve<held = never>(
       if (!entry.later && reserved && !consumed) {
         consumed = true
         const popup = reserved.popup
-        if (popup) sources.add(popup)
+        sources.add(popup)
         const ready =
           !renewal && machines.ready(actor.getSnapshot())
             ? Promise.resolve()
@@ -2300,7 +2300,7 @@ async function approve<held = never>(
       // frame reports the app as trusted. A plugin's send that outlasts the gesture leaves no popup to
       // open, so the frame's page offers it, and the user's click on Continue opens it.
       const direct =
-        reserved !== undefined ||
+        Boolean(reserved) ||
         mode === 'popup' ||
         (Popup.activated() && !FrameTrust.frames(auth))
       if (direct) {
@@ -2314,7 +2314,7 @@ async function approve<held = never>(
         // An abort while `hold` runs fired before the listener of `watch`, so it rejects here, and
         // no popup opens.
         signal?.throwIfAborted()
-        if (reserved !== undefined || mode === 'popup' || Popup.activated()) {
+        if (Boolean(reserved) || mode === 'popup' || Popup.activated()) {
           const { popup, shown } = open()
           if (popup === null) throw new BlockedError()
           return await watch(popup, shown)

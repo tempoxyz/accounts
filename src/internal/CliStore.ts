@@ -23,20 +23,28 @@ export function get(clientId: string | undefined): Store | undefined {
   // An instance connects when it is created, before the file store's module loads, so the store
   // connects through the registry that `Store.file` shares, by the file's absolute path. A home
   // directory that cannot be read connects nothing, and the first read of the file store fails.
-  const path = (() => {
+  // A relative `TEMPO_HOME` under a working directory whose name is not UTF-8 fails each call, so
+  // a later change of the working directory never binds the store to another file.
+  let refused: Node.WorkingDirectoryError | undefined
+  const file = (() => {
     try {
-      return Node.resolve(Node.file(node), node)
-    } catch {
+      return Node.absolute(Node.file(node), node)
+    } catch (error) {
+      if (error instanceof Node.WorkingDirectoryError) refused = error
       return undefined
     }
   })()
+  const path = file && Node.resolve(file, node)
 
   let loading: Promise<Store> | undefined
 
   /** Loads the file store once. A failed load lets the next call try again. */
   function load() {
+    // The file store takes the file that `connect` names, so a CLI that changes its working
+    // directory before the first read keeps one file under a relative `TEMPO_HOME`.
+    if (refused) return Promise.reject(refused)
     loading ??= import('../stores/File.js')
-      .then((module) => module.create())
+      .then((module) => module.create(file))
       .catch((error: unknown) => {
         loading = undefined
         throw error
@@ -54,7 +62,7 @@ export function get(clientId: string | undefined): Store | undefined {
     getItem: async (key) => (await load()).getItem(key),
     json: true,
     // The CLIs of the user share the file, so their refreshes order through its lock.
-    lock: async (key, fn) => (await load()).lock!(key, fn),
+    lock: async (key, fn, options) => (await load()).lock!(key, fn, options),
     private: true,
     removeItem: async (key) => (await load()).removeItem(key),
     setItem: async (key, value, options) =>

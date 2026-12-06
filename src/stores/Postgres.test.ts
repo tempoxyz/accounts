@@ -3,6 +3,9 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import * as Esbuild from 'esbuild'
+import * as ChildProcess from 'node:child_process'
+import * as Path from 'node:path'
 import { Bytes, Hash, WebCryptoP256 } from 'ox'
 import postgres from 'postgres'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
@@ -420,6 +423,185 @@ describe('Store.postgres', () => {
     expect(
       (await database.query('select key from tempo_id_store')).rows,
     ).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('behavior: an aborted signal ends the wait for the lock that another replica holds, which then sends no attempt and runs no fn', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // Each replica holds a store of its own on the table, as two processes do. The second records
+    // the attempts of its lock.
+    let attempts = 0
+    const replicas = [0, 1].map((index) =>
+      Postgres.create({
+        async query(text, values) {
+          if (index === 1 && values[0] === 'session:lock') attempts += 1
+          return await database.query(text, [...values])
+        },
+      }),
+    )
+    const events: string[] = []
+    const release = Promise.withResolvers<void>()
+    const first = replicas[0]!.lock!('session', async () => {
+      events.push('start 0')
+      await release.promise
+      events.push('end 0')
+    })
+    await expect.poll(() => events).toEqual(['start 0'])
+
+    const controller = new AbortController()
+    const second = replicas[1]!.lock!(
+      'session',
+      () => {
+        events.push('start 1')
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    )
+    await expect.poll(() => attempts).toBeGreaterThan(1)
+    controller.abort(new Error('gave up'))
+    const error = await second.catch((error: Error) => error.message)
+    const aborted = attempts
+    release.resolve()
+    await first
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    expect({ attempts: attempts - aborted, error, events })
+      .toMatchInlineSnapshot(`
+      {
+        "attempts": 0,
+        "error": "gave up",
+        "events": [
+          "start 0",
+          "end 0",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const controller = new AbortController()
+    const store = Postgres.create({
+      async query(text, values) {
+        const result = await database.query(text, [...values])
+        // The waiter gives up while its attempt, which takes the lock, is in flight.
+        if (
+          values[0] === 'session:lock' &&
+          text.startsWith('with updated') &&
+          result.rows.length > 0
+        )
+          controller.abort(new Error('gave up'))
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!(
+      'session',
+      () => {
+        ran = true
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    ).catch((error: Error) => error.message)
+    const { rows } = await database.query(
+      `select key from tempo_id_store where key = 'session:lock'`,
+    )
+
+    expect({ error, lock: rows.length, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "gave up",
+        "lock": 0,
+        "ran": false,
+      }
+    `)
+  })
+
+  test('behavior: an attempt that takes the lock and then fails gives the lock back', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      async query(text, values) {
+        const result = await database.query(text, [...values])
+        // The database takes the lock, and the connection loses the reply.
+        if (values[0] === 'session:lock' && text.startsWith('with updated'))
+          throw new Error('connection lost')
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!('session', () => {
+      ran = true
+      return Promise.resolve()
+    }).catch((error: Error) => error.message)
+    const { rows } = await database.query(
+      `select key from tempo_id_store where key = 'session:lock'`,
+    )
+
+    expect({ error, lock: rows.length, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "connection lost",
+        "lock": 0,
+        "ran": false,
+      }
+    `)
+  })
+
+  test('behavior: a process whose hold never settles exits once nothing else keeps it alive', async () => {
+    // The process holds the lock of a key with a hold that never settles, such as a fill whose
+    // transaction was never signed, and then closes its database.
+    const output = await Esbuild.build({
+      bundle: true,
+      external: ['@electric-sql/pglite'],
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { PGlite } from '@electric-sql/pglite'",
+          "import * as Postgres from './Postgres.ts'",
+          'const database = new PGlite()',
+          'const store = Postgres.create({ query: (text, values) => database.query(text, [...values]) })',
+          'const held = Promise.withResolvers()',
+          "void store.lock('session', () => { held.resolve(); return new Promise(() => {}) })",
+          'await held.promise',
+          'await database.close()',
+          "console.log('held')",
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    // The process prints once its hold runs. A process that still runs 5 seconds later is stopped.
+    const exited = await new Promise<boolean>((resolve, reject) => {
+      const child = ChildProcess.spawn(
+        process.execPath,
+        ['--input-type=module'],
+        {
+          cwd: Path.resolve(import.meta.dirname, '../..'),
+        },
+      )
+      let stderr = ''
+      let timer: ReturnType<typeof setTimeout> | undefined
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      child.stdout.on('data', () => {
+        timer ??= setTimeout(() => child.kill(), 5_000)
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (code === 0) resolve(true)
+        else if (timer) resolve(false)
+        else reject(new Error(stderr))
+      })
+      child.stdin.end(output.outputFiles[0]!.text)
+    })
+
+    expect(exited).toMatchInlineSnapshot(`true`)
   })
 
   test('behavior: a replica that waits for the lock of another replica sends one query per attempt', async () => {

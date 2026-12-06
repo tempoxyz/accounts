@@ -995,6 +995,54 @@ test.describe('dialog', () => {
     errors.splice(0)
   })
 
+  test('loads no default dialog chunk while mount reauthorization restores a session, and preloads after sign-out', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(Web.url({ default: '1', path: Apps.web.paths.dialog }))
+
+    await test.step('signs in on the default dialog', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      expect(
+        (await Playwright.outcome(page, { name: 'Sign in' })).value,
+      ).toMatchObject({ email })
+      await capture('signed in')
+    })
+
+    const chunks: string[] = []
+    page.on('request', (request) => {
+      if (/\/DefaultDialogLoader(?:-[^/]+)?\.js(?:$|\?)/.test(request.url()))
+        chunks.push(request.url())
+    })
+
+    await test.step('restores the session at mount on an empty memory store without loading the default dialog chunk', async () => {
+      await page.goto(`${url}?default=1&reauthorize=1&store=memory`)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            if (typeof requestIdleCallback === 'function')
+              requestIdleCallback(() => resolve(), { timeout: 1_500 })
+            else setTimeout(resolve, 0)
+          }),
+      )
+      expect(chunks).toEqual([])
+      await expect(Playwright.frame(page)).toHaveCount(0)
+      await capture('restored without default dialog')
+    })
+
+    await test.step('loads the default dialog and preloads the frame after sign-out', async () => {
+      await Playwright.start(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(Playwright.frame(page)).toHaveCount(1)
+      expect(chunks).toHaveLength(1)
+      await capture('preloaded after sign-out')
+    })
+  })
+
   test('pushes the request of a sign-in with `par`, and signs in in a popup', async ({
     capture,
     code,

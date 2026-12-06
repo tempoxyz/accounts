@@ -4,6 +4,7 @@
  */
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
+import * as Path from 'node:path'
 import * as Util from 'node:util'
 import { Redis as IORedis } from 'ioredis'
 import { GenericContainer, Wait } from 'testcontainers'
@@ -572,6 +573,132 @@ describe('Store.redis', () => {
     expect(lock).toMatchInlineSnapshot(`"other"`)
   }, 120_000)
 
+  test('behavior: an aborted signal ends the wait for the lock that another replica holds, which then sends no attempt and runs no fn', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    let attempts = 0
+    const store = Redis.create({
+      sendCommand: (args) => {
+        if (args[0] === 'SET' && args[1] === 'key:lock') attempts += 1
+        return client.call(...(args as [string, ...string[]]))
+      },
+    })
+    // Another replica holds the lock.
+    await client.set('key:lock', 'other', 'PX', 30_000)
+
+    const controller = new AbortController()
+    const waiting = store.lock!('key', () => Promise.resolve('held'), {
+      signal: controller.signal,
+    })
+    await expect.poll(() => attempts).toBeGreaterThan(1)
+    controller.abort(new Error('gave up'))
+    const error = await waiting.catch((error: Error) => error.message)
+    const aborted = attempts
+    await client.del('key:lock')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const after = {
+      attempts: attempts - aborted,
+      lock: await client.get('key:lock'),
+    }
+    client.disconnect()
+    await container.stop()
+
+    expect({ after, error }).toMatchInlineSnapshot(`
+      {
+        "after": {
+          "attempts": 0,
+          "lock": null,
+        },
+        "error": "gave up",
+      }
+    `)
+  }, 120_000)
+
+  test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    const controller = new AbortController()
+    const store = Redis.create({
+      async sendCommand(args) {
+        const result = await client.call(...(args as [string, ...string[]]))
+        // The waiter gives up while its attempt, which takes the lock, is in flight.
+        if (args[0] === 'SET' && args[1] === 'key:lock' && result === 'OK')
+          controller.abort(new Error('gave up'))
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!(
+      'key',
+      () => {
+        ran = true
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    ).catch((error: Error) => error.message)
+    const lock = await client.get('key:lock')
+    client.disconnect()
+    await container.stop()
+
+    expect({ error, lock, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "gave up",
+        "lock": null,
+        "ran": false,
+      }
+    `)
+  }, 120_000)
+
+  test('behavior: an attempt that takes the lock and then fails gives the lock back', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    const store = Redis.create({
+      async sendCommand(args) {
+        const result = await client.call(...(args as [string, ...string[]]))
+        // Redis takes the lock, and the connection loses the reply.
+        if (args[0] === 'SET' && args[1] === 'key:lock')
+          throw new Error('connection lost')
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!('key', () => {
+      ran = true
+      return Promise.resolve()
+    }).catch((error: Error) => error.message)
+    const lock = await client.get('key:lock')
+    client.disconnect()
+    await container.stop()
+
+    expect({ error, lock, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "SET failed.",
+        "lock": null,
+        "ran": false,
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a hold that runs past the lease keeps the lock', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
@@ -766,6 +893,72 @@ describe('Store.redis', () => {
         ],
       }
     `)
+  }, 120_000)
+
+  test('behavior: a process whose hold never settles exits once nothing else keeps it alive', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const options = {
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    }
+    // The process holds the lock of a key with a hold that never settles, such as a fill whose
+    // transaction was never signed, and then quits its client.
+    const output = await Esbuild.build({
+      banner: {
+        js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+      },
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { Redis as IORedis } from 'ioredis'",
+          "import * as Redis from './Redis.ts'",
+          `const client = new IORedis(${JSON.stringify(options)})`,
+          'const store = Redis.create({ sendCommand: (args) => client.call(...args) })',
+          'const held = Promise.withResolvers()',
+          "void store.lock('key', () => { held.resolve(); return new Promise(() => {}) })",
+          'await held.promise',
+          'client.disconnect()',
+          "console.log('held')",
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    // The process prints once its hold runs. A process that still runs 5 seconds later is stopped.
+    const exited = await new Promise<boolean>((resolve, reject) => {
+      const child = ChildProcess.spawn(
+        process.execPath,
+        ['--input-type=module'],
+        {
+          cwd: Path.resolve(import.meta.dirname, '../..'),
+        },
+      )
+      let stderr = ''
+      let timer: ReturnType<typeof setTimeout> | undefined
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      child.stdout.on('data', () => {
+        timer ??= setTimeout(() => child.kill(), 5_000)
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (code === 0) resolve(true)
+        else if (timer) resolve(false)
+        else reject(new Error(stderr))
+      })
+      child.stdin.end(output.outputFiles[0]!.text)
+    })
+    await container.stop()
+
+    expect(exited).toMatchInlineSnapshot(`true`)
   }, 120_000)
 
   test('behavior: sends one refresh for two processes on one Redis, whose Web Locks span one process', async () => {
