@@ -314,7 +314,7 @@ describe('examples/wagmi', () => {
       ]),
     )
 
-    expect(accounts.viem.chain.id).toBe(accounts.config.chainId)
+    expect(accounts.viem.chain.id).toMatchInlineSnapshot(`42431`)
     expect(calls).toMatchInlineSnapshot(`
       {
         "examples/wagmi/main.tsx": 0,

@@ -57,7 +57,8 @@ export const accounts = Accounts.create({
 ```
 
 :::tip
-`wagmi()` adds the Viem client of the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin, as `accounts.viem`. If the client needs other options, such as a `feeToken`, pass `viem({ … })` from `accounts/plugins` before `wagmi()`.
+
+<SourceLink name="wagmi" path="src/wagmi/index.ts">`wagmi()`</SourceLink> adds the Viem client of the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin, as <SourceLink name="viem" path="src/plugins/viem.ts">`accounts.viem`</SourceLink>. If the client needs other options, such as a fee token, pass the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin with them before <SourceLink name="wagmi" path="src/wagmi/index.ts">`wagmi()`</SourceLink>.
 :::
 
 ### Provide the config
