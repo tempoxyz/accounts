@@ -277,6 +277,27 @@ describe('Store.durableObject', () => {
     `)
   }, 30_000)
 
+  test('behavior: overlapping setItem calls of a key keep the expiry of the last value', async () => {
+    const { result } = await run([
+      'const expiresAt = Date.now() + 3_600_000',
+      'await Promise.all([',
+      "  store.setItem('a', 'kept'),",
+      "  store.setItem('a', 'expiring', { expiresAt }),",
+      '])',
+      'return Response.json({',
+      "  expiry: (await this.ctx.storage.get('expires:a')) === expiresAt,",
+      "  value: await store.getItem('a'),",
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "expiry": true,
+        "value": "expiring",
+      }
+    `)
+  }, 30_000)
+
   test('behavior: alarm deletes every expired entry in one call to the storage, and keeps the alarm of the live one', async () => {
     const { result } = await run([
       'const deletes = []',

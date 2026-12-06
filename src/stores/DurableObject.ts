@@ -34,8 +34,8 @@ import type * as Store from '../Store.js'
  * ```
  */
 export function create(storage: create.Storage): create.ReturnType {
-  // Runs the `takeItem` calls of each key one at a time.
-  const takes = Lock.create()
+  // Runs the `setItem` and `takeItem` calls of each key one at a time.
+  const writes = Lock.create()
 
   // The listeners of each key. A `WeakRef` holds no instance that the app dropped, such as one
   // that the object creates for each request.
@@ -104,33 +104,39 @@ export function create(storage: create.Storage): create.ReturnType {
     async removeItem(key) {
       await storage.delete([`${valuePrefix}${key}`, `${expiryPrefix}${key}`])
     },
+    // Of overlapping calls of a key, the `delete` of a call without an expiry never removes the
+    // expiry that a later call wrote.
     async setItem(key, value, options = {}) {
       const { expiresAt } = options
       const entry = { expiresAt, value } satisfies Expiry.Entry<unknown>
-      if (expiresAt === undefined) {
-        // The delete waits for the value. If the storage refuses the value, the earlier value keeps
-        // its expiry, so the alarm still deletes it.
-        await storage.put(`${valuePrefix}${key}`, entry)
-        await storage.delete([`${expiryPrefix}${key}`])
-        return
-      }
 
-      // One `put` writes the value and its expiry, so the storage commits both or neither. The read
-      // of the alarm needs neither write, so it runs beside the `put`.
-      const [alarm] = await Promise.all([
-        storage.getAlarm(),
-        storage.put({
-          [`${expiryPrefix}${key}`]: expiresAt,
-          [`${valuePrefix}${key}`]: entry,
-        }),
-      ])
-      // An earlier alarm stays, since it sets the next alarm when it runs.
-      if (alarm === null || expiresAt < alarm) await storage.setAlarm(expiresAt)
+      await writes(key, async () => {
+        if (expiresAt === undefined) {
+          // The delete waits for the value. If the storage refuses the value, the earlier value
+          // keeps its expiry, so the alarm still deletes it.
+          await storage.put(`${valuePrefix}${key}`, entry)
+          await storage.delete([`${expiryPrefix}${key}`])
+          return
+        }
+
+        // One `put` writes the value and its expiry, so the storage commits both or neither. The
+        // read of the alarm needs neither write, so it runs beside the `put`.
+        const [alarm] = await Promise.all([
+          storage.getAlarm(),
+          storage.put({
+            [`${expiryPrefix}${key}`]: expiresAt,
+            [`${valuePrefix}${key}`]: entry,
+          }),
+        ])
+        // An earlier alarm stays, since it sets the next alarm when it runs.
+        if (alarm === null || expiresAt < alarm)
+          await storage.setAlarm(expiresAt)
+      })
     },
-    // The object is the only writer of its storage, and `takes` runs the calls of a key one at a
+    // The object is the only writer of its storage, and `writes` runs the calls of a key one at a
     // time, so of concurrent calls, also of several requests, only one reads the value.
     takeItem(key) {
-      return takes(key, async () => {
+      return writes(key, async () => {
         const entry = await storage.get<Expiry.Entry<unknown>>(
           `${valuePrefix}${key}`,
         )
