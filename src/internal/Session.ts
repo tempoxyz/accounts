@@ -360,7 +360,7 @@ export function create(options: create.Options): create.ReturnType {
             // Runs after the last tracked read settles without loading the session, so a
             // subscription that deferred its initial load never stays on `pending`.
             resume: () => {
-              void load({ expired: 'keep' }).catch(() => undefined)
+              void load({ expired: 'show' }).catch(() => undefined)
             },
             // The write enqueues during the event, so a `flush` right after it awaits the write.
             // The message names a sign-out, which other tabs count as one. Another empty write,
@@ -2037,7 +2037,11 @@ export function create(options: create.Options): create.ReturnType {
       actor.send({ type: 'load' })
       return session
     }
-    if (options.expired === 'keep') return undefined
+    // A status subscription shows the kept session as signed out, as at an expiry in an open page,
+    // so the status leaves `pending` also when the page reads no session.
+    if (options.expired === 'show') actor.send({ type: 'lapsed.loaded' })
+    if (options.expired === 'keep' || options.expired === 'show')
+      return undefined
     // The read and the empty write run under the lock, so a refresh in another tab never saves a
     // successor between them, which the write would erase.
     const empty = async () => {
@@ -2945,7 +2949,7 @@ export function create(options: create.Options): create.ReturnType {
     hydrate() {
       if (!actor) return
       if (machines.hydrates(actor.getSnapshot()))
-        void load({ expired: 'keep' }).catch(() => undefined)
+        void load({ expired: 'show' }).catch(() => undefined)
       else actor.send({ type: 'hydrate.defer' })
     },
     async idle() {
@@ -3665,7 +3669,7 @@ export declare namespace create {
     /** Returns the session, without reading the store. */
     get: () => Session.Any | undefined
     /**
-     * Loads the saved session with `expired: 'keep'` for a status subscription when no read is in
+     * Loads the saved session with `expired: 'show'` for a status subscription when no read is in
      * progress, or defers the load until the in-flight reads settle without loading the session.
      */
     hydrate: () => void
@@ -3678,14 +3682,16 @@ export declare namespace create {
      * Reads the saved session once, and returns the session. Empties a session whose access key
      * expired, under the lock unless `options.locked` says that the caller holds it. With
      * `expired: 'keep'`, an expired session stays in the store, the status stays `pending`, and the
-     * load returns `undefined`.
+     * load returns `undefined`. `expired: 'show'` keeps it too, and the status shows it as
+     * `signedOut`, as at an expiry in an open page.
      */
     load: (options?: {
       /**
        * The handling of a saved session whose access key expired. `'empty'` empties it and revokes
-       * its refresh token, and `'keep'` leaves it for a later read. Defaults to `'empty'`.
+       * its refresh token, `'keep'` leaves it for a later read, and `'show'` also leaves it, with
+       * the status `signedOut`. Defaults to `'empty'`.
        */
-      expired?: 'empty' | 'keep' | undefined
+      expired?: 'empty' | 'keep' | 'show' | undefined
       locked?: boolean | undefined
     }) => Promise<Session.Any | undefined>
     /**
@@ -4338,6 +4344,16 @@ export namespace machines {
        */
       expire: assign((args) => ({ expired: args.context.session })),
       /**
+       * Marks the stored session that a status subscription's load found expired, and records the
+       * load. The instance keeps it, so a read empties it and an authorization renews it, as after
+       * an expiry in an open page.
+       */
+      lapse: assign((args) => ({
+        deferred: false,
+        expired: args.context.session,
+        loaded: true,
+      })),
+      /**
        * Sets the session that the store holds. A change that completed first is newer, so it stays.
        * A read after `load`, such as a retry after a failed read, sets only a session whose access
        * key holds, which `load` would keep. `load` checks the first read itself.
@@ -4580,6 +4596,8 @@ export namespace machines {
         args,
         params: { status: Session.Status<Session.Any>['status'] },
       ) => select(args.context) === params.status,
+      /** Whether no load or change has set the session yet. */
+      unloaded: (args) => !args.context.loaded,
     },
     types: {
       context: {} as machines.session.Context,
@@ -4635,6 +4653,12 @@ export namespace machines {
       hydrate: { actions: 'hydrate', target: '.settling' },
       'hydrate.defer': { actions: 'defer', guard: 'deferring' },
       'lapsed.checked': { actions: 'check' },
+      // A read or a change that set the session first is newer, so the mark applies only before it.
+      'lapsed.loaded': {
+        actions: 'lapse',
+        guard: 'unloaded',
+        target: '.settling',
+      },
       // A preflight changes no value of `select`, so the status stays.
       'preflight.end': { actions: 'preflighted' },
       'preflight.start': { actions: 'preflight' },
@@ -4734,8 +4758,9 @@ export namespace machines {
       /** The number of counted `exclusive` runs holding the lock on this instance. */
       exclusives: number
       /**
-       * The session whose access keys expired while the instance held it, which the status shows as
-       * signed out. A load empties it. Another session in `session` leaves it stale.
+       * The session whose access keys expired while the instance held it, or that a status
+       * subscription's load found expired, which the status shows as signed out. A load empties it.
+       * Another session in `session` leaves it stale.
        */
       expired: Session.Any | undefined
       /**
@@ -4902,6 +4927,10 @@ export namespace machines {
       | {
           /** The authorizations in progress read the store for the kept expired session. */
           type: 'lapsed.checked'
+        }
+      | {
+          /** A status subscription's load found the stored session expired, and kept it. */
+          type: 'lapsed.loaded'
         }
       | {
           /** A `session.get` or `authorize` call settled. */

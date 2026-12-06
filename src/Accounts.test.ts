@@ -11808,7 +11808,7 @@ describe('session.status', () => {
       }
     `)
   })
-  test("keeps a saved session whose access key expired, and `pending`, at the first subscription, for the page's `session.get` to renew", async () => {
+  test('shows `signedOut` at the first subscription for a saved session whose access key expired, and keeps it in the store for a later `session.get` to renew', async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',
     )
@@ -11853,15 +11853,10 @@ describe('session.status', () => {
       statuses.push(`${previous.status} > ${status.status}`),
     )
 
-    // The status never leaves `pending` within the bound.
-    await expect(
-      expect
-        .poll(() => accounts.session.status.get().status, {
-          interval: 10,
-          timeout: 200,
-        })
-        .not.toBe('pending'),
-    ).rejects.toThrow()
+    // The status leaves `pending`, as after an expiry in an open page.
+    await expect
+      .poll(() => accounts.session.status.get().status, { interval: 10 })
+      .toBe('signedOut')
     const stored = Json.stringify(await store.getItem(name))
 
     expect({
@@ -11872,7 +11867,9 @@ describe('session.status', () => {
       {
         "kept": true,
         "requests": [],
-        "statuses": [],
+        "statuses": [
+          "pending > signedOut",
+        ],
       }
     `)
   })

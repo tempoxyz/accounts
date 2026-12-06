@@ -3147,6 +3147,11 @@ describe('machines.session', () => {
         ? [{ type: 'hydrate.defer' }]
         : [],
     'lapsed.checked': () => [{ type: 'lapsed.checked' }],
+    // A subscription's load marks only a session that it read before any other load.
+    'lapsed.loaded': (snapshot) =>
+      !snapshot.context.loaded && snapshot.context.session
+        ? [{ type: 'lapsed.loaded' }]
+        : [],
     load: () => [{ type: 'load' }],
     'logout.remote': () => [{ type: 'logout.remote' }],
     // A logout succeeds only while its run is in progress.
@@ -3278,6 +3283,7 @@ describe('machines.session', () => {
             ...events.hydrate(snapshot),
             ...events['hydrate.defer'](snapshot),
             ...events['lapsed.checked'](snapshot),
+            ...events['lapsed.loaded'](snapshot),
             ...events.load(snapshot),
             ...events['logout.remote'](snapshot),
             ...events['logout.succeed'](snapshot),
