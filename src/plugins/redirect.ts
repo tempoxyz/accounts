@@ -149,40 +149,13 @@ export function redirect(options: redirect.Options = {}) {
     actions: (context) => {
       const config = configOf(context)
 
-      /**
-       * Sends a signed-out visitor of a first-party app's page to Tempo ID's sign-in, which returns
-       * to the page with a session that the page's first authorization takes, with no code to
-       * redeem. On Tempo's deployment, the sign-in runs on the site proxy's page, such as
-       * `tempo.com/login`. Tempo ID returns only to a page of an enabled first-party app's origin.
-       *
-       * With a `Request`, a server answers a page request before the page renders. It returns a
-       * `302` response for a top-level `GET` of a document without Tempo ID's hint cookies, and
-       * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. For
-       * a Tempo ID with a site proxy, the response goes straight to the site's sign-in page, and
-       * keeps the handoff's state in a cookie of the page's own host. Only a server under Tempo
-       * ID's account hint domain, such as `tempo.xyz`, receives the hint cookies.
-       *
-       * Without a `Request`, the page leaves with `location.replace`. Call it only for a browser
-       * without a Tempo ID session, such as after an authorization that returned `undefined`.
-       *
-       * @throws {TypeError} Without a `Request`, outside a page, such as in Node or React Native,
-       *   before any navigation.
-       *
-       * @example
-       * ```ts
-       * // On the server, before the page renders.
-       * app.get('/dashboard', (c) => accounts.redirect.login(c.req.raw) ?? render(c))
-       *
-       * // On the page, without a Tempo ID session.
-       * accounts.redirect.login()
-       * ```
-       */
-      function login(
+      // `login` takes a request on a server, or nothing on a page.
+      function login_(
         request: Request,
         options?: redirect.login.Options,
       ): Response | undefined
-      function login(options?: redirect.login.Options): void
-      function login(
+      function login_(options?: redirect.login.Options): void
+      function login_(
         request?: Request | redirect.login.Options,
         options: redirect.login.Options = {},
       ): Response | undefined {
@@ -202,7 +175,35 @@ export function redirect(options: redirect.Options = {}) {
       }
 
       return {
-        login,
+        /**
+         * Sends a signed-out visitor of a first-party app's page to Tempo ID's sign-in, which returns
+         * to the page with a session that the page's first authorization takes, with no code to
+         * redeem. On Tempo's deployment, the sign-in runs on the site proxy's page, such as
+         * `tempo.com/login`. Tempo ID returns only to a page of an enabled first-party app's origin.
+         *
+         * With a `Request`, a server answers a page request before the page renders. It returns a
+         * `302` response for a top-level `GET` of a document without Tempo ID's hint cookies, and
+         * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. For
+         * a Tempo ID with a site proxy, the response goes straight to the site's sign-in page, and
+         * keeps the handoff's state in a cookie of the page's own host. Only a server under Tempo
+         * ID's account hint domain, such as `tempo.xyz`, receives the hint cookies.
+         *
+         * Without a `Request`, the page leaves with `location.replace`. Call it only for a browser
+         * without a Tempo ID session, such as after an authorization that returned `undefined`.
+         *
+         * @throws {TypeError} Without a `Request`, outside a page, such as in Node or React Native,
+         *   before any navigation.
+         *
+         * @example
+         * ```ts
+         * // On the server, before the page renders.
+         * app.get('/dashboard', (c) => accounts.redirect.login(c.req.raw) ?? render(c))
+         *
+         * // On the page, without a Tempo ID session.
+         * accounts.redirect.login()
+         * ```
+         */
+        login: login_,
         /**
          * Prefetches the scripts and style sheets of Tempo ID's sign-in page, so the page that
          * `redirect.signIn` opens loads them from the browser's cache. Returns their URLs. Outside
