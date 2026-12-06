@@ -1326,7 +1326,8 @@ export type Accounts<
      * neither the store nor Tempo ID. Outside a page, a payment that the access key does not send,
      * such as one above its limits, throws `Actions.account.PageRequiredError` once the access key's
      * attempt ends. A payment above what is left of a limit, which only the node knows, throws it
-     * with the node's refusal as its `cause`. A payment of an access key that the chain holds
+     * with the node's refusal as its `cause`. So does a call outside the access key's scopes, with
+     * a message that names the scopes. A payment of an access key that the chain holds
      * revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
      * the node's refusal. Examples are a revocation on Tempo ID's connections page, and a device
      * whose clock is behind the chain's. On an instance without a plugin that sends a payment,
