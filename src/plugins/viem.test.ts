@@ -260,10 +260,12 @@ describe('viem', () => {
     expect(log).toMatchInlineSnapshot(`
       [
         "a:lock",
+        "a:locked",
         "a:fill:authorization",
         "a:send",
         "b:lock",
         "a:receipt",
+        "b:locked",
         "b:fill:authorization",
         "b:send",
         "b:receipt",
@@ -271,58 +273,59 @@ describe('viem', () => {
     `)
   })
 
-  test('sends the first transaction of an access key once the wait for the lock of its registration ends, while a stopped process holds the lock', async () => {
-    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
-    onTestFinished(() =>
-      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
-    )
-    const path = Path.join(directory, 'store.json')
-    const owner = Secp256k1.randomPrivateKey()
-    const log: string[] = []
-    const accounts = sharedInstance({ log, name: 'a', owner, path })
-    await accounts.dialog.signIn()
-    const { accessKey } = (await accounts.session.get())!
-    const address = KeyAuthorization.fromRpc(
-      accessKey!.keyAuthorization,
-    ).address
-    const name = `tempo-id:registered:${JSON.stringify([42431, accessKey!.account.toLowerCase(), address.toLowerCase()])}`
-    // Another process holds the lock of the registration, and stops before it ends the lock.
-    let stop = () => {}
-    const stopped = new Promise<void>((resolve) => {
-      stop = resolve
-    })
-    let held: Promise<unknown> = Promise.resolve()
-    const holding = new Promise<void>((resolve) => {
-      held = File.create(path).lock!(`${name}:hold`, () => {
-        resolve()
-        return stopped
-      })
-    })
-    onTestFinished(async () => {
-      stop()
-      await held
-    })
-    await holding
+  test('waits for the lock of a registration that another process holds for longer than a turn, and fills only once it ends the lock', async () => {
+    const { accounts, hold } = await stalled()
+    const release = await hold()
+
+    const sent = accounts.viem.sendTransactionSync(transaction)
+    // The other process's hold lasts its fill, the wait for its signature, and its send.
+    await new Promise((resolve) => setTimeout(resolve, 8_000))
+    const before = [...log(accounts)]
+    await release()
+    await sent
+
+    expect({ before, after: log(accounts) }).toMatchInlineSnapshot(`
+      {
+        "after": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+        ],
+        "before": [
+          "a:lock",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('sends the first transaction of an access key once the wait for the lock of its registration ends, while a stopped process holds the lock, and gives up the wait', async () => {
+    const { accounts, hold } = await stalled()
+    const release = await hold()
 
     const start = Date.now()
     await accounts.viem.sendTransactionSync(transaction)
     const waited = Date.now() - start
-    stop()
-    await held
+    await release()
+    // A waiter that kept polling would take the lock once the other process ends it.
+    await new Promise((resolve) => setTimeout(resolve, 500))
 
-    expect({ log, waited: waited >= 5_000 && waited < 10_000 })
-      .toMatchInlineSnapshot(`
-        {
-          "log": [
-            "a:lock",
-            "a:fill:authorization",
-            "a:send",
-            "a:receipt",
-          ],
-          "waited": true,
-        }
-      `)
-  }, 20_000)
+    expect({
+      log: log(accounts),
+      waited: waited >= 11_000 && waited < 16_000,
+    }).toMatchInlineSnapshot(`
+      {
+        "log": [
+          "a:lock",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+        ],
+        "waited": true,
+      }
+    `)
+  }, 30_000)
 
   test('rejects a retry with RetryAccountError, and starts no device grant, when the session changes to another user before the fix reads it', async () => {
     const store = Store.memory()
@@ -3452,11 +3455,72 @@ function sharedInstance(options: {
     ],
     store: Store.from({
       ...store,
-      lock: (key, fn) => {
-        if (key.endsWith(':hold')) log.push(`${name}:lock`)
-        return store.lock!(key, fn)
+      lock: (key, fn, options) => {
+        if (!key.endsWith(':hold')) return store.lock!(key, fn, options)
+        log.push(`${name}:lock`)
+        return store.lock!(
+          key,
+          (check) => {
+            log.push(`${name}:locked`)
+            return fn(check)
+          },
+          options,
+        )
       },
     }),
     url: 'http://127.0.0.1:9',
   })
+}
+
+/** The logs of the instances that `stalled` returns. */
+const logs = new WeakMap<object, string[]>()
+
+/** Returns the log of an instance that `stalled` returns. */
+function log(accounts: object) {
+  return logs.get(accounts)!
+}
+
+/**
+ * Returns an instance `a` of one process, signed in on a `Store.file` of a new folder, and `hold`,
+ * which takes the lock of its access key's registration from another handle on the file, as another
+ * process does, until the function that it returns ends the lock.
+ */
+async function stalled() {
+  const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+  onTestFinished(() =>
+    Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+  )
+  const path = Path.join(directory, 'store.json')
+  const entries: string[] = []
+  const accounts = sharedInstance({
+    log: entries,
+    name: 'a',
+    owner: Secp256k1.randomPrivateKey(),
+    path,
+  })
+  logs.set(accounts, entries)
+  await accounts.dialog.signIn()
+  const { accessKey } = (await accounts.session.get())!
+  const address = KeyAuthorization.fromRpc(accessKey!.keyAuthorization).address
+  const name = `tempo-id:registered:${JSON.stringify([42431, accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+  async function hold() {
+    let stop = () => {}
+    const stopped = new Promise<void>((resolve) => {
+      stop = resolve
+    })
+    let held: Promise<unknown> = Promise.resolve()
+    await new Promise<void>((resolve) => {
+      held = File.create(path).lock!(`${name}:hold`, () => {
+        resolve()
+        return stopped
+      })
+    })
+    const release = async () => {
+      stop()
+      await held
+    }
+    onTestFinished(release)
+    return release
+  }
+  return { accounts, hold }
 }

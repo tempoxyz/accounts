@@ -236,7 +236,7 @@ export function create(path?: string): Store.Store {
     json: true,
     // Each process holds its own Web Locks, so the processes on the file, such as two runs of a CLI,
     // order their refreshes through a lock file of the key, and rotate a refresh token once.
-    async lock(key, fn) {
+    async lock(key, fn, options) {
       const { Fs, Path } = node()
       // The hold awaits `fn`, which can change the working directory, so the lock file of a
       // relative path is resolved once, and its release removes the same file.
@@ -251,6 +251,7 @@ export function create(path?: string): Store.Store {
       // `fn` receives the lock's check, so a holder that paused past a takeover writes nothing.
       return await locked(`${target}.${hash}`, (check) => fn(check), {
         renew: true,
+        signal: options?.signal,
       })
     },
     removeItem: (key) =>
@@ -360,6 +361,8 @@ async function locked<value>(
   const started = Date.now()
 
   while (true) {
+    // A waiter that gave up takes no lock, and schedules no further attempt.
+    options.signal?.throwIfAborted()
     const token = crypto.randomUUID()
     const acquired = await Fs.writeFile(lock, token, {
       flag: 'wx',
@@ -442,6 +445,8 @@ declare namespace locked {
      * to `false`.
      */
     renew?: boolean | undefined
+    /** Ends the wait for the lock once it aborts, before the next attempt. */
+    signal?: AbortSignal | undefined
   }
 }
 

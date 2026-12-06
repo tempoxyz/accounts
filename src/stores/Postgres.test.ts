@@ -422,6 +422,59 @@ describe('Store.postgres', () => {
     ).toMatchInlineSnapshot(`[]`)
   })
 
+  test('behavior: an aborted signal ends the wait for the lock that another replica holds, which then sends no attempt and runs no fn', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // Each replica holds a store of its own on the table, as two processes do. The second records
+    // the attempts of its lock.
+    let attempts = 0
+    const replicas = [0, 1].map((index) =>
+      Postgres.create({
+        async query(text, values) {
+          if (index === 1 && values[0] === 'session:lock') attempts += 1
+          return await database.query(text, [...values])
+        },
+      }),
+    )
+    const events: string[] = []
+    const release = Promise.withResolvers<void>()
+    const first = replicas[0]!.lock!('session', async () => {
+      events.push('start 0')
+      await release.promise
+      events.push('end 0')
+    })
+    await expect.poll(() => events).toEqual(['start 0'])
+
+    const controller = new AbortController()
+    const second = replicas[1]!.lock!(
+      'session',
+      () => {
+        events.push('start 1')
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    )
+    await expect.poll(() => attempts).toBeGreaterThan(1)
+    controller.abort(new Error('gave up'))
+    const error = await second.catch((error: Error) => error.message)
+    const aborted = attempts
+    release.resolve()
+    await first
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    expect({ attempts: attempts - aborted, error, events })
+      .toMatchInlineSnapshot(`
+      {
+        "attempts": 0,
+        "error": "gave up",
+        "events": [
+          "start 0",
+          "end 0",
+        ],
+      }
+    `)
+  })
+
   test('behavior: a replica that waits for the lock of another replica sends one query per attempt', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())

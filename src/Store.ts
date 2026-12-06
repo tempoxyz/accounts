@@ -56,12 +56,15 @@ export type Store = {
    * orders only its own writes and refreshes. A lock that a stale holder can lose, such as the lock
    * file of `Store.file` or the lease of `Store.postgres`, passes `fn` a `check`, which throws once
    * another process took the lock over, so the holder writes nothing after it. The lock then runs
-   * `fn` again under a new hold.
+   * `fn` again under a new hold. An aborted `options.signal` ends the wait for the lock, which then
+   * rejects with the signal's reason and runs no `fn`, so a waiter that gave up polls no store and
+   * keeps no process alive. `Store.file`, `Store.postgres`, and `Store.redis` end their waits at it.
    */
   lock?:
     | (<result>(
         key: string,
         fn: (check?: () => Promise<void>) => Promise<result>,
+        options?: lock.Options,
       ) => Promise<result>)
     | undefined
   /**
@@ -107,6 +110,16 @@ export type Store = {
         fn: (value: unknown) => update.Return<result>,
       ) => Promise<result>)
     | undefined
+}
+
+export declare namespace lock {
+  type Options = {
+    /**
+     * Ends the wait for the lock once it aborts. The `viem` plugin aborts its wait for the lock of a
+     * registration at the longest hold of another process.
+     */
+    signal?: AbortSignal | undefined
+  }
 }
 
 export declare namespace setItem {

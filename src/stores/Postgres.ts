@@ -157,7 +157,7 @@ export function create(
     // Each replica holds its own client, so a lock in memory orders no other replica's runs, such
     // as two refreshes of one session's token. The lock is a row whose value holds a token and a
     // lease, which a hold takes only once no other lease holds it.
-    async lock(key, fn) {
+    async lock(key, fn, options) {
       const name = `${key}:lock`
       // The lease uses the database's clock at execution, so clock skew between replicas and a wait
       // for a pooled connection extend no lease. Its row has no `expires_at`, so the sweep of
@@ -176,6 +176,8 @@ export function create(
         // another replica took since.
         const token = crypto.randomUUID()
         while (true) {
+          // A waiter that gave up takes no lock, and sends no further attempt.
+          options?.signal?.throwIfAborted()
           // A refused `on conflict do update` still locks the row of the holder. If the client of this
           // replica runs inside a transaction, that lock blocks the release of the holder until the
           // transaction ends. So the `update` takes only an expired lease, since it locks only the

@@ -572,6 +572,53 @@ describe('Store.redis', () => {
     expect(lock).toMatchInlineSnapshot(`"other"`)
   }, 120_000)
 
+  test('behavior: an aborted signal ends the wait for the lock that another replica holds, which then sends no attempt and runs no fn', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const client = new IORedis({
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    })
+    let attempts = 0
+    const store = Redis.create({
+      sendCommand: (args) => {
+        if (args[0] === 'SET' && args[1] === 'key:lock') attempts += 1
+        return client.call(...(args as [string, ...string[]]))
+      },
+    })
+    // Another replica holds the lock.
+    await client.set('key:lock', 'other', 'PX', 30_000)
+
+    const controller = new AbortController()
+    const waiting = store.lock!('key', () => Promise.resolve('held'), {
+      signal: controller.signal,
+    })
+    await expect.poll(() => attempts).toBeGreaterThan(1)
+    controller.abort(new Error('gave up'))
+    const error = await waiting.catch((error: Error) => error.message)
+    const aborted = attempts
+    await client.del('key:lock')
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    const after = {
+      attempts: attempts - aborted,
+      lock: await client.get('key:lock'),
+    }
+    client.disconnect()
+    await container.stop()
+
+    expect({ after, error }).toMatchInlineSnapshot(`
+      {
+        "after": {
+          "attempts": 0,
+          "lock": null,
+        },
+        "error": "gave up",
+      }
+    `)
+  }, 120_000)
+
   test('behavior: a hold that runs past the lease keeps the lock', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)

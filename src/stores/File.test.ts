@@ -547,6 +547,50 @@ describe('Store.file', () => {
     `)
   }, 30_000)
 
+  test('behavior: an aborted signal ends the wait for the lock that another store of the file holds, which then runs no fn', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    const path = Path.join(directory, 'store.json')
+    const first = File.create(path)
+    const second = File.create(path)
+    const events: string[] = []
+    const release = Promise.withResolvers<void>()
+    const holding = Promise.withResolvers<void>()
+    const held = first.lock!('session', async () => {
+      events.push('first start')
+      holding.resolve()
+      await release.promise
+      events.push('first end')
+    })
+    await holding.promise
+
+    const controller = new AbortController()
+    const waiting = second.lock!(
+      'session',
+      () => {
+        events.push('second start')
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    )
+    controller.abort(new Error('gave up'))
+    const error = await waiting.catch((error: Error) => error.message)
+    release.resolve()
+    await held
+    // A waiter that kept polling would take the lock once the first store ends it.
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    await Fs.rm(directory, { force: true, recursive: true })
+
+    expect({ error, events }).toMatchInlineSnapshot(`
+      {
+        "error": "gave up",
+        "events": [
+          "first start",
+          "first end",
+        ],
+      }
+    `)
+  })
+
   test('behavior: lock removes the lock file of a relative path after its hold changes the working directory', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const other = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))

@@ -54,7 +54,7 @@ export function get(clientId: string | undefined): Store | undefined {
     getItem: async (key) => (await load()).getItem(key),
     json: true,
     // The CLIs of the user share the file, so their refreshes order through its lock.
-    lock: async (key, fn) => (await load()).lock!(key, fn),
+    lock: async (key, fn, options) => (await load()).lock!(key, fn, options),
     private: true,
     removeItem: async (key) => (await load()).removeItem(key),
     setItem: async (key, value, options) =>

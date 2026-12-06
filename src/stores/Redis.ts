@@ -93,15 +93,23 @@ export function create(client: create.Client): Store.Store {
 
   // Each replica holds its own client, so a lock in memory orders no other replica's writes, such
   // as two sign-ins of one `sid` that rewrite its logout index at once.
-  async function lock<result>(key: string, fn: () => Promise<result>) {
+  async function lock<result>(
+    key: string,
+    fn: () => Promise<result>,
+    options?: Store.lock.Options,
+  ) {
     const name = `${key}:lock`
     // Each hold sets a token of its own, so a holder whose lease expired deletes no lock that
     // another replica took since.
     const token = crypto.randomUUID()
+    // A waiter that gave up takes no lock, and sends no further attempt.
+    options?.signal?.throwIfAborted()
     while (
       (await send(['SET', name, token, 'NX', 'PX', String(lease)])) !== 'OK'
-    )
+    ) {
       await new Promise((resolve) => setTimeout(resolve, 10))
+      options?.signal?.throwIfAborted()
+    }
     // A hold that runs longer than the lease, such as a slow refresh, renews it, so no other replica
     // takes the lock and sends the same refresh token. A crashed holder renews nothing, so its lock
     // expires within `lease`. Each renewal caps the lease at the deadline of the hold, also if a

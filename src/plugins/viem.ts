@@ -905,9 +905,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
 
       /**
        * Takes the store's lock `key` with `locks`, and returns the function that ends it. The wait
-       * lasts at most {@link turnLimit}, as the hold does, so a lock that a stopped process never
-       * ends delays a fill by at most that. A lock taken after the wait ended, or a failed lock,
-       * holds nothing, as without a lock.
+       * lasts at most {@link holdLimit}, the longest hold of another process, which ends its lock by
+       * then. So a lock that a stopped process never ends delays a fill by at most that. At its end,
+       * the wait aborts, so the store polls no more and keeps no process alive. A lock taken after
+       * the wait ended, or a failed lock, holds nothing, as without a lock.
        */
       function lock(locks: NonNullable<Store['lock']>, key: string) {
         return new Promise<() => void>((resolve) => {
@@ -915,15 +916,21 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const ended = new Promise<void>((resolve) => {
             end = resolve
           })
+          const controller = new AbortController()
           const timer = setTimeout(() => {
             end()
+            controller.abort()
             resolve(() => {})
-          }, turnLimit)
-          locks(key, async () => {
-            clearTimeout(timer)
-            resolve(end)
-            await ended
-          }).catch(() => {
+          }, holdLimit)
+          locks(
+            key,
+            async () => {
+              clearTimeout(timer)
+              resolve(end)
+              await ended
+            },
+            { signal: controller.signal },
+          ).catch(() => {
             clearTimeout(timer)
             resolve(() => {})
           })
@@ -4006,6 +4013,12 @@ const sendLimit = 30_000
  * signature follows, such as a preview of the transaction, then holds the next fill no longer.
  */
 const signLimit = 1_000
+
+/**
+ * The longest hold of a registration, in milliseconds: its fill, the wait for its signature, and its
+ * send, each at their limits. Another process ends the store's lock of a hold by then.
+ */
+const holdLimit = 2 * turnLimit + signLimit
 
 /**
  * The clock of the hold machines, whose timers keep no process alive, such as a CLI that exits
