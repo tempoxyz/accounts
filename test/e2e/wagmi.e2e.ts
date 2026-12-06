@@ -24,10 +24,18 @@ const message = 'Sign in to the wagmi page'
  * Tempo Account, as the first step of a test. Returns the Tempo Account that wagmi shows.
  */
 function connect(page: Page, options: connect.Options) {
-  const { capture, code, email, plugin = false, second = false } = options
+  const {
+    capture,
+    code,
+    email,
+    expiry,
+    plugin = false,
+    second = false,
+  } = options
   return test.step('connects wagmi with a sign-in through the dialog', async () => {
     await page.goto(
       Web.url({
+        ...(expiry ? { expiry } : {}),
         message,
         path: Apps.web.paths.wagmi,
         ...(plugin ? { plugin: '1' } : {}),
@@ -64,6 +72,8 @@ declare namespace connect {
     code: Playwright.Code
     /** The address to sign in. */
     email: string
+    /** The expiry of the access key, such as `15s`. Defaults to a day. */
+    expiry?: string | undefined
     /** Whether the page's config is the `wagmi` plugin's. Defaults to the connector's. */
     plugin?: boolean | undefined
     /** Whether the config also holds the second node's chain. Defaults to `false`. */
@@ -225,6 +235,80 @@ test.describe('wagmi', () => {
           value: null,
         })
         await capture('disconnected after a reload')
+      })
+    })
+
+    test('renews a stored session whose access key expired at a return to the page, and connects with no sign-in', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
+      const account = await connect(page, {
+        capture,
+        code,
+        email,
+        expiry: '15s',
+      })
+      const before = (await Playwright.run(page, { name: 'Session' })).value
+      const url = page.url()
+
+      await test.step('leaves the page, and waits for the expiry of the access key', async () => {
+        // A returning user closed the page before the expiry, so wagmi's storage keeps the
+        // connection.
+        await page.goto('about:blank')
+        await expect
+          .poll(() => Date.now() / 1000 > before.key.expiry, {
+            timeout: 30_000,
+          })
+          .toBe(true)
+        await capture('expired')
+      })
+
+      await test.step('renews the access key at the return, with one authorization and no dialog', async () => {
+        const requests: string[] = []
+        page.on('request', (request) => {
+          const url = new URL(request.url())
+          if (
+            url.origin === new URL(TempoId.url).origin &&
+            request.method() === 'POST'
+          )
+            requests.push(`POST ${url.pathname}`)
+        })
+        // Records each status that the page renders, from its first render.
+        await page.addInitScript(() => {
+          const statuses: string[] = []
+          Object.assign(window, { statuses })
+          new MutationObserver(() => {
+            const text = document.querySelector('#status')?.textContent
+            if (text && statuses.at(-1) !== text) statuses.push(text)
+          }).observe(document, {
+            characterData: true,
+            childList: true,
+            subtree: true,
+          })
+        })
+        await page.goto(url)
+
+        await expect(status(page)).toHaveText('connected')
+        await expect(page.locator('#account')).toHaveText(account)
+        const after = (await Playwright.run(page, { name: 'Session' })).value
+        expect(after.key.id).not.toBe(before.key.id)
+        expect(
+          await page.evaluate(
+            () => (window as unknown as { statuses: string[] }).statuses,
+          ),
+        ).toEqual(['reconnecting', 'connected'])
+        await Playwright.uncovered(page)
+        // The revocation of the expired session's refresh token runs beside the renewal, in no
+        // order.
+        await expect.poll(() => requests).toContain('POST /oauth2/revoke')
+        expect(requests.toSorted()).toEqual([
+          'POST /oauth2/revoke',
+          'POST /v1/authorize',
+        ])
+        await capture('renewed')
       })
     })
 
