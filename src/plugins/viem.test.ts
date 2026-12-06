@@ -2,7 +2,8 @@
  * Runs the `viem` plugin without a server: the account of the default client before and after the
  * instance reads its saved session, an action held across `switchChain`, the access token that
  * the relay route receives, the access token of the owner's account read during a refresh, the
- * passkey owner of a coordinated transaction, the machine of a retry's screen, and the machine of the hold of a registration.
+ * passkey owner of a coordinated transaction, the hold of a registration across two instances on one
+ * shared store, the machine of a retry's screen, and the machine of the hold of a registration.
  * @module
  */
 import * as Fs from 'node:fs/promises'
@@ -230,7 +231,9 @@ describe('viem', () => {
 
   test('holds the first fill of an access key, which carries its authorization, across two instances on one shared store, such as two runs of a CLI on `Store.file`, until its transaction lands', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
-    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
     const path = Path.join(directory, 'store.json')
     const owner = Secp256k1.randomPrivateKey()
     const log: string[] = []
@@ -240,95 +243,14 @@ describe('viem', () => {
     const landed = new Promise<void>((resolve) => {
       land = resolve
     })
-    const create = (name: 'a' | 'b') => {
-      // Each instance holds its own handle on the file, as a process does.
-      const store = File.create(path)
-      return Accounts.create({
-        chain: 42431,
-        clientId: 'https://app.example.com',
-        plugins: [
-          dialog({ privateKey: owner }),
-          viem({
-            retry: false,
-            transport: custom({
-              async request(args: { method: string; params?: unknown }) {
-                const [first] = (args.params ?? []) as readonly unknown[]
-                if (args.method === 'eth_chainId') return '0xa5bf'
-                if (args.method === 'eth_fillTransaction') {
-                  const request = first as Record<string, unknown>
-                  log.push(
-                    `${name}:fill:${request.keyAuthorization ? 'authorization' : 'none'}`,
-                  )
-                  return {
-                    raw: '0x',
-                    tx: {
-                      ...request,
-                      chainId: '0xa5bf',
-                      gas: '0x186a0',
-                      maxFeePerGas: '0x3b9aca00',
-                      maxPriorityFeePerGas: '0x1',
-                      nonce: request.nonce ?? '0x7',
-                      nonceKey: request.nonceKey ?? '0x0',
-                      type: '0x76',
-                    },
-                  }
-                }
-                if (args.method === 'eth_sendRawTransactionSync') {
-                  const envelope = TxEnvelopeTempo.deserialize(
-                    first as TxEnvelopeTempo.Serialized,
-                  )
-                  log.push(`${name}:send`)
-                  if (name === 'a') await landed
-                  const hash = `0x${'11'.repeat(32)}`
-                  return {
-                    blockHash: `0x${'22'.repeat(32)}`,
-                    blockNumber: '0x1',
-                    contractAddress: null,
-                    cumulativeGasUsed: '0x5208',
-                    effectiveGasPrice: '0x1',
-                    from: (
-                      envelope.signature as
-                        | { userAddress?: string | undefined }
-                        | undefined
-                    )?.userAddress,
-                    gasUsed: '0x5208',
-                    logs: [],
-                    logsBloom: `0x${'00'.repeat(256)}`,
-                    status: '0x1',
-                    to: '0x00000000000000000000000000000000000000aa',
-                    transactionHash: hash,
-                    transactionIndex: '0x0',
-                    type: '0x76',
-                  }
-                }
-                throw new Error(`Unexpected request: ${args.method}`)
-              },
-            }),
-          }),
-        ],
-        // The store records each lock of a registration's hold that its instance takes.
-        store: Store.from({
-          ...store,
-          lock: (key, fn) => {
-            if (key.endsWith(':hold')) log.push(`${name}:lock`)
-            return store.lock!(key, fn)
-          },
-        }),
-        url: 'http://127.0.0.1:9',
-      })
-    }
-    const a = create('a')
+    const a = sharedInstance({ landed, log, name: 'a', owner, path })
     await a.dialog.signIn()
-    const b = create('b')
+    const b = sharedInstance({ log, name: 'b', owner, path })
     await b.session.get()
-    const calls = [
-      { data: '0x', to: '0x00000000000000000000000000000000000000aa' },
-    ] as const
-    const feeToken = '0x20c0000000000000000000000000000000000001'
 
-    const first = a.viem.sendTransactionSync({ calls, feeToken })
+    const first = a.viem.sendTransactionSync(transaction)
     await expect.poll(() => log.includes('a:send')).toBe(true)
-    const second = b.viem.sendTransactionSync({ calls, feeToken })
+    const second = b.viem.sendTransactionSync(transaction)
     await expect
       .poll(() => log.some((entry) => entry.startsWith('b:')))
       .toBe(true)
@@ -341,11 +263,66 @@ describe('viem', () => {
         "a:fill:authorization",
         "a:send",
         "b:lock",
+        "a:receipt",
         "b:fill:authorization",
         "b:send",
+        "b:receipt",
       ]
     `)
   })
+
+  test('sends the first transaction of an access key once the wait for the lock of its registration ends, while a stopped process holds the lock', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const path = Path.join(directory, 'store.json')
+    const owner = Secp256k1.randomPrivateKey()
+    const log: string[] = []
+    const accounts = sharedInstance({ log, name: 'a', owner, path })
+    await accounts.dialog.signIn()
+    const { accessKey } = (await accounts.session.get())!
+    const address = KeyAuthorization.fromRpc(
+      accessKey!.keyAuthorization,
+    ).address
+    const name = `tempo-id:registered:${JSON.stringify([42431, accessKey!.account.toLowerCase(), address.toLowerCase()])}`
+    // Another process holds the lock of the registration, and stops before it ends the lock.
+    let stop = () => {}
+    const stopped = new Promise<void>((resolve) => {
+      stop = resolve
+    })
+    let held: Promise<unknown> = Promise.resolve()
+    const holding = new Promise<void>((resolve) => {
+      held = File.create(path).lock!(`${name}:hold`, () => {
+        resolve()
+        return stopped
+      })
+    })
+    onTestFinished(async () => {
+      stop()
+      await held
+    })
+    await holding
+
+    const start = Date.now()
+    await accounts.viem.sendTransactionSync(transaction)
+    const waited = Date.now() - start
+    stop()
+    await held
+
+    expect({ log, waited: waited >= 5_000 && waited < 10_000 })
+      .toMatchInlineSnapshot(`
+        {
+          "log": [
+            "a:lock",
+            "a:fill:authorization",
+            "a:send",
+            "a:receipt",
+          ],
+          "waited": true,
+        }
+      `)
+  }, 20_000)
 
   test('rejects a retry with RetryAccountError, and starts no device grant, when the session changes to another user before the fix reads it', async () => {
     const store = Store.memory()
@@ -3387,4 +3364,99 @@ function relayRoute() {
       return Response.json({ id: body.id, jsonrpc: '2.0', result: {} })
     }) as typeof globalThis.fetch,
   }
+}
+
+/** A transaction of one call, which pays its fee in a token that the transport of `sharedInstance` accepts. */
+const transaction = {
+  calls: [{ data: '0x', to: '0x00000000000000000000000000000000000000aa' }],
+  feeToken: '0x20c0000000000000000000000000000000000001',
+} as const
+
+/**
+ * Returns an instance of one process on the `Store.file` at `path`, with its own handle on the
+ * file, signed in by `owner`. Its transport records each fill, send, and receipt in `log`, and
+ * holds the receipt until `landed` resolves. Its store records each lock of a registration's hold.
+ */
+function sharedInstance(options: {
+  landed?: Promise<void> | undefined
+  log: string[]
+  name: string
+  owner: `0x${string}`
+  path: string
+}) {
+  const { landed, log, name, owner, path } = options
+  const store = File.create(path)
+  return Accounts.create({
+    chain: 42431,
+    clientId: 'https://app.example.com',
+    plugins: [
+      dialog({ privateKey: owner }),
+      viem({
+        retry: false,
+        transport: custom({
+          async request(args: { method: string; params?: unknown }) {
+            const [first] = (args.params ?? []) as readonly unknown[]
+            if (args.method === 'eth_chainId') return '0xa5bf'
+            if (args.method === 'eth_fillTransaction') {
+              const request = first as Record<string, unknown>
+              log.push(
+                `${name}:fill:${request.keyAuthorization ? 'authorization' : 'none'}`,
+              )
+              return {
+                raw: '0x',
+                tx: {
+                  ...request,
+                  chainId: '0xa5bf',
+                  gas: '0x186a0',
+                  maxFeePerGas: '0x3b9aca00',
+                  maxPriorityFeePerGas: '0x1',
+                  nonce: request.nonce ?? '0x7',
+                  nonceKey: request.nonceKey ?? '0x0',
+                  type: '0x76',
+                },
+              }
+            }
+            if (args.method === 'eth_sendRawTransactionSync') {
+              const envelope = TxEnvelopeTempo.deserialize(
+                first as TxEnvelopeTempo.Serialized,
+              )
+              log.push(`${name}:send`)
+              await landed
+              log.push(`${name}:receipt`)
+              const hash = `0x${'11'.repeat(32)}`
+              return {
+                blockHash: `0x${'22'.repeat(32)}`,
+                blockNumber: '0x1',
+                contractAddress: null,
+                cumulativeGasUsed: '0x5208',
+                effectiveGasPrice: '0x1',
+                from: (
+                  envelope.signature as
+                    | { userAddress?: string | undefined }
+                    | undefined
+                )?.userAddress,
+                gasUsed: '0x5208',
+                logs: [],
+                logsBloom: `0x${'00'.repeat(256)}`,
+                status: '0x1',
+                to: '0x00000000000000000000000000000000000000aa',
+                transactionHash: hash,
+                transactionIndex: '0x0',
+                type: '0x76',
+              }
+            }
+            throw new Error(`Unexpected request: ${args.method}`)
+          },
+        }),
+      }),
+    ],
+    store: Store.from({
+      ...store,
+      lock: (key, fn) => {
+        if (key.endsWith(':hold')) log.push(`${name}:lock`)
+        return store.lock!(key, fn)
+      },
+    }),
+    url: 'http://127.0.0.1:9',
+  })
 }

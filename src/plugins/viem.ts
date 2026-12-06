@@ -860,25 +860,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
       async function hold(name: string) {
-        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
-        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
-        // authorization before either lands, and drops the second transaction, whose send then
-        // waits until it times out. So the hold also takes the store's lock of the registration,
-        // which ends with the hold. A failed lock holds nothing, as without a lock.
-        const shared = store()
-        const release =
-          shared?.lock && !shared.local
-            ? await new Promise<() => void>((resolve) => {
-                let end = () => {}
-                const ended = new Promise<void>((resolve) => {
-                  end = resolve
-                })
-                shared.lock!(`${name}:hold`, async () => {
-                  resolve(end)
-                  await ended
-                }).catch(() => resolve(() => {}))
-              })
-            : undefined
         const actor =
           filling.get(name) ??
           createActor(machines.hold, { clock: unrefClock }).start()
@@ -886,23 +867,67 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         if (!filling.has(name) && filling.size >= registeredLimit)
           filling.delete(filling.keys().next().value!)
         filling.set(name, actor)
-        // Waiting fills wake in turn, and the first takes the hold, so the others wait again. The
-        // hold's own timer keeps no process alive, so the timeout of the wait does, and the hold
-        // expires before it ends.
-        while (!machines.free(actor.getSnapshot()))
-          await waitFor(actor, machines.free, { timeout: turnLimit }).catch(
-            () => undefined,
-          )
-        actor.send({ type: 'fill.start' })
-        // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
-        const { holds } = actor.getSnapshot().context
-        // Each state of a hold ends at a timer, so the store's lock ends within the hold's limits.
-        if (release) void waitFor(actor, machines.free).then(release, release)
-        return {
-          hold: holds,
-          settle: (type: 'fill.done' | 'fill.refused') =>
-            actor.send({ hold: holds, type }),
+        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
+        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
+        // authorization before either lands, and drops the second transaction, whose send then
+        // waits until it times out. So the hold also takes the store's lock of the registration,
+        // which ends with the hold.
+        const shared = store()
+        const locks = shared?.lock && !shared.local ? shared.lock : undefined
+        for (;;) {
+          // Waiting fills of this instance wait for its hold in memory, and the first takes it, so
+          // only a fill that finds the hold free waits for the store's lock. The hold's own timer
+          // keeps no process alive, so the timeout of the wait does, and the hold expires before
+          // it ends.
+          while (!machines.free(actor.getSnapshot()))
+            await waitFor(actor, machines.free, { timeout: turnLimit }).catch(
+              () => undefined,
+            )
+          const release = locks ? await lock(locks, `${name}:hold`) : undefined
+          // Another fill of this instance took the hold during the wait for the lock, so the fill
+          // waits for it again.
+          if (!machines.free(actor.getSnapshot())) {
+            release?.()
+            continue
+          }
+          actor.send({ type: 'fill.start' })
+          // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
+          const { holds } = actor.getSnapshot().context
+          // Each state of a hold ends at a timer, so the store's lock ends within the hold's limits.
+          if (release) void waitFor(actor, machines.free).then(release, release)
+          return {
+            hold: holds,
+            settle: (type: 'fill.done' | 'fill.refused') =>
+              actor.send({ hold: holds, type }),
+          }
         }
+      }
+
+      /**
+       * Takes the store's lock `key` with `locks`, and returns the function that ends it. The wait
+       * lasts at most {@link turnLimit}, as the hold does, so a lock that a stopped process never
+       * ends delays a fill by at most that. A lock taken after the wait ended, or a failed lock,
+       * holds nothing, as without a lock.
+       */
+      function lock(locks: NonNullable<Store['lock']>, key: string) {
+        return new Promise<() => void>((resolve) => {
+          let end = () => {}
+          const ended = new Promise<void>((resolve) => {
+            end = resolve
+          })
+          const timer = setTimeout(() => {
+            end()
+            resolve(() => {})
+          }, turnLimit)
+          locks(key, async () => {
+            clearTimeout(timer)
+            resolve(end)
+            await ended
+          }).catch(() => {
+            clearTimeout(timer)
+            resolve(() => {})
+          })
+        })
       }
 
       /**
