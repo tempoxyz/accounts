@@ -1512,9 +1512,11 @@ export type Accounts<
        * as one that started beside the request, the call sends its tokens, and rotates the refresh
        * token no more. Tempo ID did not issue those tokens since the refusal, so if the API refuses
        * them too, the call refreshes once more, and sends the request again. Without a readable
-       * challenge that holds an `error`, a JSON body whose
-       * `error` is `invalid_token` refreshes them too. Examples are an access token
-       * that expired at the API first, or a Tempo ID session that ended elsewhere.
+       * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refreshes them
+       * too. Examples are an access token that expired at the API first, or a Tempo ID session that
+       * ended elsewhere. If the API refuses the new access token too, such as an API of another
+       * audience, later calls to that URL's origin and path with that access token return the
+       * refusal with no refresh, until the API accepts the token.
        *
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
        * A stream body returns the first response after the refresh, so the next call sends the new
@@ -1628,6 +1630,8 @@ export type Accounts<
        * also in other tabs, send one request, and each returns the same session, unless its access
        * token expired while the call waited. A sign-out during the refresh, also in another tab,
        * makes it return `undefined` and revoke the new tokens, so the status stays `signedOut`.
+       * If the session's access keys expire during the refresh, the session empties for renewal,
+       * the new refresh token is revoked, and the call returns `undefined`.
        *
        * @throws {RequestError} When the token endpoint refuses the request:
        *   - `invalid_grant`: The refresh token was revoked, expired, or used more than 30 seconds
@@ -1794,7 +1798,10 @@ export type Accounts<
      * on the selected chain reads its account there before the selection, with the session's access
      * token, since an account's owners, and its address, can differ by chain. A third-party client ID,
      * such as an origin, sends no read, since Tempo ID returns the account only to a first-party app. A failed read rejects
-     * with its error, and selects nothing. A sign-in that a switch overtook keeps its access key in
+     * with its error, and selects nothing. If Tempo ID refuses the session's live access token with
+     * `invalid_token`, and the token targets Tempo ID alone, the call refreshes the tokens once and
+     * reads again. If Tempo ID refuses the refresh token too, the session ends, and the status is
+     * `signedOut`. A sign-in that a switch overtook keeps its access key in
      * `accessKeys`, and drops an account without one. A sign-in whose `accessKey` names another
      * chain on purpose keeps that access key as `accessKey`. If a stored selection no longer
      * restores, such as after `chains` narrows, the restored session uses its access key on the
@@ -1824,6 +1831,15 @@ export type Accounts<
      *
      * @throws {ChainInvalidError} For a chain ID outside the instance's `chains`. The call selects
      *   nothing.
+     * @throws {SignedOutError} When Tempo ID refuses the session's access token and its refresh
+     *   token (with the refresh's `RequestError` as `cause`), when the session ends during the
+     *   refresh (with the read's refusal as `cause`), when another call replaces the refused
+     *   token with an expiring one and the session holds no refresh token (with `expired: true`),
+     *   or when another user signs in during the refresh.
+     * @throws {RequestError} When Tempo ID refuses the account read (including `invalid_token`
+     *   when the session holds no refresh token, the token targets an external `resource`, or the
+     *   renewed token does not replace it), or when the refresh after `invalid_token` fails
+     *   without ending the session, with the refresh's error as `session.refresh` throws it.
      *
      * @example
      * ```ts
@@ -2223,6 +2239,9 @@ export function create<
       discardPay()
       for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     },
+    onUnanswered(error) {
+      if (typeof error === 'object' && error) unanswered.add(error)
+    },
     // The revocation ends the app's session, and keeps the user's Tempo ID session unless `logout`.
     // It runs before the logout, since a revocation of a token that the logout already revoked
     // counts as a reuse, which revokes the app's tokens of the user's other sessions. A refused
@@ -2479,6 +2498,10 @@ export function create<
   // The DPoP nonce of each API that `session.fetch` calls, by origin, so a later request sends it
   // in its first proof.
   const nonces = new Map<string, string>()
+  // The access token that each API refused after the refresh of its own refusal, by origin and
+  // path, so `session.fetch` refreshes no more for that token at that API. Another API's refusal of
+  // the token still refreshes it, and the API's success with it clears it.
+  const refused = Api.refusals()
   // The `session.get` call with `reauthorize: true` in progress, which every overlapping call
   // with `reauthorize: true` awaits, so a page that restores from two places sends one authorization.
   let restoring: Promise<Session.Any | undefined> | undefined
@@ -3809,6 +3832,10 @@ export function create<
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
         const subject = Session.subject(initial.session)
+        // A relative URL resolves against the page once, so the request, its resend and the key of
+        // its API name one URL, also when the page changes its path during the call.
+        const request = { ...parameters, url: pinned(parameters.url) }
+        const key = apiOf(request.url)
         /**
          * Refreshes after the API refused `options.token`, which the request read at
          * `options.requestedAt`, and sends the request again with the new token. Returns `response`
@@ -3832,66 +3859,75 @@ export function create<
           if (!current?.refreshToken) return response
           // Whether the refresh returned tokens that Tempo ID did not issue since the refusal.
           let adopted = false
-          // At the first refusal, the refresh beside the request replaces the refused token too,
-          // so the call waits for it, and a failed one sends no second refresh. A refresh beside it
-          // that replaced no token, such as one whose locked read found the token outside its
-          // margin, leaves the call to refresh.
-          let waited = false
-          if (
-            beside &&
-            !options.last &&
-            options.token === token &&
-            current.accessToken === options.token
-          ) {
-            const failed = await until(
-              beside.then(
-                () => false,
-                () => true,
-              ),
-            )
-            if (
-              failed &&
-              context.session.get()?.accessToken === options.token
-            ) {
-              // Another context can save new tokens while the refresh fails, so the call reads
-              // the store before it gives up on the refused token. An adopted session of another
-              // user runs the plugins' sign-in hooks, as a restore does. A stored token that
-              // another DPoP key binds cannot authenticate the resend, so the call returns the
-              // response.
-              const stored = await until(
-                context.session.reload({ hooks: true }).catch(() => undefined),
+          // Whether this call's refresh supplied the resend's token. A token that a refresh beside
+          // the call supplied, or that the refresh adopted, never records a refusal, so a later
+          // refusal of it still refreshes, and a session that ended in between signs out.
+          let refreshed = false
+          if (current.accessToken === options.token) {
+            // An API that refused the token of a refresh refuses each token of the session, such as
+            // an API of another audience, so the call refreshes no more for that API until the
+            // token changes. A response that followed a redirect came from another API, so it
+            // refreshes.
+            if (reached(response, key) && refused.refuses(key, options.token))
+              return response
+            // At the first refusal, the refresh beside the request replaces the refused token too,
+            // so the call waits for it, and a failed one sends no second refresh. A refresh beside
+            // it that replaced no token, such as one whose locked read found the token outside its
+            // margin, leaves the call to refresh.
+            if (beside && !options.last && options.token === token) {
+              const failed = await until(
+                beside.then(
+                  () => false,
+                  () => true,
+                ),
               )
-              if (!stored?.accessToken || stored.accessToken === options.token)
-                return response
-              if (Api.unbound(config, { accessToken: stored.accessToken }))
-                return response
-              // Tempo ID did not issue the stored tokens since the refusal.
-              adopted = true
+              if (
+                failed &&
+                context.session.get()?.accessToken === options.token
+              ) {
+                // Another context can save new tokens while the refresh fails, so the call reads
+                // the store before it gives up on the refused token. An adopted session of another
+                // user runs the plugins' sign-in hooks, as a restore does. A stored token that
+                // another DPoP key binds cannot authenticate the resend, so the call returns the
+                // response.
+                const stored = await until(
+                  context.session
+                    .reload({ hooks: true })
+                    .catch(() => undefined),
+                )
+                if (
+                  !stored?.accessToken ||
+                  stored.accessToken === options.token ||
+                  Api.unbound(config, { accessToken: stored.accessToken })
+                )
+                  return response
+                // Tempo ID did not issue the stored tokens since the refusal.
+                adopted = true
+              }
             }
-            waited = context.session.get()?.accessToken !== options.token
-          }
-          if (!waited && context.session.get()?.accessToken === options.token) {
-            // A refused refresh token ends the session, and the call returns the response. A
-            // refresh that started beside the request, such as for an access token that expires
-            // within 30 seconds, can hold new tokens before the instance does. The refresh under
-            // the lock then reads them, and rotates the refresh token no more.
-            const recovery = await until(
-              recover({
-                last: options.last,
-                refusedToken: options.token,
-                requestedAt: options.requestedAt,
-              }).catch(() => undefined),
-            )
-            if (!recovery) return response
-            adopted = !recovery.received
+            if (context.session.get()?.accessToken === options.token) {
+              // A refused refresh token ends the session, and the call returns the response. A
+              // refresh that started beside the request can hold new tokens before the instance
+              // does. The refresh under the lock then reads them, and rotates the refresh token no
+              // more.
+              const recovery = await until(
+                recover({
+                  last: options.last,
+                  refusedToken: options.token,
+                  requestedAt: options.requestedAt,
+                }).catch(() => undefined),
+              )
+              if (!recovery) return response
+              adopted = !recovery.received
+              refreshed = recovery.received
+            }
           }
           // Another call replaced the refused token already. Tokens that its refresh adopted refresh
           // once more at a refusal, as after this call's own.
-          else if (!waited && current.accessToken !== options.token)
-            adopted = current.accessToken === adoption
+          else adopted = current.accessToken === adoption
           // A stream body reads once, so the call returns the response. The refresh still ran, so
           // the next call sends the new token, and a refused refresh token ends the session.
-          if (!Api.resendable(parameters.init?.body)) return response
+          if (!Api.resendable(request.init?.body)) return response
           // The resend takes the token of the session that the subject and audience checks read, so
           // a sign-in of another user or for another resource during the call never authenticates
           // the request.
@@ -3907,27 +3943,71 @@ export function create<
           // When the resend read its token, for the refresh after a refusal of it.
           const renewedAt = Date.now()
           await response.body?.cancel()
+          // The check of this call's own refresh starts before the resend, so a success of the API
+          // with the token while the resend waits ends it unrecorded. A token that another call
+          // replaced during the cancel starts no check, so it never replaces the record of the
+          // newer token.
+          const finish =
+            refreshed && context.session.get()?.accessToken === renewed
+              ? refused.check(key, renewed)
+              : undefined
           const resent = await Actions.fetch(config, {
-            ...parameters,
+            ...request,
             accessToken: renewed,
             nonces,
+          }).catch((error) => {
+            finish?.(false)
+            throw error
           })
-          if (options.last || !adopted) return resent
-          if (!(await until(Api.refusesToken(resent)))) return resent
-          return await resend(resent, {
-            last: true,
-            requestedAt: renewedAt,
-            token: renewed,
-          })
+          // A success of the resend is the API's acceptance of the token, as for the first
+          // response.
+          if (resent.ok && reached(resent, key)) refused.accepted(key, renewed)
+          if (adopted && !options.last) {
+            finish?.(false)
+            if (!(await until(Api.refusesToken(resent)))) return resent
+            return await resend(resent, {
+              last: true,
+              requestedAt: renewedAt,
+              token: renewed,
+            })
+          }
+          // A resend that followed a redirect names the refusal of another API, so only the API of
+          // the URL records it, and a resend whose token another call replaced records nothing, so
+          // it never replaces the record of the new token. The check clones the body before the
+          // call returns and reads the clone after, so a slow body never delays the response. A
+          // late check records nothing once another call replaced its token, or the API accepted
+          // it.
+          if (
+            !finish ||
+            resent.status !== 401 ||
+            !reached(resent, key) ||
+            context.session.get()?.accessToken !== renewed
+          ) {
+            finish?.(false)
+            return resent
+          }
+          void Api.refusesToken(resent).then(
+            (refuses) =>
+              finish(refuses && context.session.get()?.accessToken === renewed),
+            () => finish(false),
+          )
+          return resent
         }
 
         const response = await Actions.fetch(config, {
-          ...parameters,
+          ...request,
           accessToken: token,
           nonces,
         })
         // An abort during the read of a slow body rejects at once, as the waits above do.
-        if (!(await until(Api.refusesToken(response)))) return response
+        if (!(await until(Api.refusesToken(response)))) {
+          // An API that accepts the token now refreshes again at its next refusal of it, and a check
+          // of an earlier refusal that ends after this success records nothing. Only a success
+          // counts as acceptance, since an outage such as a 503 says nothing of the token.
+          if (response.ok && reached(response, key))
+            refused.accepted(key, token)
+          return response
+        }
         return await resend(response, { requestedAt, token })
       },
       get: (parameters: Core.getSession.Parameters | Request = {}) => {
@@ -4160,7 +4240,7 @@ export function create<
         if (!latest || Session.guest(latest) || !keeps(latest)) return
         if (stored !== chainId) return
         await session
-          .change({ hold, update: true })
+          .change({ hold, locked: true, update: true })
           .commit({ ...latest, account })
       })
       .catch(() => undefined)
@@ -4211,7 +4291,7 @@ export function create<
         )
           return
         await session
-          .change({ hold, update: true })
+          .change({ hold, locked: true, update: true })
           .commit({ ...latest, account })
       })
     })().catch(() => undefined)
@@ -4249,13 +4329,87 @@ export function create<
           // A session that signed in without a Tempo Account holds none to read.
           withAccount(held)
             ? await (async () => {
-                const token = await accessToken()
+                const token = await accessTokenFor(held)
                 const Core = await loadCore().catch((error: unknown) =>
                   Api.unloaded(error, { noun: 'account read' }),
                 )
-                return await Core.getAccount(context, {
-                  accessToken: token,
-                  chainId,
+                const subject = Session.subject(held)
+                const read = (accessToken: string) =>
+                  Core.getAccount(context, {
+                    accessToken,
+                    chainId,
+                  })
+                return await read(token).catch(async (error: unknown) => {
+                  // Tempo ID refuses a live access token when the device clock lags or the user's
+                  // Tempo ID session ended elsewhere. One refresh separates the two cases, as
+                  // `account.get` does.
+                  if (
+                    !(error instanceof RequestError) ||
+                    error.reason !== 'invalid_token'
+                  )
+                    throw error
+                  const current = context.session.get()
+                  const ended = await (async () => {
+                    if (!current) return { cause: error }
+                    if (Session.subject(current) !== subject)
+                      throw new SignedOutError()
+                    // A token issued for an external resource is always refused on Tempo ID's own
+                    // routes, and a refreshed token keeps the same audience. Reload the store first
+                    // so a Tempo ID session that another context saved for the same user can still
+                    // replace it.
+                    if (
+                      current.accessToken &&
+                      Api.grant(config, current.accessToken).resource
+                    ) {
+                      const latest = await context.session
+                        .reload({ hooks: true })
+                        .catch(() => current)
+                      if (!latest) return { cause: error }
+                      if (Session.subject(latest) !== subject)
+                        throw new SignedOutError()
+                      if (!latest.accessToken || latest.accessToken === token)
+                        throw error
+                      if (Api.grant(config, latest.accessToken).resource)
+                        throw error
+                      if (
+                        latest.expiresAt === undefined ||
+                        latest.expiresAt - 5_000 > Date.now()
+                      )
+                        return undefined
+                      if (!latest.refreshToken)
+                        throw new SignedOutError({ expired: true })
+                    } else if (current.accessToken !== token) {
+                      if (current.expiresAt === undefined) return undefined
+                      if (current.expiresAt - 5_000 > Date.now())
+                        return undefined
+                      if (!current.refreshToken)
+                        throw new SignedOutError({ expired: true })
+                    } else if (!current.refreshToken) {
+                      throw error
+                    }
+                    const refusal = await refresh().then(
+                      () => undefined,
+                      (refusal: unknown) => refusal,
+                    )
+                    if (refusal === undefined)
+                      return context.session.get()
+                        ? undefined
+                        : { cause: error }
+                    if (!endedBy(refusal)) throw refusal
+                    return { cause: refusal }
+                  })()
+                  if (ended) throw new SignedOutError(ended)
+                  const latest = context.session.get()
+                  if (!latest || Session.subject(latest) !== subject)
+                    throw new SignedOutError()
+                  const renewed = latest.accessToken
+                  if (
+                    !renewed ||
+                    renewed === token ||
+                    Api.grant(config, renewed).resource
+                  )
+                    throw error
+                  return await read(renewed)
                 })
               })()
             : undefined
@@ -4289,14 +4443,26 @@ export function create<
             })()
             if (next === latest) return
             await session
-              .change({ hold, update: true })
+              .change({ hold, locked: true, update: true })
               .commit(next)
               .catch(async (error: unknown) => {
                 // A session that replaced the moved one during the save, such as a sign-in, holds
-                // the selected chain, so the selection stays with it.
+                // the selected chain, so the selection stays with it. An expired-update commit
+                // moves the session to `renewing` before its failed empty write, which still rolls
+                // back the selection.
                 const current = session.get()
+                if (!current) {
+                  const renewing = session.renewing()
+                  if (
+                    renewing &&
+                    renewing.accessToken === next.accessToken &&
+                    renewing.accessKey?.keyAuthorization.keyId ===
+                      next.accessKey?.keyAuthorization.keyId
+                  )
+                    throw error
+                  return
+                }
                 if (
-                  !current ||
                   current.accessToken !== next.accessToken ||
                   current.accessKey?.keyAuthorization.keyId !==
                     next.accessKey?.keyAuthorization.keyId
@@ -4305,7 +4471,7 @@ export function create<
                 // The commit sets the moved session before its save, so the instance takes the
                 // earlier session back, beside the earlier selection.
                 await session
-                  .change({ hold, update: true })
+                  .change({ hold, locked: true, update: true })
                   .commit(latest)
                   .catch(() => undefined)
                 throw error
@@ -4763,6 +4929,73 @@ const reserved = new Set([
   'signOut',
   'switchChain',
 ])
+
+/**
+ * The origin and path of a `session.fetch` URL, which key the access tokens that each API refused.
+ * A relative or malformed URL resolves against the page. Outside a page, such a URL keys as empty, as
+ * its request throws before it reaches an API.
+ */
+function apiOf(url: string | URL): string {
+  // One origin can serve APIs of several audiences on its paths, so the path keys them apart.
+  const key = (parsed: URL) => `${parsed.origin}${parsed.pathname}`
+  // As the fetch action reads it, a URL with a scheme parses alone, so a URL such as
+  // `https:api.example.com` names its own host, not the page's. As the URL parser does, the check
+  // drops every tab and newline, and skips leading C0 controls and spaces.
+  const text = String(url).replace(/[\t\n\r]/g, '')
+  let index = 0
+  while (text.charCodeAt(index) <= 0x20) index++
+  const page = () => {
+    try {
+      // The getter of `location` throws in Deno without `--location`.
+      return globalThis.location?.href
+    } catch {
+      return undefined
+    }
+  }
+  try {
+    if (/^[a-z][a-z\d+.-]*:/i.test(text.slice(index))) return key(new URL(url))
+  } catch {
+    // A malformed URL with a scheme resolves against the page, as the fetch action resolves it.
+  }
+  try {
+    return key(new URL(url, page()))
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Returns whether `response` came from the API of `key`, and not from a redirect to another URL.
+ * React Native's fetch never sets `redirected`, so the URL of the response, when it has one, names
+ * the API too.
+ */
+function reached(response: Response, key: string): boolean {
+  if (response.redirected) return false
+  return !response.url || apiOf(response.url) === key
+}
+
+/**
+ * Returns `url` resolved as the fetch action resolves it: a URL with a scheme alone, and a relative
+ * URL against the page. Outside a page, or when it does not resolve, returns `url` for the fetch
+ * action to read.
+ */
+function pinned(url: string | URL): string | URL {
+  const text = String(url).replace(/[\t\n\r]/g, '')
+  let index = 0
+  while (text.charCodeAt(index) <= 0x20) index++
+  try {
+    if (/^[a-z][a-z\d+.-]*:/i.test(text.slice(index))) return new URL(url).href
+  } catch {
+    // A malformed URL with a scheme resolves against the page, as the fetch action resolves it.
+  }
+  try {
+    // The getter of `location` throws in Deno without `--location`.
+    const base = globalThis.location?.href
+    return base === undefined ? url : new URL(url, base).href
+  } catch {
+    return url
+  }
+}
 
 /**
  * Returns the error of an aborted `signal`: its `reason`, or an `AbortError`. React Native's
