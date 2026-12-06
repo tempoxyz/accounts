@@ -26,11 +26,8 @@ const sites: Readonly<Record<string, string>> = {
 /** Seconds that a handoff's state lasts, as Tempo ID's own state does. */
 const stateLifetime = 60 * 60
 
-/** The number of state cookies that a browser holds at most. */
+/** The number of state cookies that a page's host holds at most. */
 const stateSlots = 8
-
-/** The most states that the page's own state cookie keeps. A start past it drops the oldest. */
-const loginLimit = 4
 
 /**
  * The response header that names the page on Tempo ID where a session that the authorization took
@@ -40,9 +37,6 @@ export const continueHeader = 'tempo-id-continue'
 
 /** The request header in which a page sends the states of its own state cookie to Tempo ID. */
 export const loginHeader = 'tempo-id-login'
-
-/** The path of Tempo ID's handoff finish, the only path that receives a state cookie. */
-const finishPath = '/i/session/handoff/finish'
 
 /**
  * Returns whether a cookie string, such as `document.cookie` or a request's `Cookie` header, holds
@@ -72,13 +66,12 @@ export function hinted(cookie: string) {
 /**
  * Returns a `302` response to Tempo ID's sign-in for a page request without Tempo ID's hint cookies,
  * and `undefined` for any other request. For a Tempo ID with a site proxy, such as `id.tempo.xyz`,
- * the response goes straight to the site's sign-in page and sets a state cookie of the handoff,
- * `__Secure-tempo-id-handoff.<slot>`, on Tempo ID's account hint domain, for the handoff's finish
- * only. A browser holds at most eight such cookies. Any host under that domain can set such a cookie,
- * so Tempo ID keeps the session pending until the page's authorization sends the state from
- * `__Host-tempo-id-login`, a cookie of the page's own host. A server returns it in place of a
- * signed-out page, so the
- * browser loads no page that only leaves. The hint cookies, `tempo-id-signed-in` and
+ * the response goes straight to the site's sign-in page with the digest of a new state, and keeps
+ * the state in `__Host-tempo-id-login.<slot>`, a cookie of the page's own host. Tempo ID keeps the
+ * session pending until the page's authorization sends the state. A host holds at most eight such
+ * cookies. A `returnTo` on another host could not send the state, so it goes through the handoff on
+ * Tempo ID's origin instead. A server returns it in place of a signed-out page, so the browser
+ * loads no page that only leaves. The hint cookies, `tempo-id-signed-in` and
  * `tempo-id-account`, mark a browser with a Tempo ID session, and Tempo ID sets them on its account
  * hint domain, such as `tempo.xyz`. So only a server under that domain calls it.
  *
@@ -118,7 +111,9 @@ export function redirect(request: Request, options: redirect.Options = {}) {
 
   const returnTo = options.returnTo ?? request.url
   const site = sites[issuer.hostname]
-  if (!site)
+  // Only the page's own host reads the state, so a page on another host returns through the
+  // handoff on Tempo ID's origin, which keeps the state there.
+  if (!site || URL.parse(returnTo)?.origin !== page.origin)
     return new Response(null, {
       headers: {
         'cache-control': 'no-store',
@@ -128,9 +123,7 @@ export function redirect(request: Request, options: redirect.Options = {}) {
     })
 
   // Each state takes one of a few cookie slots, picked by its digest, so concurrent sign-ins, such
-  // as one per tab, rarely overwrite another's, and the cookies stay bounded. Only the handoff's
-  // finish receives them. A finish without its state starts the sign-in again.
-  const now = Math.floor(Date.now() / 1000)
+  // as one per tab, rarely overwrite another's, and the cookies stay bounded.
   const state = Base64.fromBytes(crypto.getRandomValues(new Uint8Array(32)), {
     pad: false,
     url: true,
@@ -140,23 +133,26 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   location.searchParams.set('return_to', returnTo)
   // The page carries the state's digest, never the state itself.
   location.searchParams.set('handoff', digest)
-  const domain = issuer.hostname.split('.').slice(1).join('.')
-  // Any host under the domain can set the finish's cookie, so the finish keeps the session pending.
-  // The page proves the state from a cookie of its own host, which the page's script reads.
-  const kept = [...states(request.headers.get('cookie') ?? ''), state]
-  const headers = new Headers({
-    'cache-control': 'no-store',
-    location: location.href,
+  return new Response(null, {
+    headers: {
+      'cache-control': 'no-store',
+      location: location.href,
+      'set-cookie': `${BackendCookie.login}.${Number.parseInt(digest.slice(0, 2), 16) % stateSlots}=${state}; Path=/; Max-Age=${stateLifetime}; Secure; SameSite=Lax`,
+    },
+    status: 302,
   })
-  headers.append(
-    'set-cookie',
-    `${BackendCookie.handoff}.${Number.parseInt(digest.slice(0, 2), 16) % stateSlots}=${state}~${now}; Domain=${domain}; Path=${finishPath}; Max-Age=${stateLifetime}; HttpOnly; Secure; SameSite=Lax`,
-  )
-  headers.append(
-    'set-cookie',
-    `${BackendCookie.login}=${kept.slice(-loginLimit).join('.')}; Path=/; Max-Age=${stateLifetime}; Secure; SameSite=Lax`,
-  )
-  return new Response(null, { headers, status: 302 })
+}
+
+export declare namespace redirect {
+  type Options = {
+    /**
+     * The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's
+     * origin. Defaults to the request's URL.
+     */
+    returnTo?: string | undefined
+    /** Tempo ID's URL, as `url` of `Accounts.create` names it. Defaults to `https://id.tempo.xyz`. */
+    url?: string | undefined
+  }
 }
 
 /**
@@ -178,29 +174,16 @@ export function header(): Record<string, string> {
 }
 
 /**
- * Returns the states of the page's own state cookie in a cookie string, such as `document.cookie`,
- * oldest first. An authorization from the page sends them in {@link loginHeader}.
+ * Returns the states of the page's own state cookies in a cookie string, such as `document.cookie`.
+ * An authorization from the page sends them in {@link loginHeader}.
  */
 export function states(cookie: string) {
-  const entry = cookie
+  return cookie
     .split(';')
     .map((part) => part.trim())
-    .find((part) => part.startsWith(`${BackendCookie.login}=`))
-  return (entry?.slice(BackendCookie.login.length + 1) ?? '')
-    .split('.')
+    .filter((part) => part.startsWith(`${BackendCookie.login}.`))
+    .map((part) => part.slice(part.indexOf('=') + 1))
     .filter((value) => /^[\w-]{43}$/.test(value))
-}
-
-export declare namespace redirect {
-  type Options = {
-    /**
-     * The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's
-     * origin. Defaults to the request's URL.
-     */
-    returnTo?: string | undefined
-    /** Tempo ID's URL, as `url` of `Accounts.create` names it. Defaults to `https://id.tempo.xyz`. */
-    url?: string | undefined
-  }
 }
 
 /**

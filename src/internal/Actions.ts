@@ -138,8 +138,21 @@ export async function authorize<
   })
   // A session that the authorization took from a handoff's finish can continue on Tempo ID first,
   // such as at a new user's wallet step. The page leaves, so the call never settles.
-  const next = response.headers.get(Login.continueHeader)
-  if (next && typeof location !== 'undefined') {
+  // Only a page of Tempo ID's own origin continues it.
+  const next = (() => {
+    const value = response.headers.get(Login.continueHeader)
+    if (!value || typeof location === 'undefined') return undefined
+    try {
+      const url = new URL(value, auth.url)
+      return url.protocol === 'https:' &&
+        url.origin === new URL(auth.url).origin
+        ? url.href
+        : undefined
+    } catch {
+      return undefined
+    }
+  })()
+  if (next) {
     location.replace(next)
     return await new Promise<never>(() => {})
   }

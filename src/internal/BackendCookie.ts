@@ -90,18 +90,10 @@ export declare namespace readsHints {
 }
 
 /**
- * The name prefix of the state cookies of the session handoffs that a first-party app's server starts
- * with `Login.redirect`, on Tempo ID's account hint domain. Each cookie holds one state as
- * `<state>~<issued at, in seconds>`, under `<prefix>.<slot>`, one of eight slots that the state's
- * digest picks.
- * Tempo ID's handoff finish reads them beside its own state cookie.
- */
-export const handoff = '__Secure-tempo-id-handoff'
-
-/**
- * The cookie on the app's own host that holds the states of the handoffs that `Login.redirect`
- * started, joined by `.`. No other host reads or sets it. The page sends them with its
- * authorization, which takes the session that the handoff's finish kept pending.
+ * The name prefix of the cookies on the app's own host that hold the states of the handoffs that
+ * `Login.redirect` started, one under `<prefix>.<slot>`, one of eight slots that the state's digest
+ * picks. No other host reads or sets them. The page sends them with its authorization, which takes
+ * the session that the handoff's finish kept pending.
  */
 export const login = '__Host-tempo-id-login'
 
@@ -139,8 +131,7 @@ const defaultStart = `__Host-${defaultScope.prefix}.`
 /** A cookie's name. */
 export type Name =
   | typeof grant
-  | `${typeof handoff}.${string}`
-  | typeof login
+  | `${typeof login}.${string}`
   | (typeof hints)[number]
   | (typeof names)[keyof typeof names]
   | `${typeof pendingPrefix}${string}`
