@@ -79,6 +79,28 @@ const heldFor = 10_000
 export function dialog<const options extends dialog.Options = {}>(
   options: options = {} as options,
 ) {
+  return create(options)
+}
+
+/**
+ * Pre-computed state handed synchronously from the lazy default-dialog wrapper into the loaded
+ * `dialog` plugin without mutating or cloning the caller's parameters object.
+ */
+export type Handoff = {
+  /** Pre-resolved access key for `signIn`, avoiding re-running an `accessKey` callback. */
+  accessKey?: { value: ReturnType<typeof SignIn.accessKey> } | undefined
+  /** Popup opened synchronously in the user gesture while the default dialog chunk loaded. */
+  reserved?: PopupWindow.Reserved | undefined
+}
+
+/**
+ * Creates the `dialog` plugin with an optional instance-private handoff from the lazy
+ * default-dialog wrapper.
+ */
+export function create<const options extends dialog.Options = {}>(
+  options: options = {} as options,
+  takeHandoff?: () => Handoff | undefined,
+) {
   const { backend, crossOriginOpenerPolicy, par, preload = true } = options
   const popup = options.mode === 'popup'
   // One configuration with `par` for each instance, so its actions and its hooks share the state
@@ -296,24 +318,34 @@ export function dialog<const options extends dialog.Options = {}>(
       async function signIn(
         parameters: dialog.signIn.Parameters<options> = {},
       ): Promise<unknown> {
+        const handoff = takeHandoff?.()
+        const reserved = handoff?.reserved ?? PopupWindow.read(parameters)
+        let handed = false
         if (backend !== undefined) {
-          const { method, mode, signal } = parameters as dialog.signIn.Backend
-          // The sign-in changes the backend's session, so the preload releases its read, and a later
-          // `session` reads it again.
-          preloading.get(context.config)?.send({ type: 'signIn.start' })
-          // The machine cancels each `session` read, and refuses new ones until the sign-in ends.
-          const coordinator = backendOf(context, { backend })
-          coordinator.send({ type: 'signIn.start' })
+          let coordinator: machines.backend.Actor | undefined
           try {
-            return await DialogActions.signIn(config, {
-              backend,
-              crossOriginOpenerPolicy,
-              method,
-              mode: mode ?? (popup ? 'popup' : 'iframe'),
-              signal,
-            })
+            const { method, mode, signal } = parameters as dialog.signIn.Backend
+            // The sign-in changes the backend's session, so the preload releases its read, and a later
+            // `session` reads it again.
+            preloading.get(context.config)?.send({ type: 'signIn.start' })
+            // The machine cancels each `session` read, and refuses new ones until the sign-in ends.
+            coordinator = backendOf(context, { backend })
+            coordinator.send({ type: 'signIn.start' })
+            const next = PopupWindow.attach(
+              {
+                backend,
+                crossOriginOpenerPolicy,
+                method,
+                mode: mode ?? (popup ? 'popup' : 'iframe'),
+                signal,
+              },
+              reserved,
+            )
+            handed = true
+            return await DialogActions.signIn(config, next)
           } finally {
-            coordinator.send({ type: 'signIn.end' })
+            if (!handed) reserved?.popup.close()
+            coordinator?.send({ type: 'signIn.end' })
           }
         }
 
@@ -351,56 +383,68 @@ export function dialog<const options extends dialog.Options = {}>(
           // message arrives after the dialog or the popup opens.
           const source =
             page.challenge === undefined ? context.challenge() : undefined
-          const accessKey = SignIn.accessKey(context, page.accessKey, {
-            challenge: page.challenge !== undefined || source !== undefined,
-          })
+          const accessKey = handoff?.accessKey
+            ? handoff.accessKey.value
+            : SignIn.accessKey(context, page.accessKey, {
+                challenge: page.challenge !== undefined || source !== undefined,
+              })
           let message: string | undefined
-          const result = await DialogActions.signIn(config, {
-            accessKey,
-            challenge: source
-              ? async (signal) =>
-                  (message = await source.message({
-                    chainId: context.config.chainId,
-                    signal,
-                  }))
-              : page.challenge,
-            crossOriginOpenerPolicy,
-            // The plugin's challenge comes from the app's server, so the dialog shows at the click.
-            deferred: source !== undefined,
-            funding: page.funding,
-            // The guest key pair signs a plugin's challenge that accepts it, so an instance with
-            // `guest` offers a guest with it too. Otherwise, the request decides the offer itself.
-            ...(source?.guest ? { guest: true } : {}),
-            loginHint: page.loginHint,
-            mode: page.mode ?? (popup ? 'popup' : 'iframe'),
-            resource: page.resource,
-            // Each ID token needs `openid` and `email`, so the call's scopes add to the instance's,
-            // as the device grant's do.
-            scope:
-              page.scope === undefined
-                ? undefined
-                : [
-                    ...new Set([
-                      ...context.config.scope.split(' '),
-                      ...page.scope.split(' '),
-                    ]),
-                  ]
-                    .filter(Boolean)
-                    .join(' '),
-            // A sign-out cancels only the wait for the approval. Tokens that Tempo ID issued before
-            // it reach the commit, whose cleanup of the overtaken change revokes them.
-            cancel: controller.signal,
-            signal: page.signal,
-          }).catch((error: unknown) => {
-            // A sign-in that a sign-out cancelled received no tokens, and that sign-out ended the
-            // session already, so it fails without the cleanup of an overtaken change, which would
-            // send a second logout after a sign-out with `everywhere`.
-            if (controller.signal.aborted && error === controller.signal.reason)
-              throw error
-            // The user selected "Continue as guest", which issues no tokens.
-            if (SignIn.guestSelected(context, error)) return undefined
-            return change.fail(error)
-          })
+          const next = PopupWindow.attach(
+            {
+              accessKey,
+              challenge: source
+                ? async (signal) =>
+                    (message = await source.message({
+                      chainId: context.config.chainId,
+                      signal,
+                    }))
+                : page.challenge,
+              crossOriginOpenerPolicy,
+              // The plugin's challenge comes from the app's server, so the dialog shows at the click.
+              deferred: source !== undefined,
+              funding: page.funding,
+              // The guest key pair signs a plugin's challenge that accepts it, so an instance with
+              // `guest` offers a guest with it too. Otherwise, the request decides the offer itself.
+              ...(source?.guest ? { guest: true } : {}),
+              loginHint: page.loginHint,
+              mode: page.mode ?? (popup ? 'popup' : 'iframe'),
+              resource: page.resource,
+              // Each ID token needs `openid` and `email`, so the call's scopes add to the instance's,
+              // as the device grant's do.
+              scope:
+                page.scope === undefined
+                  ? undefined
+                  : [
+                      ...new Set([
+                        ...context.config.scope.split(' '),
+                        ...page.scope.split(' '),
+                      ]),
+                    ]
+                      .filter(Boolean)
+                      .join(' '),
+              // A sign-out cancels only the wait for the approval. Tokens that Tempo ID issued before
+              // it reach the commit, whose cleanup of the overtaken change revokes them.
+              cancel: controller.signal,
+              signal: page.signal,
+            },
+            reserved,
+          )
+          handed = true
+          const result = await DialogActions.signIn(config, next).catch(
+            (error: unknown) => {
+              // A sign-in that a sign-out cancelled received no tokens, and that sign-out ended the
+              // session already, so it fails without the cleanup of an overtaken change, which would
+              // send a second logout after a sign-out with `everywhere`.
+              if (
+                controller.signal.aborted &&
+                error === controller.signal.reason
+              )
+                throw error
+              // The user selected "Continue as guest", which issues no tokens.
+              if (SignIn.guestSelected(context, error)) return undefined
+              return change.fail(error)
+            },
+          )
           if (!result)
             return await SignIn.guest(context, {
               // The end of the sign-in aborts a request of the message that is still pending, so
@@ -454,6 +498,7 @@ export function dialog<const options extends dialog.Options = {}>(
           await change.commit(session)
           return auth ? { ...session, auth } : session
         } finally {
+          if (!handed) reserved?.popup.close()
           entries.delete(entry)
         }
       }
@@ -528,43 +573,48 @@ export function dialog<const options extends dialog.Options = {}>(
         revokeAccessKey: async (
           parameters: dialog.revokeAccessKey.Parameters = {},
         ): Promise<dialog.revokeAccessKey.ReturnType> => {
-          const revoked = target(
-            context.session.get() ?? (await sessionOf(parameters)),
-            parameters,
-          )
-          const mode = modeOf(parameters.mode)
-          const redirectUri =
-            parameters.redirectUri ?? backendRedirectUri(config)
-          const reserved = PopupWindow.reserve(config, {
-            mode,
-            redirectUri,
-            signal: parameters.signal,
-          })
+          const existing =
+            takeHandoff?.()?.reserved ?? PopupWindow.read(parameters)
+          let reserved = existing
           let handed = false
           try {
+            const revoked = target(
+              context.session.get() ?? (await sessionOf(parameters)),
+              parameters,
+            )
+            const mode = modeOf(parameters.mode)
+            const redirectUri =
+              parameters.redirectUri ?? backendRedirectUri(config)
+            reserved ??= PopupWindow.reserve(config, {
+              mode,
+              redirectUri,
+              signal: parameters.signal,
+            })
             const AccountActions = await PopupWindow.until(
               import('../actions/account.js').catch((error: unknown) =>
                 Api.unloaded(error, { noun: 'revocation' }),
               ),
               parameters.signal,
+              undefined,
+              reserved
+                ? { noun: 'revocation', popup: reserved.popup }
+                : undefined,
+            )
+            const next = PopupWindow.attach(
+              {
+                ...revoked,
+                mode,
+                redirectUri,
+                signal: parameters.signal,
+              },
+              reserved,
             )
             handed = true
-            const result = await AccountActions.revokeAccessKey(
-              config,
-              PopupWindow.attach(
-                {
-                  ...revoked,
-                  mode,
-                  redirectUri,
-                  signal: parameters.signal,
-                },
-                reserved,
-              ),
-            )
+            const result = await AccountActions.revokeAccessKey(config, next)
             await drop(revoked)
             return result
           } finally {
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
           }
         },
         /**
@@ -772,16 +822,29 @@ export function dialog<const options extends dialog.Options = {}>(
          */
         signMessage: async (
           parameters: dialog.signMessage.Parameters,
-        ): Promise<dialog.signMessage.ReturnType> =>
-          DialogActions.signMessage(config, {
-            crossOriginOpenerPolicy,
-            message: parameters.message,
-            mode: parameters.mode ?? (popup ? 'popup' : 'iframe'),
-            // With `backend`, the sign-in takes the frame that the plugin preloads for its callback
-            // route, which is also the redirect URI that the app registers.
-            redirectUri: backendRedirectUri(config),
-            signal: parameters.signal,
-          }),
+        ): Promise<dialog.signMessage.ReturnType> => {
+          const reserved =
+            takeHandoff?.()?.reserved ?? PopupWindow.read(parameters)
+          let handed = false
+          try {
+            const next = PopupWindow.attach(
+              {
+                crossOriginOpenerPolicy,
+                message: parameters.message,
+                mode: parameters.mode ?? (popup ? 'popup' : 'iframe'),
+                // With `backend`, the sign-in takes the frame that the plugin preloads for its callback
+                // route, which is also the redirect URI that the app registers.
+                redirectUri: backendRedirectUri(config),
+                signal: parameters.signal,
+              },
+              reserved,
+            )
+            handed = true
+            return await DialogActions.signMessage(config, next)
+          } finally {
+            if (!handed) reserved?.popup.close()
+          }
+        },
         /**
          * Changes the limits, the scopes, or both of the app's own access key on Tempo ID's approval
          * page, in the dialog or a popup, and returns the hash of the transaction. Defaults to the
@@ -808,57 +871,64 @@ export function dialog<const options extends dialog.Options = {}>(
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
         ): Promise<dialog.updateAccessKey.ReturnType> => {
-          const updated = target(
-            context.session.get() ?? (await sessionOf(parameters)),
-            parameters,
-          )
-          const mode = modeOf(parameters.mode)
-          const redirectUri =
-            parameters.redirectUri ?? backendRedirectUri(config)
-          const limits = parameters.limits ?? []
-          const validLimits =
-            limits.every((entry) => entry.limit >= 0n) &&
-            limits.every(
-              (entry, index) =>
-                !limits
-                  .slice(0, index)
-                  .some(
-                    (earlier) =>
-                      earlier.token.toLowerCase() === entry.token.toLowerCase(),
-                  ),
+          const existing =
+            takeHandoff?.()?.reserved ?? PopupWindow.read(parameters)
+          let reserved = existing
+          let handed = false
+          try {
+            const updated = target(
+              context.session.get() ?? (await sessionOf(parameters)),
+              parameters,
             )
-          const reserved = validLimits
-            ? PopupWindow.reserve(config, {
+            const mode = modeOf(parameters.mode)
+            const redirectUri =
+              parameters.redirectUri ?? backendRedirectUri(config)
+            const limits = parameters.limits ?? []
+            const validLimits =
+              limits.every((entry) => entry.limit >= 0n) &&
+              limits.every(
+                (entry, index) =>
+                  !limits
+                    .slice(0, index)
+                    .some(
+                      (earlier) =>
+                        earlier.token.toLowerCase() ===
+                        entry.token.toLowerCase(),
+                    ),
+              )
+            if (validLimits)
+              reserved ??= PopupWindow.reserve(config, {
                 mode,
                 redirectUri,
                 signal: parameters.signal,
               })
-            : undefined
-          let handed = false
-          try {
+            else if (reserved) {
+              reserved.popup.close()
+              reserved = undefined
+            }
             const AccountActions = await PopupWindow.until(
               import('../actions/account.js').catch((error: unknown) =>
                 Api.unloaded(error, { noun: 'change' }),
               ),
               parameters.signal,
+              undefined,
+              reserved ? { noun: 'change', popup: reserved.popup } : undefined,
+            )
+            const next = PopupWindow.attach(
+              {
+                ...updated,
+                limits: parameters.limits,
+                mode,
+                redirectUri,
+                scopes: parameters.scopes,
+                signal: parameters.signal,
+              },
+              reserved,
             )
             handed = true
-            return await AccountActions.updateAccessKey(
-              config,
-              PopupWindow.attach(
-                {
-                  ...updated,
-                  limits: parameters.limits,
-                  mode,
-                  redirectUri,
-                  scopes: parameters.scopes,
-                  signal: parameters.signal,
-                },
-                reserved,
-              ),
-            )
+            return await AccountActions.updateAccessKey(config, next)
           } finally {
-            if (!handed) reserved?.popup?.close()
+            if (!handed) reserved?.popup.close()
           }
         },
       }

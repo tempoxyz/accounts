@@ -51,8 +51,7 @@ export async function authorize<
   if (ClientId.thirdParty(auth.clientId))
     throw new RequestError({
       code: 'invalid_request',
-      // A CLI has no browser window or redirect URI, so it signs in through the device grant.
-      message: `Headless authorization refused: the client ID names a third-party app, which signs in only on an approval page. Sign in with ${ClientId.cli(auth.clientId) ? '`device.signIn`' : '`dialog.signIn` or `redirect.signIn`'}.`,
+      message: ClientId.refusal(auth.clientId),
       reason: 'rejected',
       status: 400,
     })
