@@ -268,10 +268,12 @@ export async function clientAuthentication(
 }
 
 /**
- * Milliseconds that a code exchange waits for its response and body, so a stalled request settles,
- * and the callback's page leaves `pending`.
+ * Milliseconds after its fetch that a code exchange waits for its response and body, so a stalled
+ * request settles, and the callback's page leaves `pending`. The code is single-use, so an exchange
+ * that ends after Tempo ID redeemed the code cannot be retried. The deadline is as long as
+ * {@link refreshTimeout}, so a slow answer still arrives.
  */
-export const exchangeTimeout = 10_000
+export const exchangeTimeout = 25_000
 
 /** Milliseconds that a sign-out's logout waits for its response, so a stalled request settles. */
 export const logoutTimeout = 10_000

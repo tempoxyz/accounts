@@ -396,7 +396,7 @@ export declare namespace createUrl {
  * `RequestError` for a URL that is not a valid absolute URL, a forged `state`, a callback without a `code`,
  * or a refused code. If it refuses the token response of a redeemed code, such as one without a key
  * authorization, it revokes the response's refresh token before it throws. An exchange without a
- * response, such as offline, or without its response and body within 10 seconds, throws
+ * response, such as offline, or without its response and body within 25 seconds, throws
  * `server_error` with status 0 and `signedIn`. A fault before the
  * request, such as in the client assertion or the DPoP proof, throws `server_error` with status 0,
  * `signedIn`, and the fault as its `cause`. Its message names the client assertion and the DPoP key.

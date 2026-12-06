@@ -314,7 +314,7 @@ describe('handleCallback', () => {
     const started = Date.now()
     const error = await Promise.race([
       handleCallback(auth, { pending, url }).catch((error: unknown) => error),
-      new Promise((resolve) => setTimeout(() => resolve('pending'), 15_000)),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 30_000)),
     ]).finally(() => {
       server.closeAllConnections()
       server.close()
@@ -343,8 +343,8 @@ describe('handleCallback', () => {
         "status": 0,
       }
     `)
-    expect(elapsed < 12_000).toMatchInlineSnapshot(`true`)
-  }, 20_000)
+    expect(elapsed < 27_000).toMatchInlineSnapshot(`true`)
+  }, 35_000)
 
   test('names the fix of a refused client authentication, and keeps the description of a refusal with a reason', async () => {
     const secret = 'client-secret'
