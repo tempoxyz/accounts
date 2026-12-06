@@ -112,15 +112,17 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   // Tempo ID's finish returns to the page from another origin, with a pending session that the
   // page's authorization takes with its state. A typed URL or the app's own link starts a new
   // handoff, so an unfinished or stale state never keeps a page signed out.
+  // Only a Tempo ID with a site takes the state, as `header` sends it to no other.
+  const site = sites[issuer.host]
   const fetched = request.headers.get('sec-fetch-site')
   if (
+    site &&
     (fetched === 'cross-site' || fetched === 'same-site') &&
     states(cookie).length > 0
   )
     return undefined
 
   const returnTo = options.returnTo ?? request.url
-  const site = sites[issuer.host]
   // Only the page's own host reads the state, so a page on another host returns through the
   // handoff on Tempo ID's origin, which keeps the state there.
   if (!site || URL.parse(returnTo)?.origin !== page.origin)
