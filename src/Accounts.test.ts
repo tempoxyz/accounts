@@ -4799,6 +4799,81 @@ describe('session.fetch', () => {
     `)
   })
 
+  test('sends one refresh, and returns the refusal, when the API refuses an access token whose refresh beside the request fails', async () => {
+    const store = Store.memory()
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const requests: string[] = []
+    // The API answers once the refresh beside the request reaches Tempo ID, so the refusal arrives
+    // while that refresh runs.
+    let refreshed = () => {}
+    const refreshing = new Promise<void>((resolve) => (refreshed = resolve))
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        const { pathname } = new URL(request.url)
+        requests.push(`${request.method} ${pathname}`)
+        // Tempo ID limits the refreshes of the app.
+        if (pathname === '/oauth2/token') {
+          refreshed()
+          return Response.json(
+            {
+              error: 'temporarily_unavailable',
+              error_description: 'Too many requests. Retry later.',
+              reason: 'rate_limited',
+            },
+            { status: 429 },
+          )
+        }
+        await refreshing
+        // The access token expired at the API before its `expiresAt` on the device.
+        return Response.json(
+          { error: 'invalid_token' },
+          {
+            headers: { 'www-authenticate': 'Bearer error="invalid_token"' },
+            status: 401,
+          },
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          // The access token expires within 30 seconds, so the tokens refresh beside the request.
+          expiresAt: Date.now() + 20_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const response = await accounts.session.fetch({
+      url: 'https://api.example.com/me',
+    })
+
+    expect({
+      requests,
+      session: accounts.session.status.get().status,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me",
+          "POST /oauth2/token",
+        ],
+        "session": "signedIn",
+        "status": 401,
+      }
+    `)
+  })
+
   test('throws SignedOutError, and sends no request, when another context signs out while the access token expires', async () => {
     const store = Store.memory()
     const accounts = Accounts.create({

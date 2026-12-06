@@ -1514,8 +1514,9 @@ export type Accounts<
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
-       * A session without a refresh token, a failed refresh, and a sign-in of another user or for
-       * another resource return the first response. A refused refresh token ends the session.
+       * If the tokens refresh beside the request, the refusal waits for that refresh, and sends no
+       * other. A session without a refresh token, a failed refresh, and a sign-in of another user or
+       * for another resource return the first response. A refused refresh token ends the session.
        *
        * A cross-origin API that answers with no such body must list `WWW-Authenticate` in
        * `Access-Control-Expose-Headers`. Without it, the page cannot read the challenge, and the
@@ -2442,6 +2443,8 @@ export function create<
   // The refresh in progress for an access token that expires, which every caller in the meantime
   // awaits, so concurrent requests rotate the refresh token once.
   let refreshing: Promise<Session.Any | undefined> | undefined
+  // The access token that `refreshing` replaces.
+  let refreshingFor: string | undefined
   // The `session.refresh` call in progress, which every overlapping call awaits, so they send one
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let rotating: Promise<Session.Any | undefined> | undefined
@@ -2533,7 +2536,17 @@ export function create<
     return (await accessTokenSessionFor(captured)).token
   }
 
-  async function accessTokenSessionFor(captured?: Session.Any) {
+  /**
+   * Returns a live access token of `captured`, or else of the instance's session, with its session,
+   * as {@link accessToken} does. `options.beside` receives the refresh that runs beside a token that
+   * expires within 30 seconds, so a refusal of that token waits for it.
+   */
+  async function accessTokenSessionFor(
+    captured?: Session.Any,
+    options: {
+      beside?: ((refresh: Promise<Session.Any | undefined>) => void) | undefined
+    } = {},
+  ) {
     await context.session.load()
     const renewing = captured ?? context.session.renewing()
     // An authorization in progress, such as the renewal of an expired access key, sets the session,
@@ -2553,15 +2566,22 @@ export function create<
     const resolved = await (async () => {
       if (current.expiresAt - 30_000 > Date.now())
         return { session: current, token: current.accessToken }
-      refreshing ??= Refresh.refresh(context, { margin: 30_000 }).finally(
-        () => {
-          refreshing = undefined
-        },
-      )
+      if (!refreshing) {
+        refreshingFor = current.accessToken
+        refreshing = Refresh.refresh(context, { margin: 30_000 }).finally(
+          () => {
+            refreshing = undefined
+            refreshingFor = undefined
+          },
+        )
+      }
       // A token that stays valid for the request serves it while the refresh runs beside it, so no
       // call waits for the refresh's round trip. Its failure surfaces at the next call that waits.
       if (current.expiresAt - 5_000 > Date.now()) {
         refreshing.catch(() => undefined)
+        // A refresh of an earlier token, which saved this token and has not settled yet, replaces
+        // none of it, so the call reports only a refresh of its own token.
+        if (refreshingFor === current.accessToken) options.beside?.(refreshing)
         return { session: current, token: current.accessToken }
       }
       // The refresh reloads the store, so without new tokens the instance holds the session that
@@ -3471,7 +3491,15 @@ export function create<
             Api.unloaded(error, { noun: 'request' }),
           ),
         )
-        const initial = await until(accessTokenSessionFor(captured))
+        // The refresh beside the request, for an access token that expires within 30 seconds.
+        let beside: Promise<Session.Any | undefined> | undefined
+        const initial = await until(
+          accessTokenSessionFor(captured, {
+            beside(refresh) {
+              beside = refresh
+            },
+          }),
+        )
         const token = initial.token
         // The call started for the user and audience of this token, so its retry never sends
         // another user's or another resource's token.
@@ -3490,12 +3518,38 @@ export function create<
         const current = context.session.get()
         if (!current?.refreshToken) return response
         if (current.accessToken === token) {
-          // A refused refresh token ends the session, and the call returns the first response.
+          // A refused refresh token ends the session, and the call returns the first response. The
+          // refresh beside the request replaces the refused token too, so the call waits for it,
+          // and a failed one sends no second refresh. A refresh beside it that replaced no token,
+          // such as one whose locked read found the token outside its margin, leaves the call to
+          // refresh, and one that saved a token before it failed leaves that token to resend.
           const failed = await until(
-            refresh().then(
-              () => false,
-              () => true,
-            ),
+            (async () => {
+              if (beside) {
+                const failed = await beside.then(
+                  () => false,
+                  () => true,
+                )
+                if (context.session.get()?.accessToken !== token) return false
+                if (failed) {
+                  // Another context can save new tokens while the refresh fails, so the call reads
+                  // the store before it gives up on the refused token.
+                  // An adopted session of another user runs the plugins' sign-in hooks, as a
+                  // restore does. A stored token that another DPoP key binds cannot authenticate
+                  // the resend, so the call returns the first response.
+                  const stored = await context.session
+                    .reload({ hooks: true })
+                    .catch(() => undefined)
+                  if (!stored?.accessToken || stored.accessToken === token)
+                    return true
+                  return Api.unbound(config, { accessToken: stored.accessToken })
+                }
+              }
+              return refresh().then(
+                () => false,
+                () => true,
+              )
+            })(),
           )
           if (failed) return response
         }
