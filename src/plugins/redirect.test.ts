@@ -22,8 +22,11 @@ describe('redirect', () => {
   test('login answers a signed-out page request with the sign-in of the instance’s Tempo ID, and refuses outside a page without a request', () => {
     const accounts = Accounts.create({
       clientId: 'tempo-wallet',
-      plugins: [redirect()],
+      plugins: [redirect({ par: true })],
+      url: 'https://id.example.org',
     })
+    // A later change of `url` reaches `login`, also with `par`, which copies the configuration.
+    accounts.config.url = 'https://id.tempo.xyz'
     const request = (cookie?: string) =>
       new Request('https://wallet.tempo.xyz/activity', {
         headers: {

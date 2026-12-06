@@ -159,8 +159,13 @@ export function redirect(options: redirect.Options = {}) {
         request?: Request | redirect.login.Options,
         options: redirect.login.Options = {},
       ): Response | undefined {
+        // The handoff sends no authorization request, so it reads the instance's own configuration,
+        // whose `url` follows later changes, not the copy with `par`.
         if (request instanceof Request)
-          return Login.redirect(request, { ...options, url: config.url })
+          return Login.redirect(request, {
+            ...options,
+            url: context.config.url,
+          })
         if (typeof document === 'undefined')
           throw new TypeError(
             'Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with `redirect.signIn` and `open`.',
@@ -168,7 +173,7 @@ export function redirect(options: redirect.Options = {}) {
         window.location.replace(
           Login.url({
             returnTo: request?.returnTo ?? window.location.href,
-            url: config.url,
+            url: context.config.url,
           }),
         )
         return undefined
