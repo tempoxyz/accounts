@@ -393,8 +393,9 @@ export function device(options: device.Options = {}) {
          *   the token response holds a key authorization that does not parse, such as of a newer
          *   signature type. The error quotes none of it. Update the package, then sign in again.
          * @throws {Accounts.RequestError} With `expired_token`, when the call polled until
-         *   `expiresIn` passed. If the last poll failed with a network error, a rate limit, or a
-         *   server error, `cause` holds that error. Request a new code.
+         *   `expiresIn` passed. A poll without a response by then ends at the expiry. If the last
+         *   poll failed with a network error, a rate limit, or a server error, `cause` holds that
+         *   error. Request a new code.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this
          *   sign-in was pending. A sign-out of the instance throws it once the sign-out completes,
          *   also while the code request or `onCode` is pending, and no poll follows. A sign-in that
