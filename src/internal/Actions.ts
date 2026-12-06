@@ -140,7 +140,8 @@ export async function authorize<
     passkey: options.passkey ?? false,
   })
   // The browser holds a live session now, so the page's handoff states go.
-  if (response.ok && typeof document !== 'undefined') Login.forget(auth.url)
+  if (response.ok && typeof document !== 'undefined')
+    Login.forget(response.url || auth.url)
   // A session that the authorization took from a handoff's finish can continue on Tempo ID first,
   // such as at a new user's wallet step. The page leaves, so the call never settles.
   // Only a page of Tempo ID's own origin continues it.
