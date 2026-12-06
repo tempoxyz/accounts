@@ -511,7 +511,8 @@ test.describe('popup', () => {
         await Playwright.call(page, { name: 'Sign in' })
         release()
 
-        await expect(Playwright.prompt(page)).toContainText(
+        // Playwright's own reads hold a gesture, within which the loaded chunk would open the popup.
+        expect(await Playwright.offered(page)).toContain(
           'Continue in a Tempo ID window to finish signing in.',
         )
         expect(windows).toEqual([])
@@ -551,7 +552,18 @@ test.describe('popup', () => {
     })
 
     try {
-      await page.goto(`${urls.dialog}?default=1`)
+      // The access key names its token by address, with a limit in base units. So no later sign-in
+      // waits for the chunk's token list before it replaces an earlier one.
+      await page.goto(
+        Web.url({
+          accessKey: {
+            expiry: '1d',
+            limits: [{ limit: 100_000_000n, token: Chain.ousd }],
+          },
+          default: '1',
+          path: Apps.web.paths.dialog,
+        }),
+      )
 
       await test.step('rejects at once when the signal aborts while the chunk is held', async () => {
         await Playwright.start(page, { name: 'Sign in with a signal' })
