@@ -13,9 +13,10 @@ import * as InternalSession from './Session.js'
  * Returns `undefined` without a session or without a refresh token. With `margin`, returns the
  * session without a request if its access token expires later than `margin` from now. Without
  * `margin`, returns the stored session without a request when another refresh or a sign-in replaced
- * the refresh token while the call waited for the lock, and its access token holds. If a sign-out
- * in this instance empties the session while the call reads the store, the call sends no request
- * and returns the instance's session.
+ * the refresh token while the call waited for the lock, and its access token holds. With
+ * `refreshToken`, returns the session without a request when it holds another refresh token. If a
+ * sign-out in this instance empties the session while the call reads the store, the call sends no
+ * request and returns the instance's session.
  * If the session's access keys expire while the refresh runs, the session empties for renewal, the
  * new refresh token is revoked, and the call returns `undefined`.
  */
@@ -23,7 +24,7 @@ export async function refresh(
   context: Plugin.Context,
   options: refresh.Options = {},
 ): Promise<Session.Any | undefined> {
-  const { margin } = options
+  const { after, before: beforeSend, margin } = options
   // The instance's session, and the time, when the call starts, before it waits for the lock.
   const started = context.session.get()
   const startedAt = Date.now()
@@ -58,6 +59,22 @@ export async function refresh(
     // read of the session. The refresh then returns its session, and sends no request.
     if (context.session.get()?.refreshToken !== refreshToken)
       return context.session.get()
+    // A session that the reload read from the store, in place of the loaded one, is saved already,
+    // so its commit writes nothing.
+    const adopted = current !== loaded
+    // A call for one refresh token never sends another session's, such as the token of another
+    // user's sign-in, or of a refresh that held the lock first. It returns that session as a call
+    // with `margin` does.
+    if (
+      options.refreshToken !== undefined &&
+      refreshToken !== options.refreshToken
+    ) {
+      await context.session
+        .change({ hold, locked: true, stored: adopted, update: true })
+        .commit(current)
+      committed = true
+      return context.session.get()
+    }
     // Tokens that another DPoP key binds, such as a key that a page created at an earlier load,
     // never refresh with this instance, so the refresh sends no request. The session stays, since
     // another context on the same store, such as another tab, can hold the key that binds it.
@@ -65,9 +82,6 @@ export async function refresh(
     // A refresh that held the lock first, in this context or another tab, saved tokens that hold.
     // The commit saves them under the lock, so a sign-out that waits for the lock reads the saved
     // copy. It runs the plugins' `afterSignIn` hooks, as a refresh's commit does.
-    // A session that the reload read from the store, in place of the loaded one, is saved already,
-    // so its commit writes nothing.
-    const adopted = current !== loaded
     if (margin !== undefined && current.expiresAt - margin > Date.now()) {
       await context.session
         .change({ hold, locked: true, stored: adopted, update: true })
@@ -105,6 +119,7 @@ export async function refresh(
         ? Promise.resolve(rotations)
         : context.session.rotations()
     const change = context.session.change({
+      onSet: after,
       hold,
       locked: true,
       rotations: reread,
@@ -247,6 +262,9 @@ export async function refresh(
               // lease ended.
               const record = serialized
                 ? await change.prepare({
+                    // A record that `beforeSend` can withdraw lands uncontested where the lock
+                    // serializes every context on the store.
+                    atomic: !!beforeSend,
                     sentAt: earlier === undefined ? undefined : joined?.sentAt,
                   })
                 : await change.prepare({
@@ -301,6 +319,18 @@ export async function refresh(
                     throw error
                   },
                 )
+              // The caller's record of the request lands after the pending rotation and the lock
+              // check, right before the send, so a failed preparation or a lost lock leaves no
+              // caller record. If it rejects, synchronously or not, the pending rotation is
+              // withdrawn and no request is sent.
+              if (beforeSend)
+                await (async () => beforeSend())().catch(
+                  async (error: unknown) => {
+                    await change.withdraw()
+                    beforeError = { error }
+                    throw error
+                  },
+                )
               const after = windowStart()
               if (
                 after !== undefined &&
@@ -326,6 +356,8 @@ export async function refresh(
         },
       })
     }
+    // The rejection of the caller's `before`, which sends no request.
+    let beforeError: { error: unknown } | undefined
     // The error of the last attempt that reached the network, which a late resend ends with.
     let lastError: unknown
     // The error of the last attempt without an answer. The replay window guards only a rotation that
@@ -461,6 +493,12 @@ export async function refresh(
       }
       throw new Error('Unreachable.')
     })().catch(async (error: unknown) => {
+      // Tempo ID refused no token when the caller's `before` rejects, so its error ends no session,
+      // unless a change overtook the refresh.
+      if (beforeError && beforeError.error === error) {
+        if (change.overtaken()) await change.fail(error)
+        throw error
+      }
       // A refresh whose attempts met only client errors rotated nothing, so the window that its
       // record opened guards no rotation, and a later refresh starts its own. A refresh whose
       // attempts reached no network recorded none.
@@ -533,10 +571,27 @@ export async function refresh(
 export declare namespace refresh {
   type Options = {
     /**
+     * Runs under the lock right before the call's own tokens set the session, with the committed
+     * session, so subscribers observe any synchronous effect it performs. Any returned promise is
+     * awaited beside the commit's store writes. A call that sends no request, or that another
+     * change overtakes, runs none.
+     */
+    after?: ((session: Session.Any) => Promise<void> | void) | undefined
+    /**
+     * Runs under the lock once the call sends a request, before the request, such as the caller's
+     * record of the request in the store. A rejection sends no request, and the call rejects with it.
+     */
+    before?: (() => Promise<void>) | undefined
+    /**
      * In milliseconds. If the access token expires later than `margin` from now, the refresh sends
      * no request and returns the session. Without it, the refresh always sends a request.
      */
     margin?: number | undefined
+    /**
+     * The refresh token that the call sends. If the session holds another one at the lock, the call
+     * sends no request and returns the session. Absent, the call sends the session's refresh token.
+     */
+    refreshToken?: string | undefined
   }
 }
 
