@@ -4403,8 +4403,21 @@ export namespace machines {
               : undefined,
         }
       }),
-      /** Records that `load` checked the stored session. */
-      load: assign({ deferred: false, loaded: true }),
+      /**
+       * Records that `load` checked the stored session. A lapsed session whose access key holds
+       * again, as after the device clock was corrected, is a sign-in again, so its mark clears.
+       */
+      load: assign((args) => {
+        const { expired, lapsed, session } = args.context
+        if (!lapsed || session !== lapsed || Session.expired(session))
+          return { deferred: false, loaded: true }
+        return {
+          deferred: false,
+          expired: expired === lapsed ? undefined : expired,
+          lapsed: undefined,
+          loaded: true,
+        }
+      }),
       /**
        * Sets the signed-out mark after a sign-out with `everywhere` that rejected, since the browser's
        * Tempo ID session can outlive it.

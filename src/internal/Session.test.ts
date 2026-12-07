@@ -1327,6 +1327,16 @@ describe('machines.session', () => {
         undefined,
       ],
       [
+        'after a load found the lapsed session valid again, as after a corrected clock',
+        [
+          { expired: false, session: renewed, type: 'hydrate' },
+          { type: 'lapsed.loaded' },
+          { type: 'load' },
+        ],
+        false,
+        renewed,
+      ],
+      [
         'while the session holds',
         [{ session: renewed, type: 'set' }],
         false,
@@ -1357,6 +1367,17 @@ describe('machines.session', () => {
 
         expect(result).toBe(expected)
       })
+
+    test('shows signedIn after a load found the lapsed session valid again', () => {
+      const actor = createActor(machines.session).start()
+      actor.send({ expired: false, session: renewed, type: 'hydrate' })
+      actor.send({ type: 'lapsed.loaded' })
+      actor.send({ type: 'load' })
+
+      const result = machines.status(actor.getSnapshot())
+
+      expect(result).toEqual({ session: renewed, status: 'signedIn' })
+    })
   })
 
   describe('shares', () => {
