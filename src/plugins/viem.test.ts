@@ -3116,6 +3116,59 @@ describe('viem', () => {
     `)
   })
 
+  test("sends a payment of a fixed session's whole limit through a `transport` whose fill charges the fee in another token", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          transport: payTransport({
+            feeToken: '0x20c0000000000000000000000000000000000001',
+            sent,
+            sponsored: false,
+          }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const result = await accounts.pay({
+      amount: '1',
+      session,
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    // The fee spends none of the transfer's limit, so the payment sends after one fill.
+    expect({ sent, transaction: result.transaction }).toMatchInlineSnapshot(`
+      {
+        "sent": [
+          "eth_fillTransaction",
+          "eth_sendRawTransactionSync",
+        ],
+        "transaction": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      }
+    `)
+  })
+
   test("sends a payment of a fixed session's whole limit through a `transport` whose fill a fee payer signs", async () => {
     const owner = Secp256k1.randomPrivateKey()
     const sent: string[] = []
@@ -4335,10 +4388,14 @@ function payTransport(options: {
   accepted?: boolean | undefined
   /** Receives the calldata of each call that the node receives. */
   data?: string[] | undefined
+  /** The fee token that the fill names. */
+  feeToken?: string | undefined
   sent: string[]
   sponsored: boolean
 }) {
-  const { accepted, data, sent, sponsored } = options
+  const { accepted, data, feeToken, sent, sponsored } = options
+  // The transfer succeeds if its fee spends none of its limit.
+  const succeeds = sponsored || feeToken !== undefined
   const respond = (args: { method: string; params?: unknown }) => {
     const [first] = (args.params ?? []) as readonly unknown[]
     sent.push(args.method)
@@ -4355,6 +4412,7 @@ function payTransport(options: {
         tx: {
           ...request,
           chainId: '0x1079',
+          ...(feeToken ? { feeToken } : {}),
           ...(sponsored
             ? {
                 feePayerSignature: {
@@ -4398,7 +4456,7 @@ function payTransport(options: {
       from: '0x0000000000000000000000000000000000000002',
       gasUsed: '0x5208',
       // The chain reverts a transfer whose fee the limit pays, since the fee spends the rest.
-      logs: sponsored
+      logs: succeeds
         ? [
             {
               address: '0x20c0000000000000000000000000000000000000',
@@ -4418,7 +4476,7 @@ function payTransport(options: {
           ]
         : [],
       logsBloom: `0x${'00'.repeat(256)}`,
-      status: sponsored ? '0x1' : '0x0',
+      status: succeeds ? '0x1' : '0x0',
       to: '0x20c0000000000000000000000000000000000000',
       transactionHash: `0x${'11'.repeat(32)}`,
       transactionIndex: '0x0',

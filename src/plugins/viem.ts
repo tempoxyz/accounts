@@ -3715,7 +3715,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             const prepared = await client.prepareTransactionRequest({
               calls: [{ ...call, data }],
             } as never)
+            // A fill whose fee another token pays spends none of the transfer's limit on the fee.
+            const { feeToken } = prepared as { feeToken?: unknown }
+            const separate =
+              typeof feeToken === 'string' &&
+              Address.validate(feeToken) &&
+              !Address.isEqual(feeToken, transfer.token)
             if (
+              !separate &&
               !Retry.sponsored(prepared, {
                 account: client.account.address,
                 relayed: false,
@@ -3724,7 +3731,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               const AccountActions = await import('../actions/account.js')
               throw new AccountActions.PageRequiredError({ payment: true })
             }
-            // The preparation holds the fee payer's signature, the nonce, the gas, and the fees. Viem
+            // The preparation holds the nonce, the gas, the fees, and any fee payer's signature. Viem
             // fills again unless the chain's ID and the nonce are numbers, and the fill holds the nonce
             // as a `bigint`.
             const { nonce } = prepared as { nonce: bigint | number }
