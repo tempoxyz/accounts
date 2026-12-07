@@ -11846,9 +11846,13 @@ describe('session.status', () => {
       store,
       url: 'http://127.0.0.1:9',
     })
+    const sessions: string[] = []
     const statuses: string[] = []
 
-    // A router guard follows the status, and the page reads no session.
+    // A router guard follows the status, and a header follows the session.
+    accounts.session.subscribe((session, previous) =>
+      sessions.push(`${previous?.user.id} > ${session?.user.id}`),
+    )
     accounts.session.status.subscribe((status, previous) =>
       statuses.push(`${previous.status} > ${status.status}`),
     )
@@ -11858,15 +11862,23 @@ describe('session.status', () => {
       .poll(() => accounts.session.status.get().status, { interval: 10 })
       .toBe('signedOut')
     const stored = Json.stringify(await store.getItem(name))
+    // The read empties the expired session, which was never a sign-in.
+    const read = await accounts.session.get()
 
     expect({
       kept: stored.includes('"refreshToken":"refresh-token"'),
+      read,
       requests,
+      sessions,
       statuses,
     }).toMatchInlineSnapshot(`
       {
         "kept": true,
-        "requests": [],
+        "read": undefined,
+        "requests": [
+          "POST http://127.0.0.1:9/oauth2/revoke",
+        ],
+        "sessions": [],
         "statuses": [
           "pending > signedOut",
         ],

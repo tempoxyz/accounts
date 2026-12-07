@@ -3090,16 +3090,21 @@ export function create(options: create.Options): create.ReturnType {
     status: { get: getStatus, subscribe: subscribeStatus },
     subscribe(listener) {
       if (!actor) return () => {}
-      // A saved session whose access key expired is no sign-in: `load` empties it, and the next
-      // authorization renews it.
-      const visible = (snapshot: machines.session.Context) => {
-        const { loaded, session } = snapshot
-        if (!loaded && session && Session.expired(session)) return undefined
+      // A saved session whose access key expired is no sign-in: a read empties it, and the next
+      // authorization renews it. A listener that showed no session never receives it, also after
+      // a status subscription's load. A session whose access key expired after the listener
+      // received it stays, so its read notifies the sign-out.
+      const visible = (
+        snapshot: machines.session.Context,
+        previous: machines.session.Context['session'],
+      ) => {
+        const { session } = snapshot
+        if (!previous && session && Session.expired(session)) return undefined
         return session
       }
-      let previous = visible(context())
+      let previous = visible(context(), undefined)
       const subscription = actor.subscribe((snapshot) => {
-        const session = visible(snapshot.context)
+        const session = visible(snapshot.context, previous)
         if (session === previous) return
         const before = previous
         previous = session
