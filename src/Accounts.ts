@@ -1566,10 +1566,10 @@ export type Accounts<
        * and the next `signOut` revokes it. A call that finds no session while an authorization
        * runs, such as `authorize` beside a sign-in, waits for it and returns its session. So does a
        * call that finds no session while another instance on the store authorizes, such as another
-       * tab that renews the expired session both tabs read. Makes no
-       * other request unless a hook does. If a hook throws, such as for a refused redirect
-       * callback, the call reads the saved session before it rethrows, so `session.status` is
-       * `signedIn` or `signedOut`, not `pending`.
+       * tab that renews the expired session both tabs read. That wait keeps `session.status`, such
+       * as `signedOut`. Makes no other request unless a hook does. If a hook throws, such as for a
+       * refused redirect callback, the call reads the saved session before it rethrows, so
+       * `session.status` is `signedIn` or `signedOut`, not `pending`.
        *
        * With `reauthorize`, a call that finds no session, or an expired one, authorizes the
        * browser's Tempo ID session, as `authorize` does, unless a sign-out without `everywhere`
@@ -1581,9 +1581,8 @@ export type Accounts<
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
        * If an authorization runs, it spans the restore, so `session.status` is `pending`
        * throughout, or `reauthorizing` with the expired session. If no authorization can run, as
-       * the next paragraph describes, the status keeps its value, such as `signedOut`. If another
-       * instance on the store authorizes then, such as another tab, the call waits for its session.
-       * The result holds no `upgradeAvailable`. A function can call `authorize` itself to read it.
+       * the next paragraph describes, the status keeps its value, such as `signedOut`. The result
+       * holds no `upgradeAvailable`. A function can call `authorize` itself to read it.
        *
        * With `true` or an object, a refusal that only an interactive sign-in resolves
        * (`upgrade_required` or `webauthn_required`) returns `undefined`, so the page shows its
@@ -4139,9 +4138,14 @@ export function create<
                 !(await session.contended())
               )
                 return undefined
-              return await context.session.authorize(() =>
-                context.session.load(),
-              )
+              if (unauthorized)
+                return await context.session.authorize(() =>
+                  context.session.load(),
+                )
+              // A first-party read is no authorization, so its wait keeps the status, such as
+              // `signedOut` for a visitor who never signed in, and a React decline holds.
+              await session.waitAuthorization()
+              return await context.session.load()
             }
 
             // The instance's own authorization, with the parameters of `reauthorize`. With `keep`, a

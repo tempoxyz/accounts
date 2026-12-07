@@ -3104,6 +3104,23 @@ export function create(options: create.Options): create.ReturnType {
       return () => subscription.unsubscribe()
     },
     unmark: () => mark(false),
+    async waitAuthorization() {
+      const locks = (
+        globalThis.navigator as { locks?: LockManager } | undefined
+      )?.locks
+      if (!locks || !writes) return context().session
+      const signal = AbortSignal.timeout(authorizeWait)
+      // The lock is granted once the other authorization ends, which commits its session to the
+      // store. The read sends no `authorize.start`, so no status shows `pending` for it.
+      await locks
+        .request(`${name}:authorize`, { signal }, async () => {
+          await reload({ hooks: true }).catch(() => undefined)
+        })
+        .catch((error: unknown) => {
+          if (error !== signal.reason) throw error
+        })
+      return context().session
+    },
   }
 
   /** Ends the session: at once in this instance, then at Tempo ID under the refresh lock. */
@@ -3786,6 +3803,13 @@ export declare namespace create {
      * such as `redirect.login`. The instance's own copy stays until the page leaves.
      */
     unmark: () => Promise<void>
+    /**
+     * Waits for the authorization of another instance on the store, such as another tab's renewal,
+     * then reads the store and resolves its session. The wait ends after `authorizeWait`. It is no
+     * authorization of this instance, so the status keeps its value, such as `signedOut`.
+     * Without Web Locks, without a store, or without a held lock, it reads nothing.
+     */
+    waitAuthorization: () => Promise<Session.Any | undefined>
   }
 }
 
