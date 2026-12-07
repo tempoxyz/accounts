@@ -500,6 +500,23 @@ export declare namespace issue {
 }
 
 /**
+ * Waits for a dialog of Tempo ID on `page`, such as the offer of a popup, with no gesture. A call
+ * that runs while it waits sees none.
+ */
+export async function offered(page: Page) {
+  await expect
+    .poll(
+      () =>
+        script(
+          page,
+          `document.querySelector('dialog[data-tempo-id-dialog][open]:not([data-closing])') !== null`,
+        ),
+      { timeout: 10_000 },
+    )
+    .toBe(true)
+}
+
+/**
  * Returns what an action of the test app on `page` returned or threw, once it settles.
  */
 export async function outcome(

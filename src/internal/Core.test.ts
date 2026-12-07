@@ -1467,14 +1467,21 @@ describe('refresh', () => {
       .toBe('signedOut')
     answer()
     const error = await refresh
-    await signOut
+    const signOutError = await signOut.then(
+      () => undefined,
+      (error: unknown) => error,
+    )
     const unanswered = await memory.getItem(`${name}:unanswered`)
     listens = true
     await accounts.signOut()
 
     // Only the refresh holds the new token. Without the entry, no later sign-out sends its
-    // revocation again, and Tempo ID accepts it until it expires.
+    // revocation again, and Tempo ID accepts it until it expires. The overtaking sign-out sends no
+    // revocation of its own, so its resend of the new token without an answer rejects too.
     expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.]`,
+    )
+    expect(signOutError).toMatchInlineSnapshot(
       `[Accounts.RequestError: The revocation received no response. Check the connection, and sign out again.]`,
     )
     expect(unanswered).toMatchInlineSnapshot(`

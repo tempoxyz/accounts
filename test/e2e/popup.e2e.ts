@@ -510,6 +510,9 @@ test.describe('popup', () => {
       await test.step('offers the popup in a dialog without throwing BlockedError', async () => {
         await Playwright.call(page, { name: 'Sign in' })
         release()
+        // Each of Playwright's own reads of the page holds a gesture. The loaded sign-in would open
+        // its popup within it, so the spec waits for the offer with no gesture.
+        await Playwright.offered(page)
 
         await expect(Playwright.prompt(page)).toContainText(
           'Continue in a Tempo ID window to finish signing in.',
@@ -590,9 +593,14 @@ test.describe('popup', () => {
           open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
         })
         expect(window.url()).toBe('about:blank')
+        // The page's default access key names a token by its alias. Such a sign-in replaces an
+        // earlier one only once the chunk validates it. So each replacing sign-in from here on
+        // requests no access key.
         await Promise.all([
           window.waitForEvent('close'),
-          Playwright.start(page, { name: 'Sign in with a signal' }),
+          Playwright.start(page, {
+            name: 'Sign in with a signal and no access key',
+          }),
         ])
 
         expect(
@@ -605,7 +613,9 @@ test.describe('popup', () => {
           }),
         })
         await Playwright.abort(page)
-        await Playwright.outcome(page, { name: 'Sign in with a signal' })
+        await Playwright.outcome(page, {
+          name: 'Sign in with a signal and no access key',
+        })
         await capture('replaced before chunk load')
       })
 
@@ -651,7 +661,10 @@ test.describe('popup', () => {
 
       await test.step('closes the reserved popup and rejects on sign-out while the chunk is held', async () => {
         const window = await Playwright.popup(page, {
-          open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+          open: () =>
+            Playwright.start(page, {
+              name: 'Sign in in a popup without an access key',
+            }),
         })
         expect(window.url()).toBe('about:blank')
         expect(
@@ -671,7 +684,9 @@ test.describe('popup', () => {
         ])
 
         expect(
-          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+          await Playwright.outcome(page, {
+            name: 'Sign in in a popup without an access key',
+          }),
         ).toEqual({
           state: 'rejected',
           value: expect.objectContaining({ name: 'Accounts.SupersededError' }),
@@ -695,7 +710,10 @@ test.describe('popup', () => {
         expect(messageWindow.url()).toBe('about:blank')
         const [signInWindow] = await Promise.all([
           Playwright.popup(page, {
-            open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+            open: () =>
+              Playwright.start(page, {
+                name: 'Sign in in a popup without an access key',
+              }),
           }),
           messageWindow.waitForEvent('close'),
         ])
@@ -760,7 +778,9 @@ test.describe('popup', () => {
         await closing
 
         expect(
-          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+          await Playwright.outcome(page, {
+            name: 'Sign in in a popup without an access key',
+          }),
         ).toMatchObject({
           state: 'fulfilled',
           value: { email },

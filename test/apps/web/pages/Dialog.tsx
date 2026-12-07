@@ -137,6 +137,14 @@ export async function start() {
         App.describe(
           await accounts.dialog.signIn({ ...App.loginHint(), mode: 'popup' }),
         ),
+      'Sign in in a popup without an access key': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            ...App.loginHint(),
+            accessKey: false,
+            mode: 'popup',
+          }),
+        ),
       'Sign in with a limit of 5': async () =>
         App.describe(
           await accounts.dialog.signIn({
@@ -145,6 +153,13 @@ export async function start() {
         ),
       'Sign in with a signal': async () =>
         App.describe(await accounts.dialog.signIn({ signal: App.signal() })),
+      'Sign in with a signal and no access key': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            accessKey: false,
+            signal: App.signal(),
+          }),
+        ),
       'Sign in with an invalid expiry': async () =>
         App.describe(
           await accounts.dialog.signIn({ accessKey: { expiry: 1.5 } }),
