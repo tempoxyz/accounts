@@ -579,6 +579,105 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
       }
     `)
   })
+  test('behavior: a sign-out removes the session ID from the index of its `sid`, as with a `store`, so each sign-in again leaves no entry', async () => {
+    const result = await run([
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
+      "const index = env.SESSIONS.getByName(JSON.stringify(['app', 'sid_1', 'sid']))",
+      'const entries = async () => ((await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []).length',
+      'const counts = []',
+      'for (const revoke of [true, true, false]) {',
+      '  const { id } = await accounts.backend.save({ session })',
+      '  names.length = 0',
+      '  await accounts.backend.end({ id, revoke })',
+      '  counts.push({ entries: await entries(), objects: names.length })',
+      '}',
+      'return Response.json(counts)',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      [
+        {
+          "entries": 0,
+          "objects": 2,
+        },
+        {
+          "entries": 0,
+          "objects": 2,
+        },
+        {
+          "entries": 0,
+          "objects": 2,
+        },
+      ]
+    `)
+  })
+
+  test('behavior: a sign-out keeps the entry of a session that a sign-in saves again under the ID before the index drops the ended one', async () => {
+    const result = await run([
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
+      "const index = env.SESSIONS.getByName(JSON.stringify(['app', 'sid_1', 'sid']))",
+      'const entries = async () => ((await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []).length',
+      'const { id } = await accounts.backend.save({ session })',
+      "const ended = (await env.SESSIONS.getByName(JSON.stringify(['app', id])).end({ id })).value",
+      'await accounts.backend.save({ id, session })',
+      'await index.unlink({ ids: [id], sid: ended.sid, tag: ended.tag })',
+      'return Response.json({ entries: await entries(), sid: ended.sid, tag: typeof ended.tag })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "entries": 1,
+        "sid": "sid_1",
+        "tag": "string",
+      }
+    `)
+  })
+
+  test('behavior: a sign-out ends each of two saves that overlap under one ID, with no entry left in the index of their sid', async () => {
+    const result = await run([
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
+      "const index = env.SESSIONS.getByName(JSON.stringify(['app', 'sid_1', 'sid']))",
+      'const entries = async () => ((await index.getItem({ key: "tempo-id:sid:sid_1" })).value?.entries ?? []).length',
+      'const { id } = await accounts.backend.save({ session })',
+      'await Promise.all([accounts.backend.save({ id, session }), accounts.backend.save({ id, session })])',
+      'const linked = await entries()',
+      'await accounts.backend.end({ id })',
+      'return Response.json({ ended: await entries(), linked })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "ended": 0,
+        "linked": 1,
+      }
+    `)
+  })
+
+  test('behavior: an end that overlaps a save of the ID returns the tag of the session that it deletes, which no read returns', async () => {
+    const result = await run([
+      "const idToken = `e30.${btoa(JSON.stringify({ sid: 'sid_1' }))}.signature`",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, idToken, user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await accounts.backend.save({ session })',
+      'const read = await accounts.backend.get({ id })',
+      "const object = env.SESSIONS.getByName(JSON.stringify(['app', id]))",
+      "await object.save({ id, session, tag: 'first' })",
+      "const [, ended] = await Promise.all([object.save({ id, session, tag: 'second' }), object.end({ id })])",
+      "return Response.json({ ended: ended.value, read: 'tag' in read })",
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "ended": {
+          "sid": "sid_1",
+          "tag": "second",
+        },
+        "read": false,
+      }
+    `)
+  })
 })
 
 /** Returns a new P-256 private key as a JWK, which a test Worker imports as a DPoP key. */

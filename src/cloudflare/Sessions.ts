@@ -27,11 +27,15 @@ const maxNameSize = 1024
  * of the two that its `config` does not name. The object signs each DPoP proof with the `dpop` of
  * its `config`, since no `CryptoKey` crosses RPC. Each call thus names the thumbprint of the
  * instance's DPoP key, and the object refuses a call that issues or uses tokens if `config` holds
- * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass. `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the
- * index of its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
- * `discard`. Its `store` keeps each entry in the object that the entry's key names, so every
+ * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass.
+ * `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the index of
+ * its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
+ * `discard`. `end` without `sid` then calls `unlinkTag` on the object of the ended session's `sid`
+ * with the tag that the plugin gave both the session and its entry at the sign-in, so each sign-in again leaves no entry in
+ * the index, and a session that a sign-in saves again under the ID keeps its own. Its `store` keeps
+ * each entry in the object that the entry's key names, so every
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
- * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, and the
+ * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, `unlinkTag`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
  * error, so during a rollout such a sign-in reuses the browser's Tempo ID session, and a silent
  * sign-in of `handler.authenticate` may show Tempo ID's sign-in page. Deploy the object before a
@@ -134,17 +138,34 @@ export function durableObject(
               tempoIdUrl,
             }),
           )
-        // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
-        // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
-        // or `end` ends the session of any issue.
-        else if (revoke === false)
-          Rpc.unwrap(
-            await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl }),
+        else {
+          // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
+          // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
+          // or `end` ends the session of any issue.
+          const ended = Rpc.unwrap(
+            revoke === false
+              ? await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl })
+              : await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
           )
-        else
-          Rpc.unwrap(
-            await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
-          )
+          // The object of the `sid` drops the entry of the tag, so each sign-in again of the `sid`
+          // leaves no entry. An entry that a sign-in links again under the ID holds another tag, and
+          // stays. A failed write keeps the entry, which a logout token drops, and `end` still
+          // resolves. An object of an earlier release returns no tag. An index object of an earlier
+          // release lacks `unlinkTag`, and its `unlink` would drop the entry of any tag, so the call
+          // throws and the entry stays.
+          if (ended?.tag !== undefined)
+            await index(ended.sid)
+              .unlinkTag({
+                id,
+                jkt,
+                scope,
+                sid: ended.sid,
+                tag: ended.tag,
+                tempoIdUrl,
+              })
+              .then(Rpc.unwrap)
+              .catch(() => undefined)
+        }
       },
       async get(options) {
         if (!named(options.id)) return undefined
@@ -181,17 +202,23 @@ export function durableObject(
       },
       async link(options) {
         return Rpc.unwrap(
-          await index(options.sid).link({ ...options, jkt, scope, tempoIdUrl }),
+          await index(options.sid).link({
+            ...options,
+            jkt,
+            scope,
+            tempoIdUrl,
+          }),
         )
       },
       async save(options) {
-        const { session } = options
+        const { session, tag } = options
         const saved = Rpc.unwrap(
           await stub(options.id).save({
             id: options.id,
             jkt,
             scope,
             session: Rpc.toWire(session),
+            ...(tag ? { tag } : {}),
             tempoIdUrl,
           }),
         )
