@@ -325,9 +325,12 @@ describe('passkey', () => {
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
-      // A fetch that throws before it returns a promise, as a wrapper that checks its input can.
-      fetch: () => {
-        throw new TypeError('Failed to fetch')
+      // An app's fetch wrapper that allows only HTTPS checks its input before it returns a promise, so it throws at once for this http URL.
+      fetch: (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        if (url.protocol !== 'https:')
+          throw new TypeError(`Refusing to fetch ${url.protocol} URL`)
+        return fetch(input, init)
       },
       plugins: [passkey()],
       store: Store.memory(),
