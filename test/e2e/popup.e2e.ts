@@ -593,8 +593,9 @@ test.describe('popup', () => {
           open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
         })
         expect(window.url()).toBe('about:blank')
-        // A sign-in whose access key names a token by its alias replaces an earlier one only once
-        // the chunk validates it, so the replacing sign-in requests no access key.
+        // A sign-in whose access key names a token by its alias, as the page's default does, replaces
+        // an earlier one only once the chunk validates it, so each replacing sign-in from here on
+        // requests no access key.
         await Promise.all([
           window.waitForEvent('close'),
           Playwright.start(page, {
@@ -660,7 +661,10 @@ test.describe('popup', () => {
 
       await test.step('closes the reserved popup and rejects on sign-out while the chunk is held', async () => {
         const window = await Playwright.popup(page, {
-          open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+          open: () =>
+            Playwright.start(page, {
+              name: 'Sign in in a popup without an access key',
+            }),
         })
         expect(window.url()).toBe('about:blank')
         expect(
@@ -680,7 +684,9 @@ test.describe('popup', () => {
         ])
 
         expect(
-          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+          await Playwright.outcome(page, {
+            name: 'Sign in in a popup without an access key',
+          }),
         ).toEqual({
           state: 'rejected',
           value: expect.objectContaining({ name: 'Accounts.SupersededError' }),
@@ -704,7 +710,10 @@ test.describe('popup', () => {
         expect(messageWindow.url()).toBe('about:blank')
         const [signInWindow] = await Promise.all([
           Playwright.popup(page, {
-            open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
+            open: () =>
+              Playwright.start(page, {
+                name: 'Sign in in a popup without an access key',
+              }),
           }),
           messageWindow.waitForEvent('close'),
         ])
@@ -769,7 +778,9 @@ test.describe('popup', () => {
         await closing
 
         expect(
-          await Playwright.outcome(page, { name: 'Sign in in a popup' }),
+          await Playwright.outcome(page, {
+            name: 'Sign in in a popup without an access key',
+          }),
         ).toMatchObject({
           state: 'fulfilled',
           value: { email },
