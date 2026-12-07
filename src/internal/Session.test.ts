@@ -1302,6 +1302,89 @@ describe('machines.session', () => {
       })
   })
 
+  describe('visible', () => {
+    /** A saved session that time alone expired, without a refresh token to renew it. */
+    const lapsed = Session.from({
+      accessToken: 'lapsed',
+      expiresAt: 1,
+      user: expired.user,
+    })
+    const cases = [
+      ['without a session', [], false, undefined],
+      [
+        'before the first load of a saved session whose access key expired',
+        [{ expired: true, session: lapsed, type: 'hydrate' }],
+        false,
+        undefined,
+      ],
+      [
+        "after a status subscription's load found the access key expired",
+        [
+          { expired: true, session: lapsed, type: 'hydrate' },
+          { type: 'lapsed.loaded' },
+        ],
+        false,
+        undefined,
+      ],
+      [
+        'after a load found the lapsed session valid again, as after a corrected clock',
+        [
+          { expired: false, session: renewed, type: 'hydrate' },
+          { type: 'lapsed.loaded' },
+          { type: 'load', valid: true },
+        ],
+        false,
+        renewed,
+      ],
+      [
+        'while the session holds',
+        [{ session: renewed, type: 'set' }],
+        false,
+        renewed,
+      ],
+      [
+        'after the access key expired while the instance held the session',
+        [{ session: renewed, type: 'set' }],
+        true,
+        renewed,
+      ],
+    ] as const
+
+    for (const [name, events, expire, expected] of cases)
+      test(`returns ${expected?.accessToken} ${name}`, async () => {
+        const actor = createActor(
+          machines.session.provide({
+            delays: { expiry: expire ? 0 : 2 ** 31 - 1 },
+          }),
+        ).start()
+        for (const event of events) actor.send(event)
+        if (expire)
+          await expect
+            .poll(() => actor.getSnapshot().matches('signedOut'))
+            .toBe(true)
+
+        // The runner reads the clock: the hydrated session expired, or the timer expired it.
+        const result = machines.visible(actor.getSnapshot().context, {
+          expired:
+            expire ||
+            events.some((event) => 'expired' in event && event.expired),
+        })
+
+        expect(result).toBe(expected)
+      })
+
+    test('shows signedIn after a load found the lapsed session valid again', () => {
+      const actor = createActor(machines.session).start()
+      actor.send({ expired: false, session: renewed, type: 'hydrate' })
+      actor.send({ type: 'lapsed.loaded' })
+      actor.send({ type: 'load', valid: true })
+
+      const result = machines.status(actor.getSnapshot())
+
+      expect(result).toEqual({ session: renewed, status: 'signedIn' })
+    })
+  })
+
   describe('shares', () => {
     const rotation = { at: 1, from: '0xsent' }
     const cases = [
@@ -3147,6 +3230,11 @@ describe('machines.session', () => {
         ? [{ type: 'hydrate.defer' }]
         : [],
     'lapsed.checked': () => [{ type: 'lapsed.checked' }],
+    // A subscription's load marks only a session that it read before any other load.
+    'lapsed.loaded': (snapshot) =>
+      !snapshot.context.loaded && snapshot.context.session
+        ? [{ type: 'lapsed.loaded' }]
+        : [],
     load: () => [{ type: 'load' }],
     'logout.remote': () => [{ type: 'logout.remote' }],
     // A logout succeeds only while its run is in progress.
@@ -3278,6 +3366,7 @@ describe('machines.session', () => {
             ...events.hydrate(snapshot),
             ...events['hydrate.defer'](snapshot),
             ...events['lapsed.checked'](snapshot),
+            ...events['lapsed.loaded'](snapshot),
             ...events.load(snapshot),
             ...events['logout.remote'](snapshot),
             ...events['logout.succeed'](snapshot),

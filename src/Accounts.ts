@@ -1686,8 +1686,9 @@ export type Accounts<
        * subscribes, so the status leaves `pending` with no other call. A `session.get` in that code
        * reads first. The load runs no restore hook, so an instance with a plugin that restores, such
        * as `redirect` without `open`, loads nothing at a subscription, and its status leaves `pending` at the
-       * page's `session.get`. If the store rejects the read, or the saved session's access key
-       * expired, the status stays `pending`.
+       * page's `session.get`. If the store rejects the read, the status stays `pending`. If the
+       * saved session's access key expired, the status is `signedOut`, and the store keeps the
+       * session for a `session.get` with `reauthorize` to renew.
        *
        * @example
        * ```ts
@@ -2400,7 +2401,9 @@ export function create<
     session.status.subscribe((status) => {
       if (status.status === 'signedIn')
         document.cookie = Hint.serialize({ cookie })
-      if (status.status === 'signedOut' && !session.get())
+      // A restore that finds the access key expired removes it too, as a read that empties the
+      // session does, though the store keeps the session for a renewal.
+      if (status.status === 'signedOut' && (!session.get() || session.lapsed()))
         document.cookie = Hint.expire({ cookie })
     })
     // A sign-out or a read after that expiry empties the held session, and the status stays
@@ -4256,8 +4259,9 @@ export function create<
           // subscribes, where a page's own `session.get` reads first. The load runs no restore hook,
           // such as a redirect's callback, which only `session.get` completes and reports, so an
           // instance with one loads nothing here. A failed read keeps `pending`, as `session.get`
-          // does. An expired access key keeps its session in the store and the status `pending`.
-          // The page's `session.get` then renews it inside an authorization, with no `signedOut`.
+          // does. An expired access key keeps its session in the store, and the status shows
+          // `signedOut`, as at an expiry in an open page. A `session.get` with `reauthorize` then
+          // renews it, and the status moves to `reauthorizing` with no `pending` between.
           if (!restores)
             queueMicrotask(() => {
               session.hydrate()
