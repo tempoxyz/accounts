@@ -35,6 +35,7 @@ import * as Callback from './internal/Callback.js'
 import * as Chains from './internal/Chains.js'
 import * as ClientId from './internal/ClientId.js'
 import * as CliStore from './internal/CliStore.js'
+import * as ProcessDpop from './internal/ProcessDpop.js'
 import type * as Core from './internal/Core.js'
 import * as Refresh from './internal/Refresh.js'
 import * as DefaultStore from './internal/DefaultStore.js'
@@ -2083,6 +2084,13 @@ export function create<
   if (store_option === false) delete merged.store
   else if (store_option) merged.store = store_option
   else merged.store ??= CliStore.get(merged.clientId)
+  // A `private` store, such as `Store.file`, keeps the session across runs, and the tokens refresh
+  // only with the DPoP key that bound them. A DPoP key of the process, such as the `dpop` plugin's
+  // without a store outside a browser, would leave the next run a session that it cannot refresh.
+  if (merged.store?.private && ProcessDpop.has(merged.dpop))
+    throw new TypeError(
+      'Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID, so the next run could not refresh the session. Pass the store to the plugin, such as `dpop({ store: Store.file() })`.',
+    )
   // An API that Tempo ID discovers authenticates as the app of the document that the handler
   // serves, with the document's key. The signer loads at its first call, so a page's bundle holds
   // no signing code.
