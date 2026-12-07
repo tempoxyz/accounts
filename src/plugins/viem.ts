@@ -6,7 +6,6 @@
 import { Address } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import {
-  BaseError,
   type Chain,
   type Client,
   concat,
@@ -14,12 +13,9 @@ import {
   defineChain,
   formatUnits,
   http,
-  isHash,
-  keccak256,
   type LocalAccount,
   parseUnits,
   type Transport,
-  WaitForTransactionReceiptTimeoutError,
 } from 'viem'
 import { getTransaction, getTransactionReceipt } from 'viem/actions'
 import {
@@ -3728,63 +3724,16 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               const AccountActions = await import('../actions/account.js')
               throw new AccountActions.PageRequiredError({ payment: true })
             }
-            // The account that the preparation bound signs the prepared request as it is, so the fee
-            // payer's fill stands, with no second fill and no read of the chain's ID.
-            const { account = client.account, ...request } =
-              prepared as unknown as { account?: LocalAccount }
-            const signed = await account.signTransaction(
-              { ...request, chainId: client.chain.id } as never,
-              { serializer: client.chain.serializers?.transaction },
-            )
-            const envelope = client.chain.serializers?.transactionEnvelope
-            const serializedTransaction = envelope
-              ? await envelope({
-                  serializedTransaction: signed,
-                  transaction: request as never,
-                })
-              : signed
-            // The wait of the node and the receipt's poll share one budget, as in `sendTransactionSync`.
-            const timeout = Math.max((client.chain.blockTime ?? 0) * 3, 5_000)
-            const start = Date.now()
-            const receipt = await client
-              .sendRawTransactionSync({
-                serializedTransaction,
-                throwOnReceiptRevert: true,
-              })
-              .catch(async (error: unknown) => {
-                // The node took the transaction, but stopped its wait for the receipt (EIP-7966).
-                // The transaction holds its nonce, so its own receipt settles the payment.
-                const accepted =
-                  error instanceof BaseError
-                    ? error.walk(
-                        (cause) => (cause as { code?: unknown }).code === 4,
-                      )
-                    : null
-                if (!accepted) throw error
-                // A relay, such as a fee payer, can change the bytes that it broadcasts, so the
-                // node's hash comes first.
-                const { data } = accepted as { data?: unknown }
-                const hash =
-                  typeof data === 'string' && isHash(data)
-                    ? data
-                    : keccak256(serializedTransaction)
-                const remaining = timeout - (Date.now() - start)
-                if (remaining <= 0)
-                  throw new WaitForTransactionReceiptTimeoutError({ hash })
-                const settled = await client.waitForTransactionReceipt({
-                  checkReplacement: false,
-                  hash,
-                  timeout: remaining,
-                })
-                // The name matches the error of a reverted receipt that `sendRawTransactionSync`
-                // throws, which the catch below reads to tell a spent limit.
-                if (settled.status === 'reverted')
-                  throw new BaseError(
-                    `Transaction with hash "${hash}" reverted.`,
-                    { name: 'TransactionReceiptRevertedError' },
-                  )
-                return settled
-              })
+            // The preparation holds the fee payer's signature, the nonce, the gas, and the fees. Viem
+            // fills again unless the chain's ID and the nonce are numbers, and the fill holds the nonce
+            // as a `bigint`.
+            const { nonce } = prepared as { nonce: bigint | number }
+            const receipt = await client.sendTransactionSync({
+              ...(prepared as object),
+              chainId: client.chain.id,
+              nonce: Number(nonce),
+              throwOnReceiptRevert: true,
+            } as never)
             return { transaction: receipt.transactionHash }
           }
           const { receipt } = await Actions.token.transferSync(client, {
