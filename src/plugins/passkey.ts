@@ -619,8 +619,8 @@ export function passkey(options: passkey.Options = {}) {
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while
          *   this sign-in was pending, also after the email step. If a sign-out completes before
          *   the passkey prompt, the call shows no prompt. If it completes during the prompt, the
-         *   call sends no assertion. A sign-in that starts while a sign-out runs sends no request,
-         *   and throws it once the sign-out settles.
+         *   call sends no assertion. A sign-in that starts before a sign-out empties the
+         *   session sends no request, and throws it once the session empties.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -656,10 +656,11 @@ export function passkey(options: passkey.Options = {}) {
           // request.
           const loading = context.chain.load().catch(() => undefined)
           const change = context.session.change({ loading })
-          // A sign-out that runs at the call overtakes the sign-in once it settles, so the sign-in
-          // waits for it beside the read of the chain, and sends no options request in vain. Without
-          // a sign-out, the wait ends at once.
-          const ending = context.session.ended()
+          // A sign-out that has not emptied the session yet overtakes the sign-in once it does, so the
+          // sign-in waits for that beside the read of the chain, and sends no options request in vain.
+          // The wait skips the sign-out's revocation and logout. Without such a sign-out, it ends at
+          // once.
+          const emptying = context.session.emptied()
           const selecting = select(parameters)
           // An abort before `PasskeyActions.signIn` leaves `selecting` unawaited, so swallow its rejection.
           void selecting.catch(() => undefined)
@@ -667,7 +668,21 @@ export function passkey(options: passkey.Options = {}) {
           // An abort during the chain read leaves `importing` unawaited, so swallow its rejection.
           void importing.catch(() => undefined)
           await loading
-          if (await ending) await change.check()
+          // An abort during the wait rejects at once with its reason.
+          const emptied = await (signal
+            ? Promise.race([
+                emptying,
+                new Promise<never>((_, reject) => {
+                  if (signal.aborted) reject(reason())
+                  signal.addEventListener('abort', () => reject(reason()), {
+                    once: true,
+                  })
+                }),
+              ])
+            : emptying)
+          // The sign-in sent nothing, so an overtaken one throws with no cleanup, as `ceremony` does.
+          if (emptied && !signal?.aborted && change.overtaken())
+            throw new Accounts.SupersededError()
           // An abort during the chain read rejects once the read settles, before the module loads.
           if (signal?.aborted) throw reason()
           // A failed module load after an abort keeps the abort's reason.

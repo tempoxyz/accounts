@@ -2940,6 +2940,11 @@ export function create(options: create.Options): create.ReturnType {
       await waitFor(actor, (snapshot) => !snapshot.context.signingOut)
       return true
     },
+    async emptied() {
+      if (!actor || !context().signingOut?.pending) return false
+      await waitFor(actor, (snapshot) => !snapshot.context.signingOut?.pending)
+      return true
+    },
     exclusive,
     get: () => actor?.getSnapshot().context.session,
     hydrate() {
@@ -3662,6 +3667,12 @@ export declare namespace create {
      * whether one ran. Resolves at once with `false` without one. Never rejects.
      */
     ended: () => Promise<boolean>
+    /**
+     * Resolves once every sign-out that runs now empties the session, or settles without emptying
+     * it, with whether one had not emptied it yet. It waits for no revocation or logout. Resolves
+     * at once with `false` without one. Never rejects.
+     */
+    emptied: () => Promise<boolean>
     /** Returns the session, without reading the store. */
     get: () => Session.Any | undefined
     /**

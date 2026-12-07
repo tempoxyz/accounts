@@ -2443,6 +2443,7 @@ export function create<
       authorize: session.authorize,
       change: session.change,
       discard: session.discard,
+      emptied: session.emptied,
       ended: session.ended,
       exclusive: session.exclusive,
       get: session.get,
