@@ -301,7 +301,8 @@ export function permissions(
     chainId: auth.chainId,
   })
   // A duration that ends after the year 33658 resolves to a Unix time that the checks below read as
-  // fractional or as milliseconds, so it is refused with a message that names the duration.
+  // fractional or as milliseconds, so it is refused with a message that names the duration. The
+  // message holds at most 20 characters of it, as a duration can be as long as a string can.
   if (
     typeof options.accessKey.expiry === 'string' &&
     resolved.expiry !== undefined &&
@@ -310,7 +311,7 @@ export function permissions(
     throw new RequestError({
       code: 'invalid_request',
       field: 'accessKey.expiry',
-      message: `Invalid \`expiry\`: the duration "${options.accessKey.expiry}" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.`,
+      message: `Invalid \`expiry\`: the duration "${options.accessKey.expiry.length > 20 ? `${options.accessKey.expiry.slice(0, 19)}…` : options.accessKey.expiry}" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.`,
       reason: 'invalid_expiry',
       status: 0,
     })

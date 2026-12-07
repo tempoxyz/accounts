@@ -678,27 +678,31 @@ describe('permissions', () => {
     `)
   })
 
-  test('throws `invalid_expiry` naming the duration for a duration expiry that ends after the year 33658', () => {
-    const messages = (['99999999w', '9999999999999w'] as const).map(
-      (expiry) => {
-        try {
-          Request.permissions(
-            { chainId: 42431 },
-            {
-              accessKey: {
-                expiry,
-                limits: [{ limit: '100', token: 'ousd' }],
-              },
+  test('throws `invalid_expiry` naming the duration, cut to 20 characters, for a duration expiry that ends after the year 33658', () => {
+    const messages = (
+      [
+        '99999999w',
+        '9999999999999w',
+        `${'9'.repeat(100)}w`,
+      ] as Permissions.Duration[]
+    ).map((expiry) => {
+      try {
+        Request.permissions(
+          { chainId: 42431 },
+          {
+            accessKey: {
+              expiry,
+              limits: [{ limit: '100', token: 'ousd' }],
             },
-          )
-        } catch (error) {
-          return {
-            message: (error as Error).message.split('\n')[0],
-            reason: (error as Accounts.RequestError).reason,
-          }
+          },
+        )
+      } catch (error) {
+        return {
+          message: (error as Error).message.split('\n')[0],
+          reason: (error as Accounts.RequestError).reason,
         }
-      },
-    )
+      }
+    })
 
     expect(messages).toMatchInlineSnapshot(`
       [
@@ -708,6 +712,10 @@ describe('permissions', () => {
         },
         {
           "message": "Invalid \`expiry\`: the duration "9999999999999w" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.",
+          "reason": "invalid_expiry",
+        },
+        {
+          "message": "Invalid \`expiry\`: the duration "9999999999999999999…" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.",
           "reason": "invalid_expiry",
         },
       ]
