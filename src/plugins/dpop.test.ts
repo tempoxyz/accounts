@@ -127,6 +127,18 @@ describe('dpop', () => {
     expect(queries).toMatchInlineSnapshot(`[]`)
   })
 
+  test('marks the DPoP key beside a shared store as lasting the process, even in a runtime with IndexedDB', async () => {
+    // A shared JSON store keeps no DPoP key, whatever else the runtime offers.
+    const store = Store.from({ ...Store.memory(), json: true })
+    const global = globalThis as { indexedDB?: unknown }
+    global.indexedDB = {}
+    try {
+      expect(keyOf(await dpop({ store })).lifetime).toBe('process')
+    } finally {
+      delete global.indexedDB
+    }
+  })
+
   test('returns the DPoP key of an earlier run from Store.file, which keeps it as a JWK, and imports it as non-extractable', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-dpop-'))
     const file = Path.join(directory, 'store.json')

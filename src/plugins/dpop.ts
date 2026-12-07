@@ -72,7 +72,8 @@ export async function dpop(options: dpop.Options = {}) {
   const value = await (async () => {
     // A shared JSON store, such as `Store.postgres`, keeps no `CryptoKey` and no private JWK, so it
     // holds no DPoP key, and the factory sends it no query.
-    if (!store || (store.json && !store.private)) return await Dpop.create()
+    if (!store || (store.json && !store.private))
+      return Dpop.from({ ...(await Dpop.create()), lifetime: 'process' })
     const load = async () => {
       // A refused read, such as of a closed IndexedDB, keeps the stored DPoP key, so the factory
       // writes no new one over it.
@@ -112,8 +113,10 @@ export async function dpop(options: dpop.Options = {}) {
 
   // Outside a browser, only a `private` store, such as `Store.file`, keeps the DPoP key across runs.
   // Another store, such as `Store.memory`, or none, keeps it as long as the process, so
-  // `Accounts.create` refuses it beside a store that keeps the session across runs.
-  const kept = store?.private || typeof indexedDB !== 'undefined'
+  // `Accounts.create` refuses it beside a store that keeps the session across runs. A key beside a
+  // shared store is already marked, since that store keeps it in no runtime.
+  const kept =
+    value.lifetime || store?.private || typeof indexedDB !== 'undefined'
   const dpop = kept ? value : Dpop.from({ ...value, lifetime: 'process' })
 
   return Plugin.from({ config: () => ({ dpop }), id: 'dpop' })
