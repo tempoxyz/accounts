@@ -36,6 +36,7 @@ import * as StoreValue from './internal/StoreValue.js'
 import * as Plugin from './Plugin.js'
 import * as Session from './Session.js'
 import * as Store from './Store.js'
+import { dpop } from './plugins/dpop.js'
 import { local } from './plugins/local.js'
 import { relay } from './plugins/relay.js'
 import { viem } from './plugins/viem.js'
@@ -2305,6 +2306,93 @@ describe('create', () => {
       ((await store.getItem(name)) as { state: { session: Session.Any } }).state
         .session.refreshToken,
     ).toMatchInlineSnapshot(`"refresh-token"`)
+  })
+
+  test('throws for the `dpop` plugin without a store on an instance that keeps its session in `Store.file`, whose next run could not refresh the session', async () => {
+    // Outside a browser, `dpop()` without a store creates a DPoP key for the process only.
+    const plugin = await dpop()
+    // `Store.memory` keeps the DPoP key as long as the process too.
+    const memoryPlugin = await dpop({ store: Store.memory() })
+    const errors = [
+      // A `cli:` client ID keeps its session in the shared file by default.
+      { clientId: 'cli:acme-deploy', plugins: [plugin] },
+      { clientId: 'cli:acme-deploy', plugins: [plugin], store: Store.file() },
+      { clientId: 'cli:acme-deploy', plugins: [memoryPlugin] },
+    ].map((options) => {
+      try {
+        Accounts.create({
+          chain: 42431,
+          url: 'http://127.0.0.1:9',
+          ...options,
+        })
+        return undefined
+      } catch (error) {
+        return `${(error as Error).name}: ${(error as Error).message}`
+      }
+    })
+
+    // A store that lasts as long as the process, or none, keeps the session no longer than the key.
+    const memory = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-deploy',
+      plugins: [plugin],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const none = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-deploy',
+      plugins: [plugin],
+      store: false,
+      url: 'http://127.0.0.1:9',
+    })
+    // A plugin's store, such as the `expo` preset's, is none that the app can pass to `dpop`.
+    const platform = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-deploy',
+      plugins: [
+        Plugin.from({
+          config: () => ({ store: Store.file() }),
+          id: 'platform',
+        }),
+        plugin,
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    // With the file passed to the plugin, each run holds the DPoP key that bound the session.
+    const runs = await Promise.all(
+      [0, 1].map(async () =>
+        Accounts.create({
+          chain: 42431,
+          clientId: 'cli:acme-deploy',
+          plugins: [await dpop({ store: Store.file() })],
+          url: 'http://127.0.0.1:9',
+        }),
+      ),
+    )
+
+    expect({
+      errors,
+      memory: Boolean(memory.config.dpop),
+      none: Boolean(none.config.dpop),
+      platform: Boolean(platform.config.dpop),
+      same:
+        Dpop.thumbprint(runs[0]!.config.dpop!) ===
+        Dpop.thumbprint(runs[1]!.config.dpop!),
+    }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
+        ],
+        "memory": true,
+        "none": true,
+        "platform": true,
+        "same": true,
+      }
+    `)
   })
 
   test('keeps the session of a `cli:` client ID without a store in the shared file of `TEMPO_HOME`, which a later instance restores', async () => {

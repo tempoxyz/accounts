@@ -200,7 +200,7 @@ Each use case sets one option of the <SourceLink name="dpop" path="src/plugins/d
 
 ### Keep the DPoP key in the app's store
 
-The <SourceLink name="dpop.store" path="src/plugins/dpop.ts">`store`</SourceLink> option names where the DPoP key stays across runs. An instance with its own <SourceLink name="create.store" path="src/Accounts.ts">`store`</SourceLink> passes the same store, so the DPoP key stays beside the session, such as for a CLI.
+The <SourceLink name="dpop.store" path="src/plugins/dpop.ts">`store`</SourceLink> option names where the DPoP key stays across runs. An instance with its own <SourceLink name="create.store" path="src/Accounts.ts">`store`</SourceLink> passes the same store, so the DPoP key stays beside the session, such as for a CLI. A `cli:` client ID without a `store` keeps its session in <SourceLink name="create" path="src/stores/File.ts">`Store.file`</SourceLink>, so it passes that store to the plugin.
 
 ```ts [tempo.config.ts]
 import { Accounts, Store } from 'accounts'
