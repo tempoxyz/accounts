@@ -349,6 +349,14 @@ export declare namespace createUrl {
      */
     challenge?: string | undefined
     /**
+     * The `Cookie` header of the page request that the sign-in starts from, on a server with a client
+     * secret or a client assertion. If it holds the states of a handoff that `redirect.login`
+     * started, the request goes to `/oauth2/par` with them, and the authorization takes the session
+     * that Tempo ID kept pending after the sign-in. A page on the site proxy's domain, such as
+     * `tempo.com`, takes it only so.
+     */
+    cookie?: string | undefined
+    /**
      * The amount that the app needs in the user's Tempo Account. After the approval, an account that
      * holds less opens Tempo ID's funding page before the callback. Absent, no funding page opens.
      */

@@ -246,6 +246,40 @@ describe('Login.redirect', () => {
     ).toMatchInlineSnapshot(`302`)
   })
 
+  test("redirects a page on the site's own domain, which reads the site's hint cookies, to the site's sign-in page with a state of its own host", () => {
+    const redirect = (url: string, cookie?: string) =>
+      Login.redirect(
+        new Request(url, {
+          headers: { ...navigation, ...(cookie ? { cookie } : {}) },
+        }),
+      )
+
+    const response = redirect('https://tempo.com/console/keys')
+    const location = new URL(response?.headers.get('location') ?? '')
+
+    expect({
+      cookie: response?.headers
+        .get('set-cookie')
+        ?.split('=')[0]
+        ?.replace(/\.\d$/, '.<slot>'),
+      // The site's session sets its own hints, so a page with them renders.
+      hinted: redirect('https://tempo.com/console/keys', 'tempo-id-signed-in=x')
+        ?.status,
+      location: `${location.origin}${location.pathname}?return_to=${location.searchParams.get('return_to')}`,
+      // A host whose name only ends like the site's is on another site.
+      lookalike: redirect('https://nottempo.com/console')?.status,
+      subdomain: redirect('https://docs.tempo.com/guide')?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "cookie": "__Host-tempo-id-login.<slot>",
+        "hinted": undefined,
+        "location": "https://tempo.com/login?return_to=https://tempo.com/console/keys",
+        "lookalike": undefined,
+        "subdomain": 302,
+      }
+    `)
+  })
+
   test("returns to `returnTo` at `url`'s Tempo ID", () => {
     const request = new Request('https://wallet.example.org/activity', {
       headers: navigation,
@@ -259,5 +293,26 @@ describe('Login.redirect', () => {
     expect(response?.headers.get('location')).toMatchInlineSnapshot(
       `"https://id.example.org/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity"`,
     )
+  })
+})
+
+describe('Login.pushedState', () => {
+  test('returns the states of the page request cookie for a Tempo ID with a site', () => {
+    const first = 'a'.repeat(43)
+    const second = 'b'.repeat(43)
+    const cookie = `theme=dark; __Host-tempo-id-login.1=${first}; __Host-tempo-id-login.6=${second}`
+
+    expect({
+      none: Login.pushedState('theme=dark', { url: 'https://id.tempo.xyz' }),
+      site: Login.pushedState(cookie, { url: 'https://id.tempo.xyz' }),
+      // A Tempo ID without a site never kept a session pending for the states.
+      withoutSite: Login.pushedState(cookie, { url: 'https://id.example.org' }),
+    }).toMatchInlineSnapshot(`
+      {
+        "none": undefined,
+        "site": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "withoutSite": undefined,
+      }
+    `)
   })
 })

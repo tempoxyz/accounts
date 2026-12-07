@@ -7,7 +7,8 @@
  * A server starts the handoff itself: it keeps the state in a cookie on the page's own host, and sends
  * its digest to the sign-in page. So the browser loads the site's sign-in page with no redirect
  * through Tempo ID. Tempo ID's finish keeps the session pending, and the page's authorization sends
- * the state to take it. A page's script starts at Tempo ID's handoff instead, which sets the state on
+ * the state to take it. A page on the site's own domain, such as `tempo.com/console`, leaves the
+ * same way, and its server pushes the state with its authorization request. A page's script starts at Tempo ID's handoff instead, which sets the state on
  * its own origin. Tempo ID returns only to a page of an enabled first-party app's origin.
  * @module
  */
@@ -33,6 +34,12 @@ export const continueHeader = 'tempo-id-continue'
 
 /** The request header in which a page sends the states of its own state cookie to Tempo ID. */
 export const loginHeader = 'tempo-id-login'
+
+/**
+ * The parameter of a pushed authorization request in which an app's server sends the states of the
+ * page's state cookies, for a page that sends no Tempo ID cookie with a fetch.
+ */
+export const stateParameter = 'login_state'
 
 /**
  * Returns whether a cookie string, such as `document.cookie` or a request's `Cookie` header, holds
@@ -67,10 +74,12 @@ export function hinted(cookie: string) {
  * Tempo ID's origin instead. A server returns it in place of a signed-out page, so the browser
  * loads no page that only leaves. The hint cookies, `tempo-id-signed-in` and
  * `tempo-id-account`, mark a browser with a Tempo ID session, and Tempo ID sets them on its account
- * hint domain, such as `tempo.xyz`. So only a server under that domain calls it.
+ * hint domain, such as `tempo.xyz`, and on its site proxy's domain, such as `tempo.com`, for the
+ * site's session. So only a server under either domain calls it. A page on the site's domain sends
+ * no Tempo ID cookie with a fetch, so its server's authorization pushes the states instead, with
+ * `cookie` of `Actions.redirect.createUrl`.
  *
- * A request on `http:` or outside Tempo ID's account hint domain passes, since it carries no hint
- * cookie. Call it only where that domain takes cookies, unlike a public suffix such as `vercel.app`. Only
+ * A request on `http:` or outside both domains passes, since it carries no hint cookie. Call it only where that domain takes cookies, unlike a public suffix such as `vercel.app`. Only
  * a top-level `GET` of a document counts as a page request. A frame, a fetch, and a request that
  * a browser marks as another destination pass, so an app's dialog and a page's API calls never leave.
  * The response is never cached, since the next request of the same URL carries the hint cookies.
@@ -83,13 +92,23 @@ export function hinted(cookie: string) {
 export function redirect(request: Request, options: redirect.Options = {}) {
   if (request.method !== 'GET') return undefined
   // A host on another site, such as `localhost`, reads no hint cookie, so each request would leave.
-  // Tempo ID sets the hint cookies with `Secure`, so a page on `http:` never receives them.
+  // Tempo ID sets the hint cookies with `Secure`, so a page on `http:` never receives them. It also
+  // sets them on its site proxy's domain, such as `tempo.com`, for the site's own session.
   const page = new URL(request.url)
   const issuer = new URL(options.url ?? defaultUrl)
+  const site = Object.hasOwn(sites, issuer.host)
+    ? sites[issuer.host]
+    : undefined
   if (
     page.protocol !== 'https:' ||
     issuer.protocol !== 'https:' ||
-    !BackendCookie.readsHints({ host: page.hostname, issuer: issuer.hostname })
+    !(
+      BackendCookie.readsHints({
+        host: page.hostname,
+        issuer: issuer.hostname,
+      }) ||
+      (site !== undefined && onSite(page.hostname, site))
+    )
   )
     return undefined
   // Without fetch metadata, such as from Safari before 16.4, a frame looks like a page, so the
@@ -105,9 +124,6 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   // page's authorization takes with its state. A typed URL or the app's own link starts a new
   // handoff, so an unfinished or stale state never keeps a page signed out.
   // Only a Tempo ID with a site takes the state, as `header` sends it to no other.
-  const site = Object.hasOwn(sites, issuer.host)
-    ? sites[issuer.host]
-    : undefined
   const fetched = request.headers.get('sec-fetch-site')
   if (
     site &&
@@ -174,6 +190,25 @@ export function header(url: string): Record<string, string> {
 }
 
 /**
+ * Returns the {@link stateParameter} of a pushed authorization request to the Tempo ID at `url`: the
+ * states of the state cookies in `cookie`, a page request's `Cookie` header, joined by `.`. Returns
+ * `undefined` without a state, or for a Tempo ID without a site, whose handoff `redirect` never
+ * starts.
+ */
+export function pushedState(cookie: string, options: pushedState.Options) {
+  if (!sited(options.url)) return undefined
+  const kept = states(cookie)
+  return kept.length > 0 ? kept.join('.') : undefined
+}
+
+export declare namespace pushedState {
+  type Options = {
+    /** Tempo ID's URL. */
+    url: string
+  }
+}
+
+/**
  * Deletes the page's own state cookies after an authorization that the Tempo ID at `url` answered
  * with tokens. Only a Tempo ID with a site received them.
  * The browser then holds a live session, which Tempo ID keeps over any other pending one, so no
@@ -193,6 +228,15 @@ export declare namespace forget {
     /** The states that the authorization sent, from {@link states}. */
     sent: readonly string[]
   }
+}
+
+/**
+ * Returns whether the host `host` is on the domain of the site proxy's sign-in page `site`, such as
+ * `tempo.com`, where Tempo ID sets the site's hint cookies.
+ */
+function onSite(host: string, site: string) {
+  const domain = new URL(site).hostname
+  return host === domain || host.endsWith(`.${domain}`)
 }
 
 /**

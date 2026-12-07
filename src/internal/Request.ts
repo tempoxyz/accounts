@@ -11,6 +11,7 @@ import {
   RequestError,
 } from '../Accounts.js'
 import type * as Funding from './Funding.js'
+import * as Login from './Login.js'
 import * as Pending from './Pending.js'
 import * as Permissions from './Permissions.js'
 import * as Api from './Api.js'
@@ -128,10 +129,16 @@ export async function authorizeUrl(
   })
   for (const resource of resources(auth, options))
     parameters.append('resource', resource)
+  // Tempo ID takes the states only from an authenticated push, and no URL carries them.
+  const state =
+    options.cookie !== undefined && (auth.clientSecret || auth.clientAssertion)
+      ? Login.pushedState(options.cookie, { url: auth.url })
+      : undefined
+  if (state) parameters.set(Login.stateParameter, state)
   // The issuer reads a pushed request from its push alone, but Tempo ID serves a popup's
   // `/oauth2/authorize` by the URL's `display` and `redirect_uri`, so a popup's URL repeats them.
   url.search =
-    (options.par ?? pushes(auth))
+    state || (options.par ?? pushes(auth))
       ? new URLSearchParams({
           client_id: auth.clientId,
           ...(options.display
@@ -158,6 +165,12 @@ export declare namespace authorizeUrl {
      * Tempo ID's page shows the message, from any app, with or without an access key.
      */
     challenge?: string | undefined
+    /**
+     * The `Cookie` header of the page request that the sign-in starts from. An instance with client
+     * credentials pushes the states of a handoff that `redirect.login` started, so the authorization
+     * takes the session that Tempo ID kept pending for them.
+     */
+    cookie?: string | undefined
     /**
      * `popup` requests the compact screens of a popup, as OpenID Connect's `display=popup` does. The
      * last page then posts the callback to `window.opener` in place of the redirect, so only

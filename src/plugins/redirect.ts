@@ -195,7 +195,10 @@ export function redirect(options: redirect.Options = {}) {
          * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. For
          * a Tempo ID with a site proxy, the response goes straight to the site's sign-in page, and
          * keeps the handoff's state in a cookie of the page's own host. Only a server under Tempo
-         * ID's account hint domain, such as `tempo.xyz`, receives the hint cookies.
+         * ID's account hint domain, such as `tempo.xyz`, or its site's domain, such as `tempo.com`,
+         * receives the hint cookies. A page on the site's domain takes the session through its
+         * server's authorization, which passes the page request's `cookie` to
+         * `Actions.redirect.createUrl`.
          *
          * Without a `Request`, the page leaves with `location.replace`. Call it only for a browser
          * without a Tempo ID session, such as after an authorization that returned `undefined`.
