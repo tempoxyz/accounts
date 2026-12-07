@@ -43,7 +43,6 @@ bun add accounts wagmi @wagmi/core viem @tanstack/react-query react react-dom
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi' // [!code ++]
 
 export const accounts = Accounts.create({
@@ -53,12 +52,14 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [
-    viem(),
-    wagmi(), // [!code ++]
-  ],
+  plugins: [wagmi()], // [!code ++]
 })
 ```
+
+:::tip
+
+<SourceLink name="wagmi" path="src/wagmi/index.ts">`wagmi()`</SourceLink> adds the Viem client of the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin, as <SourceLink name="viem" path="src/plugins/viem.ts">`accounts.viem`</SourceLink>. If the client needs other options, such as a fee token, pass the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin with them before <SourceLink name="wagmi" path="src/wagmi/index.ts">`wagmi()`</SourceLink>.
+:::
 
 ### Provide the config
 
@@ -111,7 +112,6 @@ export function App() {
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 
 export const accounts = Accounts.create({
@@ -121,7 +121,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi()],
+  plugins: [wagmi()],
 })
 ```
 
@@ -255,7 +255,6 @@ export function connectWithoutAccessKey() {
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 
 export const accounts = Accounts.create({
@@ -265,7 +264,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi()],
+  plugins: [wagmi()],
 })
 ```
 
@@ -277,7 +276,6 @@ export const accounts = Accounts.create({
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 import { injected } from 'wagmi/connectors'
 
@@ -288,7 +286,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi({ connectors: [injected()] })], // [!code hl]
+  plugins: [wagmi({ connectors: [injected()] })], // [!code hl]
 })
 ```
 
@@ -320,7 +318,6 @@ export function Providers(props: { children: ReactNode }) {
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 
 export const accounts = Accounts.create({
@@ -330,7 +327,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi()],
+  plugins: [wagmi()],
 })
 ```
 

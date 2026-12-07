@@ -7,7 +7,6 @@
  */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
@@ -32,7 +31,7 @@ const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi()],
+  plugins: [wagmi()],
 })
 
 const queryClient = new QueryClient()
