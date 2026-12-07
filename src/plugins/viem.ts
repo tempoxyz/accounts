@@ -9,6 +9,7 @@ import {
   BaseError,
   type Chain,
   type Client,
+  concat,
   custom,
   defineChain,
   formatUnits,
@@ -3703,8 +3704,20 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               ...(memo ? { memo } : {}),
               to,
             })
+            // `sendTransactionSync` appends the client's `dataSuffix` to the calldata of
+            // `transferSync`, so this transfer appends it too.
+            const suffix =
+              typeof client.dataSuffix === 'string'
+                ? client.dataSuffix
+                : client.dataSuffix?.value
+            const data = suffix
+              ? concat([
+                  call.data,
+                  suffix.length % 2 ? `0x0${suffix.slice(2)}` : suffix,
+                ])
+              : call.data
             const prepared = await client.prepareTransactionRequest({
-              calls: [call],
+              calls: [{ ...call, data }],
             } as never)
             if (
               !Retry.sponsored(prepared, {

@@ -3163,6 +3163,52 @@ describe('viem', () => {
     `)
   })
 
+  test("appends the client's `dataSuffix` to the calldata of a sponsored payment of a fixed session's whole limit", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const data: string[] = []
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [
+        viem({
+          dataSuffix: '0xdeadbeef',
+          transport: payTransport({ data, sent, sponsored: true }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    await accounts.pay({
+      amount: '1',
+      session,
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    expect(data.map((value) => value.slice(-8))).toMatchInlineSnapshot(`
+      [
+        "deadbeef",
+      ]
+    `)
+  })
+
   test("returns the receipt of a sponsored payment of a fixed session's whole limit that the node took but answered before its receipt, and sends it once", async () => {
     const owner = Secp256k1.randomPrivateKey()
     const sent: string[] = []
@@ -4287,10 +4333,12 @@ async function stalled() {
 function payTransport(options: {
   /** Whether the node takes the transaction but answers before its receipt (EIP-7966). */
   accepted?: boolean | undefined
+  /** Receives the calldata of each call that the node receives. */
+  data?: string[] | undefined
   sent: string[]
   sponsored: boolean
 }) {
-  const { accepted, sent, sponsored } = options
+  const { accepted, data, sent, sponsored } = options
   const respond = (args: { method: string; params?: unknown }) => {
     const [first] = (args.params ?? []) as readonly unknown[]
     sent.push(args.method)
@@ -4330,6 +4378,7 @@ function payTransport(options: {
         first as TxEnvelopeTempo.Serialized,
       )
       if (envelope.feePayerSignature) sent.push('feePayerSignature')
+      for (const call of envelope.calls) if (call.data) data?.push(call.data)
       if (accepted)
         throw Object.assign(new Error('The node stopped its wait.'), {
           code: 4,
