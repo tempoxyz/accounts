@@ -439,6 +439,42 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn that starts while a signOut runs sends no options request, and throws SupersededError once the sign-out settles', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    // The sign-out empties the session after the sign-in starts, so it overtakes the sign-in.
+    const signingOut = accounts.signOut()
+    const error = await accounts.passkey
+      .signIn({ accessKey: false })
+      .catch((error: unknown) => error)
+    await signingOut
+
+    expect({
+      error,
+      requests,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.],
+        "requests": [],
+        "session": undefined,
+      }
+    `)
+  })
+
   test('prepare requests options that offer every passkey at the signIn of a handle that a signOut without everywhere followed', async () => {
     const allows: unknown[] = []
     const accounts = Accounts.create({
