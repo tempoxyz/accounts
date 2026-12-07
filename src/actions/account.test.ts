@@ -156,6 +156,27 @@ describe('Actions.account.get', () => {
   })
 })
 
+describe('Actions.account.PageRequiredError', () => {
+  test("names the access key's limits and expiry for a payment page that the access key's scopes allow", () => {
+    const error = new AccountActions.PageRequiredError({ payment: true })
+
+    expect(error.message).toMatchInlineSnapshot(
+      `"No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, within its limits and before its expiry, so a payment above them needs a sign-in for an access key that holds it."`,
+    )
+  })
+
+  test("names the access key's scopes, not its limits, for a payment page whose call the access key's scopes refuse", () => {
+    const error = new AccountActions.PageRequiredError({
+      payment: true,
+      scopes: false,
+    })
+
+    expect(error.message).toMatchInlineSnapshot(
+      `"No browser window: the payment page opens only from a page. Outside a page, the session's access key makes only the calls that its scopes allow, so this payment needs a sign-in for an access key whose scopes allow it."`,
+    )
+  })
+})
+
 describe('Actions.account.updateAccessKey', () => {
   test('refuses a negative limit and a repeated token before any request', async () => {
     const { auth, requests } = recording()
