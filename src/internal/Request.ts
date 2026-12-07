@@ -283,8 +283,9 @@ export function request(
  * Returns the resolved permissions of `accessKey`. Throws `invalid_expiry` for an expiry that is not
  * a whole number of seconds, such as `Date.now() / 1000 + 3600`, or that holds milliseconds, such as
  * `Date.now() + 3_600_000`, and `expiry_passed` for an expiry that has passed, such as a lifetime
- * passed as Unix seconds, as Tempo ID refuses them, or would read as thousands of years away. An expiry of
- * 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
+ * passed as Unix seconds, as Tempo ID refuses them, or would read as thousands of years away. It also
+ * throws `invalid_expiry` for a duration that ends after the year 33658, such as `'99999999w'`. An
+ * expiry of 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
  * `invalid_field` for a negative limit, `invalid_period` for a period, as a number or a duration,
  * that is not a whole number of seconds from 0 to `Number.MAX_SAFE_INTEGER`, `duplicate_limit` for
  * two limits on one token, `duplicate_scope` for two scopes of one call on a target, and
@@ -299,6 +300,21 @@ export function permissions(
   const resolved = Permissions.resolve(options.accessKey, {
     chainId: auth.chainId,
   })
+  // A duration that ends after the year 33658 resolves to a Unix time that the checks below read as
+  // fractional or as milliseconds, so it is refused with a message that names the duration. The
+  // message holds at most 20 characters of it, as a duration can be as long as a string can.
+  if (
+    typeof options.accessKey.expiry === 'string' &&
+    resolved.expiry !== undefined &&
+    !(resolved.expiry < millisecondExpiry)
+  )
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'accessKey.expiry',
+      message: `Invalid \`expiry\`: the duration "${options.accessKey.expiry.length > 20 ? `${options.accessKey.expiry.slice(0, 19)}…` : options.accessKey.expiry}" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.`,
+      reason: 'invalid_expiry',
+      status: 0,
+    })
   if (resolved.expiry !== undefined && !Number.isSafeInteger(resolved.expiry))
     throw new RequestError({
       code: 'invalid_request',
