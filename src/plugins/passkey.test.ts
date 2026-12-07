@@ -339,6 +339,35 @@ describe('passkey', () => {
     `)
   })
 
+  test("available and prepare resolve false, and never reject, when the instance's fetch throws at once", async () => {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      // An app's fetch wrapper that allows only HTTPS checks its input before it returns a promise, so it throws at once for this http URL.
+      fetch: (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        if (url.protocol !== 'https:')
+          throw new TypeError(`Refusing to fetch ${url.protocol} URL`)
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const available = await Promise.all([
+      accounts.passkey.available().catch((error: unknown) => error),
+      accounts.passkey.prepare({ accessKey: false }).available,
+    ])
+
+    expect(available).toMatchInlineSnapshot(`
+      [
+        false,
+        false,
+      ]
+    `)
+  })
+
   test('available and prepare share one GET /v1/realms for concurrent calls, such as the button and the prepared sign-in of one sign-in form', async () => {
     const paths: string[] = []
     const accounts = Accounts.create({
