@@ -11885,6 +11885,89 @@ describe('session.status', () => {
       }
     `)
   })
+  test("runs the plugins' sign-in hooks when another instance saves the same user's session in place of a saved session that the first subscription found expired", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const accessKey = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890124',
+    )
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
+    const store = Store.memory()
+    const sign = async (expiry: number) =>
+      KeyAuthorization.toRpc(
+        await owner.signKeyAuthorization(
+          { address: accessKey.address, type: 'secp256k1' },
+          { chainId: 42431n, expiry },
+        ),
+      )
+    const user = { email: 'user@example.com', id: 'user_1' }
+    // The access key expired a minute ago, as when a returning user opens the app after its expiry.
+    const saved = Session.from({
+      accessKey: {
+        account: owner.address,
+        chainId: 42431,
+        keyAuthorization: await sign(Math.floor(Date.now() / 1000) - 60),
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      refreshToken: 'refresh-token',
+      user,
+    })
+    await store.setItem(name, { state: { session: saved }, version: 0 })
+    const signIns: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: () => Promise.resolve(new Response(null, { status: 200 })),
+      plugins: [
+        Plugin.from({
+          hooks: {
+            afterSignIn: (_context, session) =>
+              void signIns.push(String(session.accessToken)),
+          },
+          id: 'record',
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    accounts.session.status.subscribe(() => {})
+    await expect
+      .poll(() => accounts.session.status.get().status, { interval: 10 })
+      .toBe('signedOut')
+
+    // Another instance on the store, such as another tab, signs the same user in again.
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: await sign(Math.floor(Date.now() / 1000) + 3600),
+          },
+          accessToken: 'access-token-2',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token-2',
+          user,
+        }),
+      },
+      version: 0,
+    })
+    store.connect!(name, () => {})({ at: Date.now(), signOut: false })
+    await expect
+      .poll(() => accounts.session.status.get().status, { interval: 10 })
+      .toBe('signedIn')
+    await expect.poll(() => signIns.length, { interval: 10 }).toBe(1)
+
+    expect(signIns).toMatchInlineSnapshot(`
+      [
+        "access-token-2",
+      ]
+    `)
+  })
+
   test("shows no `signedOut` before a restore hook sets the session, such as a redirect's callback, and runs the hook once beside the page's read", async () => {
     const session = Session.from({
       accessToken: 'access-token',

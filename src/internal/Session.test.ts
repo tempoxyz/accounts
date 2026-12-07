@@ -1331,7 +1331,7 @@ describe('machines.session', () => {
         [
           { expired: false, session: renewed, type: 'hydrate' },
           { type: 'lapsed.loaded' },
-          { type: 'load' },
+          { type: 'load', valid: true },
         ],
         false,
         renewed,
@@ -1372,7 +1372,7 @@ describe('machines.session', () => {
       const actor = createActor(machines.session).start()
       actor.send({ expired: false, session: renewed, type: 'hydrate' })
       actor.send({ type: 'lapsed.loaded' })
-      actor.send({ type: 'load' })
+      actor.send({ type: 'load', valid: true })
 
       const result = machines.status(actor.getSnapshot())
 

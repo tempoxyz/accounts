@@ -430,6 +430,18 @@ export function create(options: create.Options): create.ReturnType {
     }
   }
 
+  /**
+   * Returns the `load` event, with whether the held session's access key holds, read from the clock
+   * here, since the machine reads no clock.
+   */
+  function loadedEvent() {
+    const held = context().session
+    return {
+      type: 'load',
+      valid: !!held && !Session.expired(held),
+    } as const
+  }
+
   // The read of `replaceLapsed` in progress, and the version it started at, which a load at the same
   // version shares.
   let lapsed: { run: Promise<void>; version: number } | undefined
@@ -872,6 +884,8 @@ export function create(options: create.Options): create.ReturnType {
     // would overwrite a later refresh in another tab with its rotated token.
     if (!adopt) return current
     const since = obtained
+    // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
+    const hidden = machines.lapsed(actor.getSnapshot())
     actor.send({
       renewing: machines.renews({
         current,
@@ -891,7 +905,10 @@ export function create(options: create.Options): create.ReturnType {
     // after the reload, since a commit runs them too. They run beside the reload, since a caller of
     // the reload can hold the lock that a hook takes.
     const session = context().session
-    if (options.hooks && machines.signsIn({ current, session }))
+    if (
+      options.hooks &&
+      machines.signsIn({ current: hidden ? undefined : current, session })
+    )
       void runSignIn(session!).catch(() => undefined)
     // Another context's sign-out emptied the session. Its message then finds no session here, so the
     // reload runs the sign-out hooks. An expired session that the reload keeps for its renewal is no
@@ -1014,6 +1031,8 @@ export function create(options: create.Options): create.ReturnType {
       stored,
     })
     const since = obtained
+    // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
+    const hidden = machines.lapsed(actor.getSnapshot())
     actor.send({
       renewing: machines.renews({
         current: held,
@@ -1026,7 +1045,7 @@ export function create(options: create.Options): create.ReturnType {
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
     revokeDropped(current, { since })
-    return machines.signsIn({ current: held, session })
+    return machines.signsIn({ current: hidden ? undefined : held, session })
       ? () => runSignIn(session!)
       : undefined
   }
@@ -2030,11 +2049,11 @@ export function create(options: create.Options): create.ReturnType {
     // and that session can expire too. It then replaces the session that the next authorization renews.
     if (!session && context().renewing) {
       await replaceLapsed()
-      actor.send({ type: 'load' })
+      actor.send(loadedEvent())
       return context().session
     }
     if (!session || !Session.expired(session)) {
-      actor.send({ type: 'load' })
+      actor.send(loadedEvent())
       return session
     }
     // A status subscription shows the kept session as signed out, as at an expiry in an open page,
@@ -2048,7 +2067,7 @@ export function create(options: create.Options): create.ReturnType {
       // Another tab can hold a newer session than this instance's expired copy, which stays.
       const latest = await reload()
       if (!latest || !Session.expired(latest)) {
-        actor.send({ type: 'load' })
+        actor.send(loadedEvent())
         return { latest }
       }
       // The next authorization renews the expired session, and the status shows it while one runs.
@@ -2369,7 +2388,7 @@ export function create(options: create.Options): create.ReturnType {
               failed: writes?.failed() ?? false,
             })
           ) {
-            actor.send({ type: 'load' })
+            actor.send(loadedEvent())
             return
           }
           // A sign-in replaces the session that the instance holds, whose refresh token no later
@@ -4408,8 +4427,9 @@ export namespace machines {
        * again, as after the device clock was corrected, is a sign-in again, so its mark clears.
        */
       load: assign((args) => {
+        assertEvent(args.event, 'load')
         const { expired, lapsed, session } = args.context
-        if (!lapsed || session !== lapsed || Session.expired(session))
+        if (!args.event.valid || !lapsed || session !== lapsed)
           return { deferred: false, loaded: true }
         return {
           deferred: false,
@@ -4975,6 +4995,11 @@ export namespace machines {
       | {
           /** `load` found the stored session valid, or found none. */
           type: 'load'
+          /**
+           * Whether the held session's access key holds when the load ran, which the caller reads
+           * from the clock, so a lapsed session that holds again, as after a corrected clock, shows.
+           */
+          valid?: boolean | undefined
         }
       | {
           /** The chain that a switch selected. */
