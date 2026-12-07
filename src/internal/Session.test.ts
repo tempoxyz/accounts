@@ -1363,7 +1363,12 @@ describe('machines.session', () => {
             .poll(() => actor.getSnapshot().matches('signedOut'))
             .toBe(true)
 
-        const result = machines.visible(actor.getSnapshot().context)
+        // The runner reads the clock: the hydrated session expired, or the timer expired it.
+        const result = machines.visible(actor.getSnapshot().context, {
+          expired:
+            expire ||
+            events.some((event) => 'expired' in event && event.expired),
+        })
 
         expect(result).toBe(expected)
       })

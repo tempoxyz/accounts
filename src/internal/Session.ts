@@ -3113,9 +3113,14 @@ export function create(options: create.Options): create.ReturnType {
     status: { get: getStatus, subscribe: subscribeStatus },
     subscribe(listener) {
       if (!actor) return () => {}
-      let previous = machines.visible(context())
+      // The clock decides only whether a session expired before the first load.
+      const visible = (context: machines.session.Context) =>
+        machines.visible(context, {
+          expired: !!context.session && Session.expired(context.session),
+        })
+      let previous = visible(context())
       const subscription = actor.subscribe((snapshot) => {
-        const session = machines.visible(snapshot.context)
+        const session = visible(snapshot.context)
         if (session === previous) return
         const before = previous
         previous = session
@@ -6250,11 +6255,22 @@ export namespace machines {
    */
   export function visible(
     context: machines.session.Context,
+    options: visible.Options,
   ): Session.Any | undefined {
     const { lapsed, loaded, session } = context
     if (!session || session === lapsed) return undefined
-    if (!loaded && Session.expired(session)) return undefined
+    if (!loaded && options.expired) return undefined
     return session
+  }
+
+  export declare namespace visible {
+    type Options = {
+      /**
+       * Whether the access key of the context's session expired, which the caller reads from the
+       * clock, since the machine's readers read no clock.
+       */
+      expired: boolean
+    }
   }
 
   /**
