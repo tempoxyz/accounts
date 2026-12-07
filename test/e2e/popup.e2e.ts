@@ -510,8 +510,8 @@ test.describe('popup', () => {
       await test.step('offers the popup in a dialog without throwing BlockedError', async () => {
         await Playwright.call(page, { name: 'Sign in' })
         release()
-        // Each of Playwright's own reads of the page holds a gesture, within which the loaded
-        // sign-in would open its popup, so the spec waits for the offer with no gesture.
+        // Each of Playwright's own reads of the page holds a gesture. The loaded sign-in would open
+        // its popup within it, so the spec waits for the offer with no gesture.
         await Playwright.offered(page)
 
         await expect(Playwright.prompt(page)).toContainText(
@@ -593,8 +593,8 @@ test.describe('popup', () => {
           open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
         })
         expect(window.url()).toBe('about:blank')
-        // A sign-in whose access key names a token by its alias, as the page's default does, replaces
-        // an earlier one only once the chunk validates it, so each replacing sign-in from here on
+        // The page's default access key names a token by its alias. Such a sign-in replaces an
+        // earlier one only once the chunk validates it. So each replacing sign-in from here on
         // requests no access key.
         await Promise.all([
           window.waitForEvent('close'),

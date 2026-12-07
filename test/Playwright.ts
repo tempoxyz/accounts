@@ -483,8 +483,8 @@ export async function idle(page: Page) {
 }
 
 /**
- * Waits for a dialog of Tempo ID on `page`, such as the offer of a popup, with no gesture, so that
- * a call that runs while it waits sees none.
+ * Waits for a dialog of Tempo ID on `page`, such as the offer of a popup, with no gesture. A call
+ * that runs while it waits sees none.
  */
 export async function offered(page: Page) {
   await expect
