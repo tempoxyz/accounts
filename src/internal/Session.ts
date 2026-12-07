@@ -905,9 +905,12 @@ export function create(options: create.Options): create.ReturnType {
     // after the reload, since a commit runs them too. They run beside the reload, since a caller of
     // the reload can hold the lock that a hook takes.
     const session = context().session
+    // A session whose access key expired is no sign-in, as `adopt` decides, so the lapsed session
+    // that it replaces still counts as the same user's.
+    const revived = hidden && !!session && !Session.expired(session)
     if (
       options.hooks &&
-      machines.signsIn({ current: hidden ? undefined : current, session })
+      machines.signsIn({ current: revived ? undefined : current, session })
     )
       void runSignIn(session!).catch(() => undefined)
     // Another context's sign-out emptied the session. Its message then finds no session here, so the
