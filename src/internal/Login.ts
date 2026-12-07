@@ -123,7 +123,7 @@ export function redirect(request: Request, options: redirect.Options = {}) {
     return new Response(null, {
       headers: {
         'cache-control': 'no-store',
-        location: url({ returnTo, url: options.url }),
+        location: url({ chain: options.chain, returnTo, url: options.url }),
       },
       status: 302,
     })
@@ -136,6 +136,7 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   })
   const digest = Hash.sha256(Bytes.fromString(state), { as: 'Hex' }).slice(2)
   const location = new URL(site)
+  if (options.chain) location.searchParams.set('chain', options.chain)
   location.searchParams.set('return_to', returnTo)
   // The page carries the state's digest, never the state itself.
   location.searchParams.set('handoff', digest)
@@ -151,6 +152,12 @@ export function redirect(request: Request, options: redirect.Options = {}) {
 
 export declare namespace redirect {
   type Options = {
+    /**
+     * The name of the chain that the sign-in creates an account on, such as `testnet`, which the
+     * page uses. Tempo ID offers a root account on that chain the upgrade to a configurable account.
+     * Defaults to none.
+     */
+    chain?: string | undefined
     /**
      * The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's
      * origin. Defaults to the request's URL.
@@ -236,12 +243,19 @@ export function states(cookie: string) {
  */
 export function url(options: url.Options) {
   const value = new URL('/i/session/handoff', options.url ?? defaultUrl)
+  if (options.chain) value.searchParams.set('chain', options.chain)
   value.searchParams.set('return_to', options.returnTo)
   return value.href
 }
 
 export declare namespace url {
   type Options = {
+    /**
+     * The name of the chain that the sign-in creates an account on, such as `testnet`, which the
+     * page uses. Tempo ID offers a root account on that chain the upgrade to a configurable account.
+     * Defaults to none.
+     */
+    chain?: string | undefined
     /** The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's origin. */
     returnTo: string
     /** Tempo ID's URL, as `url` of `Accounts.create` names it. Defaults to `https://id.tempo.xyz`. */

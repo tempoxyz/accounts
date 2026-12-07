@@ -173,6 +173,7 @@ export function redirect(options: redirect.Options = {}) {
             'Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with `redirect.signIn` and `open`.',
           )
         const url = Login.url({
+          chain: request?.chain,
           returnTo: request?.returnTo ?? window.location.href,
           url: context.config.url,
         })
@@ -935,6 +936,12 @@ export declare namespace redirect {
 
   namespace login {
     type Options = {
+      /**
+       * The name of the chain that the sign-in creates an account on, such as `testnet`, which the
+       * page uses. Tempo ID offers a root account on that chain the upgrade to a configurable account.
+       * Defaults to none.
+       */
+      chain?: string | undefined
       /**
        * The absolute URL that Tempo ID returns to after the sign-in, on an enabled first-party app's
        * origin. Defaults to the request's URL, or the page's.

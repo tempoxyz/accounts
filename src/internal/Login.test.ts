@@ -260,4 +260,30 @@ describe('Login.redirect', () => {
       `"https://id.example.org/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity"`,
     )
   })
+
+  test("names the page's chain at the site's sign-in page and at the handoff", () => {
+    const request = new Request('https://wallet.tempo.xyz/activity', {
+      headers: navigation,
+    })
+
+    const site = Login.redirect(request, { chain: 'testnet' })
+    const handoff = Login.redirect(
+      new Request('https://wallet.example.org/activity', {
+        headers: navigation,
+      }),
+      { chain: 'testnet', url: 'https://id.example.org' },
+    )
+
+    expect([
+      site?.headers
+        .get('location')
+        ?.replace(/handoff=[0-9a-f]+/, 'handoff=<digest>'),
+      handoff?.headers.get('location'),
+    ]).toMatchInlineSnapshot(`
+      [
+        "https://tempo.com/login?chain=testnet&return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity&handoff=<digest>",
+        "https://id.example.org/i/session/handoff?chain=testnet&return_to=https%3A%2F%2Fwallet.example.org%2Factivity",
+      ]
+    `)
+  })
 })
