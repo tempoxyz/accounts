@@ -2400,7 +2400,9 @@ export function create<
     session.status.subscribe((status) => {
       if (status.status === 'signedIn')
         document.cookie = Hint.serialize({ cookie })
-      if (status.status === 'signedOut' && !session.get())
+      // A restore that finds the access key expired removes it too, as a read that empties the
+      // session does, though the store keeps the session for a renewal.
+      if (status.status === 'signedOut' && (!session.get() || session.lapsed()))
         document.cookie = Hint.expire({ cookie })
     })
     // A sign-out or a read after that expiry empties the held session, and the status stays

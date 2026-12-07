@@ -2957,6 +2957,7 @@ export function create(options: create.Options): create.ReturnType {
       await waitFor(actor, machines.idle)
       return true
     },
+    lapsed: () => !!actor && machines.lapsed(actor.getSnapshot()),
     load,
     move(chainId) {
       actor?.send({ chainId, type: 'renewing.move' })
@@ -3090,21 +3091,9 @@ export function create(options: create.Options): create.ReturnType {
     status: { get: getStatus, subscribe: subscribeStatus },
     subscribe(listener) {
       if (!actor) return () => {}
-      // A saved session whose access key expired is no sign-in: a read empties it, and the next
-      // authorization renews it. A listener that showed no session never receives it, also after
-      // a status subscription's load. A session whose access key expired after the listener
-      // received it stays, so its read notifies the sign-out.
-      const visible = (
-        snapshot: machines.session.Context,
-        previous: machines.session.Context['session'],
-      ) => {
-        const { session } = snapshot
-        if (!previous && session && Session.expired(session)) return undefined
-        return session
-      }
-      let previous = visible(context(), undefined)
+      let previous = machines.visible(context())
       const subscription = actor.subscribe((snapshot) => {
-        const session = visible(snapshot.context, previous)
+        const session = machines.visible(snapshot.context)
         if (session === previous) return
         const before = previous
         previous = session
@@ -3683,6 +3672,11 @@ export declare namespace create {
      * `delegate` runs, with whether it waited. Never rejects.
      */
     idle: () => Promise<boolean>
+    /**
+     * Returns whether the session is the saved one that a status subscription's load found
+     * expired, without reading the store.
+     */
+    lapsed: () => boolean
     /**
      * Reads the saved session once, and returns the session. Empties a session whose access key
      * expired, under the lock unless `options.locked` says that the caller holds it. With
@@ -4356,6 +4350,7 @@ export namespace machines {
       lapse: assign((args) => ({
         deferred: false,
         expired: args.context.session,
+        lapsed: args.context.session,
         loaded: true,
       })),
       /**
@@ -4617,6 +4612,7 @@ export namespace machines {
       delegations: 0,
       exclusives: 0,
       expired: undefined,
+      lapsed: undefined,
       loaded: false,
       logouts: { remote: 0, running: 0, started: 0, succeeded: 0, unknown: 0 },
       marked: false,
@@ -4768,6 +4764,12 @@ export namespace machines {
        * Another session in `session` leaves it stale.
        */
       expired: Session.Any | undefined
+      /**
+       * The saved session that a status subscription's load found expired. The instance never held
+       * it with a valid access key, so `session.subscribe` listeners never receive it. Another
+       * session in `session` leaves it stale.
+       */
+      lapsed: Session.Any | undefined
       /**
        * Whether the stored session loaded, or a change set the session first. Before that, the stored
        * copy can hold an expired access key, so the status stays `pending`.
@@ -6186,6 +6188,32 @@ export namespace machines {
       snapshot.context.session !== undefined &&
       snapshot.context.session === snapshot.context.expired
     )
+  }
+
+  /**
+   * Returns whether the instance holds the saved session that a status subscription's load found
+   * expired. A read empties it, and an authorization renews it.
+   */
+  export function lapsed(snapshot: machines.session.Snapshot): boolean {
+    return (
+      snapshot.context.session !== undefined &&
+      snapshot.context.session === snapshot.context.lapsed
+    )
+  }
+
+  /**
+   * Returns the session that `session.subscribe` listeners receive. A saved session whose access
+   * key expired is no sign-in, so they receive neither it before the first load nor the one that a
+   * status subscription's load found expired. A session whose access key expired after the
+   * instance held it stays, so a read that empties it notifies the sign-out.
+   */
+  export function visible(
+    context: machines.session.Context,
+  ): Session.Any | undefined {
+    const { lapsed, loaded, session } = context
+    if (!session || session === lapsed) return undefined
+    if (!loaded && Session.expired(session)) return undefined
+    return session
   }
 
   /**
