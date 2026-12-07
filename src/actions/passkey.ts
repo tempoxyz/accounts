@@ -29,7 +29,8 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
  * is on one of the app's redirect URI origins, and a realm's passkeys cover the page and Tempo ID.
  * The handle of {@link prepare} requests options only where it returns `true`, so no options request
  * fails. Returns `false` from a server that does not report it, and where the browser cannot read
- * the response, such as on a page of no first-party app, which receives no CORS grant.
+ * the response, such as on a page of no first-party app, which receives no CORS grant. Never
+ * rejects, also for a `fetch` that throws before it returns a promise.
  *
  * @example
  * ```ts
@@ -37,12 +38,15 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
  * ```
  */
 export async function available(auth: Config): Promise<boolean> {
-  const response = await (auth.fetch ?? fetch)(
-    new URL(
-      `/v1/realms?${new URLSearchParams({ client_id: auth.clientId })}`,
-      auth.url,
-    ),
-  ).catch(() => undefined)
+  // A `fetch` can throw before it returns a promise, such as a wrapper that checks its input, so the
+  // call runs in an async function, whose rejection reads as no passkey.
+  const response = await (async () =>
+    (auth.fetch ?? fetch)(
+      new URL(
+        `/v1/realms?${new URLSearchParams({ client_id: auth.clientId })}`,
+        auth.url,
+      ),
+    ))().catch(() => undefined)
   // The browser refuses a response without a CORS grant, as to a page of no first-party app, where
   // the options request would fail too.
   if (!response) return false
