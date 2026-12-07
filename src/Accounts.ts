@@ -893,9 +893,11 @@ export type Accounts<
      *     `duplicate_scope`, `invalid_recipients`: The access key breaks a
      *     [key rule](https://github.com/tempoxyz/id/blob/main/docs/errors.md#access-key-rules).
      *   - `invalid_expiry` or `invalid_period` with status 0: `accessKey.expiry` is not a
-     *     whole number of seconds, holds milliseconds, or is a duration that ends after the year 33658, or an `accessKey.limits` `period` is fractional, negative,
+     *     whole number of seconds or holds milliseconds, or an `accessKey.limits` `period` is fractional, negative,
      *     or above `Number.MAX_SAFE_INTEGER` seconds. The call throws before any request, also
      *     without a Tempo ID session.
+     *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
+     *     33658.
      *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call throws
      *     before any request, also without a Tempo ID session.
      *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or `accessKey.scopes`

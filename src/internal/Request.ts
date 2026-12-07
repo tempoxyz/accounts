@@ -282,9 +282,10 @@ export function request(
 /**
  * Returns the resolved permissions of `accessKey`. Throws `invalid_expiry` for an expiry that is not
  * a whole number of seconds, such as `Date.now() / 1000 + 3600`, or that holds milliseconds, such as
- * `Date.now() + 3_600_000`, or that is a duration that ends after the year 33658, such as `'99999999w'`, and `expiry_passed` for an expiry that has passed, such as a lifetime
- * passed as Unix seconds, as Tempo ID refuses them, or would read as thousands of years away. An expiry of
- * 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
+ * `Date.now() + 3_600_000`, and `expiry_passed` for an expiry that has passed, such as a lifetime
+ * passed as Unix seconds, as Tempo ID refuses them, or would read as thousands of years away. It also
+ * throws `invalid_expiry` for a duration that ends after the year 33658, such as `'99999999w'`. An
+ * expiry of 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
  * `invalid_field` for a negative limit, `invalid_period` for a period, as a number or a duration,
  * that is not a whole number of seconds from 0 to `Number.MAX_SAFE_INTEGER`, `duplicate_limit` for
  * two limits on one token, `duplicate_scope` for two scopes of one call on a target, and
