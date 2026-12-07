@@ -2,7 +2,7 @@
  * Tests the request builders: the registered resources that a request names, the authorization URL
  * that holds them, the key authorization of an access key that another party holds, the chain that
  * a challenge without an access key names, and the refusal of an access key expiry that has passed,
- * is fractional, or holds milliseconds, a negative limit, a fractional or negative period, a duration
+ * is fractional, holds milliseconds, or is a duration that ends after the year 33658, a negative limit, a fractional or negative period, a duration
  * period above the safe integers, two limits on one token, two scopes of one call, a zero or repeated
  * recipient, and empty limits or scopes.
  * @module
@@ -675,6 +675,42 @@ describe('permissions', () => {
         "reason": "invalid_expiry",
         "status": 0,
       }
+    `)
+  })
+
+  test('throws `invalid_expiry` naming the duration for a duration expiry that ends after the year 33658', () => {
+    const messages = (['99999999w', '9999999999999w'] as const).map(
+      (expiry) => {
+        try {
+          Request.permissions(
+            { chainId: 42431 },
+            {
+              accessKey: {
+                expiry,
+                limits: [{ limit: '100', token: 'ousd' }],
+              },
+            },
+          )
+        } catch (error) {
+          return {
+            message: (error as Error).message.split('\n')[0],
+            reason: (error as Accounts.RequestError).reason,
+          }
+        }
+      },
+    )
+
+    expect(messages).toMatchInlineSnapshot(`
+      [
+        {
+          "message": "Invalid \`expiry\`: the duration "99999999w" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.",
+          "reason": "invalid_expiry",
+        },
+        {
+          "message": "Invalid \`expiry\`: the duration "9999999999999w" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.",
+          "reason": "invalid_expiry",
+        },
+      ]
     `)
   })
 
