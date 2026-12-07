@@ -312,6 +312,71 @@ test.describe('wagmi', () => {
       })
     })
 
+    test('renews a stored session whose access key expired once at a return to two tabs at once, and connects both tabs with no sign-in', async ({
+      capture,
+      code,
+      context,
+      email,
+      page,
+    }) => {
+      // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
+      const account = await connect(page, {
+        capture,
+        code,
+        email,
+        expiry: '15s',
+      })
+      const before = (await Playwright.run(page, { name: 'Session' })).value
+      const url = page.url()
+      const other = await context.newPage()
+
+      await test.step('opens the page in another tab, leaves both tabs, and waits for the expiry of the access key', async () => {
+        await other.goto(url)
+        await expect(status(other)).toHaveText('connected')
+        await Promise.all([page.goto('about:blank'), other.goto('about:blank')])
+        await expect
+          .poll(() => Date.now() / 1000 > before.key.expiry, {
+            timeout: 30_000,
+          })
+          .toBe(true)
+        await capture('expired')
+      })
+
+      await test.step('returns to both tabs at once, renews the access key with one authorization, and connects both tabs', async () => {
+        const requests: string[] = []
+        context.on('request', (request) => {
+          const url = new URL(request.url())
+          if (
+            url.origin === new URL(TempoId.url).origin &&
+            request.method() === 'POST'
+          )
+            requests.push(`POST ${url.pathname}`)
+        })
+        await Promise.all([page.goto(url), other.goto(url)])
+
+        await expect(status(page)).toHaveText('connected')
+        await expect(status(other)).toHaveText('connected')
+        await expect(page.locator('#account')).toHaveText(account)
+        await expect(other.locator('#account')).toHaveText(account)
+        const after = (await Playwright.run(page, { name: 'Session' })).value
+        expect(after.key.id).not.toBe(before.key.id)
+        expect(
+          (await Playwright.run(other, { name: 'Session' })).value.key.id,
+        ).toBe(after.key.id)
+        await Playwright.uncovered(page)
+        await Playwright.uncovered(other)
+        // The revocation of the expired session's refresh token runs beside the renewal, in no
+        // order.
+        await expect.poll(() => requests).toContain('POST /oauth2/revoke')
+        expect(requests.toSorted()).toEqual([
+          'POST /oauth2/revoke',
+          'POST /v1/authorize',
+        ])
+        await capture('renewed', page)
+        await capture('renewed in the other tab', other)
+      })
+    })
+
     test('rejects a connection with code 4001 when the user closes the dialog', async ({
       capture,
       page,

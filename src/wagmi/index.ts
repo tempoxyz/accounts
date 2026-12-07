@@ -165,7 +165,8 @@ export class StoreRequiredError extends Error {
  * that Tempo ID selects for the app, as `accounts.account.get` returns it.
  *
  * On a page of a first-party app, wagmi's `reconnect` renews a Tempo ID session whose access key
- * expired. It calls `accounts.authorize` with no sign-in, for the same account and limits.
+ * expired. It calls `accounts.authorize` with no sign-in, for the same account and limits. If
+ * several tabs on the store reconnect at once, one tab renews, and the others connect its session.
  *
  * If the renewal fails, such as without a Tempo ID session in the browser, wagmi stays
  * disconnected. A local session, a guest session, or a session without an access key never
