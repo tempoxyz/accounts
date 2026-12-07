@@ -278,6 +278,7 @@ export function create(options: create.Options): create.ReturnType {
         ...(options.accessKey === undefined
           ? {}
           : { accessKey: options.accessKey }),
+        cookie: request.headers.get('cookie') ?? undefined,
         loginHint: options.loginHint,
         par: options.par,
         prompt: options.prompt,

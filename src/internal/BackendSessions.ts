@@ -953,6 +953,7 @@ export function create(
 
       const { pending, url } = await authorizeUrl(auth, {
         accessKey: options.accessKey,
+        cookie: options.cookie,
         display: options.display,
         funding: options.funding,
         // No backend sign-in starts a guest session, so none offers one.
@@ -1294,6 +1295,11 @@ export declare namespace start {
      * holds less opens Tempo ID's funding page before the callback. Absent, no funding page opens.
      */
     funding?: Funding.Funding | undefined
+    /**
+     * The `Cookie` header of the page request that the sign-in starts from, so an instance with
+     * client credentials takes the session of a handoff that `redirect.login` started.
+     */
+    cookie?: string | undefined
     /**
      * The session ID: 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`. Defaults to 32
      * random bytes in URL-safe Base64.

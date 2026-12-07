@@ -685,6 +685,7 @@ export function backend(options: backend.Options) {
           if (secret && !accessKey)
             return (async () => {
               const { pending, url } = await authorizeUrl(config, {
+                cookie: parameters.cookie,
                 display: parameters.display,
                 funding: parameters.funding,
                 // No backend sign-in starts a guest session, so none offers one.
@@ -717,6 +718,7 @@ export function backend(options: backend.Options) {
               ...accessKey,
               chainId: accessKey.chainId ?? config.chainId,
             },
+            cookie: parameters.cookie,
             display: parameters.display,
             funding: parameters.funding,
             id,
@@ -1297,6 +1299,11 @@ export declare namespace backend {
        * [Funding hints](https://github.com/tempoxyz/id/blob/main/docs/funding-hints.md) describes.
        */
       funding?: Funding.Funding | undefined
+      /**
+       * The `Cookie` header of the page request that the sign-in starts from, so an instance with
+       * client credentials takes the session of a handoff that `redirect.login` started.
+       */
+      cookie?: string | undefined
       /**
        * The session ID: 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `-`, and `_`. Defaults to 32
        * random bytes in URL-safe Base64.
