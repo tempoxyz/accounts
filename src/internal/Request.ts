@@ -129,9 +129,12 @@ export async function authorizeUrl(
   })
   for (const resource of resources(auth, options))
     parameters.append('resource', resource)
-  // Tempo ID takes the states only from an authenticated push, and no URL carries them.
+  // Tempo ID takes the states only from an authenticated push, and no URL carries them. A pushed
+  // request names at most one resource, so a request for several sends none.
   const state =
-    options.cookie !== undefined && (auth.clientSecret || auth.clientAssertion)
+    options.cookie !== undefined &&
+    (auth.clientSecret || auth.clientAssertion) &&
+    parameters.getAll('resource').length <= 1
       ? Login.pushedState(options.cookie, { url: auth.url })
       : undefined
   if (state) parameters.set(Login.stateParameter, state)

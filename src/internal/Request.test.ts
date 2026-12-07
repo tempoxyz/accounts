@@ -96,6 +96,34 @@ describe('authorizeUrl', () => {
     `)
   })
 
+  test('sends no handoff state, and pushes nothing, for a request of several resources, since a pushed request names at most one', async () => {
+    const auth = Accounts.from({
+      clientId: 'client_1',
+      clientSecret: 'secret_1',
+      url: 'https://id.tempo.xyz',
+    })
+
+    const { url } = await Request.authorizeUrl(auth, {
+      cookie: `__Host-tempo-id-login.1=${'a'.repeat(43)}`,
+      par: false,
+      redirectUri: 'https://app.example/callback',
+      resource: ['https://a.example/mcp', 'https://b.example/mcp'],
+    })
+
+    const { searchParams } = new URL(url)
+    expect({
+      loginState: searchParams.has('login_state'),
+      requestUri: searchParams.has('request_uri'),
+      resources: searchParams.getAll('resource').length,
+    }).toMatchInlineSnapshot(`
+      {
+        "loginState": false,
+        "requestUri": false,
+        "resources": 2,
+      }
+    `)
+  })
+
   test('sends the fee allowance after the limits of an access key whose limits name no stablecoin', async () => {
     const auth = Accounts.from({ chain: 4217, clientId: 'client_1' })
     const mach = '0x20c000000000000000000000f37de3740adec032'
