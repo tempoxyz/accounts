@@ -49,6 +49,12 @@ export type Dpop = {
    * `x`, and `y`, so a JWK that also holds the private key sends no private member.
    */
   jwk: Dpop.Jwk
+  /**
+   * `process` if no store keeps the DPoP key, such as the `dpop` plugin's without a store outside a
+   * browser, so it lasts as long as the process. `Accounts.create` throws for it beside a store
+   * that keeps the session across runs, such as `Store.file`. Absent, the app keeps the DPoP key.
+   */
+  lifetime?: 'process' | undefined
   /** The private key, which signs each proof with ES256. */
   privateKey: CryptoKey
 }

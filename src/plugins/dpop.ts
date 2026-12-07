@@ -5,7 +5,6 @@
  */
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as Dpop from '../internal/Dpop.js'
-import * as ProcessDpop from '../internal/ProcessDpop.js'
 import * as Plugin from '../Plugin.js'
 import type { Store } from '../Store.js'
 
@@ -76,9 +75,7 @@ export async function dpop(options: dpop.Options = {}) {
     if (!store || (store.json && !store.private)) {
       // No store keeps the DPoP key, so `Accounts.create` refuses it beside a store that keeps
       // the session across runs, such as `Store.file`.
-      const created = await Dpop.create()
-      ProcessDpop.add(created)
-      return created
+      return Dpop.from({ ...(await Dpop.create()), lifetime: 'process' })
     }
     const load = async () => {
       // A refused read, such as of a closed IndexedDB, keeps the stored DPoP key, so the factory
