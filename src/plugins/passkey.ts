@@ -64,8 +64,8 @@ export function passkey(options: passkey.Options = {}) {
           startedAt,
         }
         reading = entry
-        // A `fetch` that throws at once rejects the read. The cleanup handles both outcomes, so it
-        // adds no unhandled rejection, and the caller receives the rejection.
+        // The read resolves to `false` for any failure, also a `fetch` that throws at once. The cleanup
+        // clears the entry once the read settles.
         const clear = () => {
           if (reading === entry) reading = undefined
         }
