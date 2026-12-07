@@ -510,6 +510,9 @@ test.describe('popup', () => {
       await test.step('offers the popup in a dialog without throwing BlockedError', async () => {
         await Playwright.call(page, { name: 'Sign in' })
         release()
+        // Each of Playwright's own reads of the page holds a gesture, within which the loaded
+        // sign-in would open its popup, so the spec waits for the offer with no gesture.
+        await Playwright.offered(page)
 
         await expect(Playwright.prompt(page)).toContainText(
           'Continue in a Tempo ID window to finish signing in.',
@@ -590,9 +593,13 @@ test.describe('popup', () => {
           open: () => Playwright.start(page, { name: 'Sign in in a popup' }),
         })
         expect(window.url()).toBe('about:blank')
+        // A sign-in whose access key names a token by its alias replaces an earlier one only once
+        // the chunk validates it, so the replacing sign-in requests no access key.
         await Promise.all([
           window.waitForEvent('close'),
-          Playwright.start(page, { name: 'Sign in with a signal' }),
+          Playwright.start(page, {
+            name: 'Sign in with a signal and no access key',
+          }),
         ])
 
         expect(
@@ -605,7 +612,9 @@ test.describe('popup', () => {
           }),
         })
         await Playwright.abort(page)
-        await Playwright.outcome(page, { name: 'Sign in with a signal' })
+        await Playwright.outcome(page, {
+          name: 'Sign in with a signal and no access key',
+        })
         await capture('replaced before chunk load')
       })
 

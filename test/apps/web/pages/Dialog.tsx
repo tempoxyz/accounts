@@ -145,6 +145,13 @@ export async function start() {
         ),
       'Sign in with a signal': async () =>
         App.describe(await accounts.dialog.signIn({ signal: App.signal() })),
+      'Sign in with a signal and no access key': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            accessKey: false,
+            signal: App.signal(),
+          }),
+        ),
       'Sign in with an invalid expiry': async () =>
         App.describe(
           await accounts.dialog.signIn({ accessKey: { expiry: 1.5 } }),
