@@ -483,23 +483,6 @@ export async function idle(page: Page) {
 }
 
 /**
- * Waits for a dialog of Tempo ID on `page`, such as the offer of a popup, with no gesture. A call
- * that runs while it waits sees none.
- */
-export async function offered(page: Page) {
-  await expect
-    .poll(
-      () =>
-        script(
-          page,
-          `document.querySelector('dialog[data-tempo-id-dialog][open]:not([data-closing])') !== null`,
-        ),
-      { timeout: 10_000 },
-    )
-    .toBe(true)
-}
-
-/**
  * Settles the message that the test app on `page` waits for, as the answer of the app's backend
  * does: with the message of the page's query, or with a refusal. The dialog covers the page while a
  * request runs, so the page settles at an event of its window, in place of a control.
@@ -514,6 +497,23 @@ export declare namespace issue {
     /** Whether the page rejects in place of a message. Defaults to `false`. */
     refuse?: boolean | undefined
   }
+}
+
+/**
+ * Waits for a dialog of Tempo ID on `page`, such as the offer of a popup, with no gesture. A call
+ * that runs while it waits sees none.
+ */
+export async function offered(page: Page) {
+  await expect
+    .poll(
+      () =>
+        script(
+          page,
+          `document.querySelector('dialog[data-tempo-id-dialog][open]:not([data-closing])') !== null`,
+        ),
+      { timeout: 10_000 },
+    )
+    .toBe(true)
 }
 
 /**
