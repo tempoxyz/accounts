@@ -3648,7 +3648,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         : { balance: false }
 
       /**
-       * Sends `transfer`, the transfer of `payment` that `Token.payable` returned, with the access
+       * Sends the `transfer` of `options`, the transfer of `payment` that `Token.payable` returned, with the access
        * key of the payment's fixed session, else of the instance's session, and returns the
        * transaction's hash. On a page, a low balance of the instance's session opens the deposit
        * page, unless the plugin's `retry` turns off `balance`, and the access key sends again once
@@ -3665,9 +3665,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        */
       async function send(
         payment: Payment,
-        transfer: Token.payable.ReturnType,
-        options: { sponsored?: boolean | undefined } = {},
+        options: {
+          /** Whether a fee payer must sign the fill before the transfer sends. Defaults to `false`. */
+          sponsored?: boolean | undefined
+          /** The transfer of `payment` that `Token.payable` returned. */
+          transfer: Token.payable.ReturnType
+        },
       ) {
+        const { sponsored, transfer } = options
         const { chainId, memo, session, signal, to } = payment
         signal?.throwIfAborted()
         // A fixed session's client signs for one request, and a signal ends the deposit page of one
@@ -3686,7 +3691,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         })()
 
         try {
-          if (options.sponsored) {
+          if (sponsored) {
             // The fill shows whether a fee payer signs. One that none signs would spend the whole
             // limit and its fee, so the chain would revert the transfer and charge the fee.
             const call = Actions.token.transfer.call(client, {
@@ -3823,8 +3828,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             ? Token.payable(session, { ...options, relayed: true })
             : undefined
         if (!chainOf(payment.chainId)) return undefined
-        if (transfer) return send(payment, transfer)
-        if (sponsors) return send(payment, sponsors, { sponsored: true })
+        if (transfer) return send(payment, { transfer })
+        if (sponsors)
+          return send(payment, { sponsored: true, transfer: sponsors })
         return undefined
       })
 
