@@ -314,6 +314,8 @@ export function redirect(options: redirect.Options = {}) {
          *     [rule](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#rules). Its
          *     `message` is the `error_description`, or without one, a message that states the fault
          *     and the fix. Its `uri` is the `error_uri`.
+         *   - With `open`, with `server_error`, status 0, and `signedIn`, when the code exchange
+         *     receives no response and body within 25 seconds, such as offline. Start the sign-in again.
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
