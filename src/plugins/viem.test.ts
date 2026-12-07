@@ -3066,6 +3066,103 @@ describe('viem', () => {
     `)
   })
 
+  test("throws PageRequiredError for a payment of a fixed session's whole limit through a `transport` whose fill no fee payer signs, and sends no transaction", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [viem({ transport: payTransport({ sent, sponsored: false }) })],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x0000000000000000000000000000000000000001',
+        token: '0x20c0000000000000000000000000000000000000',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    // The chain's own RPC fills the transaction, so the fee would spend the same limit, and the
+    // chain would revert the transfer and charge its fee.
+    expect({ name: error?.name, sent }).toMatchInlineSnapshot(`
+      {
+        "name": "Actions.account.PageRequiredError",
+        "sent": [
+          "eth_fillTransaction",
+        ],
+      }
+    `)
+  })
+
+  test("sends a payment of a fixed session's whole limit through a `transport` whose fill a fee payer signs", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const sent: string[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'https://app.example.com',
+      plugins: [viem({ transport: payTransport({ sent, sponsored: true }) })],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: createAccessKey({
+        chainId: 4217,
+        limits: [
+          {
+            limit: 1_000_000n,
+            token: '0x20c0000000000000000000000000000000000000',
+          },
+        ],
+        owner,
+      }),
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    const result = await accounts.pay({
+      amount: '1',
+      session,
+      to: '0x0000000000000000000000000000000000000001',
+      token: '0x20c0000000000000000000000000000000000000',
+    })
+
+    // One fill shows the fee payer, whose signature the sent transaction keeps, and the send fills
+    // no more.
+    expect({ transaction: result.transaction, sent }).toMatchInlineSnapshot(`
+      {
+        "sent": [
+          "eth_fillTransaction",
+          "eth_sendRawTransactionSync",
+          "feePayerSignature",
+        ],
+        "transaction": "0x1111111111111111111111111111111111111111111111111111111111111111",
+      }
+    `)
+  })
+
   test("opens the payment page for a payment above the access key's limit, and sends nothing to the node", async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
@@ -4124,4 +4221,89 @@ async function stalled() {
     await Fs.utimes(lock, past, past)
   }
   return { abandon, accounts, hold }
+}
+
+/**
+ * Returns a transport of chain 4217 that records each method in `sent`, and `feePayerSignature`
+ * for a sent transaction that holds one. Its fill carries a fee payer's signature when
+ * `sponsored`, as a sponsor relay's does, and its send returns a receipt.
+ */
+function payTransport(options: { sent: string[]; sponsored: boolean }) {
+  const { sent, sponsored } = options
+  const respond = (args: { method: string; params?: unknown }) => {
+    const [first] = (args.params ?? []) as readonly unknown[]
+    sent.push(args.method)
+    if (args.method === 'eth_chainId') return '0x1079'
+    if (args.method === 'eth_fillTransaction') {
+      const request = first as Record<string, unknown>
+      return {
+        raw: '0x',
+        tx: {
+          ...request,
+          chainId: '0x1079',
+          ...(sponsored
+            ? {
+                feePayerSignature: {
+                  r: `0x${'33'.repeat(32)}`,
+                  s: `0x${'44'.repeat(32)}`,
+                  yParity: '0x0',
+                },
+              }
+            : {}),
+          gas: '0x186a0',
+          maxFeePerGas: '0x3b9aca00',
+          maxPriorityFeePerGas: '0x1',
+          nonce: '0x7',
+          nonceKey: '0x0',
+          type: '0x76',
+        },
+      }
+    }
+    if (args.method === 'eth_sendRawTransactionSync') {
+      const envelope = TxEnvelopeTempo.deserialize(
+        first as TxEnvelopeTempo.Serialized,
+      )
+      if (envelope.feePayerSignature) sent.push('feePayerSignature')
+      return {
+        blockHash: `0x${'22'.repeat(32)}`,
+        blockNumber: '0x1',
+        contractAddress: null,
+        cumulativeGasUsed: '0x5208',
+        effectiveGasPrice: '0x1',
+        from: '0x0000000000000000000000000000000000000002',
+        gasUsed: '0x5208',
+        // The chain reverts a transfer whose fee the limit pays, since the fee spends the rest.
+        logs: sponsored
+          ? [
+              {
+                address: '0x20c0000000000000000000000000000000000000',
+                blockHash: `0x${'22'.repeat(32)}`,
+                blockNumber: '0x1',
+                data: '0x00000000000000000000000000000000000000000000000000000000000f4240',
+                logIndex: '0x0',
+                removed: false,
+                topics: [
+                  '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
+                  `0x${'00'.repeat(12)}${envelope.from?.slice(2) ?? '00'.repeat(20)}`,
+                  `0x${'00'.repeat(31)}01`,
+                ],
+                transactionHash: `0x${'11'.repeat(32)}`,
+                transactionIndex: '0x0',
+              },
+            ]
+          : [],
+        logsBloom: `0x${'00'.repeat(256)}`,
+        status: sponsored ? '0x1' : '0x0',
+        to: '0x20c0000000000000000000000000000000000000',
+        transactionHash: `0x${'11'.repeat(32)}`,
+        transactionIndex: '0x0',
+        type: '0x76',
+      }
+    }
+    throw new Error(`Unexpected request: ${args.method}`)
+  }
+  return custom({
+    request: (args: { method: string; params?: unknown }) =>
+      Promise.resolve().then(() => respond(args)),
+  })
 }

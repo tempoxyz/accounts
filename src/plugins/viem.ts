@@ -3666,6 +3666,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       async function send(
         payment: Payment,
         transfer: Token.payable.ReturnType,
+        options: { sponsored?: boolean | undefined } = {},
       ) {
         const { chainId, memo, session, signal, to } = payment
         signal?.throwIfAborted()
@@ -3685,6 +3686,40 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         })()
 
         try {
+          if (options.sponsored) {
+            // The fill shows whether a fee payer signs. One that none signs would spend the whole
+            // limit and its fee, so the chain would revert the transfer and charge the fee.
+            const call = Actions.token.transfer.call(client, {
+              ...transfer,
+              ...(memo ? { memo } : {}),
+              to,
+            })
+            const prepared = await client.prepareTransactionRequest({
+              calls: [call],
+            } as never)
+            if (
+              !Retry.sponsored(prepared, {
+                account: client.account.address,
+                relayed: false,
+              })
+            ) {
+              const AccountActions = await import('../actions/account.js')
+              throw new AccountActions.PageRequiredError({ payment: true })
+            }
+            // The account that the preparation bound signs the prepared request as it is, so the fee
+            // payer's fill stands, with no second fill and no read of the chain's ID.
+            const { account = client.account, ...request } =
+              prepared as unknown as { account?: LocalAccount }
+            const serializedTransaction = await account.signTransaction(
+              { ...request, chainId: client.chain.id } as never,
+              { serializer: client.chain.serializers?.transaction },
+            )
+            const receipt = await client.sendRawTransactionSync({
+              serializedTransaction,
+              throwOnReceiptRevert: true,
+            })
+            return { transaction: receipt.transactionHash }
+          }
           const { receipt } = await Actions.token.transferSync(client, {
             ...transfer,
             ...(memo ? { memo } : {}),
@@ -3762,27 +3797,35 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const retries = page
           ? false
           : kinds(resolve(payment.chainId).retry ?? true, payerRetry)
-        const transfer = Token.payable(
-          payment.session ?? context.session.get(),
-          {
-            ...payment,
-            // Outside a page, no payment page takes the payment, so the access key sends any amount
-            // below the whole limit, and the chain decides. An amount of the whole limit leaves no
-            // fee, so the chain would revert its transfer and charge the fee.
-            fee: page ? 'estimate' : 'any',
-            feeToken,
-            raises:
-              !payment.session && retries !== false && retries.limit !== false,
-            // Outside a page, a `transport` can sponsor the fee, such as a sponsor relay, so the
-            // access key sends up to the whole limit. Only the chain's own RPC leaves the fee to the
-            // limit.
-            relayed:
-              !!relayOf(payment.chainId) ||
-              (!page && resolve(payment.chainId).transport !== undefined),
-          },
-        )
-        if (!transfer || !chainOf(payment.chainId)) return undefined
-        return send(payment, transfer)
+        const session = payment.session ?? context.session.get()
+        const relayed = !!relayOf(payment.chainId)
+        const options = {
+          ...payment,
+          // Outside a page, no payment page takes the payment, so the access key sends any amount
+          // below the whole limit, and the chain decides. An amount of the whole limit leaves no
+          // fee, so the chain would revert its transfer and charge the fee.
+          fee: page ? ('estimate' as const) : ('any' as const),
+          feeToken,
+          raises:
+            !payment.session && retries !== false && retries.limit !== false,
+          relayed,
+        }
+        const transfer = Token.payable(session, options)
+        // Outside a page, a `transport` can sponsor the fee, such as a sponsor relay, so the access
+        // key sends up to the whole limit. Only a fill that a fee payer signs shows the sponsor, so
+        // an amount that leaves the limit no fee sends only after such a fill. Through the chain's
+        // own RPC, the fee spends the limit, and the payment sends nothing.
+        const sponsors =
+          !transfer &&
+          !relayed &&
+          !page &&
+          resolve(payment.chainId).transport !== undefined
+            ? Token.payable(session, { ...options, relayed: true })
+            : undefined
+        if (!chainOf(payment.chainId)) return undefined
+        if (transfer) return send(payment, transfer)
+        if (sponsors) return send(payment, sponsors, { sponsored: true })
+        return undefined
       })
 
       // A read of a member goes to the default client, built on first use. A call returns a client
