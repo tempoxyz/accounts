@@ -72,11 +72,7 @@ export async function dpop(options: dpop.Options = {}) {
   const value = await (async () => {
     // A shared JSON store, such as `Store.postgres`, keeps no `CryptoKey` and no private JWK, so it
     // holds no DPoP key, and the factory sends it no query.
-    if (!store || (store.json && !store.private)) {
-      // No store keeps the DPoP key, so `Accounts.create` refuses it beside a store that keeps
-      // the session across runs, such as `Store.file`.
-      return Dpop.from({ ...(await Dpop.create()), lifetime: 'process' })
-    }
+    if (!store || (store.json && !store.private)) return await Dpop.create()
     const load = async () => {
       // A refused read, such as of a closed IndexedDB, keeps the stored DPoP key, so the factory
       // writes no new one over it.
@@ -114,7 +110,13 @@ export async function dpop(options: dpop.Options = {}) {
     return await locks.request(`${key}:exclusive`, load).catch(() => load())
   })()
 
-  return Plugin.from({ config: () => ({ dpop: value }), id: 'dpop' })
+  // Outside a browser, only a `private` store, such as `Store.file`, keeps the DPoP key across runs.
+  // Another store, such as `Store.memory`, or none, keeps it as long as the process, so
+  // `Accounts.create` refuses it beside a store that keeps the session across runs.
+  const kept = store?.private || typeof indexedDB !== 'undefined'
+  const dpop = kept ? value : Dpop.from({ ...value, lifetime: 'process' })
+
+  return Plugin.from({ config: () => ({ dpop }), id: 'dpop' })
 }
 
 export declare namespace dpop {
@@ -122,9 +124,9 @@ export declare namespace dpop {
     /**
      * Where the DPoP key stays across loads, under `tempo-id:dpop`. Pass the instance's `store` to
      * keep the DPoP key beside the session, such as `Store.file()` for a CLI. Defaults to IndexedDB in
-     * a browser. Absent outside a browser, each call creates a new DPoP key, which
-     * `Accounts.create` refuses beside a store that keeps the session across runs, such as the
-     * default file of a `cli:` client ID.
+     * a browser. Outside a browser, absent or a store that is not `private`, such as
+     * `Store.memory()`, the DPoP key lasts as long as the process, which `Accounts.create` refuses
+     * beside a store that keeps the session across runs, such as the default file of a `cli:` client ID.
      */
     store?: Store | undefined
   }

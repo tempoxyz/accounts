@@ -2311,15 +2311,17 @@ describe('create', () => {
   test('throws for the `dpop` plugin without a store on an instance that keeps its session in `Store.file`, whose next run could not refresh the session', async () => {
     // Outside a browser, `dpop()` without a store creates a DPoP key for the process only.
     const plugin = await dpop()
+    // `Store.memory` keeps the DPoP key as long as the process too.
+    const memoryPlugin = await dpop({ store: Store.memory() })
     const errors = [
       // A `cli:` client ID keeps its session in the shared file by default.
-      { clientId: 'cli:acme-deploy' },
-      { clientId: 'cli:acme-deploy', store: Store.file() },
+      { clientId: 'cli:acme-deploy', plugins: [plugin] },
+      { clientId: 'cli:acme-deploy', plugins: [plugin], store: Store.file() },
+      { clientId: 'cli:acme-deploy', plugins: [memoryPlugin] },
     ].map((options) => {
       try {
         Accounts.create({
           chain: 42431,
-          plugins: [plugin],
           url: 'http://127.0.0.1:9',
           ...options,
         })
@@ -2344,6 +2346,19 @@ describe('create', () => {
       store: false,
       url: 'http://127.0.0.1:9',
     })
+    // A plugin's store, such as the `expo` preset's, is none that the app can pass to `dpop`.
+    const platform = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-deploy',
+      plugins: [
+        Plugin.from({
+          config: () => ({ store: Store.file() }),
+          id: 'platform',
+        }),
+        plugin,
+      ],
+      url: 'http://127.0.0.1:9',
+    })
 
     // With the file passed to the plugin, each run holds the DPoP key that bound the session.
     const runs = await Promise.all(
@@ -2361,17 +2376,20 @@ describe('create', () => {
       errors,
       memory: Boolean(memory.config.dpop),
       none: Boolean(none.config.dpop),
+      platform: Boolean(platform.config.dpop),
       same:
         Dpop.thumbprint(runs[0]!.config.dpop!) ===
         Dpop.thumbprint(runs[1]!.config.dpop!),
     }).toMatchInlineSnapshot(`
       {
         "errors": [
-          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the store to the plugin, such as \`dpop({ store: Store.file() })\`.",
-          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the store to the plugin, such as \`dpop({ store: Store.file() })\`.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
         ],
         "memory": true,
         "none": true,
+        "platform": true,
         "same": true,
       }
     `)
