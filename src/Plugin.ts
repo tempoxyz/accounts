@@ -251,6 +251,13 @@ export type Context = {
      * requests in flight.
      */
     ended: () => Promise<boolean>
+    /**
+     * Resolves once every sign-out that runs now empties the session, or settles without emptying
+     * it, with whether one had not emptied it yet. It waits for no revocation or logout, so a
+     * sign-in that started before the session emptied learns from `change.overtaken()` whether the
+     * sign-out overtook it. Resolves at once with `false` without one. Never rejects.
+     */
+    emptied: () => Promise<boolean>
     /** Returns the session, without reading the store. */
     get: () => Session.Any | undefined
     /**

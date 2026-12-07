@@ -27,6 +27,24 @@ describe('passkey', () => {
     })
   }
 
+  // Commits a session, as a sign-in does.
+  function committer() {
+    return Plugin.from({
+      actions: (context) => ({
+        commit: () =>
+          context.session.change().commit(
+            Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          ),
+      }),
+      id: 'test',
+    })
+  }
+
   test('signIn throws RequestError with status 0, and keeps the user signed out, when the request receives no response', async () => {
     const accounts = create()
 
@@ -437,6 +455,200 @@ describe('passkey', () => {
         "shared": false,
       }
     `)
+  })
+
+  test('signIn that starts while a signOut runs sends no options request, and throws SupersededError once the sign-out settles', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    // The sign-out empties the session after the sign-in starts, so it overtakes the sign-in.
+    const signingOut = accounts.signOut()
+    const error = await accounts.passkey
+      .signIn({ accessKey: false })
+      .catch((error: unknown) => error)
+    await signingOut
+
+    expect({
+      error,
+      requests,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.],
+        "requests": [],
+        "session": undefined,
+      }
+    `)
+  })
+
+  test('signIn that starts once a signOut emptied the session sends its options request at once, while the revocation runs', async () => {
+    const paths: string[] = []
+    let release: (() => void) | undefined
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: async (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : input)
+          .pathname
+        paths.push(path)
+        // The revocation stalls, as on a slow network.
+        if (path === '/oauth2/revoke') await held
+        return fetch(input, init)
+      },
+      plugins: [passkey(), committer()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.test.commit()
+
+    const signingOut = accounts.signOut().catch(() => undefined)
+    await expect.poll(() => paths.includes('/oauth2/revoke')).toBe(true)
+    const signingIn = accounts.passkey
+      .signIn({ accessKey: false })
+      .catch(() => undefined)
+    await expect
+      .poll(() => paths.includes('/v1/auth/passkey/options'))
+      .toBe(true)
+    const sent = [...paths]
+    release!()
+    await Promise.all([signingOut, signingIn])
+
+    expect(sent).toMatchInlineSnapshot(`
+      [
+        "/oauth2/revoke",
+        "/v1/auth/passkey/options",
+      ]
+    `)
+  })
+
+  test('signIn that starts while a signOut writes its mark rejects with the reason of a signal that aborts, before the sign-out settles', async () => {
+    const memory = Store.memory()
+    let hold = false
+    let release: (() => void) | undefined
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [passkey(), committer()],
+      store: Store.from({
+        getItem: (key) => memory.getItem(key),
+        removeItem: (key) => memory.removeItem(key),
+        setItem: async (key, value, options) => {
+          if (hold && key.endsWith(':signed-out')) await held
+          return memory.setItem(key, value, options)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    await accounts.test.commit()
+    hold = true
+
+    // The write of the sign-out's mark stalls, so the session stays until the write settles.
+    const signingOut = accounts.signOut().catch(() => undefined)
+    const controller = new AbortController()
+    const reason = new Error('The user left the sign-in form.')
+    const signingIn = accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+    controller.abort(reason)
+    const error = await signingIn
+    const session = accounts.session.get() !== undefined
+    hold = false
+    release!()
+    await signingOut
+
+    expect({ aborted: error === reason, session }).toMatchInlineSnapshot(`
+      {
+        "aborted": true,
+        "session": true,
+      }
+    `)
+  })
+
+  test('signIn that starts while a signOut with everywhere runs sends no request of its own, also no second logout', async () => {
+    const paths: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'first-party-app',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey(), committer()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.test.commit()
+
+    const signingOut = accounts
+      .signOut({ everywhere: true })
+      .catch(() => undefined)
+    const error = await accounts.passkey
+      .signIn({ accessKey: false })
+      .catch((error: unknown) => error)
+    await signingOut
+
+    expect({ error, paths }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.],
+        "paths": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+      }
+    `)
+  })
+
+  test('signIn with a signal keeps no abort listener on it once the call settles, so a long-lived signal holds none', async () => {
+    const accounts = create()
+    const controller = new AbortController()
+    const { signal } = controller
+    const listeners = new Set<unknown>()
+    const add = signal.addEventListener.bind(signal)
+    const remove = signal.removeEventListener.bind(signal)
+    signal.addEventListener = ((
+      type: string,
+      listener: unknown,
+      options?: unknown,
+    ) => {
+      if (type === 'abort') listeners.add(listener)
+      add(type, listener as EventListener, options as AddEventListenerOptions)
+    }) as typeof signal.addEventListener
+    signal.removeEventListener = ((
+      type: string,
+      listener: unknown,
+      options?: unknown,
+    ) => {
+      if (type === 'abort') listeners.delete(listener)
+      remove(type, listener as EventListener, options as EventListenerOptions)
+    }) as typeof signal.removeEventListener
+
+    for (let i = 0; i < 3; i++)
+      await accounts.passkey
+        .signIn({ accessKey: false, signal })
+        .catch(() => undefined)
+
+    expect(listeners.size).toBe(0)
   })
 
   test('prepare requests options that offer every passkey at the signIn of a handle that a signOut without everywhere followed', async () => {
