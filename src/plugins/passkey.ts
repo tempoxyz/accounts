@@ -668,23 +668,23 @@ export function passkey(options: passkey.Options = {}) {
           // An abort during the chain read leaves `importing` unawaited, so swallow its rejection.
           void importing.catch(() => undefined)
           await loading
-          // An abort during the wait rejects at once with its reason.
-          const emptied = await (signal
-            ? Promise.race([
-                emptying,
-                new Promise<never>((_, reject) => {
-                  if (signal.aborted) reject(reason())
-                  signal.addEventListener('abort', () => reject(reason()), {
-                    once: true,
-                  })
-                }),
-              ])
-            : emptying)
-          // The sign-in sent nothing, so an overtaken one throws with no cleanup, as `ceremony` does.
-          if (emptied && !signal?.aborted && change.overtaken())
-            throw new Accounts.SupersededError()
           // An abort during the chain read rejects once the read settles, before the module loads.
           if (signal?.aborted) throw reason()
+          // An abort during the wait rejects at once with its reason. The wait removes its listener
+          // once it settles, so a long-lived signal keeps none.
+          const emptied = await (signal
+            ? new Promise<boolean>((resolve, reject) => {
+                const abort = () => reject(reason())
+                signal.addEventListener('abort', abort, { once: true })
+                // `emptied` never rejects.
+                void emptying
+                  .then(resolve)
+                  .finally(() => signal.removeEventListener('abort', abort))
+              })
+            : emptying)
+          // The sign-in sent nothing, so an overtaken one throws with no cleanup, as `ceremony` does.
+          if (emptied && change.overtaken())
+            throw new Accounts.SupersededError()
           // A failed module load after an abort keeps the abort's reason.
           const PasskeyActions = await importing.catch((error: unknown) => {
             throw signal?.aborted ? reason() : error

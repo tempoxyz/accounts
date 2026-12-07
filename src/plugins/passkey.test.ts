@@ -619,6 +619,38 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn with a signal keeps no abort listener on it once the call settles, so a long-lived signal holds none', async () => {
+    const accounts = create()
+    const controller = new AbortController()
+    const { signal } = controller
+    const listeners = new Set<unknown>()
+    const add = signal.addEventListener.bind(signal)
+    const remove = signal.removeEventListener.bind(signal)
+    signal.addEventListener = ((
+      type: string,
+      listener: unknown,
+      options?: unknown,
+    ) => {
+      if (type === 'abort') listeners.add(listener)
+      add(type, listener as EventListener, options as AddEventListenerOptions)
+    }) as typeof signal.addEventListener
+    signal.removeEventListener = ((
+      type: string,
+      listener: unknown,
+      options?: unknown,
+    ) => {
+      if (type === 'abort') listeners.delete(listener)
+      remove(type, listener as EventListener, options as EventListenerOptions)
+    }) as typeof signal.removeEventListener
+
+    for (let i = 0; i < 3; i++)
+      await accounts.passkey
+        .signIn({ accessKey: false, signal })
+        .catch(() => undefined)
+
+    expect(listeners.size).toBe(0)
+  })
+
   test('prepare requests options that offer every passkey at the signIn of a handle that a signOut without everywhere followed', async () => {
     const allows: unknown[] = []
     const accounts = Accounts.create({
