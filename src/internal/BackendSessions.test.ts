@@ -3,12 +3,112 @@
  * server.
  * @module
  */
-import { describe, expect, test } from 'vite-plus/test'
+import { PGlite } from '@electric-sql/pglite'
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { Base64 } from 'ox'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as BackendSessions from './BackendSessions.js'
 
 describe('BackendSessions.create', () => {
+  test('keeps a session ended that another replica ends at a logout token while a refresh of it reads the store', async () => {
+    const requests: string[] = []
+    // Tempo ID answers each refresh with new tokens.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const query = (text: string, values: readonly unknown[]) =>
+      database.query(text, [...values])
+    const auth = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: `http://127.0.0.1:${port}`,
+    }).config
+    const b = BackendSessions.create(auth, {
+      shared: true,
+      store: Store.postgres({ query }),
+    })
+    const id = 'session_1'
+    // The first read of the session after the refresh's request returns its row once the other
+    // replica's end landed, as a reply that the database sent before the end's deletion.
+    let ending: Promise<unknown> | undefined
+    const a = BackendSessions.create(auth, {
+      shared: true,
+      store: Store.postgres({
+        async query(text, values) {
+          const result = await query(text, values)
+          if (
+            requests.length > 0 &&
+            !ending &&
+            text.startsWith('select value') &&
+            values[0] === `tempo-id:session:${id}`
+          ) {
+            ending = b.end({
+              id,
+              issuedAt: Date.now(),
+              revoke: false,
+              sid: 'sid_1',
+            })
+            await ending
+          }
+          return result
+        },
+      }),
+    })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    await a.save({
+      id,
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now(),
+        idToken: [
+          part({ alg: 'RS256' }),
+          part({ sid: 'sid_1' }),
+          'signature',
+        ].join('.'),
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    const refreshed = await a.get({ id })
+
+    expect({
+      ended: ending !== undefined,
+      read: await b.get({ id }),
+      refreshed,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": true,
+        "read": undefined,
+        "refreshed": undefined,
+        "requests": [
+          "POST /oauth2/token",
+        ],
+      }
+    `)
+  }, 60_000)
+
   test('ends a session that one replica links while another replica closes its `sid` at a logout token', async () => {
     const store = Store.memory()
     const [a, b] = [replica(remote(store)), replica(remote(store))]
