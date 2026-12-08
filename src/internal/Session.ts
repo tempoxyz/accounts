@@ -1892,7 +1892,17 @@ export function create(options: create.Options): create.ReturnType {
         () =>
           (async () => {
             if ((await store?.getItem(owner)) !== id) return
-            if ((await read()) === undefined) return
+            // A sign-in of this instance that cleared the mark saves its session after its clear, so
+            // the stored session reads empty only once that save ended. A failed read tells nothing,
+            // so the mark goes, as after the instance's own sign-in.
+            await flushed()
+            let failed = false
+            const stored = await read({
+              onError: () => {
+                failed = true
+              },
+            })
+            if (stored === undefined && !failed) return
             await Promise.all([
               store?.removeItem(key),
               store?.removeItem(owner),
