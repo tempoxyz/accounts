@@ -2779,6 +2779,13 @@ describe('machines.session', () => {
         { account, unlinks: undefined },
       ],
       [
+        "an unlink after an authorization began over another user's session",
+        session,
+        { ...base, unlinks: 1, user: { id: 'b' } },
+        { ...base, unlinks: 1 },
+        { account: undefined, unlinks: 1 },
+      ],
+      [
         'no stored session after the response',
         session,
         { ...base, unlinks: 1 },

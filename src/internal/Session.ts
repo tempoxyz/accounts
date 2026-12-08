@@ -6476,8 +6476,13 @@ export namespace machines {
       return session
     const count = unlinks(latest)
     if (count === 0) return session
-    const drops =
-      !session.accessKey && unlinked(latest, { unlinks: unlinks(held) })
+    // Another user's held session counts none of this user's unlinks, so each one ran after the
+    // authorization began.
+    const before =
+      held && Session.subject(held) === Session.subject(session)
+        ? unlinks(held)
+        : 0
+    const drops = !session.accessKey && unlinked(latest, { unlinks: before })
     return {
       ...session,
       ...(drops ? { account: undefined } : {}),
