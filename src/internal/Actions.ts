@@ -293,9 +293,10 @@ export declare namespace authorize {
      * `getFn` or `navigator.credentials.get`. The ceremony prompts the user, so the call needs a click.
      * With `'skip'`, a call with an access key and without a challenge authorizes without the access
      * key where only a passkey can sign it, in place of `webauthn_required`, in the same request.
-     * The result then holds no access key. Defaults to `false`.
+     * The result then holds no access key. A call that names only the access key's type argument
+     * passes a boolean. Defaults to `false`.
      */
-    passkey?: passkey
+    passkey?: passkey | (passkey extends undefined ? boolean : never)
   }
 
   /**
