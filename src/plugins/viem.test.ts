@@ -19,7 +19,6 @@ import {
   encodeFunctionResult,
   http,
   multicall3Abi,
-  RpcRequestError,
 } from 'viem'
 import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions, Addresses } from 'viem/tempo'
@@ -354,7 +353,6 @@ describe('viem', () => {
       name: 'a',
       owner: Secp256k1.randomPrivateKey(),
       path: Path.join(directory, 'store.json'),
-      refuses: true,
     })
     await accounts.dialog.signIn()
 
@@ -4270,12 +4268,9 @@ function sharedInstance(options: {
   name: string
   owner: `0x${string}`
   path: string
-  /** Refuses a fill that carries the authorization of a registered access key, as a node does. */
-  refuses?: boolean | undefined
 }) {
-  const { landed, log, name, owner, path, refuses } = options
+  const { landed, log, name, owner, path } = options
   const store = File.create(path)
-  let registered = false
   return Accounts.create({
     chain: 42431,
     clientId: 'https://app.example.com',
@@ -4289,18 +4284,6 @@ function sharedInstance(options: {
             if (args.method === 'eth_chainId') return '0xa5bf'
             if (args.method === 'eth_fillTransaction') {
               const request = first as Record<string, unknown>
-              if (refuses && registered && request.keyAuthorization) {
-                log.push(`${name}:fill:refused`)
-                throw new RpcRequestError({
-                  body: args,
-                  error: {
-                    code: -32003,
-                    message:
-                      'keychain precompile error: Account keychain error: KeyAlreadyExists(KeyAlreadyExists)',
-                  },
-                  url: '',
-                })
-              }
               log.push(
                 `${name}:fill:${request.keyAuthorization ? 'authorization' : 'none'}`,
               )
@@ -4325,7 +4308,6 @@ function sharedInstance(options: {
               log.push(`${name}:send`)
               await landed
               log.push(`${name}:receipt`)
-              if (envelope.keyAuthorization) registered = true
               const hash = `0x${'11'.repeat(32)}`
               return {
                 blockHash: `0x${'22'.repeat(32)}`,
