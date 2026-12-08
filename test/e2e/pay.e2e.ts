@@ -705,11 +705,7 @@ test.describe('pay', () => {
     )
     await test.step('signs in again without an access key', async () => {
       await Playwright.start(page, { name: 'Sign in without an access key' })
-      await (
-        await Playwright.dialog(page)
-      )
-        .getByRole('button', { name: /^Continue as / })
-        .click()
+      await Playwright.continueAs(await Playwright.dialog(page))
       const session = await Playwright.outcome(page, {
         name: 'Sign in without an access key',
       })
@@ -718,6 +714,7 @@ test.describe('pay', () => {
         state: 'fulfilled',
         value: { key: null },
       })
+      await capture('signed in again without an access key')
     })
 
     await test.step('shows the payment page for 5 OUSD, which the access key would send, and pays it', async () => {
