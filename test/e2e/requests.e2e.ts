@@ -258,6 +258,8 @@ test.describe('requests', () => {
         await capture('sign-in form', window)
         const closing = window.waitForEvent('close')
         await Playwright.signIn(window, { code, email })
+        // A new user's approval creates the account.
+        await Playwright.approve(window)
         await closing
 
         expect(
@@ -298,6 +300,8 @@ test.describe('requests', () => {
         await capture('challenge', window)
         const closing = window.waitForEvent('close')
         await Playwright.signIn(window, { code, email })
+        // A new user's approval creates the account.
+        await Playwright.approve(window)
         await closing
 
         expect(
@@ -400,6 +404,8 @@ test.describe('requests', () => {
         await expect(Playwright.grant(page)).toContainText([message])
         await capture('challenge')
         await Playwright.signIn(page, { code, email })
+        // A new user's approval creates the account.
+        await Playwright.approve(page)
         await page.waitForURL(`${Apps.web.url}${Apps.web.paths.redirect}`)
 
         await expect(page.locator('#status')).toHaveText('signedIn')
@@ -441,6 +447,8 @@ test.describe('requests', () => {
         ])
         await capture('challenge')
         await Playwright.signIn(page, { code, email })
+        // A new user's approval creates the account.
+        await Playwright.approve(page)
         await page.waitForURL(`${Apps.web.url}${Apps.web.paths.redirect}`)
 
         await expect(page.locator('#status')).toHaveText('signedIn')
@@ -514,6 +522,17 @@ test.describe('requests', () => {
       page,
     }) => {
       const { domain, message, nonce } = Messages.from({ shape: 'signIn' })
+      // A sign-in without an access key creates no account, so a sign-in with one creates it first.
+      await Web.enter_dialog(page, {
+        capture,
+        clientId: Apps.web.clientIdSign,
+        code,
+        email,
+        fund: false,
+      })
+      expect((await Playwright.run(page, { name: 'Sign out' })).state).toBe(
+        'fulfilled',
+      )
       await page.goto(
         Web.url({
           accessKey: false,
@@ -576,6 +595,17 @@ test.describe('requests', () => {
       page,
     }) => {
       const { domain, message } = Messages.from({ shape: 'lines' })
+      // A sign-in without an access key creates no account, so a sign-in with one creates it first.
+      await Web.enter_dialog(page, {
+        capture,
+        clientId: Apps.web.clientIdSign,
+        code,
+        email,
+        fund: false,
+      })
+      expect((await Playwright.run(page, { name: 'Sign out' })).state).toBe(
+        'fulfilled',
+      )
       await page.goto(
         Web.url({
           accessKey: false,
@@ -625,6 +655,17 @@ test.describe('requests', () => {
       page,
     }) => {
       const { message } = Messages.from({ shape: 'signIn' })
+      // A sign-in without an access key creates no account, so a sign-in with one creates it first.
+      await Web.enter_dialog(page, {
+        capture,
+        clientId: Apps.web.clientIdSign,
+        code,
+        email,
+        fund: false,
+      })
+      expect((await Playwright.run(page, { name: 'Sign out' })).state).toBe(
+        'fulfilled',
+      )
       await page.goto(
         Web.url({ challenge: message, clientId: Apps.web.clientIdSign }),
       )

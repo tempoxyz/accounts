@@ -170,6 +170,8 @@ export async function approve(
   options: approve.Options = {},
 ) {
   await hydrated(target)
+  // An approval can start a passkey ceremony, which Chromium cancels in a page without focus.
+  if (!('owner' in target)) await target.bringToFront()
   const button = target.getByRole('button', { name: 'Approve' })
   if (options.held) {
     await expect(button).toBeEnabled()
