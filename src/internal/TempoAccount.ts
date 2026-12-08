@@ -36,18 +36,16 @@ export type TempoAccount = Account.ConfigurableAccount & {
   /**
    * The owner keys, each with who holds it. A
    * [configurable account](https://github.com/tempoxyz/id/blob/main/docs/configurable-accounts.md)
-   * can have several, such as a passkey and a cloud wallet.
+   * can have several, such as two passkeys.
    */
   keys: readonly TempoAccount.Key[]
   /**
-   * Who signs the account's key authorizations: a cloud wallet (`privy`) or a development key
-   * (`secp256k1`), which Tempo ID signs with, a passkey (`webAuthn`), which signs only on a
-   * Tempo ID page, or a wallet that a first-party app linked (`linked`), which signs only in
-   * that app. An account with a cloud wallet among its owners names the cloud wallet. Treat
-   * another value as an owner that may refuse a key authorization, such as with
+   * Who signs the account's key authorizations: a passkey (`webAuthn`), which signs only on a
+   * Tempo ID page, or a wallet that a first-party app linked (`linked`), which signs only in that
+   * app. Treat another value as an owner that may refuse a key authorization, such as with
    * `webauthn_required`.
    */
-  owner: 'linked' | 'privy' | 'secp256k1' | 'webAuthn' | (string & {})
+  owner: 'linked' | 'webAuthn' | (string & {})
   /**
    * The account's [realm](https://github.com/tempoxyz/id/blob/main/docs/realms.md). An app reaches
    * only the accounts of its realms.
@@ -71,7 +69,7 @@ export declare namespace TempoAccount {
      */
     credential?: Key.Credential | undefined
     /** Who holds the key, as for `TempoAccount.owner`. */
-    type: 'linked' | 'privy' | 'secp256k1' | 'webAuthn' | (string & {})
+    type: 'linked' | 'webAuthn' | (string & {})
   }
 
   namespace Key {
@@ -128,8 +126,8 @@ export declare namespace deserialize {
  * ```ts
  * const tempoAccount = TempoAccount.from({
  *   ...Account.fromConfig({ owners: ['0x…'] }),
- *   keys: [{ address: '0x…', type: 'privy' }],
- *   owner: 'privy',
+ *   keys: [{ address: '0x…', type: 'webAuthn' }],
+ *   owner: 'webAuthn',
  *   realm: { id: 'default', name: 'Tempo' },
  * })
  * ```

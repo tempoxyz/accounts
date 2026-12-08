@@ -4692,7 +4692,7 @@ function writeTempoAccount(response: Http.ServerResponse) {
       {
         address,
         config: {
-          owners: [{ owner: address, type: 'privy', weight: 1 }],
+          owners: [{ owner: address, type: 'webAuthn', weight: 1 }],
           salt: '0x00',
           threshold: 1,
           version: '0x0',

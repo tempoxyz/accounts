@@ -865,17 +865,17 @@ describe('passkey', () => {
     ).toMatchInlineSnapshot(`
       [
         {
-          "message": "The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.",
+          "message": "The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.",
           "reason": "session_required",
           "status": 0,
         },
         {
-          "message": "The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.",
+          "message": "The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.",
           "reason": "session_required",
           "status": 0,
         },
         {
-          "message": "The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.",
+          "message": "The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.",
           "reason": "session_required",
           "status": 0,
         },

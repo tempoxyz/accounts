@@ -82,7 +82,7 @@ describe('fromSession', () => {
       account: TempoAccount.deserialize({
         address: owner.address,
         keys: [],
-        owner: 'secp256k1',
+        owner: 'webAuthn',
         realm: { id: 'default', name: 'Tempo' },
       }),
     }
@@ -106,7 +106,7 @@ describe('fromSession', () => {
       ]
     `)
   })
-  test("keeps a linked wallet's account, whose signatures require an access key, unless another owner signs", async () => {
+  test("keeps a linked wallet's account, whose signatures require an access key", async () => {
     // A linked wallet signs only in the app that linked it, so without an access key the session's
     // account signs nothing here, and stays signed in.
     const session = {
@@ -118,31 +118,11 @@ describe('fromSession', () => {
       }),
     }
 
-    // Tempo ID signs for the account's secp256k1 owner, beside the linked wallet. Nothing listens at
-    // Tempo ID's URL, so the request fails instead of the access key check.
-    const mixed = {
-      account: TempoAccount.deserialize({
-        address: owner.address,
-        keys: [
-          { address: owner.address, type: 'linked' },
-          { address: owner.address, type: 'secp256k1' },
-        ],
-        owner: 'secp256k1',
-        realm: { id: 'default', name: 'Tempo' },
-      }),
-    }
-
     const account = Signer.fromSession(config, session, {
       chainId: 4217,
       signer: 'fallback',
     })
     const error = await account
-      ?.signMessage({ message: 'hello' })
-      .catch((error: unknown) => error)
-    const shared = await Signer.fromSession(config, mixed, {
-      chainId: 4217,
-      signer: 'fallback',
-    })
       ?.signMessage({ message: 'hello' })
       .catch((error: unknown) => error)
 
@@ -152,7 +132,6 @@ describe('fromSession', () => {
     expect(error).toMatchInlineSnapshot(
       `[Accounts.AccessKeyRequiredError: The call needs an access key, but the client's account holds no live access key on the chain. Sign in with an access key on the chain.]`,
     )
-    expect(shared).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
   })
 })
 

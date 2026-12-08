@@ -1279,64 +1279,6 @@ test.describe('redirect', () => {
       await capture('signed in again')
     })
   })
-
-  test('revokes its own access key with no page and no `tempo-id:sign`, then signs out, and signs in with a new access key', async ({
-    capture,
-    code,
-    email,
-    page,
-  }) => {
-    const requests: string[] = []
-    page.on('request', (request) => {
-      const { origin, pathname } = new URL(request.url())
-      if (origin === TempoId.url && pathname.includes('access-keys'))
-        requests.push(`${request.method()} ${pathname}`)
-    })
-    await page.goto(url)
-
-    const first = await test.step('signs in with a code', async () => {
-      await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.signIn(page, { code, email })
-
-      await expect(page.locator('#status')).toHaveText('signedIn')
-      const session = (await Playwright.run(page, { name: 'Session' })).value
-      await Chain.fund({ address: session.key.account })
-      await capture('signed in')
-      return session
-    })
-
-    await test.step('revokes the access key with the session’s access token', async () => {
-      const revocation = await Playwright.run(page, {
-        name: 'Revoke the access key without a dialog',
-      })
-
-      expect(revocation).toMatchObject({
-        state: 'fulfilled',
-        value: { transactionHash: expect.stringMatching(/^0x/) },
-      })
-      expect(requests).toEqual(['POST /v1/access-keys/revoke'])
-      expect(
-        await Chain.accessKey({
-          accessKey: first.key.id,
-          address: first.key.account,
-        }),
-      ).toMatchObject({ isRevoked: true })
-      await capture('revoked')
-    })
-
-    await test.step('signs out, and signs in again with a new access key', async () => {
-      await Playwright.run(page, { name: 'Sign out' })
-      await expect(page.locator('#status')).toHaveText('signedOut')
-      await Playwright.start(page, { name: 'Sign in' })
-      await page.waitForURL(`${TempoId.url}/**`)
-      await Playwright.approve(page)
-
-      await expect(page.locator('#status')).toHaveText('signedIn')
-      const second = (await Playwright.run(page, { name: 'Session' })).value
-      expect(second.key.id).not.toBe(first.key.id)
-      await capture('signed in again')
-    })
-  })
 })
 
 test.describe('redirect with `open`', () => {

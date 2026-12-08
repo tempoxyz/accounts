@@ -18,7 +18,7 @@ Tempo ID discovers the API from metadata that the API publishes, with no registr
 | [Access key policy](https://github.com/tempoxyz/id/blob/main/docs/api-access-keys.md#access-key-policy) | The API's OAuth app, and the limits of each access key that the API holds                |
 | Connection                                                                                              | One user's approval of one app for the resource                                          |
 
-The approval reaches the API inside the access token. The API redeems the token at Tempo ID with its own client authentication, as in a token exchange, for the key authorization of an access key that it generated:
+The approval reaches the API inside the access token. The API redeems the token at Tempo ID with its own client authentication, as in a token exchange, for the key authorization of an access key that it generated at the approval:
 
 ```mermaid
 sequenceDiagram
@@ -27,10 +27,12 @@ sequenceDiagram
   participant API
   participant Chain as Tempo chain
   App->>ID: Sign in, with resource
-  Note over ID: The user approves the policy's limits
+  ID->>API: Request a new access key
+  API-->>ID: The access key's public key
+  Note over ID: The user approves the policy's limits, and the passkey signs
   ID-->>App: Access token, with the resource as aud
   App->>API: Request, with the access token
-  API->>ID: Redeem the token, with a new access key's public key
+  API->>ID: Redeem the token, with the access key's nonce
   ID-->>API: Signed key authorization
   API->>Chain: Transaction signed by the access key
 ```
@@ -270,7 +272,7 @@ export default app
 
 ### Redeem the connection<StepTag kind="server" />
 
-<SourceLink name="connections.connect" path="src/Accounts.ts">`connections.connect`</SourceLink> verifies the access token, and returns the connection. The first request generates an access key, and redeems the approval for its key authorization. Later requests read the store, with no call to Tempo ID.
+<SourceLink name="connections.connect" path="src/Accounts.ts">`connections.connect`</SourceLink> verifies the access token, and returns the connection. The first request redeems the access key that the [access key endpoint](/docs/guides/connections/serve-access-keys) generated at the approval. Later requests read the store, with no call to Tempo ID.
 
 ```ts [api.ts]
 import { Accounts, Store } from 'accounts'
@@ -308,7 +310,7 @@ app.post('/pay', async (c) => {
 export default app
 ```
 
-Tempo ID signs the key authorization at redemption, with the Tempo Account's owner key. A passkey signs only with the user present, so Tempo ID refuses a Tempo Account that only a passkey owns with `webauthn_required`. With an [access key endpoint](/docs/guides/connections/serve-access-keys), the owner signs at the approval instead.
+The Tempo Account's passkey signs the key authorization at the approval, since a passkey signs only with the user present. The redemption returns that key authorization.
 
 ### Pay with the access key<StepTag kind="server" />
 
@@ -363,7 +365,7 @@ An API shows no payment page, so a payment above the approved limits rejects wit
 
 ## Use cases
 
-Each use case passes the connection that <SourceLink name="connections.connect" path="src/Accounts.ts">`connections.connect`</SourceLink> returns to another API, or sets one property of the <SourceLink name="create.connections" path="src/Accounts.ts">`connections`</SourceLink> option.
+Each use case passes the connection that <SourceLink name="connections.connect" path="src/Accounts.ts">`connections.connect`</SourceLink> returns to another API, handles its refusal, or sets one property of the <SourceLink name="create.connections" path="src/Accounts.ts">`connections`</SourceLink> option.
 
 ### Pay an MPP endpoint
 
@@ -444,6 +446,70 @@ export async function pay(clientId: string, userId: string) {
 }
 ```
 
+### Handle a refused connection
+
+<SourceLink name="connections.connect" path="src/Accounts.ts">`connections.connect`</SourceLink> throws for an access token that does not verify, and for a connection that Tempo ID refuses.
+
+| Error                                                                                             | <SourceLink name="RequestError.reason" path="src/Accounts.ts">`reason`</SourceLink> | Cause                                                       | Status |
+| ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ----------------------------------------------------------- | ------ |
+| <SourceLink name="InvalidError" path="src/AccessToken.ts">`AccessToken.InvalidError`</SourceLink> |                                                                                     | The access token does not verify, or names another audience | 401    |
+| <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink>       | `connection_mismatch`                                                               | The approval is for another access key                      | 403    |
+| <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink>       | `unknown_allowance`                                                                 | The user approved no connection, or the approval ended      | 403    |
+
+If the API responds with 403, the app signs the user in again with <SourceLink name="signIn.resource" path="src/plugins/dialog.ts">`resource`</SourceLink>.
+
+```ts [api.ts]
+import { AccessToken, Accounts, Store } from 'accounts'
+import { viem } from 'accounts/plugins'
+import { Hono } from 'hono'
+
+const accounts = Accounts.create({
+  chain: 'testnet',
+  connections: {
+    metadata: {
+      accessKey: { limits: [{ limit: '25', token: 'ousd' }] },
+      privateKey: JSON.parse(process.env.API_PRIVATE_KEY!),
+    },
+    resource: 'https://api.example/pay',
+    store: Store.memory(),
+  },
+  plugins: [viem()],
+})
+
+const app = new Hono()
+
+app.all('/api/*', (c) => accounts.handler.fetch(c.req.raw))
+app.get('/.well-known/oauth-protected-resource/*', (c) =>
+  accounts.handler.fetch(c.req.raw),
+)
+
+app.post('/pay', async (c) => {
+  const accessToken = c.req.header('authorization')?.replace(/^Bearer /, '')
+  if (!accessToken) return c.json({ error: 'invalid_token' }, 401)
+
+  const { connection } = await accounts.connections.connect({ accessToken })
+  return c.json({ userId: connection.userId })
+})
+
+// [!code hl:start]
+app.onError((error, c) => {
+  if (error instanceof AccessToken.InvalidError)
+    return c.json({ error: 'invalid_token' }, 401)
+
+  if (
+    error instanceof Accounts.RequestError &&
+    (error.reason === 'connection_mismatch' ||
+      error.reason === 'unknown_allowance')
+  )
+    return c.json({ error: error.reason }, 403)
+
+  return c.json({ error: 'server_error' }, 500)
+})
+// [!code hl:end]
+
+export default app
+```
+
 ### Accept only named apps
 
 <SourceLink name="Options.clientIds" path="src/internal/Connections.ts">`clientIds`</SourceLink> names the apps whose access tokens the API accepts. It defaults to `'any'`, since any app may open a connection to the resource. Another app's token then fails <SourceLink name="connections.connect" path="src/Accounts.ts">`connections.connect`</SourceLink> with <SourceLink name="InvalidError" path="src/AccessToken.ts">`AccessToken.InvalidError`</SourceLink>.
@@ -502,12 +568,6 @@ export const accounts = Accounts.create({
     icon="server"
     title="Serve access keys"
     to="/docs/guides/connections/serve-access-keys"
-  />
-  <PageCard
-    description="Revoke the access keys of a connection, and handle a refused connection."
-    icon="shield-check"
-    title="Revoke connections"
-    to="/docs/guides/connections/revoke-connections"
   />
   <PageCard
     description="Pay the 402 charge of a route with an access key."

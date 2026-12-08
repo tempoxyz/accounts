@@ -2360,7 +2360,7 @@ describe('upgradeAccount', () => {
   const response = (address: `0x${string}`): Api.TempoAccountResponse => ({
     address,
     config: {
-      owners: [{ owner: address, type: 'privy', weight: 1 }],
+      owners: [{ owner: address, type: 'webAuthn', weight: 1 }],
       salt: `0x${'00'.repeat(32)}`,
       threshold: 1,
       version: '0x0',

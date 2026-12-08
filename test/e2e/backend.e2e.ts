@@ -560,7 +560,10 @@ test.describe('backend', () => {
       })
 
       const other = await browser.newContext()
+      // The new visitor's sign-in creates a passkey, which this context's authenticator holds.
+      const passkeys = Playwright.authenticators(other)
       const visitor = await other.newPage()
+      await passkeys.of(visitor)
       const visitorEmail = `accounts-test+${crypto.randomUUID()}@example.org`
 
       await test.step('reads no session in a second browser', async () => {
@@ -581,6 +584,7 @@ test.describe('backend', () => {
         )
         expect(await session(page, { email })).toBe(account)
         await capture('second user', visitor)
+        passkeys.stop()
         await other.close()
       })
     })

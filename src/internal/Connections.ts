@@ -1,15 +1,13 @@
 /**
  * The connections of a registered resource's API: for each user's connection of an app, the
  * access keys that the API holds for it, with their private keys, in a `Store` or outside the
- * process, where an `Adapter` reaches them. A policy with an access key endpoint prepares each access key before the approval, and the
- * redemption claims it. A policy without one redeems the allowance for an access key that the API
- * generates then. An instance's `connections` runs it.
+ * process, where an `Adapter` reaches them. The policy's access key endpoint prepares each access
+ * key before the approval, and the redemption claims it. An instance's `connections` runs it.
  * @module
  */
 import { Address, type Hex, PublicKey, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import type { JWK } from 'jose'
-import type { TransactionReceipt } from 'viem'
 import { type Config, RequestError } from '../Accounts.js'
 import * as ConnectionsActions from '../actions/connections.js'
 import type * as Permissions from '../Permissions.js'
@@ -163,7 +161,7 @@ export declare namespace Adapter {
     apiClientId: string
     /** The API's registered resource. */
     resource: string
-    /** The URL of the instance's Tempo ID, where the connections redeem and revoke. */
+    /** The URL of the instance's Tempo ID, where the connections redeem. */
     url: string
   }
 
@@ -243,8 +241,6 @@ export function attach(auth: Config, options: Options): attach.ReturnType {
       return { connection, token }
     },
     get: connections.get,
-    revoke: connections.revoke,
-    revokeAccessKey: connections.revokeAccessKey,
   }
 }
 
@@ -258,16 +254,11 @@ export declare namespace attach {
     accessKeyEndpoint: Handler.Handler
     /**
      * Verifies an app's access token for the resource, and returns its claims and its connection.
-     * It claims each prepared access key that the token names, and otherwise redeems the
-     * connection's allowance for an access key that it generates.
+     * It claims each prepared access key that the token names.
      */
     connect: (parameters: connect.Parameters) => Promise<connect.ReturnType>
     /** Returns the stored connection, or `undefined` without a live access key. */
     get: create.ReturnType['get']
-    /** Revokes every access key of the connection, then deletes the connection. */
-    revoke: create.ReturnType['revoke']
-    /** Revokes one access key of the connection. */
-    revokeAccessKey: create.ReturnType['revokeAccessKey']
   }
 
   namespace connect {
@@ -335,21 +326,19 @@ export function create(
 
   /**
    * Writes the connection, which the store may delete once its last access key expires, or deletes
-   * it without access keys or a pending redemption.
+   * it without access keys.
    */
   async function write(name: string, value: Stored) {
-    if (!value.accessKeys.length && !value.pending)
-      return store.removeItem(name)
+    if (!value.accessKeys.length) return store.removeItem(name)
     const expiries = value.accessKeys.map(
       (accessKey) =>
         KeyAuthorization.fromRpc(accessKey.keyAuthorization).expiry,
     )
-    // A pending redemption, or an access key without an expiry, keeps the entry until a call
-    // deletes it, since the store deletes the whole entry at its expiry.
-    const expiry =
-      !value.pending && expiries.every((entry): entry is number => !!entry)
-        ? Math.max(...expiries)
-        : undefined
+    // An access key without an expiry keeps the entry until a call deletes it, since the store
+    // deletes the whole entry at its expiry.
+    const expiry = expiries.every((entry): entry is number => !!entry)
+      ? Math.max(...expiries)
+      : undefined
     return store.setItem(
       name,
       value,
@@ -375,10 +364,13 @@ export function create(
     }
   }
 
-  /** Redeems `privateKey`'s public key, and returns its access key. */
+  /**
+   * Redeems `privateKey`'s public key with the access key request's `nonce`, and returns its access
+   * key.
+   */
   async function redeem(options: {
     accessToken: string
-    nonce?: string | undefined
+    nonce: string
     privateKey: Hex.Hex
   }) {
     const publicKey = Secp256k1.getPublicKey({ privateKey: options.privateKey })
@@ -404,22 +396,6 @@ export function create(
       keyAuthorization: redeemed.keyAuthorization,
       privateKey: options.privateKey,
     })
-  }
-
-  /** Revokes `accessKey`, and returns the receipt, or `null` when Tempo ID holds it no longer. */
-  async function revokeOne(accessKey: AccessKey.AccessKey) {
-    try {
-      return await ConnectionsActions.revokeAccessKey(auth, {
-        accessKey: accessKey.keyAuthorization.keyId,
-        account: accessKey.account,
-        chainId: accessKey.chainId,
-      })
-    } catch (error) {
-      // Tempo ID holds no live access key of the API's at the address, so none remains.
-      if (error instanceof RequestError && error.reason === 'unknown_key')
-        return null
-      throw error
-    }
   }
 
   function connect(
@@ -516,64 +492,17 @@ export function create(
         }
       }
 
-      // A private key that a redemption sent without a known outcome is sent again, since Tempo ID
-      // returns the same key authorization for it, unless the user approved other limits or scopes
-      // since. The stored access keys stay until it delivers.
-      const privateKey = stored.pending ?? Secp256k1.randomPrivateKey()
-      if (!stored.pending) await write(name, { ...stored, pending: privateKey })
-
-      const accessKey = await (async () => {
-        try {
-          return await redeem({ accessToken, privateKey })
-        } catch (error) {
-          if (!(error instanceof RequestError)) throw error
-          // Another app or connection holds the access key, or the access key has a key
-          // authorization with other limits or scopes, so the next redemption sends a new one.
-          if (
-            error.reason === 'access_key_pending' ||
-            error.reason === 'access_key_taken'
-          )
-            await write(name, { ...stored, pending: undefined })
-          // Tempo ID refuses with `allowance_redeemed` only while the access key that the allowance
-          // delivered is live, so the token predates that delivery on Tempo ID's clock, whatever the
-          // local clock says. The stored access keys and the pending private key stay.
-          // `checkedAt` moves to the token's issue time, so the same token redeems no more.
-          if (error.reason === 'allowance_redeemed') {
-            accessKeys = [
-              ...accessKeys.filter(
-                (entry) => !stored.accessKeys.includes(entry),
-              ),
-              ...stored.accessKeys,
-            ]
-            await write(name, {
-              ...stored,
-              accessKeys,
-              checkedAt: Math.max(stored.checkedAt ?? 0, token.issuedAt ?? 0),
-            })
-            if (!accessKeys.length) throw error
-            return undefined
-          }
-          if (
-            error.reason !== 'connection_mismatch' &&
-            error.reason !== 'unknown_allowance'
-          )
-            throw error
-          // Without an allowance, the private key can never deliver, and Tempo ID revoked each
-          // access key that the token omits. The next token issued after this check decides again.
-          await write(name, { accessKeys, checkedAt: Date.now() })
-          if (!accessKeys.length) throw error
-          return undefined
-        }
-      })()
-      if (!accessKey)
-        return {
-          claimed,
-          connection: view(accessKeys, { ...token, accessKey: accessKeys[0]! }),
-        }
-
-      accessKeys = [accessKey, ...accessKeys]
+      // Only an access key that the access key endpoint prepared redeems, with its request's
+      // `nonce`. Without one, no approval delivers an access key, so the connection holds none.
       await write(name, { accessKeys, checkedAt: Date.now() })
-      return { claimed, connection: view(accessKeys, { ...token, accessKey }) }
+      throw new RequestError({
+        code: 'invalid_request',
+        field: 'subject_token',
+        message:
+          'The connection holds no live access key, and the token names no prepared one. Authorize the app for the API again.',
+        reason: 'unknown_allowance',
+        status: 0,
+      })
     })
   }
 
@@ -584,43 +513,6 @@ export function create(
       const [accessKey] = accessKeys
       if (!accessKey) return undefined
       return view(accessKeys, { ...options, accessKey })
-    },
-    revoke(options) {
-      const name = storeKey({ ...options, resource })
-      return serialize(name, async () => {
-        const stored = await read(name)
-        const results = await Promise.allSettled(
-          stored.accessKeys.map(revokeOne),
-        )
-
-        // An access key whose revocation failed stays, so a later call revokes it again.
-        const kept = stored.accessKeys.filter(
-          (_, index) => results[index]?.status === 'rejected',
-        )
-        await write(name, { ...stored, accessKeys: kept, pending: undefined })
-        const failure = results.find((result) => result.status === 'rejected')
-        if (failure) throw failure.reason
-        return results.flatMap((result) =>
-          result.status === 'fulfilled' && result.value ? [result.value] : [],
-        )
-      })
-    },
-    revokeAccessKey(options) {
-      const name = storeKey({ ...options, resource })
-      return serialize(name, async () => {
-        const stored = await read(name)
-        const accessKey = stored.accessKeys.find((entry) =>
-          Address.isEqual(entry.keyAuthorization.keyId, options.accessKey),
-        )
-        if (!accessKey) return null
-
-        const receipt = await revokeOne(accessKey)
-        await write(name, {
-          ...stored,
-          accessKeys: stored.accessKeys.filter((entry) => entry !== accessKey),
-        })
-        return receipt
-      })
     },
   }
 }
@@ -636,10 +528,11 @@ export declare namespace create {
   type ReturnType = {
     /**
      * Returns the connection of a verified access token, with the access keys that the API holds
-     * for it. It redeems each of `pending` that the token names, and otherwise, without a live
-     * access key, the connection's allowance for a new access key. A token issued more than a
-     * minute after the last check names every live access key, so the connection drops the others.
-     * @throws {Accounts.RequestError} For a refused redemption, such as `unknown_allowance`.
+     * for it. It redeems each of `pending` that the token names. A token issued more than a minute
+     * after the last check names every live access key, so the connection drops the others.
+     * @throws {Accounts.RequestError} For a refused redemption, such as `access_key_taken`. With
+     *   `unknown_allowance` and status 0, when the connection holds no live access key, and the
+     *   token names no prepared one.
      */
     connect: {
       (
@@ -651,21 +544,6 @@ export declare namespace create {
     }
     /** Returns the stored connection, or `undefined` without a live access key. */
     get: (options: get.Options) => Promise<Connection | undefined>
-    /**
-     * Revokes every access key of the connection on its chain, then deletes the connection. Returns
-     * the receipts of the revoking transactions. An access key that Tempo ID holds no longer sends
-     * none.
-     * @throws {Accounts.RequestError} For a refused revocation. Its access key stays.
-     */
-    revoke: (options: get.Options) => Promise<readonly TransactionReceipt[]>
-    /**
-     * Revokes one access key of the connection on its chain. Returns the receipt, or `null` when
-     * the connection holds no such access key, or Tempo ID holds it no longer.
-     * @throws {Accounts.RequestError} For a refused revocation. The access key stays.
-     */
-    revokeAccessKey: (
-      options: revokeAccessKey.Options,
-    ) => Promise<TransactionReceipt | null>
   }
 
   namespace connect {
@@ -703,13 +581,6 @@ export declare namespace create {
       clientId: string
       /** The user's ID. */
       userId: string
-    }
-  }
-
-  namespace revokeAccessKey {
-    type Options = get.Options & {
-      /** The access key's address. */
-      accessKey: `0x${string}`
     }
   }
 }
@@ -864,12 +735,10 @@ type Stored = {
   /** The access keys that Tempo ID delivered for the connection, newest first. */
   accessKeys: readonly AccessKey.AccessKey[]
   /**
-   * When the connection last confirmed its access keys, in milliseconds: a delivery, or a refused
-   * renewal. Absent before the first.
+   * When the connection last confirmed its access keys, in milliseconds: a delivery, or a check
+   * that found none. Absent before the first.
    */
   checkedAt?: number | undefined
-  /** The private key of a redemption without a known outcome, which the next one sends again. */
-  pending?: Hex.Hex | undefined
 }
 
 /** Returns the store key of a connection of `resource`. */

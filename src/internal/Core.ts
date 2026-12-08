@@ -474,7 +474,6 @@ export async function upgradeAccount(
       ? { signer: AccessKey.toAccount(AccessKey.from(accessKey)) }
       : {}),
     accessKey,
-    addOwner: parameters.addOwner,
     chain: chainId,
     getFn: parameters.getFn ?? context.config.getFn,
   })
@@ -502,8 +501,6 @@ export async function upgradeAccount(
 
 export declare namespace upgradeAccount {
   type Parameters = {
-    /** Adds the user's cloud wallet as a second owner in the same transaction. */
-    addOwner?: 'privy' | undefined
     /** Runs the passkey's ceremony in place of `navigator.credentials.get`. */
     getFn?: AccountActions.upgrade.Options['getFn']
   }

@@ -1431,7 +1431,7 @@ describe('viem', () => {
     `)
   })
 
-  test("drops the material of the session's own access key that revoke revoked, and keeps the access key as data", async () => {
+  test("drops the material of the session's access key that the owner revoked with revoke, and keeps the access key as data", async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
     const accessKey = createAccessKey({ chainId: 4217, owner })
@@ -1449,40 +1449,35 @@ describe('viem', () => {
         version: 0,
       },
     )
-    const requests: string[] = []
+    const methods: string[] = []
+    const transport = custom({
+      request(args: { method: string; params?: unknown }) {
+        methods.push(args.method)
+        const [first] = (args.params ?? []) as readonly unknown[]
+        if (args.method === 'eth_chainId') return Promise.resolve('0x1079')
+        if (args.method === 'eth_fillTransaction')
+          return Promise.resolve({
+            raw: '0x',
+            tx: {
+              ...(first as Record<string, unknown>),
+              chainId: '0x1079',
+              gas: '0x186a0',
+              maxFeePerGas: '0x3b9aca00',
+              maxPriorityFeePerGas: '0x1',
+              nonce: '0x0',
+              nonceKey: '0x0',
+              type: '0x76',
+            },
+          })
+        if (args.method === 'eth_sendRawTransaction')
+          return Promise.resolve(`0x${'22'.repeat(32)}`)
+        return Promise.reject(new Error(`Unexpected request: ${args.method}`))
+      },
+    })
     const accounts = Accounts.create({
       chain: 4217,
       clientId: 'https://app.example.com',
-      // Tempo ID revokes the access key, and returns the receipt of its transaction.
-      fetch(input, init) {
-        const request = new Request(input, init)
-        requests.push(`${request.method} ${new URL(request.url).pathname}`)
-        return Promise.resolve(
-          Response.json({
-            receipt: {
-              blockHash: `0x${'11'.repeat(32)}`,
-              blockNumber: '0x1',
-              contractAddress: null,
-              cumulativeGasUsed: '0x1',
-              effectiveGasPrice: '0x1',
-              from: accessKey.account,
-              gasUsed: '0x1',
-              logs: [],
-              logsBloom: `0x${'00'.repeat(256)}`,
-              status: '0x1',
-              to: '0xaaaaaaa000000000000000000000000000000000',
-              transactionHash: `0x${'22'.repeat(32)}`,
-              transactionIndex: '0x0',
-              type: '0x76',
-            },
-          }),
-        )
-      },
-      plugins: [
-        viem({
-          transport: http('http://127.0.0.1:9', { retryCount: 0 }),
-        }),
-      ],
+      plugins: [viem({ transport })],
       store,
       url: 'http://127.0.0.1:9',
     })
@@ -1490,90 +1485,19 @@ describe('viem', () => {
 
     await accounts.accessKey.revoke({
       accessKey: accessKey.keyAuthorization.keyId,
+      account: TempoViem.Account.fromSecp256k1(owner),
     })
     const session = await accounts.session.get()
 
     expect({
+      account: session?.accessKey?.account === accessKey.account,
       material: Boolean(session?.accessKey?.privateKey),
-      requests,
-      session: {
-        account: session?.accessKey?.account === accessKey.account,
-        user: session?.user,
-      },
+      sent: methods.includes('eth_sendRawTransaction'),
     }).toMatchInlineSnapshot(`
       {
+        "account": true,
         "material": false,
-        "requests": [
-          "POST /v1/access-keys/revoke",
-        ],
-        "session": {
-          "account": true,
-          "user": {
-            "email": "user@example.com",
-            "id": "user_1",
-          },
-        },
-      }
-    `)
-  })
-
-  test("drops the material of the session's own access key that the chain holds revoked already, and throws Accounts.RevokedError", async () => {
-    const store = Store.memory()
-    const owner = Secp256k1.randomPrivateKey()
-    const accessKey = createAccessKey({ chainId: 4217, owner })
-    await store.setItem(
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
-      {
-        state: {
-          session: Session.from({
-            accessKey,
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      },
-    )
-    const requests: string[] = []
-    const accounts = Accounts.create({
-      chain: 4217,
-      clientId: 'https://app.example.com',
-      // The user revoked the access key on Tempo ID's connections page, so Tempo ID sends no
-      // transaction, and returns no receipt.
-      fetch(input, init) {
-        const request = new Request(input, init)
-        requests.push(`${request.method} ${new URL(request.url).pathname}`)
-        return Promise.resolve(Response.json({}))
-      },
-      plugins: [
-        viem({
-          transport: http('http://127.0.0.1:9', { retryCount: 0 }),
-        }),
-      ],
-      store,
-      url: 'http://127.0.0.1:9',
-    })
-    await accounts.session.get()
-
-    const error = await accounts.accessKey
-      .revoke({ accessKey: accessKey.keyAuthorization.keyId })
-      .catch((error: unknown) => (error as Error).name)
-    const session = await accounts.session.get()
-
-    expect({
-      error,
-      material: Boolean(session?.accessKey?.privateKey),
-      requests,
-      session: session?.accessKey?.account === accessKey.account,
-    }).toMatchInlineSnapshot(`
-      {
-        "error": "Accounts.RevokedError",
-        "material": false,
-        "requests": [
-          "POST /v1/access-keys/revoke",
-        ],
-        "session": true,
+        "sent": true,
       }
     `)
   })

@@ -246,6 +246,7 @@ describe('Actions.account.updateAccessKey', () => {
       accessKey: '0x9f1000000000000000000000000000000000f08',
       account: '0xff5deded16eb46018387144ff8bf41f26afb41af',
       chainId: 42431,
+      mode: 'redirect',
     } as const
 
     const errors = await Promise.all(
