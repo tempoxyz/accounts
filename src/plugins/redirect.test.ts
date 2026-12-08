@@ -858,6 +858,87 @@ describe('redirect', () => {
     `)
   })
 
+  test("keeps another instance's flag that its sign-out writes while a sign-in on a store without update answers an earlier one", async () => {
+    const key = 'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]'
+    const memory = Store.memory()
+    // The sign-out of the other instance runs at the next read of the flag once the sign-in opened
+    // the browser, before any removal of it, as a peer's write between a read and a removal does.
+    let peer: (() => Promise<void>) | undefined
+    let interleaved: Promise<void> | undefined
+    const store = Store.from({
+      async getItem(item) {
+        const value = await memory.getItem(item)
+        if (item === key && peer) await (interleaved ??= peer())
+        return value
+      },
+      removeItem: (item) => memory.removeItem(item),
+      setItem: (item, value) => memory.setItem(item, value),
+    })
+    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const prompts: (string | null)[] = []
+    // Instances of one app share the store, such as those of two tabs.
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            // The browser keeps the previous user's Tempo ID session, so Tempo ID returns a code
+            // without its sign-in page unless the request asks for `prompt=login`.
+            open(url, options) {
+              const params = new URL(url).searchParams
+              prompts.push(params.get('prompt'))
+              if (prompts.length === 1) peer = () => other.signOut()
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create()
+    const other = create()
+    await Promise.all([accounts.session.get(), other.session.get()])
+
+    await accounts.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+    // Without a read of the flag after the sign-in, the sign-out runs after it.
+    await (interleaved ??= other.signOut())
+    peer = undefined
+    const flag = await memory.getItem(key)
+    // The next user opens the app in a new instance.
+    const next = create()
+    await next.session.get()
+    await next.redirect.signIn({ accessKey: false })
+
+    expect(interleaved).toBeDefined()
+    expect(flag).toBeTypeOf('string')
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+        "login",
+      ]
+    `)
+  })
+
   test('requests prompt=login after its own sign-out on a store that other processes share, whose update can drop a newer flag', async () => {
     const memory = Store.memory()
     // A store that other processes share, such as `Store.redis` on a cluster, can run `update` as

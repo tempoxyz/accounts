@@ -33,7 +33,9 @@ import * as Session from '../Session.js'
  * `everywhere`, since the logout sends the app's cookies, not the browser's. The plugin then sets a
  * flag at the start of `signOut`, in the instance's `store`. The next `signIn` requests
  * `prompt=login`, so Tempo ID shows its sign-in page before it returns to the app. A sign-in
- * without a sign-out before it reuses the browser's session. Each sign-in sends the email of the
+ * without a sign-out before it reuses the browser's session. A sign-in removes the flag only in one
+ * atomic step: with the store's `update`, or in IndexedDB, the default store in a browser. On any
+ * other store the flag stays, so each later sign-in sends `prompt=login`. Each sign-in sends the email of the
  * last signed-in user as `login_hint`, so once the browser's Tempo ID session expires, the sign-in
  * page holds the user's address. The `store` keeps the email after the session expires, and
  * `signOut` removes it. A sign-in's `loginHint` comes before it.
@@ -654,30 +656,30 @@ export function redirect(options: redirect.Options = {}) {
           if (!signedOut) return session
           await (async () => {
             const key = signedOutKey(context.config)
-            // A store whose `update` is one conditional write, such as `Store.postgres`, removes the flag
-            // only while it holds the read value, so another instance's newer flag stays. A sign-out of
-            // this instance since the read keeps its flag on any store, also where `update` reads and
-            // writes in two calls, such as `Store.redis` on a cluster.
+            // The flag is removed only while it holds the value that this sign-in read, so another
+            // instance's newer flag stays. A sign-out of this instance since the read keeps its flag on
+            // any store, also where `update` reads and writes in two calls, such as `Store.redis` on
+            // a cluster.
+            const answered = (current: unknown) =>
+              current != null &&
+              (current === stored || current === own) &&
+              (signOuts.get(context.config) ?? 0) === started
+            // A store whose `update` is one conditional write, such as `Store.postgres`.
             if (store?.update) {
               await store.update(key, (current) => ({
                 result: undefined,
-                value:
-                  current != null &&
-                  (current === stored || current === own) &&
-                  (signOuts.get(context.config) ?? 0) === started
-                    ? undefined
-                    : current,
+                value: answered(current) ? undefined : current,
               }))
               return
             }
-            const current = await store?.getItem(key)
-            if (current == null) return
-            if (current !== stored && current !== own) return
-            // A sign-out of this instance during the read writes a newer flag, which stays. Without
-            // `update`, the store has no atomic removal, so another instance's sign-out at this moment
-            // can still lose its flag.
-            if ((signOuts.get(context.config) ?? 0) !== started) return
-            await store?.removeItem(key)
+            // IndexedDB, the default store in a browser, deletes in the transaction of its read,
+            // which every tab's write of the flag waits for.
+            const indexedDb = DefaultStore.indexedDbOf(context.config.store)
+            if (indexedDb) return await indexedDb.removeIf(key, answered)
+            // Any other store has no atomic removal: a read and a removal would drop a flag that
+            // another instance's sign-out wrote between them, and a later sign-in would reuse the
+            // browser's Tempo ID session of the previous user. The flag stays, so each later sign-in
+            // asks for a new login.
           })().catch(() => undefined)
           return session
         },
