@@ -3384,11 +3384,16 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     ) => {
                       const result =
                         await client.accessKey.revokeSync(parameters)
-                      // With `chain: null`, the wallet picks the chain at the send, so no read
-                      // names the chain of the revocation, and the session stays as it is.
-                      const account = parameters.account ?? client.account
+                      // `??` would read `account: null` as the client's account.
+                      const account =
+                        parameters.account === undefined
+                          ? client.account
+                          : parameters.account
+                      // With `chain: null` or `account: null`, the wallet picks the chain or the
+                      // account at the send, so the session stays as it is.
                       if (
                         parameters.chain !== null &&
+                        account !== null &&
                         result.receipt.status === 'success'
                       )
                         await drop({
