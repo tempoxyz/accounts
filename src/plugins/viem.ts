@@ -1581,9 +1581,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         chainId: number
       }) {
         const { accessKey, account, chainId } = options
-        const session = context.session.get()
-        // A guest session holds no access key.
-        if (!session || Session.guest(session)) return
         const address = (
           typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
         ).toLowerCase()
@@ -1602,19 +1599,29 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           const { keyPair: _keyPair, privateKey: _privateKey, ...data } = entry
           return data as entry
         }
-        const accessKeys = session.accessKeys?.map(strip)
-        const next = {
-          ...session,
-          accessKey: strip(session.accessKey),
-          ...(accessKeys ? { accessKeys } : {}),
-        }
-        if (
-          next.accessKey === session.accessKey &&
-          accessKeys?.every((entry, i) => entry === session.accessKeys![i]) !==
-            false
-        )
-          return
-        await context.session.change({ update: true }).commit(next)
+        // A refresh can rotate the tokens meanwhile, so the write takes the latest saved session
+        // under the lock that a refresh holds.
+        await context.session.exclusive(async (hold) => {
+          const session = await context.session.reload()
+          // A guest session holds no access key.
+          if (!session || Session.guest(session)) return
+          const accessKeys = session.accessKeys?.map(strip)
+          const next = {
+            ...session,
+            accessKey: strip(session.accessKey),
+            ...(accessKeys ? { accessKeys } : {}),
+          }
+          if (
+            next.accessKey === session.accessKey &&
+            accessKeys?.every(
+              (entry, i) => entry === session.accessKeys![i],
+            ) !== false
+          )
+            return
+          await context.session
+            .change({ hold, locked: true, update: true })
+            .commit(next)
+        })
       }
 
       /**
