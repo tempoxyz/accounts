@@ -6460,6 +6460,37 @@ export namespace machines {
     }
   }
 
+  /**
+   * Returns the session that an authorization commits, from the session that its response returns.
+   * The same user's session keeps the stored count of unlinks. An unlink after the authorization
+   * began can have removed the wallet that the response lists, so the session takes no account
+   * without an access key. A later read saves the account.
+   */
+  export function authorized<session extends Session.Any>(
+    session: session,
+    options: authorized.Options,
+  ): session {
+    const { held, latest } = options
+    const count = unlinks(latest)
+    if (count === 0) return session
+    const drops =
+      !session.accessKey && unlinked(latest, { unlinks: unlinks(held) })
+    return {
+      ...session,
+      ...(drops ? { account: undefined } : {}),
+      unlinks: count,
+    }
+  }
+
+  export declare namespace authorized {
+    type Options = {
+      /** The stored session when the authorization began. */
+      held: Session.Any | undefined
+      /** The stored session after the response, of the same user. */
+      latest: Session.Any | undefined
+    }
+  }
+
   export function idle(snapshot: machines.session.Snapshot) {
     // An authorization's `before` can lead to an authorization that sets a session.
     if (snapshot.context.preflights > 0) return false

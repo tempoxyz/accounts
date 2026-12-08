@@ -2743,6 +2743,57 @@ describe('machines.session', () => {
       })
   })
 
+  describe('authorized', () => {
+    const account = { address: '0x00000000000000000000000000000000000000Aa' }
+    const base = { accessToken: 'A0', user: { id: 'a' } }
+    const session = { ...base, account }
+    const accessKey = { account: account.address, chainId: 1 }
+    const cases = [
+      ['no unlink', session, base, base, { account, unlinks: undefined }],
+      [
+        'an unlink before the authorization began',
+        session,
+        { ...base, unlinks: 1 },
+        { ...base, unlinks: 1 },
+        { account, unlinks: 1 },
+      ],
+      [
+        'an unlink after the authorization began',
+        session,
+        base,
+        { ...base, unlinks: 1 },
+        { account: undefined, unlinks: 1 },
+      ],
+      [
+        'an unlink after an authorization with an access key began',
+        { ...session, accessKey },
+        base,
+        { ...base, unlinks: 1 },
+        { account, unlinks: 1 },
+      ],
+      [
+        'no stored session after the response',
+        session,
+        { ...base, unlinks: 1 },
+        undefined,
+        { account, unlinks: undefined },
+      ],
+    ] as const
+
+    for (const [name, response, held, latest, expected] of cases)
+      test(`commits the account and the count of unlinks for ${name}`, () => {
+        const result = machines.authorized(response as Session.Any, {
+          held: held as never,
+          latest: latest as never,
+        })
+
+        expect({
+          account: result.account,
+          unlinks: 'unlinks' in result ? result.unlinks : undefined,
+        }).toEqual(expected)
+      })
+  })
+
   describe('rotated', () => {
     const cases = [
       ['later tokens of the same user', renewed, 1, 0, expired, 0, true],

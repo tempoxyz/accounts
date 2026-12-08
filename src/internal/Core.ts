@@ -308,22 +308,10 @@ export async function runAuthorize(
     Session.subject(latest) !== Session.subject(session)
   )
     throw new SupersededError()
-  // The same user's session keeps its count of unlinks. An unlink after the authorization began can
-  // have removed the wallet that the response lists, so the session takes no account without an
-  // access key. A later read saves the account.
-  const unlinks = InternalSession.machines.unlinks(latest)
-  const committed =
-    unlinks === 0
-      ? session
-      : {
-          ...session,
-          ...(InternalSession.machines.unlinked(latest, {
-            unlinks: InternalSession.machines.unlinks(held),
-          }) && !session.accessKey
-            ? { account: undefined }
-            : {}),
-          unlinks,
-        }
+  const committed = InternalSession.machines.authorized(session, {
+    held,
+    latest,
+  })
   await change.commit(committed)
   return { ...committed, upgradeAvailable: result.upgradeAvailable }
 }
