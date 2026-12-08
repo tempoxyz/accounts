@@ -78,9 +78,11 @@ export declare namespace authorize {
     hint?: boolean | undefined
     /**
      * Whether a passkey that owns the account signs the access key on the page, so a call with
-     * `true` runs from a click. Defaults to `false`.
+     * `true` runs from a click. With `'skip'`, a call with an access key and without a challenge
+     * authorizes without the access key where only a passkey can sign it, in place of
+     * `webauthn_required`, in the same request. Defaults to `false`.
      */
-    passkey?: boolean | undefined
+    passkey?: boolean | 'skip' | undefined
   }
 
   type Options = Parameters & {
@@ -220,7 +222,12 @@ export async function runAuthorize(
               (renewed === undefined && held === undefined ? undefined : false),
             getFn: parameters.getFn ?? config.getFn,
             hint: parameters.hint,
-            passkey: parameters.passkey,
+            // A renewal never continues without the access key that the sign-in named, so it never
+            // drops a derived access key.
+            passkey:
+              derived && parameters.passkey === 'skip'
+                ? false
+                : parameters.passkey,
           })
     )
       .catch(change.fail)
@@ -362,7 +369,8 @@ export declare namespace getAccount {
 function holds(session: Session.Session, parameters: authorize.Options) {
   if (parameters.challenge !== undefined) return false
   if (parameters.accessKey !== undefined) return false
-  if (parameters.passkey) return false
+  // `'skip'` runs no ceremony, so it holds the session as `false` does.
+  if (parameters.passkey === true) return false
   if (parameters.account === undefined) return true
   const { account } = parameters
   return [

@@ -243,3 +243,37 @@ export declare namespace url {
     url?: string | undefined
   }
 }
+
+/**
+ * Returns `value` if it names the site proxy's sign-in page of a handoff that a logout started: an
+ * `https` or `http` URL of a `/login` page with `handoff`, whose `return_to` is on `origin`.
+ * Returns `undefined` for any other value, such as a `javascript:` URL.
+ */
+export function signInUrl(
+  value: string | undefined,
+  options: signInUrl.Options,
+) {
+  if (!value) return undefined
+  // `new URL`, not `URL.parse`, which Safari before 18 lacks.
+  const parse = (input: string) => {
+    try {
+      return new URL(input)
+    } catch {
+      return undefined
+    }
+  }
+  const url = parse(value)
+  if (url?.protocol !== 'https:' && url?.protocol !== 'http:') return undefined
+  if (url.pathname !== '/login' || !url.searchParams.get('handoff'))
+    return undefined
+  const returnTo = parse(url.searchParams.get('return_to') ?? '')
+  if (returnTo?.origin !== options.origin) return undefined
+  return url.href
+}
+
+export declare namespace signInUrl {
+  type Options = {
+    /** The origin of the page that the sign-in returns to. */
+    origin: string
+  }
+}

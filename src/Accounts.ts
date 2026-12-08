@@ -940,7 +940,9 @@ export type Accounts<
      *     or `redirect.signIn`, or from a `cli:` client ID with `device.signIn`.
      *   - `webauthn_required`: A passkey owns the Tempo Account, and the call has no `passkey`,
      *     the passkey's relying party does not cover the page, or the ceremony failed, with its
-     *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`.
+     *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`. With
+     *     `passkey: 'skip'`, a call with an access key and without a challenge authorizes such an
+     *     account without the access key in the same request, and the session holds no access key.
      *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent
      *     before.
      * @throws {RequestError} When Tempo ID refuses the access key, with one of these `reason`
@@ -1812,6 +1814,12 @@ export type Accounts<
      * their session at once, also a tab whose store is local, such as `Store.memory`, which then
      * empties its own copy, since the logout revoked its tokens too.
      *
+     * With `everywhere` and `returnTo`, the logout also starts the session handoff of the next
+     * sign-in, which returns to `returnTo`. The call resolves with its sign-in page as `signInUrl`.
+     * A page passes it to `redirect.login`, which then loads the sign-in page with no redirect
+     * through Tempo ID's origin. Only one call of the browser at a time sends `returnTo`, since
+     * each start replaces the handoff cookie of a concurrent one.
+     *
      * Outside a page, the sign-out rejects when Tempo ID does not answer the revocation. It also
      * rejects when a refresh in progress had an attempt that received no answer, since that
      * refresh may have rotated the token, so the sign-out does not revoke it. A refresh waits at most 25 seconds
@@ -1846,12 +1854,48 @@ export type Accounts<
      *
      * // Signs out of every app on the user's Tempo ID session.
      * await accounts.signOut({ everywhere: true })
+     *
+     * // With the `redirect` plugin, signs out everywhere and loads the next sign-in at once.
+     * const { signInUrl } = await accounts.signOut({
+     *   everywhere: true,
+     *   returnTo: window.location.href,
+     * })
+     * accounts.redirect.login({ signInUrl })
      * ```
      */
-    signOut: (parameters?: {
-      /** Whether the user's Tempo ID session ends too, for a first-party app. Defaults to `false`. */
-      everywhere?: boolean | undefined
-    }) => Promise<void>
+    signOut: <
+      const parameters extends
+        | {
+            /** Whether the user's Tempo ID session ends too, for a first-party app. Defaults to `false`. */
+            everywhere?: boolean | undefined
+            /**
+             * The page that the next sign-in returns to, on an enabled first-party app's origin. With
+             * `everywhere`, the logout also starts that sign-in's session handoff, and the call
+             * resolves with its sign-in page. Absent, the logout starts none.
+             */
+            returnTo?: string | undefined
+          }
+        | undefined = undefined,
+    >(
+      parameters?: parameters,
+    ) => Promise<
+      // Each member of a union of parameters decides its own result.
+      parameters extends undefined
+        ? void
+        : 'returnTo' extends keyof parameters
+          ?
+              | {
+                  /**
+                   * The sign-in page that the logout started for `returnTo`, which
+                   * `redirect.login` loads at once. Absent for a Tempo ID without a site proxy, for
+                   * a logout that failed, or for a call that joined a sign-out in progress.
+                   */
+                  signInUrl?: string | undefined
+                }
+              // A `returnTo` that the type leaves optional or `undefined` can resolve `undefined`.
+              | (parameters extends { returnTo: string } ? never : undefined)
+          : void
+    >
     /**
      * Selects the instance's chain, which `config.chainId` then returns, and saves the selection to
      * `store`, so a later load starts on it. Every sign-in, client, and deposit then uses that
@@ -2328,8 +2372,10 @@ export function create<
         onLoggedOut,
         onLogoutUnknown,
         onRevoked,
+        onSignInUrl,
         pending = [],
         restored,
+        returnTo,
         unrevoked,
       } = options
       /** Revokes `refreshToken`, and returns the error when Tempo ID sent no answer. */
@@ -2415,15 +2461,21 @@ export function create<
           })
         try {
           const response = await Api.post(config, '/v1/auth/logout', {
-            json: {},
+            json: returnTo ? { return_to: returnTo } : {},
             signal: controller.signal,
           }).catch((error: unknown) => {
             throw unanswered(error)
           })
-          await Api.json(response).catch((error: unknown) => {
+          const body = await Api.json(response).catch((error: unknown) => {
             if (controller.signal.aborted) throw unanswered(error)
             throw error
           })
+          // A Tempo ID without a site proxy, or one that refuses the start as a loop, names no page.
+          const signInUrl =
+            body && typeof body === 'object' && 'sign_in_url' in body
+              ? body.sign_in_url
+              : undefined
+          if (typeof signInUrl === 'string') onSignInUrl?.(signInUrl)
         } catch (error) {
           // Only a refusal, which Tempo ID sends before it ends the session, or a refused redirect,
           // leaves the session and its tokens. A logout without an answer, or with a server error,
@@ -4441,8 +4493,15 @@ export function create<
       },
       subscribe: session.subscribe,
     },
-    signOut: (parameters?: NonNullable<Parameters<Accounts['signOut']>[0]>) =>
-      signOut({ everywhere: parameters?.everywhere }),
+    // The type returns `void` without `returnTo`, so the result is a superset of each case.
+    signOut: ((parameters?: {
+      everywhere?: boolean | undefined
+      returnTo?: string | undefined
+    }) =>
+      signOut({
+        everywhere: parameters?.everywhere,
+        returnTo: parameters?.returnTo,
+      })) as Accounts['signOut'],
     switchChain,
   }
 
@@ -4763,9 +4822,10 @@ export function create<
   async function signOut(
     options: {
       everywhere?: boolean | undefined
+      returnTo?: string | undefined
       revoked?: string | undefined
     } = {},
-  ) {
+  ): Promise<{ signInUrl?: string | undefined } | undefined> {
     // Tempo ID refuses the logout from any other app's origin. The check runs first, so a refused
     // call ends no session.
     if (options.everywhere && ClientId.thirdParty(config.clientId))
@@ -4783,14 +4843,26 @@ export function create<
     })()
     before.catch(() => undefined)
     // The hooks settle before `signOut` settles, also when the session's sign-out rejects.
+    // Only the call that starts the logout receives its sign-in page. A call that joins a sign-out
+    // in progress receives none.
+    let signInUrl: string | undefined
     try {
-      await session.signOut(options)
+      await session.signOut({
+        ...options,
+        onSignInUrl: (url) => {
+          signInUrl = url
+        },
+      })
     } catch (error) {
       await before.catch(() => undefined)
       throw error
     }
     await before
     for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
+    // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
+    // page, and resolves an object without `signInUrl`.
+    if (options.returnTo === undefined) return undefined
+    return signInUrl ? { signInUrl } : {}
   }
 
   // `pay.preload` loads the frame that the next `pay` of the payment takes.
