@@ -130,6 +130,69 @@ describe('authorize', () => {
       ]
     `)
   })
+
+  test("keeps the count of unlinks that another instance's unlink saves while the authorization's request runs", async () => {
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.sig`
+    const store = Store.memory()
+    const answered = Promise.withResolvers<void>()
+    const released = Promise.withResolvers<void>()
+    const authorizations = { count: 0 }
+    function create() {
+      return Accounts.create({
+        account: false,
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        fetch: async (input) => {
+          const { pathname } = new URL(String(input))
+          if (pathname === '/v1/auth/session')
+            return Response.json({ user: { id: 'user_1' } })
+          if (pathname !== '/v1/authorize') return Response.json({})
+          authorizations.count += 1
+          const count = authorizations.count
+          if (count > 1) {
+            answered.resolve()
+            await released.promise
+          }
+          return Response.json({
+            tokens: {
+              access_token: `access-${count}`,
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: `refresh-${count}`,
+            },
+            type: 'tokens',
+          })
+        },
+        redirectUri: 'https://app.example/',
+        store,
+        url: 'https://id.invalid',
+      })
+    }
+    const accounts = create()
+    await accounts.authorize({ accessKey: false })
+
+    const authorizing = accounts.authorize({ accessKey: false })
+    await answered.promise
+    await create().account.unlink({
+      address: '0x0000000000000000000000000000000000000001',
+    })
+    released.resolve()
+    await authorizing
+    const stored = await create().session.get()
+
+    expect({
+      accessToken: stored?.accessToken,
+      unlinks: stored && 'unlinks' in stored ? stored.unlinks : undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-2",
+        "unlinks": 1,
+      }
+    `)
+  })
 })
 
 describe('getSession', () => {

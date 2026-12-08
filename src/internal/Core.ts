@@ -15,6 +15,7 @@ import * as Permissions from '../Permissions.js'
 import type * as Plugin from '../Plugin.js'
 import * as Request from './Request.js'
 import * as Session from '../Session.js'
+import * as InternalSession from './Session.js'
 import type * as TempoAccount from './TempoAccount.js'
 import * as SignIn from './SignIn.js'
 
@@ -298,17 +299,33 @@ export async function runAuthorize(
   // Another tab's sign-in takes no lock here, so the store is read again. A sign-in there of another
   // user overtakes this authorization, as one in this instance does. Another tab's restore of the
   // same user does not.
-  if (!change.overtaken()) {
-    const latest = await context.session.reload().catch(() => undefined)
-    if (
-      latest &&
-      latest !== held &&
-      Session.subject(latest) !== Session.subject(session)
-    )
-      throw new SupersededError()
-  }
-  await change.commit(session)
-  return { ...session, upgradeAvailable: result.upgradeAvailable }
+  const latest = change.overtaken()
+    ? undefined
+    : await context.session.reload().catch(() => undefined)
+  if (
+    latest &&
+    latest !== held &&
+    Session.subject(latest) !== Session.subject(session)
+  )
+    throw new SupersededError()
+  // The same user's session keeps its count of unlinks. An unlink after the authorization began can
+  // have removed the wallet that the response lists, so the session takes no account without an
+  // access key. A later read saves the account.
+  const unlinks = InternalSession.machines.unlinks(latest)
+  const committed =
+    unlinks === 0
+      ? session
+      : {
+          ...session,
+          ...(InternalSession.machines.unlinked(latest, {
+            unlinks: InternalSession.machines.unlinks(held),
+          }) && !session.accessKey
+            ? { account: undefined }
+            : {}),
+          unlinks,
+        }
+  await change.commit(committed)
+  return { ...committed, upgradeAvailable: result.upgradeAvailable }
 }
 
 /**
