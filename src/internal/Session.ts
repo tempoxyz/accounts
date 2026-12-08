@@ -3073,26 +3073,33 @@ export function create(options: create.Options): create.ReturnType {
       // shares one that keeps it.
       // The machine's `joins` guard decides whether the call joins.
       const everywhere = options.everywhere === true
+      // The call reads its options once, so a caller that changes them later changes neither the
+      // logout nor the calls that join it.
+      const { returnTo, revoked } = options
       if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
         actor.send({ everywhere, type: 'signOut.join' })
         // A call that the sign-out's start or mark makes, such as from a listener or the store,
-        // finds no run yet. It waits for none, since the run waits for the mark's write, which can
-        // wait for the call.
+        // finds no run yet, also when an earlier run still finishes. It waits for none, since the
+        // run waits for the mark's write, which can wait for the call.
         if (!latest) return Promise.resolve(undefined)
         // The sign-in page returns to the run's own `returnTo`, so a call with another one gets no page.
-        if (options.returnTo === latestReturnTo) return latest
+        if (returnTo === latestReturnTo) return latest
         return latest.then(() => undefined)
       }
-      const previous = latest
-      // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
-      if (actor) actor.send({ everywhere, type: 'signOut.start' })
-      else markedLocal = !everywhere
       // The store holds a mark during a logout too, since the Tempo ID session lasts until the
       // logout's answer. A reload before it, such as of the page, then authorizes nothing. The
       // logout's mark holds its ID under a key of its own, so its answer deletes no mark that
       // another context wrote since. React Native's shim provides `getRandomValues` only, which
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
+      const previous = latest
+      // A call during this run's start or mark joins no earlier run, whose sign-in page belongs
+      // to a session that this run ends no longer.
+      latest = undefined
+      latestReturnTo = undefined
+      // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
+      if (actor) actor.send({ everywhere, type: 'signOut.start' })
+      else markedLocal = !everywhere
       const marked = logout ? markLogout(logout) : mark(true)
       const run: Promise<string | undefined> = (async () => {
         await previous?.catch(() => undefined)
@@ -3105,8 +3112,8 @@ export function create(options: create.Options): create.ReturnType {
             onSignInUrl: (url) => {
               signInUrl = url
             },
-            returnTo: options.returnTo,
-            revoked: options.revoked,
+            returnTo,
+            revoked,
           }),
           marked,
         ]).catch(async (error: unknown) => {
@@ -3132,7 +3139,7 @@ export function create(options: create.Options): create.ReturnType {
         if (latest === run) latest = undefined
       })
       latest = run
-      latestReturnTo = options.returnTo
+      latestReturnTo = returnTo
       return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },
