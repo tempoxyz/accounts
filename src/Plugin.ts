@@ -201,6 +201,11 @@ export type Context = {
      * call reads again.
      */
     load: () => Promise<void>
+    /**
+     * Reads the chain ID that a new instance on the same store selects: the stored selection, else
+     * the configured chain. It selects nothing. Rejects when the read fails.
+     */
+    stored: () => Promise<number>
     /** Calls `listener` at each change of the chain. Returns the function that unsubscribes. */
     subscribe: (
       listener: (chainId: number, previous: number) => void,

@@ -2498,6 +2498,7 @@ export function create<
       configured: chain.configured,
       get: chain.get,
       load: chain.load,
+      stored: chain.stored,
       subscribe: chain.subscribe,
     },
     challenge() {

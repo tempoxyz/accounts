@@ -390,6 +390,128 @@ describe('tempoId', () => {
     `)
   })
 
+  test("saves the Tempo Account of a session without an access key only beside a stored selection of the read's chain", async () => {
+    const store = Store.memory()
+    const clientId = 'client_1'
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:${JSON.stringify([url, clientId, tempo.id])}`
+    // The user's Tempo Account has another address on each chain.
+    const addresses: Record<string, Address.Address> = {
+      [tempo.id]: '0x1111111111111111111111111111111111111111',
+      [tempoModerato.id]: '0x2222222222222222222222222222222222222222',
+    }
+    const requests: string[] = []
+    const fetch = ((input: RequestInfo | URL) => {
+      const { pathname, searchParams } = new URL(String(input))
+      if (pathname !== '/v1/account') return Promise.resolve(Response.json({}))
+      const chain = searchParams.get('chain')!
+      requests.push(`GET /v1/account?chain=${chain}`)
+      const address = addresses[chain]!
+      return Promise.resolve(
+        Response.json({
+          id: 'user_1',
+          tempo: [
+            {
+              address,
+              config: {
+                owners: [{ owner: address, type: 'privy', weight: 1 }],
+                salt: `0x${'00'.repeat(32)}`,
+                threshold: 1,
+                version: '0x0',
+              },
+              realm: { id: 'default', name: 'Tempo' },
+            },
+          ],
+        }),
+      )
+    }) as typeof globalThis.fetch
+    // Holds the instance's context, through which the test commits a sign-in's session.
+    let context: Plugin.Context | undefined
+    const create = () =>
+      createConfig({
+        chains: [tempo, tempoModerato],
+        connectors: [
+          tempoId({
+            clientId,
+            fetch,
+            plugins: [
+              Plugin.from({
+                id: 'context',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store,
+            url,
+          }),
+        ],
+        transports: { [tempo.id]: http(), [tempoModerato.id]: http() },
+      })
+    const connector = create().connectors[0]!
+    const chainId = await connector.getChainId()
+    // Another context on the store, such as a tab that closed since, selects Tempo testnet.
+    await Accounts.create({
+      chain: tempo.id,
+      chains: [tempo.id, tempoModerato.id],
+      clientId,
+      fetch,
+      store,
+      url,
+    }).switchChain({ chainId: tempoModerato.id })
+
+    // A sign-in without an access key, such as through a dialog, sets a session without an account.
+    await context!.session.change().commit(
+      Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    )
+    const connected = await connector.connect()
+    const stored = (await store.getItem(name)) as {
+      state: { session?: { account?: { address: string } } }
+    }
+    // A later load, such as a reload of the page, selects Tempo testnet and reads its own account.
+    const reloaded = create().connectors[0]!
+    const reloadedChainId = await reloaded.getChainId()
+    const reconnected = await reloaded.connect({ isReconnecting: true })
+
+    expect({
+      chainId,
+      connected,
+      reconnected,
+      reloadedChainId,
+      requests,
+      selection: await store.getItem(`${name}:chain`),
+      stored: stored.state.session?.account?.address,
+    }).toMatchInlineSnapshot(`
+      {
+        "chainId": 4217,
+        "connected": {
+          "accounts": [
+            "0x1111111111111111111111111111111111111111",
+          ],
+          "chainId": 4217,
+        },
+        "reconnected": {
+          "accounts": [
+            "0x2222222222222222222222222222222222222222",
+          ],
+          "chainId": 42431,
+        },
+        "reloadedChainId": 42431,
+        "requests": [
+          "GET /v1/account?chain=4217",
+          "GET /v1/account?chain=42431",
+        ],
+        "selection": 42431,
+        "stored": undefined,
+      }
+    `)
+  })
+
   test('refuses a connection outside a browser without `store` before it signs in', async () => {
     const config = createConfig({
       chains,
