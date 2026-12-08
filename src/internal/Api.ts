@@ -449,6 +449,94 @@ export declare namespace requestHeaders {
   }
 }
 
+/** The statuses of a redirect that `fetch` follows (Fetch standard, "redirect status"). */
+const redirectStatuses = new Set([301, 302, 303, 307, 308])
+
+/** The redirects that {@link tokenFetch} follows before it throws, as `fetch` does. */
+const redirectsLimit = 20
+
+/**
+ * Sends a request that holds the headers of an access token, which {@link requestHeaders} returns,
+ * and follows its redirects as `fetch` does (Fetch standard, "HTTP-redirect fetch"). A redirect to
+ * another origin drops the `Authorization` and `DPoP` headers. Some runtimes keep them, such as
+ * Workers before the compatibility date 2025-09-01. In a page, the browser follows the redirects,
+ * since `manual` hides `Location`. An `init.redirect` other than `follow` goes to `fn` as it is.
+ *
+ * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, or after 20 redirects.
+ */
+export async function tokenFetch(
+  fn: typeof globalThis.fetch,
+  url: URL,
+  init: tokenFetch.Init,
+): Promise<Response> {
+  if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
+    return fn(url, init)
+
+  const headers = new Headers(init.headers)
+  let body = init.body ?? null
+  let method = init.method
+  let current = url
+  for (let redirects = 0; ; redirects++) {
+    const response = await fn(current, {
+      ...init,
+      body,
+      headers,
+      method,
+      redirect: 'manual',
+    })
+    const location = response.headers.get('location')
+    if (!redirectStatuses.has(response.status) || location === null)
+      return response
+    // A stream body reads once, so the call returns the redirect that would send it again.
+    const changes =
+      (response.status === 303 && method !== 'HEAD') ||
+      ((response.status === 301 || response.status === 302) &&
+        method === 'POST')
+    if (!changes && !resendable(body)) return response
+    await response.body?.cancel()
+    // The message never names the URL: its userinfo, query, or fragment can hold a token.
+    const next = (() => {
+      try {
+        return new URL(location, current)
+      } catch {
+        throw new TypeError('Invalid redirect: the location is malformed.')
+      }
+    })()
+    if (next.protocol !== 'http:' && next.protocol !== 'https:')
+      throw new TypeError(
+        'Invalid redirect: the location is not an http or https URL.',
+      )
+    if (redirects === redirectsLimit)
+      throw new TypeError('Too many redirects: the request stopped after 20.')
+
+    if (changes) {
+      body = null
+      method = 'GET'
+      for (const name of [
+        'content-encoding',
+        'content-language',
+        'content-location',
+        'content-type',
+      ])
+        headers.delete(name)
+    }
+    if (next.origin !== current.origin) {
+      headers.delete('authorization')
+      headers.delete('dpop')
+    }
+    current = next
+  }
+}
+
+export declare namespace tokenFetch {
+  type Init = RequestInit & {
+    /** The request's headers, with the access token, as {@link requestHeaders} returns them. */
+    headers: Headers
+    /** The request's method, in upper case. */
+    method: string
+  }
+}
+
 /**
  * Returns the URL of the page or the worker that runs the instance, or `undefined` outside a
  * browser, such as in Node or React Native. A `location` getter that throws, as in Deno without

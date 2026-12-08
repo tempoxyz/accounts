@@ -3,10 +3,12 @@
  * page names, the DPoP token that no key of the instance binds, and the refusal of an access key.
  * @module
  */
+import * as Esbuild from 'esbuild'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Base64 } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Actions from './Actions.js'
 import * as Dpop from './Dpop.js'
@@ -66,6 +68,89 @@ describe('fetch', () => {
       }
     `)
   })
+
+  test('drops the access token at a redirect to another origin in a runtime whose fetch keeps it', async () => {
+    const requests: string[] = []
+    const record = (request: Http.IncomingMessage) =>
+      requests.push(
+        `${request.method} ${new URL(request.url ?? '/', 'http://x').pathname} authorization=${request.headers.authorization ?? '-'}`,
+      )
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      record(request)
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      record(request)
+      const url = new URL(request.url ?? '/', 'http://x')
+      const status = Number(url.searchParams.get('status'))
+      if (url.pathname === '/me') return response.end('api')
+      response.writeHead(status, {
+        location:
+          url.pathname === '/same' ? '/me' : `${other}/other?status=${status}`,
+      })
+      response.end()
+    })
+    // Workers before the compatibility date 2025-09-01 keep `Authorization` at another origin.
+    const miniflare = await worker([
+      "import * as Accounts from '../Accounts.ts'",
+      "import * as Actions from './Actions.ts'",
+      'export default {',
+      '  async fetch(request) {',
+      "    const auth = Accounts.from({ clientId: 'https://app.example.com' })",
+      '    const { method, url } = await request.json()',
+      '    const response = await Actions.fetch(auth, {',
+      "      accessToken: 'access-token',",
+      "      init: { method, ...(method === 'POST' ? { body: 'body' } : {}) },",
+      '      url,',
+      '    })',
+      '    return new Response(`${response.status} ${await response.text()}`)',
+      '  },',
+      '}',
+    ])
+
+    const responses: string[] = []
+    for (const [method, url] of [
+      ['GET', `${api}/same?status=302`],
+      ...[301, 302, 303, 307, 308].map((status) => [
+        'POST',
+        `${api}/cross?status=${status}`,
+      ]),
+    ]) {
+      const response = await miniflare.dispatchFetch('http://localhost/', {
+        body: JSON.stringify({ method, url }),
+        method: 'POST',
+      })
+      responses.push(await response.text())
+    }
+
+    expect({ requests, responses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /same authorization=Bearer access-token",
+          "GET /me authorization=Bearer access-token",
+          "POST /cross authorization=Bearer access-token",
+          "GET /other authorization=-",
+          "POST /cross authorization=Bearer access-token",
+          "GET /other authorization=-",
+          "POST /cross authorization=Bearer access-token",
+          "GET /other authorization=-",
+          "POST /cross authorization=Bearer access-token",
+          "POST /other authorization=-",
+          "POST /cross authorization=Bearer access-token",
+          "POST /other authorization=-",
+        ],
+        "responses": [
+          "200 api",
+          "200 other",
+          "200 other",
+          "200 other",
+          "200 other",
+          "200 other",
+        ],
+      }
+    `)
+  }, 30_000)
 
   test('throws invalid_dpop_proof, and sends no request, for a DPoP token that no key or another key of the instance binds', async () => {
     const requests: string[] = []
@@ -416,3 +501,44 @@ describe('authorize', () => {
     `)
   })
 })
+
+/** Starts a server on a free port of `127.0.0.1` until the test ends, and returns its origin. */
+async function listen(handler: Http.RequestListener) {
+  const server = Http.createServer(handler)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+/**
+ * Runs the module of `lines` in Workers at the compatibility date 2025-01-01 until the test ends.
+ * Imports resolve from this folder.
+ */
+async function worker(lines: readonly string[]) {
+  const output = await Esbuild.build({
+    bundle: true,
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:workers'],
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'browser',
+    stdin: {
+      contents: lines.join('\n'),
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+  const miniflare = new Miniflare(
+    convertV4MiniflareOptions({
+      compatibilityDate: '2025-01-01',
+      compatibilityFlags: ['nodejs_compat'],
+      modules: true,
+      script: output.outputFiles[0]!.text,
+    }),
+  )
+  onTestFinished(() => miniflare.dispose())
+  return miniflare
+}
