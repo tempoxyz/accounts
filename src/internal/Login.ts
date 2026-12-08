@@ -254,11 +254,19 @@ export function signInUrl(
   options: signInUrl.Options,
 ) {
   if (!value) return undefined
-  const url = URL.parse(value)
+  // `new URL`, not `URL.parse`, which Safari before 18 lacks.
+  const parse = (input: string) => {
+    try {
+      return new URL(input)
+    } catch {
+      return undefined
+    }
+  }
+  const url = parse(value)
   if (url?.protocol !== 'https:' && url?.protocol !== 'http:') return undefined
   if (url.pathname !== '/login' || !url.searchParams.get('handoff'))
     return undefined
-  const returnTo = URL.parse(url.searchParams.get('return_to') ?? '')
+  const returnTo = parse(url.searchParams.get('return_to') ?? '')
   if (returnTo?.origin !== options.origin) return undefined
   return url.href
 }
