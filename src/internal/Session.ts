@@ -563,6 +563,9 @@ export function create(options: create.Options): create.ReturnType {
   // The run of the last sign-out that started, which the next one follows. Unlike `latest`, a
   // sign-out's start or mark leaves it, so a call that they make still follows the run before.
   let tail: Promise<string | undefined> | undefined
+  // The tail's logout without its mark, while that mark's write runs. The next sign-out follows
+  // this in its place, since that write can wait for the next sign-out, such as in the store.
+  let tailEnding: Promise<unknown> | undefined
   // The sign-outs whose start or mark runs, during which a call joins without a run to return.
   let starting = 0
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
@@ -3103,7 +3106,10 @@ export function create(options: create.Options): create.ReturnType {
       // another context wrote since. React Native's shim provides `getRandomValues` only, which
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
-      const previous = tail
+      const before = tail
+      // A run whose mark's write still runs can wait for this call, such as in the store, so this run
+      // follows that run's logout only.
+      const previous = tailEnding ?? tail
       // A call during this run's start or mark joins no earlier run, whose sign-in page belongs
       // to a session that this run ends no longer.
       latest = undefined
@@ -3121,27 +3127,34 @@ export function create(options: create.Options): create.ReturnType {
       // A sign-out that the start or mark started, such as from the store, follows the run before
       // this one, and this run follows it too. Neither waits for the other's mark. That sign-out
       // stays the one that a later call joins.
-      const reentrant = tail === previous ? undefined : tail
+      const reentrant = tail === before ? undefined : tail
       // The promise that a call joining this run gets.
       let handle: Promise<string | undefined> | undefined
-      const run: Promise<string | undefined> = (async () => {
+      // The run resolves with the sign-in page, so a call that joins it, such as a second click
+      // of a sign-out button, leaves for the same page.
+      let signInUrl: string | undefined
+      const ending = (async () => {
         await Promise.all([
           previous?.catch(() => undefined),
           reentrant?.catch(() => undefined),
         ])
-        // The run resolves with the sign-in page, so a call that joins it, such as a second click
-        // of a sign-out button, leaves for the same page.
-        let signInUrl: string | undefined
+        await end({
+          everywhere,
+          onSignInUrl: (url) => {
+            signInUrl = url
+          },
+          returnTo,
+          revoked,
+        })
+      })()
+      let marking = true
+      const run: Promise<string | undefined> = (async () => {
         await Promise.all([
-          end({
-            everywhere,
-            onSignInUrl: (url) => {
-              signInUrl = url
-            },
-            returnTo,
-            revoked,
+          ending,
+          marked.finally(() => {
+            marking = false
+            if (tail === run) tailEnding = undefined
           }),
-          marked,
         ]).catch(async (error: unknown) => {
           // A sign-out with `everywhere` that rejects, such as for a logout without a response, can
           // leave the browser's Tempo ID session, so the mark applies as without `everywhere`. The
@@ -3166,7 +3179,7 @@ export function create(options: create.Options): create.ReturnType {
         // Each run follows the one before it, so the runs finish in the order that they started.
         actor?.send({ everywhere, type: 'signOut.finish' })
         if (latest === handle) latest = undefined
-        if (tail === run) tail = undefined
+        if (tail === run) tail = tailEnding = undefined
       })
       handle = run
       // A sign-out that the start or mark started began after this one, so a call joins it, as the
@@ -3176,6 +3189,7 @@ export function create(options: create.Options): create.ReturnType {
         latestReturnTo = returnTo
       }
       tail = run
+      tailEnding = marking ? ending : undefined
       return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },

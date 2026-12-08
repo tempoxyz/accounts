@@ -16746,6 +16746,120 @@ describe('signOut', () => {
     }
   })
 
+  test('settles a sign-out that the store awaits as it writes the mark of a local sign-out, after a sign-out with `everywhere` that the store started and awaited', async () => {
+    const requests: string[] = []
+    // Tempo ID answers each logout with the sign-in page of its handoff.
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      let body = ''
+      request.on('data', (chunk: Buffer) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (parsed.pathname !== '/v1/auth/logout') {
+          requests.push(`${request.method} ${parsed.pathname}`)
+          return response.end('{}')
+        }
+        const { return_to } = JSON.parse(body) as { return_to: string }
+        requests.push(`${request.method} ${parsed.pathname} ${return_to}`)
+        response.end(
+          JSON.stringify({
+            sign_in_url: `https://tempo.example/login?handoff=state&return_to=${encodeURIComponent(return_to)}`,
+            signed_out: true,
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const memory = Store.memory()
+    // The app's store signs out everywhere as it writes the local sign-out's mark, awaits it, then
+    // signs out again and awaits that too before the write ends.
+    let arming = true
+    let nested: Promise<unknown> | undefined
+    let retry: Promise<unknown> | undefined
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      async setItem(key, value) {
+        if (arming && key.endsWith(':signed-out')) {
+          arming = false
+          nested = accounts.signOut({
+            everywhere: true,
+            returnTo: 'https://wallet.example/',
+          })
+          await nested
+          retry = accounts.signOut()
+          await retry
+        }
+        return memory.setItem(key, value)
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      store,
+      url,
+    })
+    await memory.setItem(`tempo-id:session:["${url}","client_test",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const local = accounts.signOut()
+      const results = await Promise.race([
+        (async () => {
+          await local
+          return Promise.allSettled([local, nested, retry])
+        })(),
+        new Promise((resolve) => setTimeout(() => resolve('pending'), 2_000)),
+      ])
+
+      expect({ requests, results }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout https://wallet.example/",
+          ],
+          "results": [
+            {
+              "status": "fulfilled",
+              "value": undefined,
+            },
+            {
+              "status": "fulfilled",
+              "value": {
+                "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+              },
+            },
+            {
+              "status": "fulfilled",
+              "value": undefined,
+            },
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('reads the revoked digests and the unanswered entry once, beside the session, and writes each once after the revocations', async () => {
     const memory = Store.memory()
     const calls: string[] = []
