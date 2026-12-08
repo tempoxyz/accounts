@@ -1017,7 +1017,8 @@ export type Accounts<
       /**
        * Returns the connection at `GET /v1/connection`: the app, and its live access keys, newest
        * first, with each one's `holder`, `{ kind: 'app' }`, or `{ kind: 'api', identifier, name }`
-       * for an API that holds it for the connection.
+       * for an API that holds it for the connection, and the `device` name of the device grant that
+       * approved it, or `null`.
        *
        * If Tempo ID refuses the session's live access token with `invalid_token`, and the token
        * targets Tempo ID alone, the call refreshes the tokens once and reads again. If Tempo ID
