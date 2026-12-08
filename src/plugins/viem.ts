@@ -3378,7 +3378,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       const result = await client.accessKey.revoke(parameters)
                       await drop({
                         accessKey: parameters.accessKey,
-                        chainId: parameters.chain?.id ?? client.chain.id,
+                        // Viem leaves the chain to the wallet for `chain: null`.
+                        chainId:
+                          parameters.chain === null
+                            ? await client.getChainId()
+                            : (parameters.chain ?? client.chain).id,
                       })
                       return result
                     },
@@ -3394,7 +3398,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                         await client.accessKey.revokeSync(parameters)
                       await drop({
                         accessKey: parameters.accessKey,
-                        chainId: parameters.chain?.id ?? client.chain.id,
+                        // Viem leaves the chain to the wallet for `chain: null`.
+                        chainId:
+                          parameters.chain === null
+                            ? await client.getChainId()
+                            : (parameters.chain ?? client.chain).id,
                       })
                       return result
                     },
