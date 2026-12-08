@@ -3389,26 +3389,34 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                         typeof client.accessKey.revokeSync
                       >[0],
                     ) => {
-                      const result =
-                        await client.accessKey.revokeSync(parameters)
                       // `??` would read `account: null` as the client's account.
                       const account =
                         parameters.account === undefined
                           ? client.account
                           : parameters.account
+                      // The address of the live session's account is read before the send, since a
+                      // sign-out during the receipt's wait makes the read throw.
+                      const address = (() => {
+                        if (account === null) return undefined
+                        if (typeof account === 'string') return account
+                        try {
+                          return account.address
+                        } catch {
+                          return undefined
+                        }
+                      })()
+                      const result =
+                        await client.accessKey.revokeSync(parameters)
                       // With `chain: null` or `account: null`, the wallet picks the chain or the
                       // account at the send, so the session stays as it is.
                       if (
                         parameters.chain !== null &&
-                        account !== null &&
+                        address !== undefined &&
                         result.receipt.status === 'success'
                       )
                         await drop({
                           accessKey: parameters.accessKey,
-                          account:
-                            typeof account === 'string'
-                              ? account
-                              : account.address,
+                          account: address,
                           chainId: (parameters.chain ?? client.chain).id,
                           // The revocation landed, so a failed write of the session returns the
                           // receipt still. The material that stays signs nothing on the chain.
