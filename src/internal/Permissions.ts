@@ -290,6 +290,26 @@ export declare namespace resolve {
 }
 
 /**
+ * Returns whether the chain lists `address` as a token, as Tempo ID lists them. Tempo ID refuses a
+ * scope on such a token unless the limits name it.
+ */
+export function listed(options: listed.Options): boolean {
+  const { address, chainId } = options
+  return listings({ chainId }).some((entry) =>
+    Address.isEqual(entry.address, address),
+  )
+}
+
+export declare namespace listed {
+  type Options = {
+    /** The address to look up. */
+    address: Address.Address
+    /** The chain's ID. */
+    chainId: number
+  }
+}
+
+/**
  * Returns the address and decimals of `token` on the chain, as Tempo ID lists it. An address that
  * the chain does not list returns no decimals.
  */

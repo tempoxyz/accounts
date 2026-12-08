@@ -300,7 +300,17 @@ describe('accounts.handler', () => {
       connections: {
         metadata: {
           accessKey: {
-            limits: [{ limit: '25', token: 'ousd' }],
+            // Tempo ID refuses a scope on a listed token without its limit.
+            limits: [
+              {
+                limit: '25',
+                token: '0x20c0000000000000000000000000000000000000',
+              },
+              {
+                limit: '25',
+                token: '0x20c0000000000000000000000000000000000001',
+              },
+            ],
             scopes: [
               scope,
               {
