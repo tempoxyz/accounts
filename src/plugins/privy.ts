@@ -37,7 +37,8 @@ export function privy() {
         /**
          * Exchanges the user's Privy identity token for a Tempo ID session, and sets it. The
          * session's account is the Tempo Account of the user's Privy embedded wallet, if the token
-         * names one.
+         * names one. On an instance with `account: false`, the session holds no account, though
+         * Tempo ID still links the wallet.
          *
          * @throws {Accounts.RequestError} The refusals of `Actions.privy.signIn`. The session stays.
          *
@@ -57,7 +58,12 @@ export function privy() {
           const result = await PrivyActions.signIn(config, {
             identityToken: parameters.identityToken,
           }).catch(change.fail)
-          const session = SignIn.toSession(result)
+          // An instance without accounts keeps none, as every other sign-in, though Tempo ID linked it.
+          const session = SignIn.toSession(
+            config.account === false
+              ? { ...result, account: undefined }
+              : result,
+          )
           await change.commit(session)
           return session
         },
