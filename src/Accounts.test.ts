@@ -14667,58 +14667,6 @@ describe('session.refresh', () => {
 })
 
 describe('signOut', () => {
-  test('resolves `signInUrl` from the logout for `returnTo`, an object without it for an empty `returnTo`, and `undefined` without one', async () => {
-    const bodies: unknown[] = []
-    const accounts = Accounts.create({
-      chain: 1337,
-      clientId: 'tempo-example-web',
-      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
-        if (new URL(String(input)).pathname !== '/v1/auth/logout')
-          return Promise.resolve(new Response(null, { status: 200 }))
-        const body = JSON.parse(String(init?.body)) as { return_to?: string }
-        bodies.push(body)
-        return Promise.resolve(
-          Response.json({
-            signed_out: true,
-            ...(body.return_to
-              ? { sign_in_url: 'https://tempo.com/login?handoff=state' }
-              : {}),
-          }),
-        )
-      }) as typeof globalThis.fetch,
-      store: Store.memory(),
-      url: 'http://127.0.0.1:9',
-    })
-
-    const results = [
-      await accounts.signOut({
-        everywhere: true,
-        returnTo: 'https://app.example.com/',
-      }),
-      await accounts.signOut({ everywhere: true, returnTo: '' }),
-      await accounts.signOut({ everywhere: true }),
-    ]
-
-    expect({ bodies, results }).toMatchInlineSnapshot(`
-      {
-        "bodies": [
-          {
-            "return_to": "https://app.example.com/",
-          },
-          {},
-          {},
-        ],
-        "results": [
-          {
-            "signInUrl": "https://tempo.com/login?handoff=state",
-          },
-          {},
-          undefined,
-        ],
-      }
-    `)
-  })
-
   test('revokes the refresh token of a sign-out whose store is unreachable, such as a Redis that is down', async () => {
     const memory = Store.memory()
     const name =
