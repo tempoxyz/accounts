@@ -1,0 +1,85 @@
+/**
+ * Tests the authorization that `authorization` builds from Tempo ID's response.
+ * @module
+ */
+import { Address, Base64 } from 'ox'
+import { KeyAuthorization } from 'ox/tempo'
+import { Account } from 'viem/tempo'
+import { describe, expect, test } from 'vite-plus/test'
+import * as ApiAccount from './ApiAccount.js'
+
+const owner = Account.fromSecp256k1(
+  '0x0123456789012345678901234567890123456789012345678901234567890123',
+)
+
+const requested = Account.fromSecp256k1(
+  '0x0123456789012345678901234567890123456789012345678901234567890124',
+)
+
+const other = Account.fromSecp256k1(
+  '0x0123456789012345678901234567890123456789012345678901234567890125',
+)
+
+const claims = Base64.fromString(
+  JSON.stringify({ email: 'user@example.org', sub: 'user_1' }),
+  { pad: false, url: true },
+)
+
+/** Returns a response whose key authorization names `accessKey`. */
+async function response(accessKey: Account.Account) {
+  const keyAuthorization = await owner.signKeyAuthorization(
+    { address: accessKey.address, type: 'secp256k1' },
+    { chainId: 4217n },
+  )
+  return {
+    account: owner.address,
+    key_authorization: KeyAuthorization.toRpc(keyAuthorization),
+    tokens: {
+      access_token: 'access-token',
+      expires_in: 300,
+      id_token: `header.${claims}.signature`,
+      token_type: 'Bearer',
+    },
+  }
+}
+
+describe('authorization', () => {
+  test("throws server_error with status 200 for a response whose key authorization names another access key, such as a device poll that names another grant's access key", async () => {
+    const body = await response(other)
+
+    const error = (() => {
+      try {
+        ApiAccount.authorization(body, { material: {}, signer: requested })
+      } catch (error) {
+        return error as Error & { code?: string; status?: number }
+      }
+    })()
+
+    expect({
+      code: error?.code,
+      message: error?.message,
+      name: error?.name,
+      status: error?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "Invalid key authorization: the response authorizes another access key than the request names. Pass the access key that the request named, then sign in again.",
+        "name": "Accounts.RequestError",
+        "status": 200,
+      }
+    `)
+  })
+
+  test("builds the authorization for a response whose key authorization names the request's access key", async () => {
+    const body = await response(requested)
+
+    const authorization = ApiAccount.authorization(body, {
+      material: {},
+      signer: requested,
+    })
+
+    expect(
+      Address.isEqual(authorization.signer.accessKeyAddress, requested.address),
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
