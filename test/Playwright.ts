@@ -195,7 +195,7 @@ export declare namespace approve {
  * signs on its opener. Returns `of`, which returns the reads and the settings of a page's
  * authenticator, and `stop`, which adds none to later pages.
  */
-function authenticators(context: BrowserContext) {
+export function authenticators(context: BrowserContext) {
   const entries = new Map<Page, Promise<authenticators.Entry>>()
 
   /** Adds the authenticator of `page`, with the passkeys of the others. */
@@ -218,7 +218,9 @@ function authenticators(context: BrowserContext) {
     )
     const copied = new Set<string>()
     for (const pending of others) {
-      const from = await pending
+      // A popup can close before its authenticator attaches.
+      const from = await pending.catch(() => undefined)
+      if (!from) continue
       const { credentials } = await from.session
         .send('WebAuthn.getCredentials', {
           authenticatorId: from.authenticatorId,
@@ -245,7 +247,8 @@ function authenticators(context: BrowserContext) {
         ;(async () => {
           for (const [other, pending] of entries) {
             if (other === page || other.isClosed()) continue
-            const entry = await pending
+            const entry = await pending.catch(() => undefined)
+            if (!entry) continue
             const target = { authenticatorId: entry.authenticatorId }
             await entry.session
               .send('WebAuthn.removeCredential', {
@@ -301,7 +304,7 @@ function authenticators(context: BrowserContext) {
   }
 }
 
-declare namespace authenticators {
+export declare namespace authenticators {
   /** The authenticator of a page, and the CDP session that drives it. */
   type Entry = {
     /** The ID of the virtual authenticator. */
@@ -821,13 +824,8 @@ export async function signIn(
       response.request().method() === 'POST'
     )
   })
-  await TestPlaywright.signIn(target, options)
-
-  // The response names the step wherever the mode places it, such as in the frame's approval.
-  const response = await verified
-  if (!(await response.text().catch(() => '')).includes('"type":"createOwner"'))
-    return
-  // A trusted frame, and an app with `accountCreation: 'signIn'`, create the account with no click.
+  // A trusted frame, and an app with `accountCreation: 'signIn'`, create the account with no click,
+  // possibly before the code's response is read, so the wait starts first.
   const created = page
     .waitForResponse((response) => {
       const { origin, pathname } = new URL(response.url())
@@ -838,11 +836,18 @@ export async function signIn(
       )
     })
     .then(() => 'created' as const)
+  // The wait ends with the test, unanswered, for a user who holds an account.
+  created.catch(() => undefined)
+  await TestPlaywright.signIn(target, options)
+
+  // The response names the step wherever the mode places it, such as in the frame's approval.
+  const response = await verified
+  if (!(await response.text().catch(() => '')).includes('"type":"createOwner"'))
+    return
   const button = target.getByRole('button', { name: 'Create wallet' })
   const prompted = button.waitFor().then(() => 'prompted' as const)
   const step = await Promise.race([created, prompted])
   // The other wait ends with the test, unanswered.
-  created.catch(() => undefined)
   prompted.catch(() => undefined)
   if (step === 'created') return
   await expect(button).toBeEnabled()
