@@ -87,7 +87,7 @@ export function tempoAccount(
   // is an owner, so it names the account's owner before a passkey does.
   const owner =
     account.config.owners.find(
-      (entry) => entry.type !== 'linkedWallet' && entry.type !== 'webAuthn',
+      (entry) => entry.type !== 'linked' && entry.type !== 'webAuthn',
     ) ?? account.config.owners[0]
   const keys = account.config.owners.map((entry) => ({
     address: entry.owner,
