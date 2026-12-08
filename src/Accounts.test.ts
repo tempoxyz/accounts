@@ -4743,6 +4743,7 @@ describe('RequestError', () => {
       'upgrade_required',
       'upstream_unavailable',
       'wallet_link_expired',
+      'wallet_link_not_permitted',
       'wallet_linked',
       'wallet_signature_rejected',
       'wallet_signature_required',

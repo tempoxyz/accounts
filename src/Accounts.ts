@@ -17,6 +17,7 @@
  * ```
  * @module
  */
+import type { LocalAccount } from 'viem'
 import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
 import type * as ServerHandler from './internal/handlers/Server.js'
@@ -459,6 +460,7 @@ export declare namespace RequestError {
     | 'upgrade_required'
     | 'upstream_unavailable'
     | 'wallet_link_expired'
+    | 'wallet_link_not_permitted'
     | 'wallet_linked'
     | 'wallet_signature_rejected'
     | 'wallet_signature_required'
@@ -792,15 +794,16 @@ export type Accounts<
       ) => Promise<TempoAccount.TempoAccount | undefined>
       /**
        * Links a wallet that the app holds for the user, such as an embedded Privy wallet, as
-       * `Actions.account.link` does, with the session's access token. `chainId` defaults to the
-       * instance's chain. The
-       * wallet's address becomes one of the user's Tempo Accounts, which Tempo ID never signs for.
-       * Only a first-party app links. If Tempo ID refuses the live access token, the call refreshes
-       * the tokens once and links again, as `connection.disconnect` does.
+       * `Actions.account.linkMessage` and `Actions.account.link` do, with the session's user and
+       * access token. `account` signs the message once. `chainId` defaults to the instance's chain.
+       * The wallet's address becomes one of the user's Tempo Accounts, which Tempo ID never signs
+       * for. Only a first-party app with the `tempo-id:link` scope links. If Tempo ID refuses the
+       * live access token, the call refreshes the tokens once and sends the same signature again.
        *
        * @throws {SignedOutError} Without a Tempo ID session, or when the session ends or changes
        *   user while the wallet signs. The call then sends no link.
-       * @throws {RequestError} The refusals of `Actions.account.link`.
+       * @throws {RequestError} The refusals of `Actions.account.linkMessage` and
+       *   `Actions.account.link`.
        *
        * @example
        * ```ts
@@ -812,7 +815,16 @@ export type Accounts<
        * ```
        */
       link: (
-        parameters: Omit<AccountActions.link.Options, 'accessToken' | 'userId'>,
+        parameters: Omit<
+          AccountActions.linkMessage.Options,
+          'address' | 'userId'
+        > & {
+          /**
+           * The wallet, as a Viem account that signs messages with EIP-191 `personal_sign`, such as
+           * `privateKeyToAccount`, or an embedded wallet through `toAccount`.
+           */
+          account: Pick<LocalAccount, 'address' | 'signMessage'>
+        },
       ) => Promise<TempoAccount.TempoAccount>
       /**
        * Removes the link of a wallet that the app linked, as `Actions.account.unlink` does, with the
@@ -3159,6 +3171,10 @@ export function create<
     })
   }
 
+  // The addresses of wallets that `account.unlink` unlinked, so a read that started before the
+  // unlink never saves the wallet's account again. A later link of the wallet removes its address.
+  const unlinked = new Set<string>()
+
   /** Returns the user's Tempo Account, and saves one that the session's access token read. */
   const getAccount = async (parameters: Core.getAccount.Parameters = {}) => {
     const read = async (accessToken: string | undefined) => {
@@ -3286,34 +3302,48 @@ export function create<
     ...namespaces,
     account: {
       get: getAccount,
-      link: (
-        parameters: Omit<AccountActions.link.Options, 'accessToken' | 'userId'>,
-      ) =>
-        withSessionToken('wallet link', (AccountActions, token, current) =>
-          AccountActions.link(config, {
-            ...parameters,
-            accessToken: token,
-            account: {
-              address: parameters.account.address,
-              // The wallet's prompt can outlast the session, such as at a sign-out or a switch of
-              // user in another context. The link then sends nothing for the ended session.
-              signMessage: async (options) => {
-                const signature = await parameters.account.signMessage(options)
-                if (!Session.same(context.session.get(), current))
-                  throw new SignedOutError()
-                return signature
-              },
-            },
-            chainId: parameters.chainId ?? context.chain.get(),
-            userId: Session.subject(current),
-          }),
-        ),
+      link: async (parameters: {
+        account: Pick<LocalAccount, 'address' | 'signMessage'>
+        chainId?: number | undefined
+        realm?: string | undefined
+      }) => {
+        const captured = context.session.renewing() ?? context.session.get()
+        if (!captured || !Session.tempoId(captured)) throw new SignedOutError()
+        const subject = Session.subject(captured)
+        const actions = await loadAccountActions().catch((error: unknown) =>
+          Api.unloaded(error, { noun: 'wallet link' }),
+        )
+        const message = actions.linkMessage(config, {
+          address: parameters.account.address,
+          chainId: parameters.chainId ?? context.chain.get(),
+          realm: parameters.realm,
+          userId: subject,
+        })
+        // The wallet signs once. A refresh after `invalid_token` sends the same signature again.
+        const signature = await parameters.account.signMessage({ message })
+        // The wallet's prompt can outlast the session, such as at a sign-out or a switch of user in
+        // another context. The link then sends nothing for the ended session.
+        const account = await withSessionToken(
+          'wallet link',
+          (AccountActions, token, current) => {
+            if (Session.subject(current) !== subject) throw new SignedOutError()
+            return AccountActions.link(config, {
+              accessToken: token,
+              message,
+              signature,
+            })
+          },
+        )
+        unlinked.delete(account.address.toLowerCase())
+        return account
+      },
       unlink: async (
         parameters: Omit<AccountActions.unlink.Options, 'accessToken'>,
       ) => {
         await withSessionToken('wallet unlink', (AccountActions, token) =>
           AccountActions.unlink(config, { ...parameters, accessToken: token }),
         )
+        unlinked.add(parameters.address.toLowerCase())
         // A session that holds the wallet's account drops it, since a later read replaces only an
         // absent account.
         await session.exclusive(async (hold) => {
@@ -4433,6 +4463,7 @@ export function create<
   ) {
     const { accessToken, chainId } = options
     const keeps = (held: Session.Any | undefined) =>
+      !unlinked.has(account.address.toLowerCase()) &&
       InternalSession.machines.keepsAccount({
         accessToken,
         account,
