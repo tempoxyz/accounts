@@ -3153,6 +3153,7 @@ export function create(options: create.Options): create.ReturnType {
         ])
         await end({
           everywhere,
+          latest: () => latest === handle,
           onSignInUrl: (url) => {
             signInUrl = url
           },
@@ -3248,6 +3249,8 @@ export function create(options: create.Options): create.ReturnType {
   /** Ends the session: at once in this instance, then at Tempo ID under the refresh lock. */
   async function end(options: {
     everywhere: boolean
+    /** Returns whether the run is the latest, which a call joins, as it empties the session. */
+    latest?: (() => boolean) | undefined
     onSignInUrl?: ((url: string) => void) | undefined
     returnTo?: string | undefined
     revoked?: string | undefined
@@ -3291,7 +3294,7 @@ export function create(options: create.Options): create.ReturnType {
     // The sign-out changes the session, so the time that the instance obtained its tokens is read first.
     const since = obtained
     // The session empties at once, also while a refresh in another tab holds the lock.
-    actor?.send({ type: 'signOut' })
+    actor?.send({ latest: options.latest?.(), type: 'signOut' })
     const ownSignIns = actor ? context().signIns : 0
     const deferredRotated =
       deferredSuccessors.size > 0 ? new Set(rotated.keys()) : undefined
@@ -4540,10 +4543,17 @@ export namespace machines {
        * change followed.
        */
       advance: assign((args) => {
+        assertEvent(args.event, 'signOut')
         const { signingOut } = args.context
         if (!signingOut || signingOut.pending < 1) return {}
         return {
-          signingOut: { ...signingOut, pending: signingOut.pending - 1 },
+          signingOut: {
+            ...signingOut,
+            // The latest run, which a call joins, emptied the session, also while an earlier run
+            // still waits for it, such as one whose mark started it.
+            ...(args.event.latest ? { emptied: true } : {}),
+            pending: signingOut.pending - 1,
+          },
         }
       }),
       /** Counts a sign-out that shares the one in progress. It ends the expired session too. */
@@ -4763,7 +4773,11 @@ export namespace machines {
         if (!signingOut) return false
         // A call joins only a run that it can return.
         if (!signingOut.joinable) return false
-        if (signingOut.pending === 0 && signedOut !== version) return false
+        if (
+          (signingOut.pending === 0 || signingOut.emptied) &&
+          signedOut !== version
+        )
+          return false
         return signingOut.everywhere || !args.event.everywhere
       },
       /**
@@ -5030,6 +5044,11 @@ export namespace machines {
        */
       signingOut:
         | {
+            /**
+             * Whether the latest run emptied the session. A call then joins it only while no change
+             * followed, also while an earlier run that waits for it has not emptied the session yet.
+             */
+            emptied?: boolean | undefined
             /** Whether the latest run ends the Tempo ID session too. */
             everywhere: boolean
             /**
@@ -5216,6 +5235,8 @@ export namespace machines {
           type: 'signInHooks.start'
         }
       | {
+          /** Whether the run that emptied the session is the latest, which a call joins. */
+          latest?: boolean | undefined
           /** A sign-out emptied the session, and overtakes every change that started before it. */
           type: 'signOut'
         }

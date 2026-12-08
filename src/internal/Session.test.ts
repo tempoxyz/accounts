@@ -597,6 +597,28 @@ describe('machines.session', () => {
       `)
     })
 
+    test('joins no sign-out after a sign-in that follows the latest run emptying the session, while an earlier run waits for it', () => {
+      const actor = createActor(machines.session).start()
+      const join = { everywhere: true, type: 'signOut.join' } as const
+
+      actor.send({ session: renewed, signIn: true, type: 'set' })
+      actor.send({ everywhere: false, type: 'signOut.start' })
+      // A sign-out that the store starts during the first run's mark becomes the latest, and the
+      // first run waits for it.
+      actor.send({ everywhere: true, type: 'signOut.start' })
+      actor.send({ latest: true, type: 'signOut' })
+      const emptied = actor.getSnapshot().can(join)
+      actor.send({ session: renewed, signIn: true, type: 'set' })
+      const signedIn = actor.getSnapshot().can(join)
+
+      expect({ emptied, signedIn }).toMatchInlineSnapshot(`
+        {
+          "emptied": true,
+          "signedIn": false,
+        }
+      `)
+    })
+
     test('records a sign-out in progress from its first run to its last, with the latest scope and the logouts that run', () => {
       const actor = createActor(machines.session).start()
 
@@ -3365,7 +3387,8 @@ describe('machines.session', () => {
       snapshot.context.signingOut
         ? []
         : [{ type: 'signInHooks.start' }],
-    // A run empties the session once, after it starts.
+    // A run empties the session once, after it starts. The graph leaves out whether the run is the
+    // latest, which only the `joins` guard reads, so the traversal stays within its time.
     signOut: (snapshot) =>
       (snapshot.context.signingOut?.pending ?? 0) > 0
         ? [{ type: 'signOut' } as const]
