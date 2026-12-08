@@ -490,6 +490,109 @@ describe('handleCallback', () => {
       }
     `)
   })
+
+  test("refuses an ID token whose `aud` names another app than the redirect's `clientId`, or whose `exp` has passed, and revokes its refresh token", async () => {
+    const clientId = 'https://app.example.com'
+    const now = Math.floor(Date.now() / 1000)
+    const claims = [
+      { aud: clientId, exp: now + 600, sub: 'user_app' },
+      { aud: 'https://other.example.com', exp: now + 600, sub: 'user_other' },
+      {
+        aud: [clientId, 'https://other.example.com'],
+        exp: now + 600,
+        sub: 'user_both',
+      },
+      { aud: clientId, exp: now - 3600, sub: 'user_expired' },
+    ]
+    const requests: string[] = []
+    let next = 0
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (request.url === '/oauth2/revoke') {
+        response.writeHead(200)
+        response.end()
+        return
+      }
+      const payload = Base64.fromString(
+        JSON.stringify({ email: 'user@example.com', ...claims[next++] }),
+        { pad: false, url: true },
+      )
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token',
+          expires_in: 3600,
+          id_token: `e30.${payload}.signature`,
+          refresh_token: 'refresh-token',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({ clientId, url: `http://127.0.0.1:${port}` })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const results = await (async () => {
+      try {
+        const results = []
+        for (const _ of claims)
+          results.push(
+            await handleCallback(auth, {
+              pending: { ...pending, clientId },
+              url,
+            }).then(
+              (result) => ({ user: result.user.id }),
+              (error: RequestError) => ({
+                code: error.code,
+                message: error.message,
+                signedIn: error.signedIn,
+              }),
+            ),
+          )
+        return results
+      } finally {
+        await new Promise((resolve) => server.close(resolve))
+      }
+    })()
+
+    expect({ requests, results }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /oauth2/token",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+        ],
+        "results": [
+          {
+            "user": "user_app",
+          },
+          {
+            "code": "server_error",
+            "message": "Invalid ID token: the response holds an ID token for another app than the instance's \`clientId\`. Check the \`clientId\`, then sign in again.",
+            "signedIn": true,
+          },
+          {
+            "code": "server_error",
+            "message": "Invalid ID token: the response holds an ID token for another app than the instance's \`clientId\`. Check the \`clientId\`, then sign in again.",
+            "signedIn": true,
+          },
+          {
+            "code": "server_error",
+            "message": "Expired ID token: the response holds an ID token whose \`exp\` has passed. Check the device clock, then sign in again.",
+            "signedIn": true,
+          },
+        ],
+      }
+    `)
+  })
 })
 
 describe('handleResult', () => {
