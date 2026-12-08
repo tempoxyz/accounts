@@ -261,7 +261,7 @@ Without a Tempo ID session, the call returns `undefined`, and empties the instan
 
 ### Sign with a passkey on the page
 
-If a passkey owns the Tempo Account, <SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink> rejects with the reason `webauthn_required`. With <SourceLink name="authorize.passkey" path="src/internal/Core.ts">`passkey`</SourceLink> set to `true`, the passkey's ceremony runs on the page, so the call needs a click.
+A passkey owns each Tempo Account, so without a ceremony <SourceLink name="authorize" path="src/Accounts.ts">`accounts.authorize`</SourceLink> rejects with the reason `webauthn_required`. With <SourceLink name="authorize.passkey" path="src/internal/Core.ts">`passkey`</SourceLink> set to `true`, the passkey's ceremony runs on the page, so the call needs a click.
 
 :::code-group
 

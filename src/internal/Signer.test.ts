@@ -80,7 +80,7 @@ describe('fromSession', () => {
       account: TempoAccount.deserialize({
         address: owner.address,
         keys: [],
-        owner: 'secp256k1',
+        owner: 'webAuthn',
         realm: { id: 'default', name: 'Tempo' },
       }),
     }

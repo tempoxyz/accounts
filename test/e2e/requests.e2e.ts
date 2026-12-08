@@ -664,13 +664,13 @@ test.describe('requests', () => {
 
   test.describe('with a passkey', () => {
     test('signs a challenge alone with the one assertion of `passkey.signIn`', async ({
+      authenticator,
       capture,
       code,
       email,
       page,
     }) => {
       const { domain, message, nonce } = Messages.from({ shape: 'signIn' })
-      const authenticator = await Playwright.authenticator(page)
       const passkey = await Web.enroll(page, {
         accessKey: false,
         authenticator,
@@ -692,7 +692,7 @@ test.describe('requests', () => {
         expect(session).toMatchObject({
           state: 'fulfilled',
           value: {
-            address: passkey.passkeyAccount,
+            address: passkey.account,
             challengeSignature: expect.stringMatching(/^0x/),
             key: null,
           },
@@ -711,19 +711,19 @@ test.describe('requests', () => {
           nonce,
         })
 
-        expect(address).toBe(passkey.passkeyAccount)
+        expect(address).toBe(passkey.account)
         await capture('verified')
       })
     })
 
     test('binds a challenge to the access key of `passkey.signIn`, which sends a transfer', async ({
+      authenticator,
       capture,
       code,
       email,
       page,
     }) => {
       const { message } = Messages.from({ shape: 'text' })
-      const authenticator = await Playwright.authenticator(page)
       const passkey = await Web.enroll(page, {
         authenticator,
         capture,
@@ -744,7 +744,7 @@ test.describe('requests', () => {
         expect(session).toMatchObject({
           state: 'fulfilled',
           value: {
-            key: { account: passkey.passkeyAccount, chainId: Chain.chain.id },
+            key: { account: passkey.account, chainId: Chain.chain.id },
           },
         })
         // The assertion signs the key authorization, whose witness binds the challenge.
@@ -759,7 +759,7 @@ test.describe('requests', () => {
           clientId: Apps.web.clientIdSign,
           message,
         })
-        expect(key.account).toBe(passkey.passkeyAccount)
+        expect(key.account).toBe(passkey.account)
         await Chain.fund({ address: key.account })
 
         await sent(page)

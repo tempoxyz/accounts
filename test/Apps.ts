@@ -4,7 +4,8 @@
  * no build, so Playwright starts it as it is.
  *
  * Tempo ID holds each registered app as a first-party app with `tempo-id:iframe`, so the dialog's
- * frame runs each action at once. The frame of an app without the scope, such as `thirdParty`, holds
+ * frame runs each action at once. Each app that signs users in creates a passkey account for a new
+ * user on Tempo ID's sign-in page, which the suite's virtual authenticator holds. The frame of an app without the scope, such as `thirdParty`, holds
  * an action until its controls show for a moment.
  * @module
  */
@@ -14,7 +15,7 @@ import * as TempoId from './TempoId.js'
 
 /**
  * The backend test app: pages whose Worker, in workerd, serves the routes of the app's backend at
- * the same origin. Tempo ID holds six registrations of it, and two resources, whose APIs the Worker
+ * the same origin. Tempo ID holds six registrations of it, and a resource, whose API the Worker
  * serves.
  */
 export const backend = {
@@ -73,26 +74,13 @@ export const backend = {
   },
   /**
    * The identifier of each resource. Tempo ID requests the access key of `prepared` from the API's
-   * access key endpoint at each approval. The API of `deferred` redeems each allowance itself.
+   * access key endpoint at each approval.
    */
   resources: {
-    deferred: 'https://api.accounts-e2e.example/deferred',
     prepared: 'https://api.accounts-e2e.example/prepared',
   },
   url: 'http://localhost:5292',
 } as const
-
-/**
- * What each access key of the APIs of the backend test app may do, as both policies hold it: send
- * up to 25 OUSD, with `transfer` alone, until a day after the approval.
- */
-export const policy = {
-  chainId: Chain.chain.id,
-  clientId: backend.clientIdApi,
-  lifetime: 24 * 60 * 60,
-  limits: [{ limit: '0x17d7840', token: Chain.ousd }],
-  scopes: [{ address: Chain.ousd, selector: '0xa9059cbb' }],
-} as const satisfies TempoId.Policy
 
 /**
  * The CLI test app: a program that `test/Cli.ts` runs on the suite's own machine, and that signs in
@@ -221,6 +209,7 @@ const redirectUris = [
 export const registrations = [
   {
     clientId: web.clientId,
+    firstAccount: 'passkey',
     iframe: true,
     name: 'Web test app',
     redirectUris,
@@ -228,6 +217,7 @@ export const registrations = [
   {
     clientId: web.clientIdDpop,
     dpop: true,
+    firstAccount: 'passkey',
     iframe: true,
     name: 'Web test app that requires DPoP',
     redirectUris,
@@ -242,6 +232,7 @@ export const registrations = [
   },
   {
     clientId: web.clientIdShortLived,
+    firstAccount: 'passkey',
     iframe: true,
     name: 'Web test app with short-lived refresh tokens',
     redirectUris,
@@ -249,6 +240,7 @@ export const registrations = [
   },
   {
     clientId: web.clientIdSign,
+    firstAccount: 'passkey',
     iframe: true,
     name: 'Web test app that signs',
     redirectUris,
@@ -257,6 +249,7 @@ export const registrations = [
   {
     clientId: backend.clientId,
     clientSecret: backend.clientSecret,
+    firstAccount: 'passkey',
     iframe: true,
     name: 'Backend test app',
     redirectUris: [
@@ -275,6 +268,7 @@ export const registrations = [
     // Tempo ID posts from inside its container, where the host is not `localhost`.
     backchannelLogoutUri: `${Chain.reachable(backend.url)}/assertion/logout-token`,
     clientId: backend.clientIdAssertion,
+    firstAccount: 'passkey',
     jwks: { keys: [publicKey(backend.privateKey)] },
     name: 'Backend test app with client assertions',
     redirectUris: [`${backend.url}/assertion/callback`],
@@ -283,12 +277,14 @@ export const registrations = [
     backendSignIn: true,
     clientId: backend.clientIdHeadless,
     clientSecret: backend.clientSecret,
+    firstAccount: 'passkey',
     name: 'Backend test app that signs in',
     redirectUris: [`${backend.url}/headless/callback`],
     sign: true,
   },
   {
     clientId: backend.clientIdPage,
+    firstAccount: 'passkey',
     iframe: true,
     name: 'Backend test app pages',
     redirectUris: [
@@ -300,6 +296,7 @@ export const registrations = [
   {
     clientId: backend.clientIdShort,
     clientSecret: backend.clientSecret,
+    firstAccount: 'passkey',
     iframe: true,
     name: 'Backend test app with short access tokens',
     redirectUris: [`${backend.url}/short/api/auth/callback`],
@@ -312,17 +309,18 @@ export const registrations = [
  */
 export const resources = [
   {
-    identifier: backend.resources.deferred,
-    name: 'Deferred API of the backend test app',
-    policy,
-  },
-  {
     identifier: backend.resources.prepared,
     name: 'Prepared API of the backend test app',
+    // Each access key of the API sends up to 25 OUSD, with `transfer` alone, until a day after the
+    // approval.
     policy: {
-      ...policy,
       // Tempo ID posts from inside its container, where the host is not `localhost`.
       accessKeyEndpoint: `${Chain.reachable(backend.url)}/apis/prepared/access-keys`,
+      chainId: Chain.chain.id,
+      clientId: backend.clientIdApi,
+      lifetime: 24 * 60 * 60,
+      limits: [{ limit: '0x17d7840', token: Chain.ousd }],
+      scopes: [{ address: Chain.ousd, selector: '0xa9059cbb' }],
     },
   },
   // Its clients pay with their own access keys, so it holds no access key policy.
@@ -345,7 +343,6 @@ export const servers = [
       VITE_CLIENT_SECRET: backend.clientSecret,
       VITE_FEE_PAYER: backend.feePayer,
       VITE_PRIVATE_KEY: JSON.stringify(backend.privateKey),
-      VITE_RESOURCE_DEFERRED: backend.resources.deferred,
       VITE_RESOURCE_PREPARED: backend.resources.prepared,
       VITE_TEMPO_API_KEY: TempoApi.apiKey,
       VITE_TEMPO_API_URL: TempoApi.url,

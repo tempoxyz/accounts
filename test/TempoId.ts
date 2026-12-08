@@ -20,7 +20,11 @@ export type App = {
   clientSecret?: string | undefined
   /** Whether each token request of the app must send a DPoP proof. */
   dpop?: boolean | undefined
-  /** The first Tempo Account of the app's new users. Absent, Tempo ID's cloud wallet owns it. */
+  /**
+   * The first Tempo Account of the app's new users. `passkey` creates a passkey account on Tempo ID's
+   * sign-in page, the only kind that Tempo ID creates. An `id-dev` image that still holds owner keys
+   * creates a server-held account for a registration without it.
+   */
   firstAccount?: 'passkey' | 'server' | undefined
   /** Whether the app holds `tempo-id:iframe`, so its dialog's frame trusts the page that frames it. */
   iframe?: boolean | undefined
@@ -56,9 +60,9 @@ export type Resource = {
 export type Policy = {
   /**
    * The URL that Tempo ID requests each access key's public key from, at an approval. Tempo ID
-   * posts from inside the container. Absent, the API redeems each allowance with its own public key.
+   * posts from inside the container.
    */
-  accessKeyEndpoint?: string | undefined
+  accessKeyEndpoint: string
   /** The chain of each access key. */
   chainId: number
   /** The app of the registrations that the API authenticates as. */

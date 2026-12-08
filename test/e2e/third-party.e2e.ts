@@ -444,7 +444,7 @@ test.describe('third-party app', () => {
     })
   })
 
-  test('reads no account of the user, so it requests no signature of the owner', async ({
+  test('reads no account of the user', async ({
     capture,
     code,
     email,
@@ -454,11 +454,9 @@ test.describe('third-party app', () => {
     await enter(page, { capture, code, email })
 
     await test.step('rejects `account.get`, whose response the browser blocks', async () => {
-      const signature = await Playwright.run(page, {
-        name: 'Sign a message as the owner',
-      })
+      const account = await Playwright.run(page, { name: 'Account' })
 
-      expect(signature).toMatchObject({
+      expect(account).toMatchObject({
         state: 'rejected',
         value: {
           message:

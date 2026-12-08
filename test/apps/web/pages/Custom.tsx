@@ -33,16 +33,11 @@ export async function start() {
         prepared = accounts.passkey.prepare(App.request())
         return { available: await prepared.available }
       },
-      // The passkey owns an account of its own, or joins the session's account where the chain's
-      // accounts are configurable. The session stays as it is.
+      // The passkey owns an account of its own. The session stays as it is.
       'Register a passkey': async () => {
-        const existingAccessKey = (await accounts.session.get())?.accessKey
         const used = registration
         registration = undefined
-        return accounts.passkey.register({
-          ...(existingAccessKey ? { existingAccessKey } : {}),
-          registration: used,
-        })
+        return accounts.passkey.register({ registration: used })
       },
       // The proof's assertion also signs an access key for the new passkey's account.
       'Register a passkey with an access key': async () => {

@@ -14,10 +14,8 @@ import {
 import { toAccount } from 'viem/accounts'
 import { Account } from 'viem/tempo'
 import {
-  ChainUnavailableError,
   type Config,
   AccessKeyRequiredError,
-  RequestError,
   SignedOutError,
 } from '../Accounts.js'
 import * as AccessKey from './AccessKey.js'
@@ -27,11 +25,10 @@ import type * as TempoAccount from './TempoAccount.js'
 /**
  * Returns the Viem account of `session` on the chain `chainId`. Its access key signs transactions,
  * messages, and typed data, also before the chain holds the access key. With `signer` `fallback`,
- * the account's owner signs messages and typed data for a session whose access key cannot sign on
- * the chain: as the cloud wallet through Tempo ID, or as the account's passkey. A session without an
- * access key, or with an access key of another chain, signs only through its owner, and a
- * transaction throws `Accounts.AccessKeyRequiredError`. Returns `undefined` for a session without an
- * access key that can sign nothing.
+ * the account's passkeys sign messages and typed data for a session whose access key cannot sign on
+ * the chain. A session without an access key, or with an access key of another chain, signs only
+ * through its owner, and a transaction throws `Accounts.AccessKeyRequiredError`. Returns `undefined`
+ * for a session without an access key with `signer` `accessKey`.
  */
 export function fromSession(
   config: Config,
@@ -84,11 +81,16 @@ export function fromSession(
       return found || chainId !== config.chainId ? undefined : session.account
     })()
     if (!account) return deferred(config, { accessToken, address, chainId })
-    return ownerSigners(config, { account, address, chainId })
+    return ownerSigners(config, { account, address })
   })()
-  // A session with an access key on another chain signs no transaction here, which rejects with
-  // `AccessKeyRequiredError`, so the viem plugin can request an access key on the chain.
-  if (!signers && !session.accessKey && !session.accessKeys?.length)
+  // A session with an access key on another chain, or whose owner signs nothing alone, signs no
+  // transaction here, which rejects with `AccessKeyRequiredError`, so the viem plugin can request an
+  // access key on the chain.
+  if (
+    signer !== 'fallback' &&
+    !session.accessKey &&
+    !session.accessKeys?.length
+  )
     return undefined
   const required = () => Promise.reject(new AccessKeyRequiredError())
   return toAccount({
@@ -190,27 +192,22 @@ export declare namespace live {
 }
 
 /**
- * Returns the `signMessage` and `signTypedData` of the account's owner. A cloud wallet signs through
- * Tempo ID, without a prompt. Without one, the account's passkeys sign in the browser, when they
- * reach the threshold. Returns `undefined` when no owner can sign alone.
+ * Returns the `signMessage` and `signTypedData` of the account's owner. The account's passkeys sign
+ * in the browser, when they reach the threshold. Returns `undefined` when no owner can sign alone.
  */
 function ownerSigners(
   config: Config,
   options: {
     account: TempoAccount.TempoAccount | undefined
     address: `0x${string}`
-    chainId: number
   },
 ): Signers | undefined {
-  const { account, address, chainId } = options
-  // Only the session's own account says who owns it. Without it, Tempo ID's cloud wallet signs.
-  if (!account || !Address.isEqual(account.address, address))
-    return tempoId(config, { address, chainId })
+  const { account, address } = options
+  // Only the session's own account says who owns it. Without it, no owner signs.
+  if (!account || !Address.isEqual(account.address, address)) return undefined
 
   const { config: configuration, keys } = account
   if (configuration) {
-    if (keys.some((key) => key.type !== 'webAuthn'))
-      return tempoId(config, { address, chainId })
     // Only the user's own passkeys sign, and together they must reach the threshold.
     const weight = configuration.owners
       .filter((owner) =>
@@ -232,7 +229,7 @@ function ownerSigners(
   const own = keys.find(
     (key) => key.credential && Address.isEqual(key.address, address),
   )?.credential
-  if (!own) return tempoId(config, { address, chainId })
+  if (!own) return undefined
   const passkey = Account.fromWebAuthnP256(own, {
     getFn: config.getFn,
     rpId: own.rpId,
@@ -267,7 +264,7 @@ function deferred(
         chain: chainId,
         getFn: config.getFn,
       })
-      return ownerSigners(config, { account, address, chainId })
+      return ownerSigners(config, { account, address })
     })().catch((error: unknown) => {
       pending = undefined
       throw error
@@ -298,43 +295,4 @@ type Signers = {
   >(
     typedData: TypedDataDefinition<typedData, primaryType>,
   ) => Promise<`0x${string}`>
-}
-
-/**
- * Returns signers that sign as the account `address` on the chain `chainId` with the user's cloud
- * wallet, through Tempo ID. A chain that Tempo ID does not list throws `Accounts.ChainUnavailableError`, so
- * a signature never falls back to another chain's configuration.
- */
-function tempoId(
-  config: Config,
-  options: { address: `0x${string}`; chainId: number },
-): Signers {
-  const { address, chainId } = options
-  const refused = (error: unknown): never => {
-    if (
-      error instanceof RequestError &&
-      error.reason === 'invalid_field' &&
-      error.field === 'chain'
-    )
-      throw new ChainUnavailableError({ chainId })
-    throw error
-  }
-  return {
-    signMessage: async (parameters) =>
-      (await import('../actions/account.js'))
-        .signMessage(config, {
-          account: address,
-          chain: chainId,
-          message: parameters.message,
-        })
-        .catch(refused),
-    signTypedData: async (typedData) =>
-      (await import('../actions/account.js'))
-        .signTypedData(config, {
-          account: address,
-          chain: chainId,
-          typedData,
-        })
-        .catch(refused),
-  }
 }

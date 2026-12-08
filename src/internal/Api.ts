@@ -1026,7 +1026,7 @@ export type TempoAccountResponse = {
   config: {
     /** The chain where the configuration applies. Absent where the account is not configurable. */
     chainId?: number | undefined
-    /** The owners in the API's order, each with its address and owner type, such as `privy`. */
+    /** The owners in the API's order, each with its address and owner type, such as `webAuthn`. */
     owners: readonly [Owner, ...Owner[]]
     /** The 32-byte salt, hex. */
     salt: `0x${string}`
@@ -1257,7 +1257,7 @@ type Owner = {
   credential?: TempoAccount.TempoAccount.Key.Credential | undefined
   /** The address of the owner key. */
   owner: `0x${string}`
-  /** The owner type, such as `privy` or `webAuthn`. */
+  /** The owner type, such as `webAuthn`. */
   type: string
   /** The owner's signing weight. */
   weight: number

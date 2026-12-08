@@ -1,9 +1,8 @@
 /**
  * Tests connections on the connected page of the backend test app: a sign-in with `resource`, the
  * approval of what the API of a registered resource may do, the API's access key of the connection
- * from its access key endpoint and from an allowance, a transfer that the API sends for the user,
- * the API's revocations, and the app's own read and end of its connection. The node holds each
- * access key, each transfer, and each revocation.
+ * from its access key endpoint, a transfer that the API sends for the user, and the app's own read
+ * and end of its connection. The node holds each access key and each transfer.
  * @module
  */
 import type { Page } from '@playwright/test'
@@ -22,7 +21,7 @@ const connected = `${Apps.backend.url}${Apps.backend.paths.connected}`
 /** More than the fee of one transaction of the suite, in the base units of a USD token: 0.02. */
 const fee = 20_000n
 
-/** What each API access key may send, as the policy of both resources holds it: 25 OUSD. */
+/** What each API access key may send, as the resource's policy holds it: 25 OUSD. */
 const limit = parseUnits('25', 6)
 
 /** The name of each API of the backend test app, as its sign-in action and its routes hold it. */
@@ -220,179 +219,6 @@ test.describe('connections', () => {
         await capture('replay refused')
       })
     })
-
-    test('redeems the allowance of the approval for an access key, once', async ({
-      capture,
-      code,
-      email,
-      page,
-    }) => {
-      await page.goto(connected)
-
-      await test.step('shows what the API may do, on Tempo ID’s approval page', async () => {
-        await leave(page, 'deferred')
-        await Playwright.signIn(page, { code, email })
-
-        await expect(Playwright.grant(page)).toContainText(
-          'Deferred API of the backend test app will be able to, for this app:',
-        )
-        await capture('approval page')
-        await approve(page)
-      })
-
-      const connection =
-        await test.step('redeems the allowance at the first call, and returns the stored connection after', async () => {
-          expect(await Playwright.run(page, { name: 'Stored' })).toEqual({
-            state: 'fulfilled',
-            value: { body: null, status: 200 },
-          })
-          const first = await Playwright.run(page, { name: 'Connect' })
-          const second = await Playwright.run(page, { name: 'Connect' })
-          const stored = await Playwright.run(page, { name: 'Stored' })
-
-          expect(first).toMatchObject({
-            state: 'fulfilled',
-            value: {
-              body: {
-                accessKeys: [expect.stringMatching(/^0x[0-9a-f]{40}$/)],
-                clientId: Apps.backend.clientIdPage,
-                resource: Apps.backend.resources.deferred,
-              },
-              status: 200,
-            },
-          })
-          expect(first.value.body.key).toBe(first.value.body.accessKeys[0])
-          expect(second).toEqual(first)
-          expect(stored).toEqual(first)
-          await capture('connected')
-          return first.value.body as Connection
-        })
-
-      await test.step('sends 1 OUSD with the API’s access key', async () => {
-        await Chain.fund({ address: connection.account })
-        const recipient = await send(page, connection)
-
-        expect(
-          await Chain.balance({ address: recipient, token: Chain.ousd }),
-        ).toBe(parseUnits('1', 6))
-        expect(await metadata(connection)).toMatchObject({
-          isRevoked: false,
-          spendPolicy: 'limited',
-        })
-        await capture('sent')
-      })
-    })
-  })
-
-  test.describe('connections.revokeAccessKey', () => {
-    test('revokes one access key of the connection, which then needs a new approval', async ({
-      capture,
-      code,
-      email,
-      errors,
-      page,
-    }) => {
-      const connection = await connect(page, { api: 'deferred', code, email })
-      // The node holds an access key from its first transaction.
-      await send(page, connection)
-
-      await test.step('revokes the access key on the node, once', async () => {
-        await page.getByLabel('Access key').fill(connection.key)
-        const name = 'Revoke the access key'
-        const revoked = await Playwright.run(page, { name })
-        const repeated = await Playwright.run(page, { name })
-
-        expect(revoked).toEqual({
-          state: 'fulfilled',
-          value: {
-            body: { transactionHash: expect.stringMatching(/^0x/) },
-            status: 200,
-          },
-        })
-        expect(await metadata(connection)).toMatchObject({ isRevoked: true })
-        // The connection holds the access key no longer, so the API sends no second revocation.
-        expect(repeated).toEqual({
-          state: 'fulfilled',
-          value: { body: { transactionHash: null }, status: 200 },
-        })
-        await capture('revoked')
-      })
-
-      await test.step('holds no connection, and no allowance for a new access key', async () => {
-        expect(await Playwright.run(page, { name: 'Stored' })).toEqual({
-          state: 'fulfilled',
-          value: { body: null, status: 200 },
-        })
-        expect(await Playwright.run(page, { name: 'Connect' })).toMatchObject({
-          state: 'fulfilled',
-          value: { body: { error: 'unknown_allowance' }, status: 404 },
-        })
-        // The browser logs each response with a failure status.
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[404]])
-        await capture('no allowance')
-      })
-
-      await test.step('opens the connection again with a new access key, after a new approval', async () => {
-        await leave(page, 'deferred')
-        await expect(Playwright.grant(page)).toContainText(
-          'Deferred API of the backend test app will be able to, for this app:',
-        )
-        await approve(page)
-        const opened = await Playwright.run(page, { name: 'Connect' })
-
-        expect(opened).toMatchObject({
-          state: 'fulfilled',
-          value: { body: { account: connection.account }, status: 200 },
-        })
-        expect(opened.value.body.key).not.toBe(connection.key)
-        await send(page, opened.value.body)
-        expect(await metadata(opened.value.body)).toMatchObject({
-          isRevoked: false,
-        })
-        await capture('connected again')
-      })
-    })
-  })
-
-  test.describe('connections.revoke', () => {
-    test('revokes each access key of the connection, and deletes the connection', async ({
-      capture,
-      code,
-      email,
-      errors,
-      page,
-    }) => {
-      const connection = await connect(page, { api: 'prepared', code, email })
-      await send(page, connection)
-
-      await test.step('revokes the access key on the node, and returns the transaction', async () => {
-        expect(
-          await Playwright.run(page, { name: 'Revoke the connection' }),
-        ).toEqual({
-          state: 'fulfilled',
-          value: {
-            body: { transactionHashes: [expect.stringMatching(/^0x/)] },
-            status: 200,
-          },
-        })
-        expect(await metadata(connection)).toMatchObject({ isRevoked: true })
-        await capture('revoked')
-      })
-
-      await test.step('holds no connection, and refuses the access token of the ended one', async () => {
-        expect(await Playwright.run(page, { name: 'Stored' })).toEqual({
-          state: 'fulfilled',
-          value: { body: null, status: 200 },
-        })
-        // The token names the access key request of its approval, whose access key the API deleted.
-        expect(await Playwright.run(page, { name: 'Connect' })).toMatchObject({
-          state: 'fulfilled',
-          value: { body: { error: 'connection_mismatch' }, status: 400 },
-        })
-        expect(errors.splice(0)).toEqual([Web.consoleErrors[400]])
-        await capture('connection deleted')
-      })
-    })
   })
 
   test.describe('connection', () => {
@@ -461,22 +287,13 @@ test.describe('connections', () => {
         await capture('connection')
       })
 
-      await test.step('ends the connection, which revokes the API’s access key, and signs out', async () => {
+      await test.step('ends the connection, and signs out', async () => {
         expect(await Playwright.run(page, { name: 'Disconnect' })).toEqual({
           state: 'fulfilled',
-          value: {
-            remaining: [],
-            revoked: [
-              {
-                address: getAddress(connection.key),
-                transaction: expect.stringMatching(/^0x/),
-              },
-            ],
-          },
+          value: { remaining: [] },
         })
 
         await expect(page.locator('#status')).toHaveText('signedOut')
-        expect(await metadata(connection)).toMatchObject({ isRevoked: true })
         expect(await Playwright.run(page, { name: 'Session' })).toEqual({
           state: 'fulfilled',
           value: null,

@@ -50,7 +50,6 @@ import type * as Accounts from '../Accounts.js'
 import {
   AccessKeyRequiredError,
   RequestError,
-  RevokedError,
   SignedOutError,
   SupersededError,
 } from '../Accounts.js'
@@ -65,7 +64,6 @@ import * as GuestKey from '../internal/GuestKey.js'
 import * as SignIn from '../internal/SignIn.js'
 import type { Payment } from '../internal/Payment.js'
 import * as ViemSettings from '../internal/ViemSettings.js'
-import type * as AccessKey from '../internal/viem/AccessKey.js'
 import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
 import * as Signer from '../internal/Signer.js'
@@ -202,12 +200,10 @@ export declare namespace RetryClosedError {
  *
  * The access key signs transactions, messages, and typed data, on a page or not, also before its
  * first transaction registers it on the chain. A session without an access key that signs on the
- * client's chain signs messages and typed data through the account's owner: the cloud wallet through
- * Tempo ID, or the account's passkey. Such a session holds no access key there, holds another app's
- * access key, or holds an expired access key beside a live one on another chain. A fixed session
- * always signs with its access key. A signature of a message or typed data reads nothing from the
- * chain. A cloud wallet signs only for an app with the `tempo-id:sign` scope, on a chain with
- * configurable accounts. If no owner signs alone, such as passkeys below the threshold, the
+ * client's chain signs messages and typed data through the account's passkey. Such a session holds
+ * no access key there, holds another app's access key, or holds an expired access key beside a live
+ * one on another chain. A fixed session always signs with its access key. A signature of a message
+ * or typed data reads nothing from the chain. If no owner signs alone, such as passkeys below the threshold, the
  * signature throws `Accounts.AccessKeyRequiredError`. A transaction of such a session throws it
  * before the node receives a fill, also through a standalone action, such as
  * `Actions.token.transferSync`. A prepare or an estimate of it still fills.
@@ -225,10 +221,7 @@ export declare namespace RetryClosedError {
  * before a signature that a verifier checks. `verifyHash`, `verifyMessage`, and `verifyTypedData`
  * take the user's `accessToken` for the app, and count a live access key's signature only
  * when the token names the access key. Each returns `false` for the zero address, which signs
- * nothing, as `verifySiweMessage` does for a message that names it. `Actions.account.signMessage`
- * and `signTypedData` of
- * `accounts/internal` sign as the owner explicitly, and that signature verifies before the
- * registration.
+ * nothing, as `verifySiweMessage` does for a message that names it.
  *
  * A transaction of an access key whose node fills its nonce, and that starts while another
  * transaction of the same account is in flight in the instance, takes an expiring nonce, as Viem's
@@ -259,9 +252,10 @@ export declare namespace RetryClosedError {
  * deletes the mark of each access key that leaves the instance's session, since the instance never
  * reads it again.
  *
- * `accessKey.revoke` and `accessKey.updateLimit`, and their `Sync` forms, change an access key
- * through Tempo ID with the account's owner, unless a call passes `account`, since the chain
- * refuses keychain changes from an access key.
+ * `accessKey.revoke` and `accessKey.updateLimit`, and their `Sync` forms, are Viem's own, and need
+ * the account's owner as `account`, since the chain refuses keychain changes from an access key.
+ * The `dialog` plugin's `revokeAccessKey` and `updateAccessKey` change the app's own access key on
+ * Tempo ID's approval page instead.
  *
  * On a page, a transaction of the session's access key that the node refuses for a low balance, a
  * spent limit, or an access key that the chain does not hold shows Tempo ID's screen that fixes it,
@@ -1572,86 +1566,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           configurable &&
           (account as Account.ConfigurableAccount).owners.length === 0
         )
-      }
-
-      /**
-       * Returns the access token of the instance's session for `accessKey` when the session holds
-       * it, on any chain, since Tempo ID revokes an app's own access key with that token for any app.
-       * Returns `undefined` for another access key, or without a session.
-       */
-      function ownAccessToken(
-        accessKey: AccessKey.revoke.Parameters['accessKey'],
-      ) {
-        const session = context.session.get()
-        if (!session) return undefined
-        const address =
-          typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
-        // A string comparison never throws, so a malformed address reaches Tempo ID, which refuses
-        // it with `invalid_field`.
-        const held = [session.accessKey, ...(session.accessKeys ?? [])].some(
-          (entry) =>
-            entry?.keyAuthorization.keyId.toLowerCase() ===
-            address.toLowerCase(),
-        )
-        return held ? () => accessToken(session) : undefined
-      }
-
-      /**
-       * Revokes `accessKey` with `fn`, given the access token of the session that holds it, and then
-       * drops the material of the session's access key that it revoked. The access key stays as
-       * data, as one that another app holds, so the next transaction rejects with
-       * `Accounts.AccessKeyRequiredError` before the node receives it, and the store keeps no private
-       * key that signs nothing. A {@link RevokedError}, for an access key that the chain holds
-       * revoked already, such as after a revocation on Tempo ID's connections page, drops it too.
-       */
-      async function revokeOwn<value>(
-        accessKey: AccessKey.revoke.Parameters['accessKey'],
-        fn: (
-          accessToken: (() => Promise<string | undefined>) | undefined,
-        ) => Promise<value>,
-      ) {
-        const result = await fn(ownAccessToken(accessKey)).catch(
-          async (error: unknown) => {
-            if (error instanceof RevokedError) await drop(accessKey)
-            throw error
-          },
-        )
-        await drop(accessKey)
-        return result
-      }
-
-      /**
-       * Drops the material of the session's access key `accessKey`, which the chain holds revoked,
-       * and keeps the access key as data.
-       */
-      async function drop(accessKey: AccessKey.revoke.Parameters['accessKey']) {
-        const session = context.session.get()
-        // A guest session holds no access key.
-        if (!session || Session.guest(session)) return
-        const address = (
-          typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
-        ).toLowerCase()
-        const strip = <entry extends Session.Any['accessKey']>(
-          entry: entry,
-        ) => {
-          if (!entry || entry.keyAuthorization.keyId.toLowerCase() !== address)
-            return entry
-          const { keyPair: _keyPair, privateKey: _privateKey, ...data } = entry
-          return data as entry
-        }
-        const accessKeys = session.accessKeys?.map(strip)
-        const next = {
-          ...session,
-          accessKey: strip(session.accessKey),
-          ...(accessKeys ? { accessKeys } : {}),
-        }
-        if (
-          next.accessKey === session.accessKey &&
-          accessKeys?.every((entry, i) => entry === session.accessKeys![i]) !==
-            false
-        )
-          return
-        await context.session.change({ update: true }).commit(next)
       }
 
       /**
@@ -3478,114 +3392,6 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 },
               }
             : {}),
-          /**
-           * Viem's `accessKey` actions that change an access key, through Tempo ID with the
-           * account's owner. Each returns what Viem's own action returns. They need the app's
-           * `tempo-id:sign` scope, and an access key that Tempo ID signed for the user. Only
-           * `revoke` and `revokeSync` of an access key that the instance's session holds, the
-           * app's own, need no scope: they send the session's access token to
-           * `POST /v1/access-keys/revoke`, for any app. On a page without a live access token,
-           * such as after a failed refresh, they send the session cookie, as for any other access
-           * key. Once Tempo ID revokes the session's own access key, or finds it revoked already,
-           * the session keeps it without its private key, so the store holds no material that
-           * signs nothing. As for an access
-           * key of another app, the next transaction rejects with
-           * `Accounts.AccessKeyRequiredError`, and on a page a `token.transfer` opens Tempo ID's
-           * payment page. An access key that the chain has not
-           * registered registers with the new limit. With an `account` in the parameters, such as
-           * the account's root key, each is Viem's own action.
-           *
-           * @throws {Accounts.RevokedError} For `revoke` and `revokeSync` without `account`, when
-           *   the chain holds the access key revoked already.
-           * @throws {Accounts.RequestError} When Tempo ID refuses the change, with one of these
-           *   `reason` values, which
-           *   [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
-           *   - `sign_not_permitted`: The page is not the page of a first-party app with the
-           *     `tempo-id:sign` scope, or `clientId` names another app. For `revoke` and
-           *     `revokeSync` of the session's own access key, only without a live access token.
-           *   - `invalid_token`: For `revoke` and `revokeSync` of the session's own access key,
-           *     the access token is expired or revoked.
-           *   - `invalid_dpop_proof`: For `revoke` and `revokeSync` of the session's own access
-           *     key, with a DPoP access token, the proof is missing, invalid, or replayed.
-           *   - `session_required`: The user is not signed in to Tempo ID.
-           *   - `unknown_key`: The user holds no live access key at the address on the account and
-           *     chain, or, for the session's own access key, none that Tempo ID signed for the app.
-           *   - `foreign_account`: The account is not the user's in the realms of the app that
-           *     `clientId` names.
-           *   - `webauthn_required`: No cloud wallet of the user owns the account on the chain. The
-           *     account's passkey changes the access key, on Tempo ID's approval page or its
-           *     permissions page.
-           *   - `invalid_field`: An address or the chain ID is malformed. For `updateLimit` and
-           *     `updateLimitSync`, also a revoked access key, with `field: "address"`, or a token
-           *     that the access key has no limit of, with `field` on that token.
-           *   - An [access key rule](https://github.com/tempoxyz/id/blob/main/docs/errors.md#access-key-rules),
-           *     for `updateLimit` and `updateLimitSync`, such as `invalid_recipients`, with `field`
-           *     on the scope, such as `scopes.0.recipients`.
-           *   - `access_key_changing`: For `updateLimit` and `updateLimitSync`, another request
-           *     changes the same limit of the access key. Retry after that request ends.
-           *   - `insufficient_balance`: The account cannot pay the network fee of the transaction,
-           *     and no sponsor pays it. A deposit to the account resolves it.
-           *   - `rate_limited`: The user exceeded the limit of account requests. Retry after
-           *     `Retry-After` seconds.
-           *   - `upstream_unavailable`: The chain or the cloud wallet's provider failed. Retry
-           *     later.
-           *   - `unexpected`: An unexpected failure. Retry the request.
-           *
-           * @example
-           * ```ts
-           * import { Accounts } from 'accounts'
-           * import { email, viem } from 'accounts/plugins'
-           * import { Addresses } from 'viem/tempo'
-           *
-           * const accounts = Accounts.create({ plugins: [email(), viem()] })
-           *
-           * await accounts.accessKey.updateLimitSync({
-           *   accessKey,
-           *   limit: 5_000_000n,
-           *   token: Addresses.ousd,
-           * })
-           * const { receipt } = await accounts.accessKey.revokeSync({ accessKey })
-           * ```
-           */
-          accessKey: {
-            // A fixed session's access key is no access key of the instance's session.
-            revoke: async (parameters: AccessKey.revoke.Parameters) => {
-              const AccessKey = await import('../internal/viem/AccessKey.js')
-              return session
-                ? AccessKey.revoke(client as never, { config, parameters })
-                : revokeOwn(parameters.accessKey, (accessToken) =>
-                    AccessKey.revoke(client as never, {
-                      accessToken,
-                      config,
-                      parameters,
-                    }),
-                  )
-            },
-            revokeSync: async (parameters: AccessKey.revoke.Parameters) => {
-              const AccessKey = await import('../internal/viem/AccessKey.js')
-              return session
-                ? AccessKey.revokeSync(client as never, { config, parameters })
-                : revokeOwn(parameters.accessKey, (accessToken) =>
-                    AccessKey.revokeSync(client as never, {
-                      accessToken,
-                      config,
-                      parameters,
-                    }),
-                  )
-            },
-            updateLimit: async (parameters: AccessKey.updateLimit.Parameters) =>
-              (await import('../internal/viem/AccessKey.js')).updateLimit(
-                client as never,
-                { config, parameters },
-              ),
-            updateLimitSync: async (
-              parameters: AccessKey.updateLimit.Parameters,
-            ) =>
-              (await import('../internal/viem/AccessKey.js')).updateLimitSync(
-                client as never,
-                { config, parameters },
-              ),
-          },
         })) as viem.Client
         // Outside a page, Viem wraps the refusal of `refuse` or `expiring` in its own error, so each
         // transaction rejects with the instance's error among its causes, which the wrap surfaces.
@@ -4359,8 +4165,7 @@ export declare namespace viem {
    * never receives it. The client takes the transaction's error from the causes of Viem's error.
    * The transaction's rejection then starts a read of the session, which empties the expired session
    * and revokes its refresh token, so the status changes to `signedOut`. Reads and the owner's
-   * signatures stay until that read. After it, `accessKey` changes that Tempo ID sends reject with
-   * `Accounts.SignedOutError`, and send nothing.
+   * signatures stay until that read.
    *
    * @throws {Error} When `chainId`, or the instance's `chainId`, is not a Tempo chain and its
    *   options name no `chain`. The chain's definition, returned as `chain`, resolves it.
@@ -4372,27 +4177,9 @@ export declare namespace viem {
    *   session, and, outside a page, for a transaction of an expired access key that this app holds
    *   on the client's chain. Before the instance reads its saved session, the message names
    *   `session.get`, which restores it.
-   * @throws {Accounts.ChainUnavailableError} When the account's owner signs on a chain that Tempo
-   *   ID does not list.
    * @throws {RetryAccountError} For a transaction whose retry signed in for a new access key, when
    *   the sign-in returned another user or Tempo Account.
    * @throws {RetryClosedError} For a transaction whose retry the user ended.
-   * @throws {Accounts.RequestError} When Tempo ID refuses a signature of `signMessage` or
-   *   `signTypedData`, with one of these `reason` values, which
-   *   [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
-   *   - `sign_not_permitted`: The page is not the page of a first-party app with the
-   *     `tempo-id:sign` scope, or `clientId` names another app.
-   *   - `session_required`: The user is not signed in to Tempo ID.
-   *   - `configurable_accounts_disabled`: The chain's accounts are not configurable.
-   *   - `foreign_account`: The account is not the user's in the app's realms.
-   *   - `webauthn_required`: No cloud wallet of the user owns the account on the chain. The
-   *     account's passkey signs.
-   *   - `config_conflict`: The chain holds a configuration that Tempo ID did not send.
-   *   - `invalid_field`: `message` is empty or too long, or `account` is not an address.
-   *   - `rate_limited`: The user exceeded the limit of account requests. Retry after `Retry-After`
-   *     seconds.
-   *   - `upstream_unavailable`: The chain or the cloud wallet's provider failed. Retry later.
-   *   - `unexpected`: An unexpected failure. Retry the request.
    *
    * @example
    * ```ts
