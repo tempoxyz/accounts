@@ -33,7 +33,10 @@ import * as Session from '../Session.js'
  * `everywhere`, since the logout sends the app's cookies, not the browser's. The plugin then sets a
  * flag at the start of `signOut`, in the instance's `store`. The next `signIn` requests
  * `prompt=login`, so Tempo ID shows its sign-in page before it returns to the app. A sign-in
- * without a sign-out before it reuses the browser's session. Each sign-in sends the email of the
+ * without a sign-out before it reuses the browser's session. Each sign-out writes a flag of its own.
+ * A sign-in removes the flag only in one atomic step: with the store's `update`, or in IndexedDB,
+ * the default store in a browser. On any other store, it keeps the flag and stores the flag that it
+ * answered, so a later sign-in sends `prompt=login` only for a flag that no sign-in answered. Each sign-in sends the email of the
  * last signed-in user as `login_hint`, so once the browser's Tempo ID session expires, the sign-in
  * page holds the user's address. The `store` keeps the email after the session expires, and
  * `signOut` removes it. A sign-in's `loginHint` comes before it.
@@ -192,10 +195,12 @@ export function redirect(options: redirect.Options = {}) {
          *
          * With a `Request`, a server answers a page request before the page renders. It returns a
          * `302` response for a top-level `GET` of a document without Tempo ID's hint cookies, and
-         * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. For
-         * a Tempo ID with a site proxy, the response goes straight to the site's sign-in page, and
-         * keeps the handoff's state in a cookie of the page's own host. Only a server under Tempo
-         * ID's account hint domain, such as `tempo.xyz`, receives the hint cookies.
+         * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. The
+         * response goes to the session handoff on Tempo ID's origin, as the page's call does. Tempo
+         * ID's finish then opens a step that waits, such as a wallet upgrade, before the page loads.
+         * A cookie of the page's own host marks the sign-in, so the page signs in past an earlier
+         * sign-out of the app. Only a server under Tempo ID's account hint domain, such as
+         * `tempo.xyz`, receives the hint cookies.
          *
          * Without a `Request`, the page leaves with `location.replace`. Call it only for a browser
          * without a Tempo ID session, such as after an authorization that returned `undefined`.
@@ -552,7 +557,7 @@ export function redirect(options: redirect.Options = {}) {
           // opens without waiting for its revocation and logout, and asks for `prompt=login`.
           const ended = context.session.ended()
           const landed = written.get(context.config)
-          const [loginHint, flag, failure] = await Promise.all([
+          const [loginHint, flag, failure, answeredFlag] = await Promise.all([
             hint(),
             store?.getItem(signedOutKey(context.config)).then(
               (value) => ({ value }),
@@ -562,6 +567,15 @@ export function redirect(options: redirect.Options = {}) {
               () => undefined,
               (error: unknown) => ({ error }),
             ),
+            // Only a store without an atomic removal holds an answer. A failed read shows no answer,
+            // so the sign-in still sends `prompt=login`.
+            store &&
+            !store.update &&
+            !DefaultStore.indexedDbOf(context.config.store)
+              ? store
+                  .getItem(answeredKey(context.config))
+                  .catch(() => undefined)
+              : undefined,
           ])
           // A store that fails the reads of two entries, such as `Store.file` on a file without valid
           // JSON, fails the save of the session too, so the sign-in rejects before the user signs in.
@@ -579,7 +593,12 @@ export function redirect(options: redirect.Options = {}) {
             if (change.overtaken()) throw new SupersededError()
             await change.fail(failure.error)
           }
-          const stored = flag && 'value' in flag ? flag.value : undefined
+          // On a store without an atomic removal, a sign-in keeps the flag and stores the flag that
+          // it answered, so only a flag that no sign-in answered asks for a new login.
+          const stored =
+            flag && 'value' in flag && flag.value !== answeredFlag
+              ? flag.value
+              : undefined
           // `ended` resolves at once without a sign-out, so it settles before the reads, and the
           // race returns its value. A pending `ended` loses the race to `true`.
           const ending = await Promise.race([ended, Promise.resolve(true)])
@@ -652,30 +671,35 @@ export function redirect(options: redirect.Options = {}) {
           if (!signedOut) return session
           await (async () => {
             const key = signedOutKey(context.config)
-            // A store whose `update` is one conditional write, such as `Store.postgres`, removes the flag
-            // only while it holds the read value, so another instance's newer flag stays. A sign-out of
-            // this instance since the read keeps its flag on any store, also where `update` reads and
-            // writes in two calls, such as `Store.redis` on a cluster.
+            // The flag is removed only while it holds the value that this sign-in read, so another
+            // instance's newer flag stays. A sign-out of this instance since the read keeps its flag on
+            // any store, also where `update` reads and writes in two calls, such as `Store.redis` on
+            // a cluster.
+            const answered = (current: unknown) =>
+              current != null &&
+              (current === stored || current === own) &&
+              (signOuts.get(context.config) ?? 0) === started
+            // A store whose `update` is one conditional write, such as `Store.postgres`.
             if (store?.update) {
               await store.update(key, (current) => ({
                 result: undefined,
-                value:
-                  current != null &&
-                  (current === stored || current === own) &&
-                  (signOuts.get(context.config) ?? 0) === started
-                    ? undefined
-                    : current,
+                value: answered(current) ? undefined : current,
               }))
               return
             }
-            const current = await store?.getItem(key)
-            if (current == null) return
-            if (current !== stored && current !== own) return
-            // A sign-out of this instance during the read writes a newer flag, which stays. Without
-            // `update`, the store has no atomic removal, so another instance's sign-out at this moment
-            // can still lose its flag.
-            if ((signOuts.get(context.config) ?? 0) !== started) return
-            await store?.removeItem(key)
+            // IndexedDB, the default store in a browser, deletes in the transaction of its read,
+            // which every tab's write of the flag waits for.
+            const indexedDb = DefaultStore.indexedDbOf(context.config.store)
+            if (indexedDb) return await indexedDb.removeIf(key, answered)
+            // Any other store has no atomic removal: a read and a removal would drop a flag that
+            // another instance's sign-out wrote between them, and a later sign-in would reuse the
+            // browser's Tempo ID session of the previous user. The flag stays, and the sign-in stores
+            // the flag that it answered under a key of its own. A newer flag differs from it, so its
+            // sign-in still asks for a new login, and a lost write of the answer only asks again.
+            if (!store) return
+            const current = await store.getItem(key)
+            if (answered(current))
+              await store.setItem(answeredKey(context.config), current)
           })().catch(() => undefined)
           return session
         },
@@ -1020,6 +1044,14 @@ function hintKey(config: Plugin.Context['config']) {
  */
 function signedOutKey(config: Plugin.Context['config']) {
   return `tempo-id:signed-out:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
+}
+
+/**
+ * Returns the store's key of the last sign-out flag that a sign-in answered, on a store without an
+ * atomic removal of the flag.
+ */
+function answeredKey(config: Plugin.Context['config']) {
+  return `tempo-id:signed-out-answered:${JSON.stringify([new URL(config.url).origin, config.clientId])}`
 }
 
 /** The results and failures of `Actions.redirect.complete` that an instance applied, of every instance on the page. */

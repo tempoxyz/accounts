@@ -1,14 +1,13 @@
 /**
  * The sign-in of a first-party app's page on Tempo ID's site, such as `wallet.tempo.xyz` for
- * `id.tempo.xyz`. A signed-out page leaves for the site proxy's sign-in page, such as
- * `tempo.com/login`, with the state of a session handoff. After the sign-in, Tempo ID returns to the
+ * `id.tempo.xyz`. A signed-out page leaves for the session handoff on Tempo ID's origin, which keeps
+ * the handoff's state and loads the site proxy's sign-in page, such as `tempo.com/login`. After the
+ * sign-in, Tempo ID's finish opens a step that waits, such as a wallet upgrade, then returns to the
  * page, which authorizes through the session with no code to redeem.
  *
- * A server starts the handoff itself: it keeps the state in a cookie on the page's own host, and sends
- * its digest to the sign-in page. So the browser loads the site's sign-in page with no redirect
- * through Tempo ID. Tempo ID's finish keeps the session pending, and the page's authorization sends
- * the state to take it. A page's script starts at Tempo ID's handoff instead, which sets the state on
- * its own origin. Tempo ID returns only to a page of an enabled first-party app's origin.
+ * A server also keeps a state in a cookie on the page's own host, which marks the sign-in that the
+ * page started. The page's authorization sends it, and takes a session that Tempo ID's finish kept
+ * pending for that state. Tempo ID returns only to a page of an enabled first-party app's origin.
  * @module
  */
 import { Base64, Bytes, Hash } from 'ox'
@@ -17,13 +16,11 @@ import * as BackendCookie from './BackendCookie.js'
 /** The Tempo ID that a call without `url` signs in at. */
 const defaultUrl = 'https://id.tempo.xyz'
 
-/** The site proxy's sign-in page of each Tempo ID that has one, by the Tempo ID's host and port. */
-const sites: Readonly<Record<string, string>> = {
-  'id.tempo.xyz': 'https://tempo.com/login',
-}
-
-/** Seconds that a handoff's state lasts, as Tempo ID's own state does. */
+/** Seconds that the page's state cookie lasts, as Tempo ID's own handoff state does. */
 const stateLifetime = 60 * 60
+
+/** The host and port of each Tempo ID with a site proxy, whose sign-in runs on the site's page. */
+const sites: ReadonlySet<string> = new Set(['id.tempo.xyz'])
 
 /**
  * The response header that names the page on Tempo ID where a session that the authorization took
@@ -59,12 +56,13 @@ export function hinted(cookie: string) {
 
 /**
  * Returns a `302` response to Tempo ID's sign-in for a page request without Tempo ID's hint cookies,
- * and `undefined` for any other request. For a Tempo ID with a site proxy, such as `id.tempo.xyz`,
- * the response goes straight to the site's sign-in page with the digest of a new state, and keeps
- * the state in `__Host-tempo-id-login.<slot>`, a cookie of the page's own host. Tempo ID keeps the
- * session pending until the page's authorization sends the state. A host holds at most eight such
- * cookies. A `returnTo` on another host could not send the state, so it goes through the handoff on
- * Tempo ID's origin instead. A server returns it in place of a signed-out page, so the browser
+ * and `undefined` for any other request. The response goes to the session handoff on Tempo ID's
+ * origin, which keeps the handoff's state there and loads the site proxy's sign-in page, such as
+ * `tempo.com/login`. After the sign-in, Tempo ID's finish opens a step that waits, such as a wallet
+ * upgrade, then returns to the page with a session. For a Tempo ID with a site proxy, it also sets
+ * `__Host-tempo-id-login.<slot>`, a cookie of the page's own host, which marks the sign-in that the
+ * page started, so the page's restore authorizes past an earlier sign-out of the app. A host holds
+ * at most eight such cookies. A server returns it in place of a signed-out page, so the browser
  * loads no page that only leaves. The hint cookies, `tempo-id-signed-in` and
  * `tempo-id-account`, mark a browser with a Tempo ID session, and Tempo ID sets them on its account
  * hint domain, such as `tempo.xyz`. So only a server under that domain calls it.
@@ -101,13 +99,11 @@ export function redirect(request: Request, options: redirect.Options = {}) {
     return undefined
   const cookie = request.headers.get('cookie') ?? ''
   if (hinted(cookie)) return undefined
-  // Tempo ID's finish returns to the page from another origin, with a pending session that the
-  // page's authorization takes with its state. A typed URL or the app's own link starts a new
-  // handoff, so an unfinished or stale state never keeps a page signed out.
+  // Tempo ID's finish returns to the page from another origin, signed in, or with a pending session
+  // that the page's authorization takes with its state. A typed URL or the app's own link starts a
+  // new handoff, so an unfinished or stale state never keeps a page signed out.
   // Only a Tempo ID with a site takes the state, as `header` sends it to no other.
-  const site = Object.hasOwn(sites, issuer.host)
-    ? sites[issuer.host]
-    : undefined
+  const site = sites.has(issuer.host)
   const fetched = request.headers.get('sec-fetch-site')
   if (
     site &&
@@ -116,15 +112,18 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   )
     return undefined
 
+  // The handoff starts on Tempo ID's origin, which keeps its state there. Tempo ID's finish then
+  // proves the browser itself, so it opens a step that waits, such as a wallet upgrade, before the
+  // page loads.
   const returnTo = options.returnTo ?? request.url
-  // Only the page's own host reads the state, so a page on another host returns through the
-  // handoff on Tempo ID's origin, which keeps the state there.
+  const location = url({ returnTo, url: options.url })
+  // The page's own state cookie marks the sign-in that the page started, as the page's call clears
+  // the signed-out mark. So the page's restore authorizes past an earlier sign-out of the app, and
+  // a stale return without a hint cookie renders the page instead of a loop. Only the page's own
+  // host reads it.
   if (!site || URL.parse(returnTo)?.origin !== page.origin)
     return new Response(null, {
-      headers: {
-        'cache-control': 'no-store',
-        location: url({ returnTo, url: options.url }),
-      },
+      headers: { 'cache-control': 'no-store', location },
       status: 302,
     })
 
@@ -135,14 +134,10 @@ export function redirect(request: Request, options: redirect.Options = {}) {
     url: true,
   })
   const digest = Hash.sha256(Bytes.fromString(state), { as: 'Hex' }).slice(2)
-  const location = new URL(site)
-  location.searchParams.set('return_to', returnTo)
-  // The page carries the state's digest, never the state itself.
-  location.searchParams.set('handoff', digest)
   return new Response(null, {
     headers: {
       'cache-control': 'no-store',
-      location: location.href,
+      location,
       'set-cookie': `${BackendCookie.login}.${Number.parseInt(digest.slice(0, 2), 16) % BackendCookie.loginSlots}=${state}; Path=/; Max-Age=${stateLifetime}; Secure; SameSite=Lax`,
     },
     status: 302,
@@ -201,7 +196,7 @@ export declare namespace forget {
  */
 function sited(url: string) {
   try {
-    return Object.hasOwn(sites, new URL(url).host)
+    return sites.has(new URL(url).host)
   } catch {
     return false
   }
