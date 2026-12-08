@@ -68,7 +68,7 @@ describe('redirect', () => {
       {
         "foreign": 302,
         "hinted": undefined,
-        "location": "https://tempo.com/login",
+        "location": "https://id.tempo.xyz/i/session/handoff",
         "page": "TypeError: Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with \`redirect.signIn\` and \`open\`.",
         "returnTo": "https://wallet.tempo.xyz/activity",
         "status": 302,

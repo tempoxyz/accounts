@@ -192,10 +192,11 @@ export function redirect(options: redirect.Options = {}) {
          *
          * With a `Request`, a server answers a page request before the page renders. It returns a
          * `302` response for a top-level `GET` of a document without Tempo ID's hint cookies, and
-         * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. For
-         * a Tempo ID with a site proxy, the response goes straight to the site's sign-in page, and
-         * keeps the handoff's state in a cookie of the page's own host. Only a server under Tempo
-         * ID's account hint domain, such as `tempo.xyz`, receives the hint cookies.
+         * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. The
+         * response goes to the session handoff on Tempo ID's origin, as the page's call does. Tempo
+         * ID's finish then opens a step that waits, such as a wallet upgrade, before the page loads.
+         * Only a server under Tempo ID's account hint domain, such as `tempo.xyz`, receives the hint
+         * cookies.
          *
          * Without a `Request`, the page leaves with `location.replace`. Call it only for a browser
          * without a Tempo ID session, such as after an authorization that returned `undefined`.
