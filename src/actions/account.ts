@@ -2678,9 +2678,14 @@ export declare namespace Connection {
   /** A connection as Tempo ID's response holds it. */
   type Response = Omit<Connection, 'accessKeys'> & {
     /** The live access keys, with their times in Unix seconds. */
-    accessKeys: readonly (Omit<AccessKey, 'createdAt' | 'expiresAt'> & {
+    accessKeys: readonly (Omit<
+      AccessKey,
+      'createdAt' | 'device' | 'expiresAt'
+    > & {
       /** When Tempo ID signed the access key, in Unix seconds. */
       createdAt: number
+      /** The device grant's name. Absent from a Tempo ID that does not record it. */
+      device?: string | null | undefined
       /** What the access key may do, of which the package reads the expiry. */
       description: {
         /** When the access key expires, in Unix seconds. */
@@ -2698,7 +2703,7 @@ function toConnection(body: Connection.Response): Connection {
       address: entry.address,
       chainId: entry.chainId,
       createdAt: entry.createdAt * 1000,
-      device: entry.device,
+      device: entry.device ?? null,
       expiresAt: entry.description.expiry * 1000,
       holder: entry.holder,
     })),
