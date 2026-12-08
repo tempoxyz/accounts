@@ -166,11 +166,12 @@ describe('Actions.account.link', () => {
 
     const error = (await AccountActions.link(auth, {
       accessToken: 'token',
-      address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
-      chainId: 4217,
-      signMessage: (message) => {
-        signed.push(message)
-        return Promise.resolve('0x')
+      account: {
+        address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        signMessage: (options) => {
+          signed.push(String(options.message))
+          return Promise.resolve('0x')
+        },
       },
       userId: 'user_test',
     }).catch((error: unknown) => error)) as Accounts.RequestError

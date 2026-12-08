@@ -9,6 +9,7 @@ import { Address, Base64, Bytes, Hex } from 'ox'
 import type { Authentication, Types } from 'ox/webauthn'
 import {
   formatTransactionReceipt,
+  type LocalAccount,
   type RpcTransactionReceipt,
   type TransactionReceipt,
   type TypedData,
@@ -475,7 +476,7 @@ export declare namespace get {
 /**
  * Links a wallet that the app holds for the user, such as an embedded Privy wallet, to the user of
  * `accessToken`, at `POST /v1/account/link`. The action builds a Sign-In with Ethereum message that
- * names Tempo ID, the user, the app, and `realm`, and `signMessage` signs it with the wallet. Tempo
+ * names Tempo ID, the user, the app, and `realm`, and `account` signs it with the wallet. Tempo
  * ID stores only the wallet's address, which becomes one of the user's Tempo Accounts. Tempo ID
  * then signs nothing for that account: only the app signs for it. Only a first-party app links.
  *
@@ -490,15 +491,15 @@ export declare namespace get {
  *   - `invalid_token`: The access token is expired or revoked, or it belongs to a third-party app.
  *   - `wallet_link_expired`: The device clock runs more than a minute ahead or behind. Link again.
  *   - `wallet_linked`: Another user holds the wallet, or the user holds another one in `realm`.
- *   - `wallet_signature_rejected`: `signMessage` signed with another wallet than `address`.
+ *   - `wallet_signature_rejected`: `account` signed with another key than its address.
  *
  * @example
  * ```ts
+ * import { privateKeyToAccount } from 'viem/accounts'
+ *
  * const account = await Actions.account.link(auth, {
  *   accessToken,
- *   address: wallet.address,
- *   chainId: 4217,
- *   signMessage: (message) => wallet.signMessage({ message }),
+ *   account: privateKeyToAccount(privateKey),
  *   userId,
  * })
  * ```
@@ -516,7 +517,14 @@ export async function link(
       reason: 'rejected',
       status: 400,
     })
-  const { accessToken, address, chainId, realm = 'default', userId } = options
+  const {
+    accessToken,
+    account,
+    chainId = auth.chainId,
+    realm = 'default',
+    userId,
+  } = options
+  const { address } = account
   const path = '/v1/account/link'
   const issuer = new URL(auth.url)
   const resource = new URL(path, issuer)
@@ -537,7 +545,7 @@ export async function link(
     uri: issuer.origin,
     version: '1',
   })
-  const signature = await options.signMessage(message)
+  const signature = await account.signMessage({ message })
 
   // A request without a response, such as offline, throws `server_error` with status 0.
   const offline = Api.answered(auth, {
@@ -562,14 +570,18 @@ export declare namespace link {
   type Options = {
     /** The app's access token for Tempo ID, from a sign-in or refresh. */
     accessToken: string
-    /** The wallet's address. */
-    address: `0x${string}`
-    /** The chain that the message names, a chain of `GET /v1/chains`, such as 4217. */
-    chainId: number
+    /**
+     * The wallet, as a Viem account that signs messages with EIP-191 `personal_sign`, such as
+     * `privateKeyToAccount`, or an embedded wallet through `toAccount`.
+     */
+    account: Pick<LocalAccount, 'address' | 'signMessage'>
+    /**
+     * The chain that the message names, a chain of `GET /v1/chains`, such as 4217. Defaults to the
+     * instance's `chainId`.
+     */
+    chainId?: number | undefined
     /** The realm of the wallet's Tempo Account, which the app reaches. Defaults to `default`. */
     realm?: string | undefined
-    /** Signs the message with the wallet, as EIP-191 `personal_sign` does. */
-    signMessage: (message: string) => Promise<`0x${string}`>
     /** The user's ID, the `sub` claim of `accessToken`. */
     userId: string
   }
