@@ -69,7 +69,7 @@ describe('Login.redirect', () => {
     const request = new Request('https://wallet.tempo.xyz/activity?tab=1', {
       headers: navigation,
     })
-    // An earlier version kept the handoff's state in a cookie of the page's own host.
+    // A state cookie of the page's own host, which an unfinished sign-in left.
     const state = 'A'.repeat(43)
     const pair = `__Host-tempo-id-login.3=${state}`
 

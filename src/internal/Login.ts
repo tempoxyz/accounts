@@ -6,9 +6,8 @@
  * page, which authorizes through the session with no code to redeem.
  *
  * A server also keeps a state in a cookie on the page's own host, which marks the sign-in that the
- * page started. The page's authorization sends it, which takes the pending session of a handoff
- * that an earlier version started at the site's sign-in page. Tempo ID returns only to a page of an
- * enabled first-party app's origin.
+ * page started. The page's authorization sends it, and takes a session that Tempo ID's finish kept
+ * pending for that state. Tempo ID returns only to a page of an enabled first-party app's origin.
  * @module
  */
 import { Base64, Bytes, Hash } from 'ox'
@@ -101,9 +100,8 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   const cookie = request.headers.get('cookie') ?? ''
   if (hinted(cookie)) return undefined
   // Tempo ID's finish returns to the page from another origin, signed in, or with a pending session
-  // of an earlier version's handoff that the page's authorization takes with its state. A typed URL
-  // or the app's own link starts a new handoff, so an unfinished or stale state never keeps a page
-  // signed out.
+  // that the page's authorization takes with its state. A typed URL or the app's own link starts a
+  // new handoff, so an unfinished or stale state never keeps a page signed out.
   // Only a Tempo ID with a site takes the state, as `header` sends it to no other.
   const site = sites.has(issuer.host)
   const fetched = request.headers.get('sec-fetch-site')
@@ -128,6 +126,7 @@ export function redirect(request: Request, options: redirect.Options = {}) {
       headers: { 'cache-control': 'no-store', location },
       status: 302,
     })
+
   // Each state takes one of a few cookie slots, picked by its digest, so concurrent sign-ins, such
   // as one per tab, rarely overwrite another's, and the cookies stay bounded.
   const state = Base64.fromBytes(crypto.getRandomValues(new Uint8Array(32)), {
