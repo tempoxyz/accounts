@@ -175,10 +175,14 @@ export function redirect(options: redirect.Options = {}) {
           throw new TypeError(
             'Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with `redirect.signIn` and `open`.',
           )
-        const url = Login.url({
-          returnTo: request?.returnTo ?? window.location.href,
-          url: context.config.url,
-        })
+        // The sign-in page of a logout's handoff skips the handoff's redirect. Only the page leaves
+        // for it, so a server's response always starts its own handoff.
+        const url =
+          request?.signInUrl ??
+          Login.url({
+            returnTo: request?.returnTo ?? window.location.href,
+            url: context.config.url,
+          })
         // The page returns with no state of its own host, so a signed-out mark of an earlier
         // sign-out of the app would keep it signed out. The call is a sign-in, so the mark goes
         // first. The write never rejects.
@@ -966,6 +970,12 @@ export declare namespace redirect {
        * origin. Defaults to the request's URL, or the page's.
        */
       returnTo?: string | undefined
+      /**
+       * The sign-in page that `signOut` with `returnTo` resolved with, whose session handoff the
+       * logout started. The page leaves for it in place of a new handoff, which saves a redirect.
+       * A server's response ignores it. Absent, the sign-in starts a new handoff.
+       */
+      signInUrl?: string | undefined
     }
   }
 
