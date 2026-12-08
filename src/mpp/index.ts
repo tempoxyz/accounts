@@ -796,6 +796,13 @@ export function mpp(options: mpp.Options = {}) {
             type: parameters.keyType,
             witness: parameters.witness,
           },
+          // mppx reads only the key authorization, so the request names no resource and asks for no
+          // refresh token, which nothing would keep or revoke.
+          resource: [],
+          scope: context.config.scope
+            .split(' ')
+            .filter((entry) => entry !== 'offline_access')
+            .join(' '),
         })
         // mppx refuses a configurable signature with a generic error, so the payer names the fault.
         const { signature } = KeyAuthorization.fromRpc(
