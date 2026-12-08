@@ -11,7 +11,6 @@ import {
   type RpcTransactionReceipt,
   type TransactionReceipt,
 } from 'viem'
-import { createSiweMessage } from 'viem/siwe'
 import {
   type ActorRefFrom,
   assertEvent,
@@ -32,7 +31,6 @@ import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Callback from '../internal/Callback.js'
-import * as ClientId from '../internal/ClientId.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Payment from '../internal/PaymentFields.js'
 import * as Popup from '../internal/Popup.js'
@@ -414,135 +412,6 @@ export declare namespace get {
 
   /** The account, or `undefined` when the user has none in the app's realms. */
   type ReturnType = TempoAccount | undefined
-}
-
-/**
- * Links a wallet that the app holds for the user, such as an embedded Privy wallet, to the user of
- * `accessToken`, at `POST /v1/account/link`. The wallet signs `message`, from {@link linkMessage},
- * with EIP-191 `personal_sign`. Tempo ID stores only the wallet's address, which becomes one of the
- * user's Tempo Accounts. Tempo ID then signs nothing for that account: only the app signs for it.
- * Only a first-party app with the `tempo-id:link` scope links.
- *
- * @throws {Accounts.RequestError} With `server_error` and status 0, when the link receives no
- *   response, such as offline. `cause` holds the platform's error. Link again.
- * @throws {Accounts.RequestError} When Tempo ID refuses the link, with one of these `reason`
- *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
- *   - `invalid_field`: A part of the message breaks a rule, such as a `realm` that the app does not
- *     reach. `field` names it, such as `message.resources`.
- *   - `invalid_token`: The access token is expired or revoked, or it belongs to a third-party app.
- *   - `wallet_link_expired`: The message is older than 5 minutes, or another link spent its nonce.
- *     Sign a new message.
- *   - `wallet_link_not_permitted`: The app does not hold the `tempo-id:link` scope.
- *   - `wallet_linked`: Another user holds the wallet or linked it first, or the user holds another
- *     one in the realm.
- *   - `wallet_signature_rejected`: Another key than the message's address signed it.
- *
- * @example
- * ```ts
- * const message = Actions.account.linkMessage(auth, { address: wallet.address, userId })
- * const account = await Actions.account.link(auth, {
- *   accessToken,
- *   message,
- *   signature: await wallet.signMessage({ message }),
- * })
- * ```
- */
-export async function link(
-  auth: Config,
-  options: link.Options,
-): Promise<TempoAccount> {
-  const { accessToken, message, signature } = options
-  const path = '/v1/account/link'
-  // A request without a response, such as offline, throws `server_error` with status 0.
-  const offline = Api.answered(auth, {
-    message:
-      'The wallet link received no response. Check the connection, and link again.',
-  })
-  const body = await Api.json<{ account: Api.TempoAccountResponse }>(
-    await Api.post(offline, path, {
-      credentials: 'omit',
-      headers: await Api.tokenHeaders(auth, {
-        accessToken,
-        method: 'POST',
-        url: new URL(path, auth.url),
-      }),
-      json: { client_id: auth.clientId, message, signature },
-    }),
-  )
-  return ApiAccount.tempoAccount(body.account)
-}
-
-export declare namespace link {
-  type Options = {
-    /** The app's access token for Tempo ID, from a sign-in or refresh. */
-    accessToken: string
-    /** The link message, from {@link linkMessage}. It expires 5 minutes after its creation. */
-    message: string
-    /** The wallet's EIP-191 `personal_sign` signature of `message`. */
-    signature: `0x${string}`
-  }
-}
-
-/**
- * Returns the Sign-In with Ethereum message (EIP-4361) that the wallet `address` signs to link to
- * the user `userId` through {@link link}. The message names Tempo ID, the user, the app, and
- * `realm`, with a random nonce. It expires after 5 minutes. Only a first-party app links, so the
- * action refuses a third-party client ID before any wallet signs.
- *
- * @throws {Accounts.RequestError} With `invalid_request`, status 400, and the reason `rejected`, for
- *   a third-party client ID.
- *
- * @example
- * ```ts
- * const message = Actions.account.linkMessage(auth, { address: wallet.address, userId })
- * ```
- */
-export function linkMessage(auth: Config, options: linkMessage.Options) {
-  // Tempo ID links only for a first-party app, so a third-party app's wallet never signs.
-  if (ClientId.thirdParty(auth.clientId))
-    throw new RequestError({
-      code: 'invalid_request',
-      message:
-        'Wallet link refused: the client ID names a third-party app. Link with the client ID of a first-party registration.',
-      reason: 'rejected',
-      status: 400,
-    })
-  const { address, chainId = auth.chainId, realm = 'default', userId } = options
-  const issuer = new URL(auth.url)
-  const resource = new URL('/v1/account/link', issuer)
-  resource.searchParams.set('client_id', auth.clientId)
-  resource.searchParams.set('realm', realm)
-  const issuedAt = new Date()
-  return createSiweMessage({
-    address,
-    chainId,
-    domain: issuer.host,
-    expirationTime: new Date(issuedAt.getTime() + 5 * 60 * 1000),
-    issuedAt,
-    // Viem's `generateSiweNonce` draws from `Math.random`, so the nonce comes from the CSPRNG.
-    nonce: Hex.random(16).slice(2),
-    requestId: userId,
-    resources: [resource.href],
-    statement: 'Link this wallet to my Tempo ID account.',
-    uri: issuer.origin,
-    version: '1',
-  })
-}
-
-export declare namespace linkMessage {
-  type Options = {
-    /** The wallet's address. */
-    address: `0x${string}`
-    /**
-     * The chain that the message names, a chain of `GET /v1/chains`, such as 4217. Defaults to the
-     * configuration's `chainId`.
-     */
-    chainId?: number | undefined
-    /** The realm of the wallet's Tempo Account, which the app reaches. Defaults to `default`. */
-    realm?: string | undefined
-    /** The user's ID, the `sub` claim of the app's access token. */
-    userId: string
-  }
 }
 
 /**

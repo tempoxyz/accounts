@@ -156,67 +156,6 @@ describe('Actions.account.get', () => {
   })
 })
 
-describe('Actions.account.linkMessage', () => {
-  test('names Tempo ID, the user, the app, the realm, and the chain, and throws `rejected` for a third-party app', () => {
-    const auth = Accounts.from({
-      chain: 42431,
-      clientId: 'tempo-cash',
-      url: 'https://id.tempo.xyz',
-    })
-    const thirdParty = Accounts.from({
-      clientId: 'https://app.example.com',
-      url: 'https://id.tempo.xyz',
-    })
-    const address = '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326'
-
-    const message = AccountActions.linkMessage(auth, {
-      address,
-      realm: 'cash',
-      userId: 'user_test',
-    })
-    const error = (() => {
-      try {
-        AccountActions.linkMessage(thirdParty, { address, userId: 'user_test' })
-        return undefined
-      } catch (error) {
-        return error as Accounts.RequestError
-      }
-    })()
-
-    expect(
-      message
-        .replace(/Nonce: \w+/, 'Nonce: <nonce>')
-        .replace(/(Issued At|Expiration Time): .+/g, '$1: <time>'),
-    ).toMatchInlineSnapshot(`
-      "id.tempo.xyz wants you to sign in with your Ethereum account:
-      0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326
-
-      Link this wallet to my Tempo ID account.
-
-      URI: https://id.tempo.xyz
-      Version: 1
-      Chain ID: 42431
-      Nonce: <nonce>
-      Issued At: <time>
-      Expiration Time: <time>
-      Request ID: user_test
-      Resources:
-      - https://id.tempo.xyz/v1/account/link?client_id=tempo-cash&realm=cash"
-    `)
-    expect({
-      error,
-      reason: error?.reason,
-      status: error?.status,
-    }).toMatchInlineSnapshot(`
-      {
-        "error": [Accounts.RequestError: Wallet link refused: the client ID names a third-party app. Link with the client ID of a first-party registration.],
-        "reason": "rejected",
-        "status": 400,
-      }
-    `)
-  })
-})
-
 describe('Actions.account.PageRequiredError', () => {
   test("names the access key's limits and expiry for a payment page that the access key's scopes allow", () => {
     const error = new AccountActions.PageRequiredError({ payment: true })

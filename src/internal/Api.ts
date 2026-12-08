@@ -1063,6 +1063,8 @@ export type TokenResponse = {
   key_authorization?: KeyAuthorization.Rpc | undefined
   /** Exchanges for new tokens through `Actions.refresh`. It rotates on every refresh. */
   refresh_token?: string | undefined
+  /** The Tempo Account of the wallet that a token exchange linked, if any. */
+  tempo?: readonly TempoAccountResponse[] | undefined
 }
 
 /**
