@@ -1569,30 +1569,33 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
-       * Drops the material of the session's access key `accessKey` on chain `chainId` once an owner
-       * revoked it there, and keeps the access key as data. Its entries on other chains keep
-       * their material. The next transaction then rejects with
+       * Drops the material of the session's access key `accessKey` of `account` on chain `chainId`
+       * once an owner revoked it there, and keeps the access key as data. Its entries of other
+       * chains and accounts keep their material. The next transaction then rejects with
        * `Accounts.AccessKeyRequiredError` before the node receives it, and the store keeps no
        * private key that signs nothing.
        */
       async function drop(options: {
         accessKey: Address.Address | { accessKeyAddress: Address.Address }
+        account: Address.Address
         chainId: number
       }) {
-        const { accessKey, chainId } = options
+        const { accessKey, account, chainId } = options
         const session = context.session.get()
         // A guest session holds no access key.
         if (!session || Session.guest(session)) return
         const address = (
           typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
         ).toLowerCase()
-        // One public access key can act on several chains, and a revocation covers only its own.
+        // One public access key can act on several chains and accounts, and a revocation covers only
+        // its own.
         const strip = <entry extends Session.Any['accessKey']>(
           entry: entry,
         ) => {
           if (
             !entry ||
             Number(entry.chainId) !== chainId ||
+            !Address.isEqual(entry.account, account) ||
             entry.keyAuthorization.keyId.toLowerCase() !== address
           )
             return entry
@@ -3383,12 +3386,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                         await client.accessKey.revokeSync(parameters)
                       // With `chain: null`, the wallet picks the chain at the send, so no read
                       // names the chain of the revocation, and the session stays as it is.
+                      const account = parameters.account ?? client.account
                       if (
                         parameters.chain !== null &&
                         result.receipt.status === 'success'
                       )
                         await drop({
                           accessKey: parameters.accessKey,
+                          account:
+                            typeof account === 'string'
+                              ? account
+                              : account.address,
                           chainId: (parameters.chain ?? client.chain).id,
                         })
                       return result
