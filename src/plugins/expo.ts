@@ -24,6 +24,10 @@ import { redirect } from './redirect.js'
  * session of the others at once. A sign-in of one instance keeps the sign-out flag that another
  * instance writes during it, so the next sign-in sends `prompt=login`.
  *
+ * On iOS, the store writes each keychain entry readable after the first unlock of the device. So a
+ * request while the device is locked, such as a sync in the background, refreshes the session and
+ * saves the rotated refresh token. An entry that an earlier version wrote changes at its next write.
+ *
  * The preset has an entry of its own, since it imports Expo modules that only an Expo app installs,
  * so a React Native app without Expo never resolves them. `expo-secure-store`, `expo-web-browser`,
  * and `react-native-get-random-values` are optional peer dependencies of `accounts`, which an Expo
@@ -57,7 +61,18 @@ import { redirect } from './redirect.js'
 export function expo(options: expo.Options) {
   const { ephemeral = true, redirectUri } = options
 
-  const store = DeviceStore.create(SecureStore)
+  // An app can send a request while the device is locked, such as a sync in the background, and
+  // its refresh rotates the refresh token. On iOS, the keychain refuses each read and write of an
+  // entry that only an unlocked device reads, its default. So the store writes each entry readable
+  // after the first unlock, and a refresh while locked saves its rotated refresh token.
+  const store = DeviceStore.create({
+    deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
+    getItemAsync: (key) => SecureStore.getItemAsync(key),
+    setItemAsync: (key, value) =>
+      SecureStore.setItemAsync(key, value, {
+        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
+      }),
+  })
 
   return [
     Plugin.from({ config: () => ({ redirectUri, store }), id: 'expo' }),

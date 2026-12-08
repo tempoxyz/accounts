@@ -31,9 +31,14 @@ async function run(contents: string) {
               args.path === 'expo-secure-store'
                 ? [
                     // One keychain on the device. The bundle holds the module once, so every import shares it.
+                    // As iOS does, while `globalThis.locked` holds, the keychain refuses each read and
+                    // write of an entry that only an unlocked device reads, its default accessibility.
+                    'export const AFTER_FIRST_UNLOCK = 0',
+                    'export const WHEN_UNLOCKED = 5',
                     'const items = new Map()',
-                    'export async function getItemAsync(key) { return items.get(key) ?? null }',
-                    'export async function setItemAsync(key, value) { items.set(key, value) }',
+                    'const refuse = (accessible) => { if (globalThis.locked && accessible !== AFTER_FIRST_UNLOCK) throw new Error("User interaction is not allowed.") }',
+                    'export async function getItemAsync(key) { const item = items.get(key); if (item) refuse(item.accessible); return item?.value ?? null }',
+                    'export async function setItemAsync(key, value, options) { const item = items.get(key); if (item) refuse(item.accessible); const accessible = options?.keychainAccessible ?? item?.accessible ?? WHEN_UNLOCKED; refuse(accessible); items.set(key, { accessible, value }) }',
                     'export async function deleteItemAsync(key) { items.delete(key) }',
                   ].join('\n')
                 : 'export async function openAuthSessionAsync() { return { type: "cancel" } }',
@@ -141,6 +146,56 @@ describe('expo', () => {
           "/oauth2/token refresh-token",
         ],
         "session": null,
+      }
+    `)
+  }, 20_000)
+
+  test('sends a request that needs a refresh while the device is locked, and saves the rotated refresh token', async () => {
+    // An app can send a request after the user locks the device, such as a sync in the background.
+    // The keychain refuses an entry that only an unlocked device reads, so the request fails. A lock
+    // during a refresh loses the refresh token that Tempo ID rotates, and the next launch sends the
+    // old refresh token again as a reuse.
+    const output = await run(
+      [
+        "import * as Accounts from './Accounts.ts'",
+        "import * as Session from './Session.ts'",
+        "import { expo } from './plugins/expo.ts'",
+        'const requests = []',
+        'const name = \'tempo-id:session:["http://127.0.0.1:9","client_1",1337]\'',
+        "const store = expo({ redirectUri: 'com.example.app:/callback' })[0].config().store",
+        'const accounts = Accounts.create({',
+        '  chain: 1337,',
+        "  clientId: 'client_1',",
+        '  async fetch(input, init) {',
+        '    const url = new URL(String(input))',
+        "    requests.push(url.pathname + ' ' + (new URLSearchParams(String(init?.body)).get('refresh_token') ?? new Headers(init?.headers).get('authorization')))",
+        "    if (url.pathname !== '/oauth2/token') return Response.json({ ok: true })",
+        "    return Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'Bearer' })",
+        '  },',
+        "  plugins: [expo({ redirectUri: 'com.example.app:/callback' })],",
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'await store.setItem(name, {',
+        "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() - 1000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+        '  version: 0,',
+        '})',
+        'await accounts.session.get()',
+        'globalThis.locked = true',
+        "const status = await accounts.session.fetch({ url: 'https://api.example/me' }).then((response) => response.status, (error) => error.message)",
+        'globalThis.locked = false',
+        'const stored = await store.getItem(name)',
+        'console.log(JSON.stringify({ requests, status, stored: stored?.state.session.refreshToken }))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/oauth2/token refresh-token",
+          "/me Bearer access-token-1",
+        ],
+        "status": 200,
+        "stored": "refresh-token-1",
       }
     `)
   }, 20_000)
