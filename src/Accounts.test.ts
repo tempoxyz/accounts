@@ -14875,6 +14875,8 @@ describe('signOut', () => {
     expect(calls).toMatchInlineSnapshot(`
       [
         "set signed-out",
+        "get signed-out:id",
+        "set signed-out:id",
         "get session",
         "get chain",
         "get unanswered",
@@ -14909,10 +14911,10 @@ describe('signOut', () => {
     held[0]!()
     await Promise.all([committed, signedOut])
 
-    // The mark holds the ID of its sign-out.
-    expect(
-      typeof (await memory.getItem(`${name}:signed-out`)),
-    ).toMatchInlineSnapshot(`"string"`)
+    // The mark holds `true`, which every released version reads.
+    expect(await memory.getItem(`${name}:signed-out`)).toMatchInlineSnapshot(
+      `true`,
+    )
   })
 
   test('writes the signed-out mark of a local sign-out without `crypto.randomUUID`, as in React Native', async () => {
@@ -14930,9 +14932,9 @@ describe('signOut', () => {
       randomUUID.mockRestore()
     }
 
-    expect(
-      typeof (await memory.getItem(`${name}:signed-out`)),
-    ).toMatchInlineSnapshot(`"string"`)
+    expect(await memory.getItem(`${name}:signed-out`)).toMatchInlineSnapshot(
+      `true`,
+    )
   })
 
   test('empties the session of another instance on the store at once, without a page to post to it, as in React Native', async () => {
@@ -14976,10 +14978,10 @@ describe('signOut', () => {
     held[0]!()
     await signedOut
 
-    // The mark holds the ID of its sign-out.
-    expect(
-      typeof (await memory.getItem(`${name}:signed-out`)),
-    ).toMatchInlineSnapshot(`"string"`)
+    // The mark holds `true`, which every released version reads.
+    expect(await memory.getItem(`${name}:signed-out`)).toMatchInlineSnapshot(
+      `true`,
+    )
   })
 
   test('resolves `context.session.ended` once the sign-out that runs settles, and at once without one', async () => {
@@ -17025,7 +17027,7 @@ describe('signOut', () => {
 
       expect({
         requests,
-        signedOut: typeof (await memory.getItem(`${name}:signed-out`)),
+        signedOut: await memory.getItem(`${name}:signed-out`),
         status: accounts.session.status.get().status,
       }).toMatchInlineSnapshot(`
         {
@@ -17033,7 +17035,7 @@ describe('signOut', () => {
             "POST /oauth2/revoke",
             "POST /v1/auth/logout",
           ],
-          "signedOut": "string",
+          "signedOut": true,
           "status": "signedOut",
         }
       `)
@@ -17511,6 +17513,8 @@ describe('signOut', () => {
     expect(calls).toMatchInlineSnapshot(`
       [
         "setItem :signed-out",
+        "getItem :signed-out:id",
+        "setItem :signed-out:id",
         "getItem session",
         "getItem :unanswered",
         "getItem :revoked",
