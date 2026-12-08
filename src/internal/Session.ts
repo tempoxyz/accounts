@@ -3145,6 +3145,9 @@ export function create(options: create.Options): create.ReturnType {
       // this one, and this run follows it too. Neither waits for the other's mark. That sign-out
       // stays the one that a later call joins.
       const reentrant = tail === before ? undefined : tail
+      // This run follows that sign-out's ending, not its cleanup, which the store can hold until a
+      // later sign-out that follows this run.
+      const reentrantEnding = reentrant ? tailEnding : undefined
       // The promise that a call joining this run gets.
       let handle: Promise<string | undefined> | undefined
       // The run resolves with the sign-in page, so a call that joins it, such as a second click
@@ -3153,7 +3156,7 @@ export function create(options: create.Options): create.ReturnType {
       const ending = (async () => {
         await Promise.all([
           previous?.catch(() => undefined),
-          reentrant?.catch(() => undefined),
+          reentrantEnding?.catch(() => undefined),
         ])
         await end({
           everywhere,

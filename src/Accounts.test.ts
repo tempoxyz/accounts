@@ -17137,6 +17137,118 @@ describe('signOut', () => {
     }
   })
 
+  test('settles a sign-out with `everywhere` that the store awaits as it reads the logout mark at the cleanup of a sign-out that it started during a local sign-out, after a sign-in', async () => {
+    const requests: string[] = []
+    // Tempo ID answers each logout with the sign-in page of its handoff. The answer to the first
+    // waits until the test releases it.
+    let release: (() => void) | undefined
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      request.resume()
+      request.on('end', () => {
+        requests.push(`${request.method} ${parsed.pathname}`)
+        response.setHeader('content-type', 'application/json')
+        if (parsed.pathname !== '/v1/auth/logout') return response.end('{}')
+        const answer = () =>
+          response.end(
+            JSON.stringify({
+              sign_in_url: 'https://tempo.example/login',
+              signed_out: true,
+            }),
+          )
+        if (release) return answer()
+        release = answer
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const name = `tempo-id:session:["${url}","client_test",42431]`
+    const memory = Store.memory()
+    // The app's store signs out everywhere as it writes the local sign-out's mark. After the user
+    // signs in again, it signs out everywhere as it reads the logout's mark, and awaits it.
+    let nested: Promise<unknown> | undefined
+    let cleanup: Promise<unknown> | undefined
+    let armed = false
+    const store = Store.from({
+      async getItem(key) {
+        if (armed && !cleanup && key === `${name}:signed-out:logout`) {
+          cleanup = accounts.signOut({ everywhere: true })
+          await cleanup
+        }
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem(key, value, options) {
+        if (key === `${name}:signed-out` && !nested)
+          nested = accounts.signOut({ everywhere: true })
+        return memory.setItem(key, value, options)
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            async commit(session: Session.Any) {
+              await context.session.change().commit(session)
+            },
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url,
+    })
+    const session = () =>
+      Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+    await accounts.test.commit(session())
+
+    try {
+      const local = accounts.signOut()
+      // The store's sign-out emptied the session, and its logout waits for Tempo ID's answer.
+      await expect.poll(() => !!release).toBe(true)
+      // The user signs in again.
+      await accounts.test.commit(session())
+      armed = true
+      release!()
+      await expect.poll(() => !!cleanup).toBe(true)
+      const settled = await Promise.race([
+        Promise.allSettled([local, nested, cleanup]).then(() => 'settled'),
+        new Promise((resolve) => setTimeout(() => resolve('stuck'), 1_000)),
+      ])
+
+      expect({
+        requests,
+        settled,
+        status: accounts.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+            "POST /v1/auth/logout",
+          ],
+          "settled": "settled",
+          "status": "signedOut",
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('settles a sign-out that the store awaits as it writes the mark of a local sign-out, after a sign-out with `everywhere` that the store started and awaited', async () => {
     const requests: string[] = []
     // Tempo ID answers each logout with the sign-in page of its handoff.
