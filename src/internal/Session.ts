@@ -569,6 +569,9 @@ export function create(options: create.Options): create.ReturnType {
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
+  // The writes of signed-out marks in progress, which a later clear of the mark follows, so a write
+  // that ends late, such as a sign-out's after a sign-in, marks no session that signed in since.
+  const markWrites = new Set<Promise<unknown>>()
 
   /** Returns whether this instance holds the signed-out mark, in its machine or without one. */
   function holdsMark() {
@@ -1864,13 +1867,26 @@ export function create(options: create.Options): create.ReturnType {
    */
   async function mark(value: boolean) {
     const key = `${name}:signed-out`
+    if (value)
+      return trackMark(
+        (async () => store?.setItem(key, true))().catch(() => undefined),
+      )
+    // The clear follows the marks that started before it, such as a sign-out's that still writes.
+    await Promise.all(markWrites)
     await Promise.all([
-      (async () =>
-        value ? store?.setItem(key, true) : store?.removeItem(key))().catch(
-        () => undefined,
-      ),
-      value ? undefined : unmark(),
+      (async () => store?.removeItem(key))().catch(() => undefined),
+      unmark(),
     ])
+  }
+
+  /** Tracks the write of a mark until it ends, so a later clear of the mark follows it. */
+  async function trackMark(write: Promise<unknown>) {
+    markWrites.add(write)
+    try {
+      await write
+    } finally {
+      markWrites.delete(write)
+    }
   }
 
   /**
@@ -1879,14 +1895,16 @@ export function create(options: create.Options): create.ReturnType {
    * mark, since the logout ends the Tempo ID session. A failed write fails nothing.
    */
   async function markLogout(id: string) {
-    await Promise.all([
-      (async () => store?.setItem(`${name}:signed-out:logout`, id))().catch(
-        () => undefined,
-      ),
-      (async () => store?.removeItem(`${name}:signed-out`))().catch(
-        () => undefined,
-      ),
-    ])
+    await trackMark(
+      Promise.all([
+        (async () => store?.setItem(`${name}:signed-out:logout`, id))().catch(
+          () => undefined,
+        ),
+        (async () => store?.removeItem(`${name}:signed-out`))().catch(
+          () => undefined,
+        ),
+      ]),
+    )
   }
 
   /**
@@ -3136,12 +3154,10 @@ export function create(options: create.Options): create.ReturnType {
           revoked,
         })
       })()
-      let marking = true
       const run: Promise<string | undefined> = (async () => {
         await Promise.all([
           ending,
           marked.finally(() => {
-            marking = false
             if (tail === run) tailEnding = undefined
           }),
         ]).catch(async (error: unknown) => {
@@ -3182,7 +3198,7 @@ export function create(options: create.Options): create.ReturnType {
         latestReturnTo = returnTo
       }
       tail = run
-      tailEnding = marking ? ending : undefined
+      tailEnding = ending
       return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },
