@@ -697,15 +697,28 @@ test.describe('pay', () => {
     email,
     page,
   }) => {
-    await Web.enter_dialog(page, {
-      capture,
-      code,
-      email,
-      fund: false,
-      name: 'Sign in without an access key',
+    // A sign-in without an access key creates no account, so a sign-in with one creates it first.
+    const key = await Web.enter_dialog(page, { capture, code, email })
+    const account = { value: { address: key.account } }
+    expect((await Playwright.run(page, { name: 'Sign out' })).state).toBe(
+      'fulfilled',
+    )
+    await test.step('signs in again without an access key', async () => {
+      await Playwright.start(page, { name: 'Sign in without an access key' })
+      await (
+        await Playwright.dialog(page)
+      )
+        .getByRole('button', { name: /^Continue as / })
+        .click()
+      const session = await Playwright.outcome(page, {
+        name: 'Sign in without an access key',
+      })
+
+      expect(session).toMatchObject({
+        state: 'fulfilled',
+        value: { key: null },
+      })
     })
-    const account = await Playwright.run(page, { name: 'Account' })
-    await Chain.fund({ address: account.value.address })
 
     await test.step('shows the payment page for 5 OUSD, which the access key would send, and pays it', async () => {
       await Playwright.start(page, { name: 'Pay 5 OUSD' })

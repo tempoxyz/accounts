@@ -846,10 +846,42 @@ export async function signIn(
     return
   const button = target.getByRole('button', { name: 'Create wallet' })
   const prompted = button.waitFor().then(() => 'prompted' as const)
-  const step = await Promise.race([created, prompted])
-  // The other wait ends with the test, unanswered.
-  prompted.catch(() => undefined)
-  if (step === 'created') return
+  // An approval page creates the account at Approve. A sign-in without an access key or a challenge
+  // creates none, and leaves Tempo ID's page.
+  const approval = target
+    .getByRole('button', { name: 'Approve' })
+    .waitFor()
+    .then(() => 'approval' as const)
+  const left = (
+    'owner' in target
+      ? target.owner().waitFor({ state: 'hidden' })
+      : target.waitForURL((url) => url.origin !== TempoId.url)
+  ).then(() => 'left' as const)
+  const step = await Promise.race([created, prompted, approval, left])
+  // The other waits end with the test, unanswered.
+  for (const wait of [prompted, approval, left]) wait.catch(() => undefined)
+  if (step === 'created' || step === 'left') return
+  if (step === 'approval') {
+    await approve(target)
+    if (!('owner' in target)) return
+    // A frame that may not create a passkey offers a popup, whose page creates the account.
+    const offered = prompt(page)
+      .getByRole('button', { name: 'Continue' })
+      .waitFor()
+      .then(() => 'offered' as const)
+    offered.catch(() => undefined)
+    if ((await Promise.race([created, offered])) === 'created') return
+    const window = await popup(page, {
+      open: () => choose(page, { name: 'Continue' }),
+    })
+    await window.waitForURL(`${TempoId.url}/**`)
+    const action = window.getByRole('button', {
+      name: /^(Approve|Create wallet)$/,
+    })
+    await expect(action).toBeEnabled()
+    await action.click()
+    return
+  }
   await expect(button).toBeEnabled()
   if ((await target.locator('main[data-in-view]').count()) > 0)
     await shown(target)
