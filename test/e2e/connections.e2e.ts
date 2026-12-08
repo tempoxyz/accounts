@@ -269,6 +269,7 @@ test.describe('connections', () => {
                 address: getAddress(connection.key),
                 chainId: Chain.chain.id,
                 createdAt: expect.any(Number),
+                device: null,
                 expiresAt: expect.any(Number),
                 holder: {
                   identifier: Apps.backend.resources.prepared,
