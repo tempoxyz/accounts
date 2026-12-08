@@ -19,6 +19,7 @@ import {
   encodeFunctionResult,
   http,
   multicall3Abi,
+  RpcRequestError,
 } from 'viem'
 import * as TempoViem from 'viem/tempo'
 import { Abis, type Account, Actions, Addresses } from 'viem/tempo'
@@ -326,9 +327,7 @@ describe('viem', () => {
           "a:fill:authorization",
           "a:send",
           "a:receipt",
-          "a:lock",
-          "a:locked",
-          "a:fill:authorization",
+          "a:fill:none",
           "a:send",
           "a:receipt",
         ],
@@ -338,6 +337,55 @@ describe('viem', () => {
       }
     `)
   }, 30_000)
+
+  test('fills a second transaction of one instance, which waited for the hold of the first, without the authorization that the first registered', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const log: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const accounts = sharedInstance({
+      landed,
+      log,
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      path: Path.join(directory, 'store.json'),
+      refuses: true,
+    })
+    await accounts.dialog.signIn()
+
+    const first = accounts.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const second = accounts.viem.sendTransactionSync(transaction)
+    land()
+    const results = await Promise.allSettled([first, second])
+
+    expect({
+      log,
+      statuses: results.map((result) => result.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "log": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+          "a:fill:none",
+          "a:send",
+          "a:receipt",
+        ],
+        "statuses": [
+          "fulfilled",
+          "fulfilled",
+        ],
+      }
+    `)
+  })
 
   test('sends the first transaction of an access key once the store ends the lock of its registration that a stopped process left', async () => {
     const { accounts, abandon } = await stalled()
@@ -4222,9 +4270,12 @@ function sharedInstance(options: {
   name: string
   owner: `0x${string}`
   path: string
+  /** Refuses a fill that carries the authorization of a registered access key, as a node does. */
+  refuses?: boolean | undefined
 }) {
-  const { landed, log, name, owner, path } = options
+  const { landed, log, name, owner, path, refuses } = options
   const store = File.create(path)
+  let registered = false
   return Accounts.create({
     chain: 42431,
     clientId: 'https://app.example.com',
@@ -4238,6 +4289,18 @@ function sharedInstance(options: {
             if (args.method === 'eth_chainId') return '0xa5bf'
             if (args.method === 'eth_fillTransaction') {
               const request = first as Record<string, unknown>
+              if (refuses && registered && request.keyAuthorization) {
+                log.push(`${name}:fill:refused`)
+                throw new RpcRequestError({
+                  body: args,
+                  error: {
+                    code: -32003,
+                    message:
+                      'keychain precompile error: Account keychain error: KeyAlreadyExists(KeyAlreadyExists)',
+                  },
+                  url: '',
+                })
+              }
               log.push(
                 `${name}:fill:${request.keyAuthorization ? 'authorization' : 'none'}`,
               )
@@ -4262,6 +4325,7 @@ function sharedInstance(options: {
               log.push(`${name}:send`)
               await landed
               log.push(`${name}:receipt`)
+              if (envelope.keyAuthorization) registered = true
               const hash = `0x${'11'.repeat(32)}`
               return {
                 blockHash: `0x${'22'.repeat(32)}`,
