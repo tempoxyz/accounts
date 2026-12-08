@@ -154,7 +154,8 @@ describe('expo', () => {
     // An app can send a request after the user locks the device, such as a sync in the background.
     // The keychain refuses an entry that only an unlocked device reads, so the request fails. A lock
     // during a refresh loses the refresh token that Tempo ID rotates, and the next launch sends the
-    // old refresh token again as a reuse.
+    // old refresh token again as a reuse. Every other entry, such as the guest account's private
+    // key, stays readable only while the device is unlocked.
     const output = await run(
       [
         "import * as Accounts from './Accounts.ts'",
@@ -179,17 +180,20 @@ describe('expo', () => {
         "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() - 1000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
         '  version: 0,',
         '})',
+        "await store.setItem('tempo-id:guest:client_1', { privateKey: '0x01' })",
         'await accounts.session.get()',
         'globalThis.locked = true',
         "const status = await accounts.session.fetch({ url: 'https://api.example/me' }).then((response) => response.status, (error) => error.message)",
+        "const guest = await store.getItem('tempo-id:guest:client_1').then(() => 'read', (error) => error.message)",
         'globalThis.locked = false',
         'const stored = await store.getItem(name)',
-        'console.log(JSON.stringify({ requests, status, stored: stored?.state.session.refreshToken }))',
+        'console.log(JSON.stringify({ guest, requests, status, stored: stored?.state.session.refreshToken }))',
       ].join('\n'),
     )
 
     expect(output).toMatchInlineSnapshot(`
       {
+        "guest": "User interaction is not allowed.",
         "requests": [
           "/oauth2/token refresh-token",
           "/me Bearer access-token-1",

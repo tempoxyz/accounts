@@ -10,6 +10,9 @@ import * as DeviceStore from '../internal/DeviceStore.js'
 import * as Plugin from '../Plugin.js'
 import { redirect } from './redirect.js'
 
+/** The prefix of the session's entries in the secure store. */
+const session = DeviceStore.encode('tempo-id:session:')
+
 /**
  * Returns the plugins of an Expo app, from `accounts/expo`. The first sets the instance's `store`,
  * the device's secure store from `expo-secure-store`, and its `redirectUri`, the app's scheme. The
@@ -24,7 +27,7 @@ import { redirect } from './redirect.js'
  * session of the others at once. A sign-in of one instance keeps the sign-out flag that another
  * instance writes during it, so the next sign-in sends `prompt=login`.
  *
- * On iOS, the store writes each keychain entry readable after the first unlock of the device. So a
+ * On iOS, the store writes the session's keychain entry readable after the first unlock of the device. So a
  * request while the device is locked, such as a sync in the background, refreshes the session and
  * saves the rotated refresh token. An existing entry takes this accessibility at its next write.
  *
@@ -63,15 +66,20 @@ export function expo(options: expo.Options) {
 
   // An app can send a request while the device is locked, such as a sync in the background, and
   // its refresh rotates the refresh token. On iOS, the keychain refuses each read and write of an
-  // entry that only an unlocked device reads, its default. So the store writes each entry readable
-  // after the first unlock, and a refresh while locked saves its rotated refresh token.
+  // entry that only an unlocked device reads, its default. So the store writes the session's entry
+  // readable after the first unlock, and a refresh while locked saves its rotated refresh token.
+  // Every other entry, such as the guest account's private key, keeps the default.
   const store = DeviceStore.create({
     deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
     getItemAsync: (key) => SecureStore.getItemAsync(key),
     setItemAsync: (key, value) =>
-      SecureStore.setItemAsync(key, value, {
-        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
-      }),
+      SecureStore.setItemAsync(
+        key,
+        value,
+        key.startsWith(session)
+          ? { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK }
+          : {},
+      ),
   })
 
   return [
