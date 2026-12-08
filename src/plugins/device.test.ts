@@ -768,7 +768,7 @@ describe('device', () => {
     try {
       const signedIn = create()
       await signedIn.session.get()
-      // The second instance reads no session before its sign-in, as a second run of a CLI's `login` does.
+      // The second instance in the same process reads no session before its sign-in.
       const signingIn = create()
       let result: unknown = 'pending'
       void signingIn.device.signIn().then(
