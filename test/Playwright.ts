@@ -853,33 +853,40 @@ export async function signIn(
   const response = await verified
   if (!(await response.text().catch(() => '')).includes('"type":"createOwner"'))
     return
+  // A wait that rejects, such as at the close of a popup, never wins the race.
+  const settled = <value>(promise: Promise<value>) =>
+    promise.catch(() => new Promise<never>(() => {}))
   const button = target.getByRole('button', { name: 'Create wallet' })
-  const prompted = button.waitFor().then(() => 'prompted' as const)
+  const prompted = settled(button.waitFor().then(() => 'prompted' as const))
   // An approval page creates the account at Approve. A sign-in without an access key or a challenge
-  // creates none, and leaves Tempo ID's page.
-  const approval = target
-    .getByRole('button', { name: 'Approve' })
-    .waitFor()
-    .then(() => 'approval' as const)
+  // creates none, and leaves Tempo ID's page: the dialog closes, or the popup closes or returns.
+  const approval = settled(
+    target
+      .getByRole('button', { name: 'Approve' })
+      .waitFor()
+      .then(() => 'approval' as const),
+  )
   const left = (
     'owner' in target
-      ? target.owner().waitFor({ state: 'hidden' })
-      : target.waitForURL((url) => url.origin !== TempoId.url)
+      ? settled(target.owner().waitFor({ state: 'hidden' }))
+      : Promise.race([
+          target.waitForEvent('close').then(() => undefined),
+          settled(target.waitForURL((url) => url.origin !== TempoId.url)),
+        ])
   ).then(() => 'left' as const)
-  const step = await Promise.race([created, prompted, approval, left])
-  // The other waits end with the test, unanswered.
-  for (const wait of [prompted, approval, left]) wait.catch(() => undefined)
+  const step = await Promise.race([settled(created), prompted, approval, left])
   if (step === 'created' || step === 'left') return
   if (step === 'approval') {
     await approve(target)
     if (!('owner' in target)) return
     // A frame that may not create a passkey offers a popup, whose page creates the account.
-    const offered = prompt(page)
-      .getByRole('button', { name: 'Continue' })
-      .waitFor()
-      .then(() => 'offered' as const)
-    offered.catch(() => undefined)
-    if ((await Promise.race([created, offered])) === 'created') return
+    const offered = settled(
+      prompt(page)
+        .getByRole('button', { name: 'Continue' })
+        .waitFor()
+        .then(() => 'offered' as const),
+    )
+    if ((await Promise.race([settled(created), offered])) === 'created') return
     const window = await popup(page, {
       open: () => choose(page, { name: 'Continue' }),
     })
