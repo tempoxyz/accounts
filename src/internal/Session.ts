@@ -560,6 +560,9 @@ export function create(options: create.Options): create.ReturnType {
   let latest: Promise<string | undefined> | undefined
   // The page that the latest sign-out's sign-in page returns to.
   let latestReturnTo: string | undefined
+  // The run of the last sign-out that started, which the next one follows. Unlike `latest`, a
+  // sign-out's start or mark leaves it, so a call that they make still follows the run before.
+  let tail: Promise<string | undefined> | undefined
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
@@ -3092,7 +3095,7 @@ export function create(options: create.Options): create.ReturnType {
       // another context wrote since. React Native's shim provides `getRandomValues` only, which
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
-      const previous = latest
+      const previous = tail
       // A call during this run's start or mark joins no earlier run, whose sign-in page belongs
       // to a session that this run ends no longer.
       latest = undefined
@@ -3101,8 +3104,14 @@ export function create(options: create.Options): create.ReturnType {
       if (actor) actor.send({ everywhere, type: 'signOut.start' })
       else markedLocal = !everywhere
       const marked = logout ? markLogout(logout) : mark(true)
+      // A sign-out that the start or mark started, such as from the store, follows the run before
+      // this one, and this run follows it too. Neither waits for the other's mark.
+      const reentrant = tail === previous ? undefined : tail
       const run: Promise<string | undefined> = (async () => {
-        await previous?.catch(() => undefined)
+        await Promise.all([
+          previous?.catch(() => undefined),
+          reentrant?.catch(() => undefined),
+        ])
         // The run resolves with the sign-in page, so a call that joins it, such as a second click
         // of a sign-out button, leaves for the same page.
         let signInUrl: string | undefined
@@ -3137,9 +3146,11 @@ export function create(options: create.Options): create.ReturnType {
         // Each run follows the one before it, so the runs finish in the order that they started.
         actor?.send({ everywhere, type: 'signOut.finish' })
         if (latest === run) latest = undefined
+        if (tail === run) tail = undefined
       })
       latest = run
       latestReturnTo = returnTo
+      tail = run
       return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },
