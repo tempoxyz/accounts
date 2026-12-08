@@ -156,6 +156,41 @@ describe('Actions.account.get', () => {
   })
 })
 
+describe('Actions.account.link', () => {
+  test('throws `rejected` for a third-party app before the wallet signs', async () => {
+    const auth = Accounts.from({
+      clientId: 'https://app.example.com',
+      url: 'http://127.0.0.1:9',
+    })
+    const signed: string[] = []
+
+    const error = (await AccountActions.link(auth, {
+      accessToken: 'token',
+      address: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+      chainId: 4217,
+      signMessage: (message) => {
+        signed.push(message)
+        return Promise.resolve('0x')
+      },
+      userId: 'user_test',
+    }).catch((error: unknown) => error)) as Accounts.RequestError
+
+    expect({
+      error,
+      reason: error.reason,
+      signed,
+      status: error.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.RequestError: Wallet link refused: the client ID names a third-party app. Link with the client ID of a first-party registration.],
+        "reason": "rejected",
+        "signed": [],
+        "status": 400,
+      }
+    `)
+  })
+})
+
 describe('Actions.account.PageRequiredError', () => {
   test("names the access key's limits and expiry for a payment page that the access key's scopes allow", () => {
     const error = new AccountActions.PageRequiredError({ payment: true })

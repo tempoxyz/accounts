@@ -192,8 +192,8 @@ export declare namespace live {
 /**
  * Returns the `signMessage` and `signTypedData` of the account's owner. A cloud wallet signs through
  * Tempo ID, without a prompt. Without one, the account's passkeys sign in the browser, when they
- * reach the threshold. A linked wallet signs only in the app that linked it, so neither Tempo ID nor
- * a passkey signs for it. Returns `undefined` when no owner can sign alone.
+ * reach the threshold. A linked wallet signs only in the app that linked it, so its signers reject
+ * with `Accounts.AccessKeyRequiredError`. Returns `undefined` when no owner can sign alone.
  */
 function ownerSigners(
   config: Config,
@@ -209,8 +209,14 @@ function ownerSigners(
     return tempoId(config, { address, chainId })
 
   const { config: configuration, keys } = account
+  // Neither Tempo ID nor a passkey signs for a linked wallet. The session still names the account,
+  // so a signature rejects as one without an access key does.
+  if (keys.some((key) => key.type === 'linked')) {
+    const required = () => Promise.reject(new AccessKeyRequiredError())
+    return { signMessage: required, signTypedData: required }
+  }
   if (configuration) {
-    if (keys.some((key) => key.type !== 'linked' && key.type !== 'webAuthn'))
+    if (keys.some((key) => key.type !== 'webAuthn'))
       return tempoId(config, { address, chainId })
     // Only the user's own passkeys sign, and together they must reach the threshold.
     const weight = configuration.owners
@@ -233,7 +239,6 @@ function ownerSigners(
   const own = keys.find(
     (key) => key.credential && Address.isEqual(key.address, address),
   )?.credential
-  if (!own && keys.some((key) => key.type === 'linked')) return undefined
   if (!own) return tempoId(config, { address, chainId })
   const passkey = Account.fromWebAuthnP256(own, {
     getFn: config.getFn,

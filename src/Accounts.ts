@@ -797,7 +797,8 @@ export type Accounts<
        * Only a first-party app links. If Tempo ID refuses the live access token, the call refreshes
        * the tokens once and links again, as `connection.disconnect` does.
        *
-       * @throws {SignedOutError} Without a Tempo ID session.
+       * @throws {SignedOutError} Without a Tempo ID session, or when the session ends or changes
+       *   user while the wallet signs. The call then sends no link.
        * @throws {RequestError} The refusals of `Actions.account.link`.
        *
        * @example
@@ -3060,11 +3061,6 @@ export function create<
   }
 
   /**
-   * Runs `fn` with `initial`'s live access token. If Tempo ID refuses a Tempo ID-audience access
-   * token with `invalid_token`, refreshes once and retries for the same user and audience, or
-   * throws `SignedOutError` when Tempo ID refuses the refresh token too.
-   */
-  /**
    * Runs `fn` with the account actions and the live session's access token, as
    * `connection.disconnect` does. It refreshes the tokens once if Tempo ID refuses the token.
    */
@@ -3090,6 +3086,11 @@ export function create<
     )
   }
 
+  /**
+   * Runs `fn` with `initial`'s live access token. If Tempo ID refuses a Tempo ID-audience access
+   * token with `invalid_token`, refreshes once and retries for the same user and audience, or
+   * throws `SignedOutError` when Tempo ID refuses the refresh token too.
+   */
   async function withFreshToken<value>(
     initial: { session: Session.Any; token: string },
     fn: (token: string, session: Session.Any) => Promise<value>,
@@ -3297,15 +3298,38 @@ export function create<
             ...parameters,
             accessToken: token,
             chainId: context.chain.get(),
+            // The wallet's prompt can outlast the session, such as at a sign-out or a switch of
+            // user in another context. The link then sends nothing for the ended session.
+            signMessage: async (message) => {
+              const signature = await parameters.signMessage(message)
+              if (!Session.same(context.session.get(), current))
+                throw new SignedOutError()
+              return signature
+            },
             userId: Session.subject(current),
           }),
         ),
-      unlink: (
+      unlink: async (
         parameters: Omit<AccountActions.unlink.Options, 'accessToken'>,
-      ) =>
-        withSessionToken('wallet unlink', (AccountActions, token) =>
+      ) => {
+        await withSessionToken('wallet unlink', (AccountActions, token) =>
           AccountActions.unlink(config, { ...parameters, accessToken: token }),
-        ),
+        )
+        // A session that holds the wallet's account drops it, since a later read replaces only an
+        // absent account.
+        await session.exclusive(async (hold) => {
+          const latest = await session.reload()
+          if (
+            !latest?.account ||
+            latest.account.address.toLowerCase() !==
+              parameters.address.toLowerCase()
+          )
+            return
+          await session
+            .change({ hold, locked: true, update: true })
+            .commit({ ...latest, account: undefined })
+        })
+      },
       upgrade: async (parameters?: Core.upgradeAccount.Parameters) => {
         const current = await context.session.load()
         const chainId = context.chain.get()

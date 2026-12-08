@@ -35,6 +35,7 @@ import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Callback from '../internal/Callback.js'
+import * as ClientId from '../internal/ClientId.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Payment from '../internal/PaymentFields.js'
 import * as Popup from '../internal/Popup.js'
@@ -478,6 +479,8 @@ export declare namespace get {
  * ID stores only the wallet's address, which becomes one of the user's Tempo Accounts. Tempo ID
  * then signs nothing for that account: only the app signs for it. Only a first-party app links.
  *
+ * @throws {Accounts.RequestError} With `invalid_request`, status 400, and the reason `rejected`, for
+ *   a third-party client ID, before the wallet signs.
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the link receives no
  *   response, such as offline. `cause` holds the platform's error. Link again.
  * @throws {Accounts.RequestError} When Tempo ID refuses the link, with one of these `reason`
@@ -504,6 +507,15 @@ export async function link(
   auth: Config,
   options: link.Options,
 ): Promise<TempoAccount> {
+  // Tempo ID links only for a first-party app, so a third-party app's wallet never signs.
+  if (ClientId.thirdParty(auth.clientId))
+    throw new RequestError({
+      code: 'invalid_request',
+      message:
+        'Wallet link refused: the client ID names a third-party app. Link with the client ID of a first-party registration.',
+      reason: 'rejected',
+      status: 400,
+    })
   const { accessToken, address, chainId, realm = 'default', userId } = options
   const path = '/v1/account/link'
   const issuer = new URL(auth.url)
@@ -1688,6 +1700,7 @@ export declare namespace signTypedData {
  *   response, such as offline. `cause` holds the platform's error. Unlink again.
  * @throws {Accounts.RequestError} With `invalid_field` and the field `address`, when the user holds
  *   no link of the wallet from the app.
+ * @throws {Accounts.RequestError} With `invalid_token`, when the access token is expired or revoked.
  *
  * @example
  * ```ts
