@@ -402,6 +402,15 @@ export declare namespace choose {
 }
 
 /**
+ * Continues as the signed-in user on Tempo ID's sign-in page in `target`: a page, or the frame of a
+ * dialog. Tempo ID shows the page to a returning user who holds a Tempo ID session.
+ */
+export async function continueAs(target: FrameLocator | Page) {
+  await hydrated(target)
+  await target.getByRole('button', { name: /^Continue as / }).click()
+}
+
+/**
  * Denies the request on Tempo ID's approval page in `target`: a page, or the frame of a dialog.
  */
 export async function deny(target: FrameLocator | Page) {
