@@ -2678,7 +2678,11 @@ function create(options: {
       // credential, as mppx's own credential does.
       const { signal } = request
       request.credential ??= createCredential({
-        account: checked(account, { check: () => signal.throwIfAborted() }),
+        account: checked(account, {
+          check: () => {
+            if (signal.aborted) throw Retry.aborted(signal)
+          },
+        }),
       })
       return request.credential
     },
@@ -3031,7 +3035,7 @@ function create(options: {
           if (!call.sent) call.end?.()
           // Viem wraps the reason of an abort before a signature in its own error.
           const signal = signalOf(input, init)
-          if (signal?.aborted && !call.sent) throw signal.reason
+          if (signal?.aborted && !call.sent) throw Retry.aborted(signal)
           throw (
             elsewhere(call) ??
             (await spent(error, { charge: call.charge, mark: marks })) ??
