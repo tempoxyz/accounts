@@ -3398,7 +3398,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                               ? account
                               : account.address,
                           chainId: (parameters.chain ?? client.chain).id,
-                        })
+                          // The revocation landed, so a failed write of the session returns the
+                          // receipt still. The material that stays signs nothing on the chain.
+                        }).catch(() => undefined)
                       return result
                     },
                     client.accessKey.revokeSync,
