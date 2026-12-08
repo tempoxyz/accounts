@@ -3375,15 +3375,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     async (
                       parameters: Parameters<typeof client.accessKey.revoke>[0],
                     ) => {
+                      // Viem leaves the chain to the wallet for `chain: null`. The read runs before
+                      // the send, so nothing can throw between a landed revocation and `drop`.
+                      const chainId =
+                        parameters.chain === null
+                          ? await client.getChainId()
+                          : (parameters.chain ?? client.chain).id
                       const result = await client.accessKey.revoke(parameters)
-                      await drop({
-                        accessKey: parameters.accessKey,
-                        // Viem leaves the chain to the wallet for `chain: null`.
-                        chainId:
-                          parameters.chain === null
-                            ? await client.getChainId()
-                            : (parameters.chain ?? client.chain).id,
-                      })
+                      await drop({ accessKey: parameters.accessKey, chainId })
                       return result
                     },
                     client.accessKey.revoke,
@@ -3394,16 +3393,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                         typeof client.accessKey.revokeSync
                       >[0],
                     ) => {
+                      // Viem leaves the chain to the wallet for `chain: null`. The read runs before
+                      // the send, so nothing can throw between a landed revocation and `drop`.
+                      const chainId =
+                        parameters.chain === null
+                          ? await client.getChainId()
+                          : (parameters.chain ?? client.chain).id
                       const result =
                         await client.accessKey.revokeSync(parameters)
-                      await drop({
-                        accessKey: parameters.accessKey,
-                        // Viem leaves the chain to the wallet for `chain: null`.
-                        chainId:
-                          parameters.chain === null
-                            ? await client.getChainId()
-                            : (parameters.chain ?? client.chain).id,
-                      })
+                      await drop({ accessKey: parameters.accessKey, chainId })
                       return result
                     },
                     client.accessKey.revokeSync,
