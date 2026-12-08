@@ -3393,13 +3393,17 @@ export function create<
       unlink: async (
         parameters: Omit<AccountActions.unlink.Options, 'accessToken'>,
       ) => {
+        // The user whose access token sent the unlink. The count rises only in that user's session.
+        let subject: string | undefined
         const unlinked = withSessionToken(
           'wallet unlink',
-          (AccountActions, token) =>
-            AccountActions.unlink(config, {
+          (AccountActions, token, current) => {
+            subject = Session.subject(current)
+            return AccountActions.unlink(config, {
               ...parameters,
               accessToken: token,
-            }),
+            })
+          },
         )
         // The stored count of unlinks rises, so a read that began before the unlink, in any
         // instance that shares the store, saves no account. A session that holds the wallet's
@@ -3410,6 +3414,7 @@ export function create<
         await session.exclusive(async (hold) => {
           const latest = await session.reload()
           if (!latest || !Session.tempoId(latest)) return
+          if (Session.subject(latest) !== subject) return
           const held =
             latest.account?.address.toLowerCase() ===
             parameters.address.toLowerCase()
