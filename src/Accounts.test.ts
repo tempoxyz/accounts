@@ -16036,7 +16036,7 @@ describe('signOut', () => {
     }
   })
 
-  test('resolves the sign-in page for a call of `everywhere` with `returnTo` that the store makes as it writes the mark', async () => {
+  test('settles a call of `everywhere` with `returnTo` that the store makes and awaits as it writes the mark, and the sign-out with its sign-in page', async () => {
     const requests: string[] = []
     // Tempo ID answers the revocation, and the logout with the sign-in page of its handoff.
     const server = Http.createServer((request, response) => {
@@ -16060,17 +16060,20 @@ describe('signOut', () => {
     )
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
     const memory = Store.memory()
-    // The app's store signs out again as it writes the logout's mark, as a listener of its writes can.
+    // The app's store signs out again as it writes the logout's mark, and waits for it, as a
+    // listener of its writes can.
     let nested: Promise<unknown> | undefined
     const store = Store.from({
       getItem: (key) => memory.getItem(key),
       removeItem: (key) => memory.removeItem(key),
-      setItem(key, value) {
-        if (!nested && key.endsWith(':signed-out:logout'))
+      async setItem(key, value) {
+        if (!nested && key.endsWith(':signed-out:logout')) {
           nested = accounts.signOut({
             everywhere: true,
             returnTo: 'https://wallet.example/',
           })
+          await nested.catch(() => undefined)
+        }
         return memory.setItem(key, value)
       },
     })
@@ -16119,9 +16122,7 @@ describe('signOut', () => {
             },
             {
               "status": "fulfilled",
-              "value": {
-                "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
-              },
+              "value": {},
             },
           ],
         }

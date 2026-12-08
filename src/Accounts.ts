@@ -4685,12 +4685,13 @@ export function create<
     before.catch(() => undefined)
     // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
     // that joins a sign-out in progress receives the sign-in page of its logout.
-    const signInUrl = await session
-      .signOut(options)
-      .catch(async (error: unknown) => {
+    // A sign-out that throws as it starts rejects here too, so the hooks settle before it.
+    const signInUrl = await (async () => session.signOut(options))().catch(
+      async (error: unknown) => {
         await before.catch(() => undefined)
         throw error
-      })
+      },
+    )
     await before
     for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
