@@ -203,6 +203,7 @@ export async function start() {
                 },
               ],
             },
+            mode: 'popup',
           }),
         ),
       'Sign in with signed zero limit': async () =>
