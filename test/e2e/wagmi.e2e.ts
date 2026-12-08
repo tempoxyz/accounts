@@ -1,7 +1,7 @@
 /**
  * Tests the wagmi page of the web test app: a wagmi app whose wallet is Tempo ID. The cases cover
- * the `tempoId` connector, which signs in through the dialog at wagmi's `connect`, a transfer with
- * the hook of `wagmi/tempo`, a message that the access key signs, the connection after a reload, the
+ * the `tempoId` connector, which signs in through the dialog at wagmi's `connect`, the reads of the
+ * chain before the deposit page of an unfunded transfer, a transfer with the hook of `wagmi/tempo`, a message that the access key signs, the connection after a reload, the
  * disconnection, a dialog that the user closes, a switch to a second chain of the config, and the
  * config of the `wagmi` plugin over the app's own instance, also its stored connection after a reload.
  * @module
@@ -29,6 +29,7 @@ function connect(page: Page, options: connect.Options) {
     code,
     email,
     expiry,
+    fund = true,
     plugin = false,
     second = false,
   } = options
@@ -57,7 +58,7 @@ function connect(page: Page, options: connect.Options) {
     const account: `0x${string}` = connected.value.accounts[0]
     await expect(status(page)).toHaveText('connected')
     await expect(page.locator('#account')).toHaveText(account)
-    await Chain.fund({ address: account })
+    if (fund) await Chain.fund({ address: account })
 
     await capture('connected')
     return account
@@ -74,6 +75,8 @@ declare namespace connect {
     email: string
     /** The expiry of the access key, such as `15s`. Defaults to a day. */
     expiry?: string | undefined
+    /** Whether the node funds the Tempo Account. Defaults to `true`. */
+    fund?: boolean | undefined
     /** Whether the page's config is the `wagmi` plugin's. Defaults to the connector's. */
     plugin?: boolean | undefined
     /** Whether the config also holds the second node's chain. Defaults to `false`. */
@@ -88,6 +91,49 @@ function status(page: Page) {
 
 test.describe('wagmi', () => {
   test.describe('connector', () => {
+    test('shows the deposit page for an unfunded transfer after one read of each of the fee token, the token, and the balance', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      await connect(page, { capture, code, email, fund: false })
+
+      await test.step('reads the chain three times before the deposit page of a transfer of an unfunded account', async () => {
+        // The node's requests before the load of the deposit page, which the retry's reads precede.
+        const methods: string[] = []
+        let shown = false
+        page.on('request', (request) => {
+          if (request.isNavigationRequest()) {
+            if (new URL(request.url()).pathname === '/embed/deposit')
+              shown = true
+            return
+          }
+          if (shown || !request.url().startsWith(Chain.rpcUrl)) return
+          const body = request.postDataJSON() as
+            | { method?: string }
+            | { method?: string }[]
+            | undefined
+          for (const entry of [body ?? []].flat())
+            if (entry.method) methods.push(entry.method)
+        })
+        await Playwright.submit(page, {
+          amount: '1',
+          to: privateKeyToAddress(generatePrivateKey()),
+        })
+        await Playwright.deposit(await Playwright.dialog(page))
+
+        // The fee manager's fee token of the account, the token's currency, and the balance.
+        expect(methods.sort()).toEqual([
+          'eth_call',
+          'eth_call',
+          'eth_call',
+          'eth_fillTransaction',
+        ])
+        await capture('deposit page')
+      })
+    })
+
     test('connects through the dialog, sends OUSD with the hook of wagmi, and signs a message with the access key', async ({
       capture,
       code,
