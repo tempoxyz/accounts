@@ -748,6 +748,8 @@ test.describe('redirect', () => {
       sessionStorage.setItem('tempo-id-test:store', 'lossy'),
     )
     await page.reload()
+    // The page's own restore settles before the sign-in, so its request is not one of the return.
+    await expect(page.locator('#status')).toHaveText('signedOut')
 
     await test.step('throws access_denied at the return, removes the refusal from the URL, and authorizes no other way', async () => {
       await Playwright.start(page, { name: 'Sign in' })

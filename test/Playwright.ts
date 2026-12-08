@@ -825,6 +825,9 @@ export async function signIn(
   options: TestPlaywright.signIn.Options,
 ) {
   const page = 'owner' in target ? target.owner().page() : target
+  // Chromium cancels a passkey ceremony in a page without focus, such as after a test opens a
+  // second tab.
+  await page.bringToFront()
   const verified = page.waitForResponse((response) => {
     const { origin, pathname } = new URL(response.url())
     return (
@@ -876,9 +879,10 @@ export async function signIn(
   ).then(() => 'left' as const)
   const step = await Promise.race([settled(created), prompted, approval, left])
   if (step === 'created' || step === 'left') return
+  // A full page's caller reads and approves the approval, which creates the account.
+  if (step === 'approval' && !('owner' in target)) return
   if (step === 'approval') {
     await approve(target)
-    if (!('owner' in target)) return
     // A frame that may not create a passkey offers a popup, whose page creates the account.
     const offered = settled(
       prompt(page)
@@ -891,6 +895,7 @@ export async function signIn(
       open: () => choose(page, { name: 'Continue' }),
     })
     await window.waitForURL(`${TempoId.url}/**`)
+    await window.bringToFront()
     const action = window.getByRole('button', {
       name: /^(Approve|Create wallet)$/,
     })
