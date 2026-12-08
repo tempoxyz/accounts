@@ -574,6 +574,29 @@ describe('machines.session', () => {
       `)
     })
 
+    test('joins no sign-out after the latest run ends beside a run that started before it, and joins again at the next run', () => {
+      const actor = createActor(machines.session).start()
+      const join = { everywhere: false, type: 'signOut.join' } as const
+
+      actor.send({ session: renewed, signIn: true, type: 'set' })
+      actor.send({ everywhere: false, type: 'signOut.start' })
+      // A sign-out that the store starts during the first run's mark becomes the latest.
+      actor.send({ everywhere: true, type: 'signOut.start' })
+      const during = actor.getSnapshot().can(join)
+      actor.send({ everywhere: true, latest: true, type: 'signOut.finish' })
+      const after = actor.getSnapshot().can(join)
+      actor.send({ everywhere: false, type: 'signOut.start' })
+      const next = actor.getSnapshot().can(join)
+
+      expect({ after, during, next }).toMatchInlineSnapshot(`
+        {
+          "after": false,
+          "during": true,
+          "next": true,
+        }
+      `)
+    })
+
     test('records a sign-out in progress from its first run to its last, with the latest scope and the logouts that run', () => {
       const actor = createActor(machines.session).start()
 
@@ -590,11 +613,13 @@ describe('machines.session', () => {
           [
             {
               "everywhere": true,
+              "joinable": true,
               "pending": 2,
               "runs": 2,
             },
             {
               "everywhere": true,
+              "joinable": true,
               "pending": 1,
               "runs": 1,
             },
@@ -1675,12 +1700,27 @@ describe('machines.session', () => {
       [
         'a restore, while a sign-out runs',
         { restore: true },
-        { signingOut: { everywhere: false, pending: 0, runs: 1 } },
+        {
+          signingOut: {
+            everywhere: false,
+            joinable: true,
+            pending: 0,
+            runs: 1,
+          },
+        },
         true,
       ],
       [
         'a restore that started while a sign-out ran',
-        { restore: true, started: { everywhere: false, pending: 0, runs: 1 } },
+        {
+          restore: true,
+          started: {
+            everywhere: false,
+            joinable: true,
+            pending: 0,
+            runs: 1,
+          },
+        },
         {},
         true,
       ],
@@ -1690,7 +1730,14 @@ describe('machines.session', () => {
       [
         'a sign-in, while a sign-out runs',
         {},
-        { signingOut: { everywhere: false, pending: 0, runs: 1 } },
+        {
+          signingOut: {
+            everywhere: false,
+            joinable: true,
+            pending: 0,
+            runs: 1,
+          },
+        },
         false,
       ],
       ['a sign-in, after a sign-out', {}, { signOuts: 1 }, true],
@@ -1870,7 +1917,12 @@ describe('machines.session', () => {
   })
 
   describe('clears', () => {
-    const running = (runs: number) => ({ everywhere: false, pending: 0, runs })
+    const running = (runs: number) => ({
+      everywhere: false,
+      joinable: true,
+      pending: 0,
+      runs,
+    })
     const cases = [
       ['no sign-out runs', undefined, undefined, true],
       ['a sign-out started after the change', undefined, running(1), false],
@@ -2359,7 +2411,14 @@ describe('machines.session', () => {
       ['a change during the read', { version: 1 }, false],
       [
         'a sign-out in progress',
-        { signingOut: { everywhere: false, pending: 0, runs: 1 } },
+        {
+          signingOut: {
+            everywhere: false,
+            joinable: true,
+            pending: 0,
+            runs: 1,
+          },
+        },
         false,
       ],
     ] as const
@@ -2381,14 +2440,26 @@ describe('machines.session', () => {
       ['a change during the read', { version: 2 }, false],
       [
         'a sign-out in progress that emptied no session yet',
-        { signingOut: { everywhere: false, pending: 0, runs: 1 } },
+        {
+          signingOut: {
+            everywhere: false,
+            joinable: true,
+            pending: 0,
+            runs: 1,
+          },
+        },
         true,
       ],
       [
         'a sign-out in progress that emptied the session',
         {
           signedOut: 1,
-          signingOut: { everywhere: false, pending: 0, runs: 1 },
+          signingOut: {
+            everywhere: false,
+            joinable: true,
+            pending: 0,
+            runs: 1,
+          },
         },
         false,
       ],
@@ -2396,7 +2467,12 @@ describe('machines.session', () => {
         'a change that followed the sign-out in progress',
         {
           signedOut: 0,
-          signingOut: { everywhere: false, pending: 0, runs: 1 },
+          signingOut: {
+            everywhere: false,
+            joinable: true,
+            pending: 0,
+            runs: 1,
+          },
         },
         true,
       ],
@@ -3295,18 +3371,24 @@ describe('machines.session', () => {
         ? [{ type: 'signOut' } as const]
         : [],
     'signOut.empty': () => [{ type: 'signOut.empty' }],
-    // A run ends only after it starts. A run with `everywhere` counts a logout in progress.
+    // A run ends only after it starts. A run with `everywhere` counts a logout in progress. Beside
+    // another run, the run that ends can be the latest, as a sign-out that the store started during
+    // the other's mark is.
     'signOut.finish': (snapshot) => {
       const { logouts, signingOut } = snapshot.context
       if (!signingOut) return []
+      const latest =
+        signingOut.runs > 1 && signingOut.joinable ? [false, true] : [false]
       return [
-        ...(logouts.running > 0
-          ? [{ everywhere: true, type: 'signOut.finish' } as const]
-          : []),
-        ...(signingOut.runs > logouts.running
-          ? [{ everywhere: false, type: 'signOut.finish' } as const]
-          : []),
-      ]
+        ...(logouts.running > 0 ? [true] : []),
+        ...(signingOut.runs > logouts.running ? [false] : []),
+      ].flatMap((everywhere) =>
+        latest.map((latest) => ({
+          everywhere,
+          latest,
+          type: 'signOut.finish' as const,
+        })),
+      )
     },
     // The runner sends a join only when the `joins` guard accepts it.
     'signOut.join': (snapshot) =>

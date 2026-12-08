@@ -566,8 +566,6 @@ export function create(options: create.Options): create.ReturnType {
   // The tail's logout without its mark, while that mark's write runs. The next sign-out follows
   // this in its place, since that write can wait for the next sign-out, such as in the store.
   let tailEnding: Promise<unknown> | undefined
-  // The sign-outs whose start or mark runs, during which a call joins without a run to return.
-  let starting = 0
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
@@ -3087,10 +3085,7 @@ export function create(options: create.Options): create.ReturnType {
       // A call joins a run that it can return. Without one, it joins only during a sign-out's start
       // or mark, and otherwise runs a sign-out of its own, such as after a sign-out that the store
       // started during another's mark ended while that other still runs.
-      if (
-        (latest || starting > 0) &&
-        actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })
-      ) {
+      if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
         actor.send({ everywhere, type: 'signOut.join' })
         // A call that the sign-out's start or mark makes, such as from a listener or the store,
         // finds no run yet, also when an earlier run still finishes. It waits for none, since the
@@ -3115,15 +3110,9 @@ export function create(options: create.Options): create.ReturnType {
       latest = undefined
       latestReturnTo = undefined
       // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
-      starting++
-      let marked: Promise<void>
-      try {
-        if (actor) actor.send({ everywhere, type: 'signOut.start' })
-        else markedLocal = !everywhere
-        marked = logout ? markLogout(logout) : mark(true)
-      } finally {
-        starting--
-      }
+      if (actor) actor.send({ everywhere, type: 'signOut.start' })
+      else markedLocal = !everywhere
+      const marked = logout ? markLogout(logout) : mark(true)
       // A sign-out that the start or mark started, such as from the store, follows the run before
       // this one, and this run follows it too. Neither waits for the other's mark. That sign-out
       // stays the one that a later call joins.
@@ -3177,7 +3166,11 @@ export function create(options: create.Options): create.ReturnType {
         return signInUrl
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.
-        actor?.send({ everywhere, type: 'signOut.finish' })
+        actor?.send({
+          everywhere,
+          latest: latest === handle,
+          type: 'signOut.finish',
+        })
         if (latest === handle) latest = undefined
         if (tail === run) tail = tailEnding = undefined
       })
@@ -4553,6 +4546,9 @@ export namespace machines {
             signingOut && runs > 0
               ? {
                   ...signingOut,
+                  // A call joins no run that ended, such as a sign-out that the store started during
+                  // another's mark, which stays the latest while that other still runs.
+                  joinable: signingOut.joinable && !args.event.latest,
                   pending: Math.min(signingOut.pending, runs),
                   runs,
                 }
@@ -4671,8 +4667,11 @@ export namespace machines {
               }
             : logouts,
           marked: !everywhere,
+          // A call joins the run from its start, such as from its mark. No run ends during the start
+          // or mark, which the runner sends at once.
           signingOut: {
             everywhere,
+            joinable: true,
             pending: (signingOut?.pending ?? 0) + 1,
             runs: (signingOut?.runs ?? 0) + 1,
           },
@@ -4740,6 +4739,8 @@ export namespace machines {
         assertEvent(args.event, 'signOut.join')
         const { signedOut, signingOut, version } = args.context
         if (!signingOut) return false
+        // A call joins only a run that it can return.
+        if (!signingOut.joinable) return false
         if (signingOut.pending === 0 && signedOut !== version) return false
         return signingOut.everywhere || !args.event.everywhere
       },
@@ -5009,6 +5010,12 @@ export namespace machines {
         | {
             /** Whether the latest run ends the Tempo ID session too. */
             everywhere: boolean
+            /**
+             * Whether a call joins a run in progress. A sign-out that the store started during
+             * another's mark stays the latest, so a call joins none after it ends while that other
+             * still runs, and runs a sign-out of its own.
+             */
+            joinable: boolean
             /** The number of runs that have not emptied the session yet. */
             pending: number
             /** The number of runs in progress. Each run follows the one before it. */
@@ -5197,6 +5204,8 @@ export namespace machines {
       | {
           /** Whether the run ends the Tempo ID session too. */
           everywhere: boolean
+          /** Whether the run was the latest, which a call joins. */
+          latest?: boolean | undefined
           /** A sign-out run ended, with or without an error. */
           type: 'signOut.finish'
         }
