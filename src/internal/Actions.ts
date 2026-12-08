@@ -134,6 +134,9 @@ export async function authorize<
   const lifetime = Headless.lifetime(json)
   const skipping =
     !!resolved && options.passkey === 'skip' && options.challenge === undefined
+  // The chain of the request's access key, read before the request, since the app can switch chains
+  // during it.
+  const chainId = accessKey?.chainId ?? auth.chainId
   // With `passkey`, a passkey that owns the account signs the access key on the page. Tempo ID
   // issues the tokens during the request that returns them, so their lifetime counts from its start.
   // The states that the authorization sends, read at the same moment as its header.
@@ -186,13 +189,14 @@ export async function authorize<
   }
   const body = await Api.json<Api.Headless>(response)
   const [first] = body.tempo ?? []
+  // Only a response to `skip_passkey` can hold no key authorization. Any other response without one
+  // fails the access key's validation.
+  const keyed = !!resolved && (!!body.key_authorization || !skipping)
   // A refused response's refresh token is revoked, since no session holds it.
   const authorization = await Headless.revoking(auth, {
     body,
     fn: () =>
-      // Only a response to `skip_passkey` can hold no key authorization. Any other response without
-      // one fails the access key's validation.
-      resolved && (body.key_authorization || !skipping)
+      keyed && resolved
         ? ApiAccount.authorization(body, {
             ...resolved,
             challenged: options.challenge !== undefined,
@@ -214,16 +218,11 @@ export async function authorize<
     ...(() => {
       // A challenge names the chain that signs it, so Tempo ID lists the accounts also for an
       // instance with `account: false`, which reads none.
-      if (!resolved && auth.account === false) return {}
+      if (!keyed && auth.account === false) return {}
       // A dropped access key leaves the account on the access key's chain, which the instance's
       // session holds only on the instance's chain.
-      if (
-        skipping &&
-        !body.key_authorization &&
-        (accessKey?.chainId ?? auth.chainId) !== auth.chainId
-      )
-        return {}
-      if (!first) return resolved || !body.tempo ? {} : { account: undefined }
+      if (skipping && !keyed && chainId !== auth.chainId) return {}
+      if (!first) return keyed || !body.tempo ? {} : { account: undefined }
       try {
         return {
           account: ApiAccount.tempoAccount(first, {

@@ -229,6 +229,88 @@ describe('fetch', () => {
 })
 
 describe('authorize', () => {
+  test("returns no account for a keyless answer to `passkey: 'skip'` on an instance with account: false, and `account` as `undefined` for an empty list", async () => {
+    const owner = '0x1234567890123456789012345678901234567890'
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.signature`
+    const answer = (tempo: readonly unknown[]): typeof globalThis.fetch =>
+      (() =>
+        Promise.resolve(
+          Response.json({
+            tempo,
+            tokens: {
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: 'refresh-token',
+            },
+            type: 'tokens',
+          }),
+        )) as typeof globalThis.fetch
+    const account = {
+      address: owner,
+      config: {
+        chainId: 4217,
+        owners: [{ owner, type: 'privy', weight: 1 }],
+        salt: `0x${'00'.repeat(32)}`,
+        threshold: 1,
+        version: '0x1',
+      },
+      realm: { id: 'default', name: 'Default' },
+    }
+    const accessKey = {
+      expiry: '1d',
+      limits: [{ limit: '1', token: 'ousd' }],
+    } as const
+    const authorize = (options: {
+      account?: false
+      tempo: readonly unknown[]
+    }) =>
+      Actions.authorize(
+        Accounts.from({
+          ...(options.account === false ? { account: false } : {}),
+          clientId: 'client_test',
+          fetch: answer(options.tempo),
+          redirectUri: 'https://app.example.com/callback',
+          url: 'http://127.0.0.1:9',
+        }),
+        { accessKey, check: false, passkey: 'skip' },
+      )
+
+    const [opted, listed, empty] = await Promise.all([
+      authorize({ account: false, tempo: [account] }),
+      authorize({ tempo: [account] }),
+      authorize({ tempo: [] }),
+    ])
+
+    expect(
+      [opted, listed, empty].map((result) => ({
+        accessKey: result !== undefined && 'accessKey' in result,
+        account:
+          result && 'account' in result
+            ? (result.account?.address ?? null)
+            : 'absent',
+      })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "accessKey": false,
+          "account": "absent",
+        },
+        {
+          "accessKey": false,
+          "account": "0x1234567890123456789012345678901234567890",
+        },
+        {
+          "accessKey": false,
+          "account": null,
+        },
+      ]
+    `)
+  })
+
   test('throws the refusal of an access key with empty limits, a passed expiry, or a malformed public key before any request, also without a session', async () => {
     const requests: string[] = []
     const fetch: typeof globalThis.fetch = (input, init) => {

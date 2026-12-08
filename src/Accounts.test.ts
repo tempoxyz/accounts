@@ -1302,6 +1302,74 @@ describe('authorize', () => {
       }
     `)
   })
+
+  test("sends no `skip_passkey` with `passkey: 'skip'` for the renewal of an access key that the sign-in named, and returns its refusal", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890124'
+    const accessKey = Account.fromSecp256k1(privateKey)
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","tempo-example-web",42431]'
+    const store = Store.memory()
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+            lifetime: 3600,
+            privateKey,
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const sent: boolean[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        if (new URL(String(input)).pathname !== '/v1/authorize')
+          return Promise.resolve(new Response(null, { status: 404 }))
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        sent.push('skip_passkey' in body)
+        return Promise.resolve(
+          Response.json(
+            { error: 'access_denied', reason: 'webauthn_required' },
+            { status: 403 },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    // A read finds the session expired and keeps it as the renewing session.
+    await accounts.session.get()
+
+    const reason = await accounts.authorize({ passkey: 'skip' }).then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({ reason, sent }).toMatchInlineSnapshot(`
+      {
+        "reason": "webauthn_required",
+        "sent": [
+          false,
+        ],
+      }
+    `)
+  })
 })
 
 describe('connection.get', () => {
@@ -14599,6 +14667,58 @@ describe('session.refresh', () => {
 })
 
 describe('signOut', () => {
+  test('resolves `signInUrl` from the logout for `returnTo`, an object without it for an empty `returnTo`, and `undefined` without one', async () => {
+    const bodies: unknown[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'tempo-example-web',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        if (new URL(String(input)).pathname !== '/v1/auth/logout')
+          return Promise.resolve(new Response(null, { status: 200 }))
+        const body = JSON.parse(String(init?.body)) as { return_to?: string }
+        bodies.push(body)
+        return Promise.resolve(
+          Response.json({
+            signed_out: true,
+            ...(body.return_to
+              ? { sign_in_url: 'https://tempo.com/login?handoff=state' }
+              : {}),
+          }),
+        )
+      }) as typeof globalThis.fetch,
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = [
+      await accounts.signOut({
+        everywhere: true,
+        returnTo: 'https://app.example.com/',
+      }),
+      await accounts.signOut({ everywhere: true, returnTo: '' }),
+      await accounts.signOut({ everywhere: true }),
+    ]
+
+    expect({ bodies, results }).toMatchInlineSnapshot(`
+      {
+        "bodies": [
+          {
+            "return_to": "https://app.example.com/",
+          },
+          {},
+          {},
+        ],
+        "results": [
+          {
+            "signInUrl": "https://tempo.com/login?handoff=state",
+          },
+          {},
+          undefined,
+        ],
+      }
+    `)
+  })
+
   test('revokes the refresh token of a sign-out whose store is unreachable, such as a Redis that is down', async () => {
     const memory = Store.memory()
     const name =

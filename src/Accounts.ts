@@ -4692,8 +4692,9 @@ export function create<
     }
     await before
     for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
-    // Without `returnTo`, the call resolves `undefined`, as its type states.
-    if (!options.returnTo) return undefined
+    // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
+    // page, and resolves an object without `signInUrl`.
+    if (options.returnTo === undefined) return undefined
     return signInUrl ? { signInUrl } : {}
   }
 

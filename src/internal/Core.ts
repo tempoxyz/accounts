@@ -222,7 +222,12 @@ export async function runAuthorize(
               (renewed === undefined && held === undefined ? undefined : false),
             getFn: parameters.getFn ?? config.getFn,
             hint: parameters.hint,
-            passkey: parameters.passkey,
+            // A renewal never continues without the access key that the sign-in named, so it never
+            // drops a derived access key.
+            passkey:
+              derived && parameters.passkey === 'skip'
+                ? false
+                : parameters.passkey,
           })
     )
       .catch(change.fail)
