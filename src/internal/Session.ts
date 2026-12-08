@@ -3081,16 +3081,11 @@ export function create(options: create.Options): create.ReturnType {
         return latest!.then(() => undefined)
       }
       const previous = latest
-      // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
-      if (actor) actor.send({ everywhere, type: 'signOut.start' })
-      else markedLocal = !everywhere
-      // The store holds a mark during a logout too, since the Tempo ID session lasts until the
-      // logout's answer. A reload before it, such as of the page, then authorizes nothing. The
-      // logout's mark holds its ID under a key of its own, so its answer deletes no mark that
-      // another context wrote since. React Native's shim provides `getRandomValues` only, which
-      // `Bytes.random` needs.
+      // React Native's shim provides `getRandomValues` only, which `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
-      const marked = logout ? markLogout(logout) : mark(true)
+      // The run starts after `latest` holds it, so a call that the start or the mark makes, such
+      // as from a listener or a store, joins it.
+      let marked: Promise<void> | undefined
       const run: Promise<string | undefined> = (async () => {
         await previous?.catch(() => undefined)
         // The run resolves with the sign-in page, so a call that joins it, such as a second click
@@ -3130,6 +3125,14 @@ export function create(options: create.Options): create.ReturnType {
       })
       latest = run
       latestReturnTo = options.returnTo
+      // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
+      if (actor) actor.send({ everywhere, type: 'signOut.start' })
+      else markedLocal = !everywhere
+      // The store holds a mark during a logout too, since the Tempo ID session lasts until the
+      // logout's answer. A reload before it, such as of the page, then authorizes nothing. The
+      // logout's mark holds its ID under a key of its own, so its answer deletes no mark that
+      // another context wrote since.
+      marked = logout ? markLogout(logout) : mark(true)
       return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },
