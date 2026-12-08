@@ -529,6 +529,22 @@ export declare namespace SignedOutError {
 }
 
 /**
+ * `redirect.login` on a page refused to leave a fourth time within a minute for the same page. Each
+ * earlier sign-in returned to the page, and the page called it again, such as a page that finds no
+ * Tempo Account after each return. The page stays, so the app shows a screen of its own instead of a
+ * redirect loop. The tab's count of the page's sign-ins clears a minute after the first.
+ */
+export class SignInLoopError extends Error {
+  override readonly name = 'Accounts.SignInLoopError'
+
+  constructor() {
+    super(
+      'Sign-in loop: the page left for the sign-in three times within a minute, and each return lacked what the page needs, such as a Tempo Account. Show a screen that offers to try again, and check why the page finds no account.',
+    )
+  }
+}
+
+/**
  * A sign-in that another sign-in or a sign-out overtook. The instance keeps the newer session, and
  * the overtaken result is never returned. A sign-in that a sign-out overtook ends the Tempo ID
  * session that it set again.

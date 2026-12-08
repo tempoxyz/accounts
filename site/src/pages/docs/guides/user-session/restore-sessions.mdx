@@ -342,6 +342,8 @@ export const accounts = Accounts.create({
 
 A page without a Tempo ID session calls `redirect.login` with no request, and leaves the same way.
 
+If a page left three times within a minute and each return still lacks what it needs, such as a Tempo Account, the fourth call throws <SourceLink name="SignInLoopError" path="src/Accounts.ts">`Accounts.SignInLoopError`</SourceLink> and the page stays. The page then shows a screen that offers to try again, not a redirect loop.
+
 ### Check the expiry in an open page
 
 The hook empties an expired session only when it reads the store, so a page that stays open can hold a session whose access key expired. <SourceLink name="expired" path="src/Session.ts">`Session.expired`</SourceLink> reports it.

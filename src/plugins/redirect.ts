@@ -5,7 +5,11 @@
  */
 import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
-import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
+import {
+  RedirectUriRequiredError,
+  SignInLoopError,
+  SupersededError,
+} from '../Accounts.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import type * as Funding from '../internal/Funding.js'
@@ -172,10 +176,12 @@ export function redirect(options: redirect.Options = {}) {
           throw new TypeError(
             'Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with `redirect.signIn` and `open`.',
           )
-        const url = Login.url({
-          returnTo: request?.returnTo ?? window.location.href,
-          url: context.config.url,
-        })
+        const returnTo = request?.returnTo ?? window.location.href
+        // A page that finds no account after each return would leave again at once, in a loop. The
+        // tab counts the page's sign-ins, and the call past the limit throws before it leaves.
+        if (!Login.start({ returnTo, url: context.config.url }))
+          throw new SignInLoopError()
+        const url = Login.url({ returnTo, url: context.config.url })
         // The page returns with no state of its own host, so a signed-out mark of an earlier
         // sign-out of the app would keep it signed out. The call is a sign-in, so the mark goes
         // first. The write never rejects.
@@ -198,8 +204,13 @@ export function redirect(options: redirect.Options = {}) {
          * ID's account hint domain, such as `tempo.xyz`, receives the hint cookies.
          *
          * Without a `Request`, the page leaves with `location.replace`. Call it only for a browser
-         * without a Tempo ID session, such as after an authorization that returned `undefined`.
+         * without a Tempo ID session, such as after an authorization that returned `undefined`. The
+         * tab counts the page's sign-ins in `sessionStorage`. The fourth call within a minute for the
+         * same page throws, and the page stays.
          *
+         * @throws {Accounts.SignInLoopError} Without a `Request`, if the tab left the same page for
+         *   the sign-in three times within a minute, such as from a page that finds no Tempo Account
+         *   after each return. Show a screen that offers to try again.
          * @throws {TypeError} Without a `Request`, outside a page, such as in Node or React Native,
          *   before any navigation.
          *

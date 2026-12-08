@@ -224,6 +224,60 @@ export function states(cookie: string) {
   return BackendCookie.logins(cookie).map((entry) => entry.value)
 }
 
+/** The most sign-ins that a tab starts for one page within {@link loopWindow}. */
+const loopLimit = 3
+
+/** Milliseconds within which a sign-in past {@link loopLimit} for one page marks a loop. */
+const loopWindow = 60_000
+
+/**
+ * Records a page's start of the sign-in that returns to `returnTo` in the tab's `sessionStorage`.
+ * Returns `false`, and records nothing, if the tab started {@link loopLimit} sign-ins for the same
+ * page within {@link loopWindow} milliseconds. A page that finds no account after each return loops
+ * so. The page's origin and path name the page. A tab that cannot use `sessionStorage`, or a
+ * `returnTo` that does not parse, records nothing, and returns `true`.
+ *
+ * @example
+ * ```ts
+ * if (!Login.start({ returnTo: location.href })) showError()
+ * ```
+ */
+export function start(options: start.Options) {
+  try {
+    // `new URL`, since `URL.parse` is missing from Safari before 18.
+    const page = new URL(options.returnTo)
+    const key = `tempo-id:login:${JSON.stringify([
+      new URL(options.url ?? defaultUrl).origin,
+      `${page.origin}${page.pathname}`,
+    ])}`
+    const now = Date.now()
+    const starts = (() => {
+      try {
+        const value: unknown = JSON.parse(sessionStorage.getItem(key) ?? '[]')
+        return Array.isArray(value) ? value : []
+      } catch {
+        return []
+      }
+    })().filter(
+      (at): at is number => typeof at === 'number' && now - at < loopWindow,
+    )
+    if (starts.length >= loopLimit) return false
+    sessionStorage.setItem(key, JSON.stringify([...starts, now]))
+    return true
+  } catch {
+    return true
+  }
+}
+
+export declare namespace start {
+  type Options = {
+    /** The absolute URL that the sign-in returns to. */
+    returnTo: string
+    /** Tempo ID's URL, as `url` of `Accounts.create` names it. Defaults to `https://id.tempo.xyz`. */
+    url?: string | undefined
+  }
+}
+
 /**
  * Returns the URL of Tempo ID's sign-in that returns to `returnTo`: the session handoff, which loads
  * the site proxy's sign-in page, or Tempo ID's own sign-in page for a Tempo ID without a site proxy.

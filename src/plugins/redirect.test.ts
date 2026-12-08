@@ -76,6 +76,74 @@ describe('redirect', () => {
     `)
   })
 
+  test('login on a page leaves three times within a minute for one page, then throws Accounts.SignInLoopError, and still leaves for another page or Tempo ID', async () => {
+    // The program runs in a process of its own, with a page's globals that Node lacks: `document`,
+    // `window.location`, and `sessionStorage`.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from '../Accounts.ts'",
+          "import { redirect } from './index.ts'",
+          'const storage = new Map()',
+          'globalThis.document = {}',
+          'globalThis.sessionStorage = {',
+          '  getItem: (key) => storage.get(key) ?? null,',
+          '  setItem: (key, value) => { storage.set(key, String(value)) },',
+          '}',
+          "globalThis.window = { location: { href: 'https://wallet.tempo.xyz/activity?tab=1', replace: () => {} } }",
+          'const create = (url) => Accounts.create({',
+          "  clientId: 'tempo-wallet',",
+          '  plugins: [redirect()],',
+          '  url,',
+          '})',
+          "const accounts = create('https://id.tempo.xyz')",
+          'const login = (instance, options) => {',
+          '  try {',
+          '    instance.redirect.login(options)',
+          "    return 'left'",
+          '  } catch (error) {',
+          '    return `${error.name}: ${error.message}`',
+          '  }',
+          '}',
+          'const results = {',
+          '  page: [login(accounts), login(accounts), login(accounts), login(accounts)],',
+          "  query: login(accounts, { returnTo: 'https://wallet.tempo.xyz/activity?tab=2' }),",
+          "  other: login(accounts, { returnTo: 'https://wallet.tempo.xyz/send' }),",
+          "  issuer: login(create('https://id.example.org')),",
+          '}',
+          'console.log(JSON.stringify(results))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "issuer": "left",
+        "other": "left",
+        "page": [
+          "left",
+          "left",
+          "left",
+          "Accounts.SignInLoopError: Sign-in loop: the page left for the sign-in three times within a minute, and each return lacked what the page needs, such as a Tempo Account. Show a screen that offers to try again, and check why the page finds no account.",
+        ],
+        "query": "Accounts.SignInLoopError: Sign-in loop: the page left for the sign-in three times within a minute, and each return lacked what the page needs, such as a Tempo Account. Show a screen that offers to try again, and check why the page finds no account.",
+      }
+    `)
+  }, 20_000)
+
   test('refuses a sign-in without open outside a page before it writes the pending redirect to the store', async () => {
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'session.json')
