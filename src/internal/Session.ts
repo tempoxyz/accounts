@@ -262,6 +262,11 @@ export type Change = {
   /** Returns whether a change that overtakes this one completed, without a side effect. */
   overtaken: () => boolean
   /**
+   * Ends the registration of a change with `signIn`, such as at an abort of the app's `signal`, so a
+   * later sign-out of another context runs no hooks for it. A commit and a failure end it too.
+   */
+  release: () => void
+  /**
    * Returns whether a refusal marked `signedIn` in this instance emptied the session since the change
    * started, without a side effect.
    */
@@ -1114,7 +1119,11 @@ export function create(options: create.Options): create.ReturnType {
       // A local store still holds the session that the logout revoked, so the write empties it, and
       // no later read of the store sets it again.
       if (read?.stored) actor.send({ type: 'save' })
-      return current || shown || signingIn
+      return machines.signOutHooks({
+        current: !!current,
+        shown: !!shown,
+        signingIn,
+      })
         ? async () => onSignOut?.()
         : undefined
     }
@@ -2324,6 +2333,7 @@ export function create(options: create.Options): create.ReturnType {
           fail: (error) => Promise.reject(error),
           overtaken: () => false,
           refused: () => false,
+          release() {},
           prepare: () => Promise.resolve(undefined),
           async unsent() {},
           withdraw: () => Promise.resolve(),
@@ -2548,6 +2558,9 @@ export function create(options: create.Options): create.ReturnType {
       return {
         async check() {
           if (overtaken()) throw await superseded()
+        },
+        release() {
+          signIns.delete(overtaken)
         },
         async commit(session, failure) {
           signIns.delete(overtaken)
@@ -7131,6 +7144,31 @@ export namespace machines {
       current: Session.Any | undefined
       /** The instance's session after the adoption. */
       session: Session.Any | undefined
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether another context's sign-out runs the sign-out hooks of the instance: the instance
+   * held a session, showed one, or has a sign-in in progress that the sign-out did not overtake
+   * before, such as the polls of a device grant, which the hooks end.
+   */
+  export function signOutHooks(
+    options: machines.signOutHooks.Options,
+  ): machines.signOutHooks.ReturnType {
+    const { current, shown, signingIn } = options
+    return current || shown || signingIn
+  }
+
+  export declare namespace signOutHooks {
+    type Options = {
+      /** Whether the instance held a session before the sign-out. */
+      current: boolean
+      /** Whether the status of the instance showed a session before the sign-out. */
+      shown: boolean
+      /** Whether a sign-in with `signIn` is in progress, which no earlier sign-out overtook. */
+      signingIn: boolean
     }
 
     type ReturnType = boolean

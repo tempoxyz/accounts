@@ -548,6 +548,8 @@ export function device(options: device.Options = {}) {
           } finally {
             signal?.removeEventListener('abort', abort_signal)
             entries.delete(entry)
+            // An abort of `signal` ends the sign-in without a commit or a failure of the change.
+            change.release()
           }
         },
       }
