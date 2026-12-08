@@ -3396,9 +3396,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                           : parameters.account
                       // The address of the live session's account is read before the send, since a
                       // sign-out during the receipt's wait makes the read throw.
+                      // A JSON-RPC account's wallet picks the chain at the send, so only a local
+                      // account's revocation names the chain of the session's access key.
                       const address = (() => {
-                        if (account === null) return undefined
-                        if (typeof account === 'string') return account
+                        if (account === null || typeof account === 'string')
+                          return undefined
+                        if (account.type === 'json-rpc') return undefined
                         try {
                           return account.address
                         } catch {
@@ -3407,8 +3410,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       })()
                       const result =
                         await client.accessKey.revokeSync(parameters)
-                      // With `chain: null` or `account: null`, the wallet picks the chain or the
-                      // account at the send, so the session stays as it is.
+                      // With `chain: null`, `account: null`, or a JSON-RPC account, the wallet picks
+                      // the chain or the account at the send, so the session stays as it is.
                       if (
                         parameters.chain !== null &&
                         address !== undefined &&
