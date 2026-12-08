@@ -3341,12 +3341,20 @@ export function create<
       unlink: async (
         parameters: Omit<AccountActions.unlink.Options, 'accessToken'>,
       ) => {
-        await withSessionToken('wallet unlink', (AccountActions, token) =>
-          AccountActions.unlink(config, { ...parameters, accessToken: token }),
+        const unlinked = withSessionToken(
+          'wallet unlink',
+          (AccountActions, token) =>
+            AccountActions.unlink(config, {
+              ...parameters,
+              accessToken: token,
+            }),
         )
         // The stored count of unlinks rises, so a read that began before the unlink, in any
         // instance that shares the store, saves no account. A session that holds the wallet's
-        // account drops it, since a later read replaces only an absent account.
+        // account drops it, since a later read replaces only an absent account. A failed unlink
+        // does both too: its response can be lost after the unlink, and a later read restores a
+        // wallet that stays linked.
+        await unlinked.catch(() => undefined)
         await session.exclusive(async (hold) => {
           const latest = await session.reload()
           if (!latest || !Session.tempoId(latest)) return
@@ -3359,6 +3367,7 @@ export function create<
             unlinks: InternalSession.machines.unlinks(latest) + 1,
           })
         })
+        await unlinked
       },
       upgrade: async (parameters?: Core.upgradeAccount.Parameters) => {
         const current = await context.session.load()
