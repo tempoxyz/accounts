@@ -6471,6 +6471,9 @@ export namespace machines {
     options: authorized.Options,
   ): session {
     const { held, latest } = options
+    // Another user's session, which the authorization replaces, keeps its count to itself.
+    if (!latest || Session.subject(latest) !== Session.subject(session))
+      return session
     const count = unlinks(latest)
     if (count === 0) return session
     const drops =
@@ -6486,7 +6489,7 @@ export namespace machines {
     type Options = {
       /** The stored session when the authorization began. */
       held: Session.Any | undefined
-      /** The stored session after the response, of the same user. */
+      /** The stored session after the response. */
       latest: Session.Any | undefined
     }
   }
