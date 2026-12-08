@@ -16632,6 +16632,120 @@ describe('signOut', () => {
     }
   })
 
+  test('logs out for a call with `everywhere` after Tempo ID refused the logout of a sign-out that the store started as it wrote the mark of a local sign-out still in progress', async () => {
+    const requests: string[] = []
+    // Tempo ID refuses the first logout and answers the next with the sign-in page of its handoff.
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      let body = ''
+      request.on('data', (chunk: Buffer) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (parsed.pathname !== '/v1/auth/logout') {
+          requests.push(`${request.method} ${parsed.pathname}`)
+          return response.end('{}')
+        }
+        const { return_to } = JSON.parse(body) as { return_to: string }
+        requests.push(`${request.method} ${parsed.pathname} ${return_to}`)
+        if (requests.filter((entry) => entry.includes('logout')).length === 1)
+          return response.writeHead(400).end('{"error":"invalid_request"}')
+        response.end(
+          JSON.stringify({
+            sign_in_url: `https://tempo.example/login?handoff=state&return_to=${encodeURIComponent(return_to)}`,
+            signed_out: true,
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const memory = Store.memory()
+    // The app's store signs out everywhere as it writes the local sign-out's mark, as a listener of
+    // its writes can, and holds that write.
+    let arming = true
+    let release: (() => void) | undefined
+    let nested: Promise<unknown> | undefined
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      async setItem(key, value) {
+        if (arming && key.endsWith(':signed-out')) {
+          arming = false
+          nested = accounts.signOut({
+            everywhere: true,
+            returnTo: 'https://wallet.example/',
+          })
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+        }
+        return memory.setItem(key, value)
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      store,
+      url,
+    })
+    await memory.setItem(`tempo-id:session:["${url}","client_test",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const local = accounts.signOut()
+      const refused = await Promise.allSettled([nested])
+      // The user retries while the local sign-out still writes its mark.
+      const retry = accounts.signOut({
+        everywhere: true,
+        returnTo: 'https://wallet.example/',
+      })
+      release!()
+      const results = await Promise.allSettled([local, retry])
+
+      expect({
+        requests,
+        results: [...refused, ...results].map((result) =>
+          result.status === 'fulfilled' ? result.value : result.status,
+        ),
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout https://wallet.example/",
+            "POST /v1/auth/logout https://wallet.example/",
+          ],
+          "results": [
+            "rejected",
+            undefined,
+            {
+              "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+            },
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('reads the revoked digests and the unanswered entry once, beside the session, and writes each once after the revocations', async () => {
     const memory = Store.memory()
     const calls: string[] = []

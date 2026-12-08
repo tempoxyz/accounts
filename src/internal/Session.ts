@@ -563,6 +563,8 @@ export function create(options: create.Options): create.ReturnType {
   // The run of the last sign-out that started, which the next one follows. Unlike `latest`, a
   // sign-out's start or mark leaves it, so a call that they make still follows the run before.
   let tail: Promise<string | undefined> | undefined
+  // The sign-outs whose start or mark runs, during which a call joins without a run to return.
+  let starting = 0
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
@@ -3079,7 +3081,13 @@ export function create(options: create.Options): create.ReturnType {
       // The call reads its options once, so a caller that changes them later changes neither the
       // logout nor the calls that join it.
       const { returnTo, revoked } = options
-      if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
+      // A call joins a run that it can return. Without one, it joins only during a sign-out's start
+      // or mark, and otherwise runs a sign-out of its own, such as after a sign-out that the store
+      // started during another's mark ended while that other still runs.
+      if (
+        (latest || starting > 0) &&
+        actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })
+      ) {
         actor.send({ everywhere, type: 'signOut.join' })
         // A call that the sign-out's start or mark makes, such as from a listener or the store,
         // finds no run yet, also when an earlier run still finishes. It waits for none, since the
@@ -3101,9 +3109,15 @@ export function create(options: create.Options): create.ReturnType {
       latest = undefined
       latestReturnTo = undefined
       // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
-      if (actor) actor.send({ everywhere, type: 'signOut.start' })
-      else markedLocal = !everywhere
-      const marked = logout ? markLogout(logout) : mark(true)
+      starting++
+      let marked: Promise<void>
+      try {
+        if (actor) actor.send({ everywhere, type: 'signOut.start' })
+        else markedLocal = !everywhere
+        marked = logout ? markLogout(logout) : mark(true)
+      } finally {
+        starting--
+      }
       // A sign-out that the start or mark started, such as from the store, follows the run before
       // this one, and this run follows it too. Neither waits for the other's mark. That sign-out
       // stays the one that a later call joins.
