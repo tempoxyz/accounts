@@ -14667,6 +14667,27 @@ describe('session.refresh', () => {
 })
 
 describe('signOut', () => {
+  test('types the result as `signInUrl` for a `returnTo`, `void` without one, and either for a `returnTo` that may be absent', () => {
+    const accounts = Accounts.create({ clientId: 'tempo-example-web' })
+    const returnTo = undefined as string | undefined
+    // Uncalled, so no request goes out. Each one infers the call's own type.
+    const calls = {
+      either: () => accounts.signOut({ everywhere: true, returnTo }),
+      none: () => accounts.signOut({ everywhere: true }),
+      page: () => accounts.signOut({ everywhere: true, returnTo: '/' }),
+    }
+    type Resolved<key extends keyof typeof calls> = Awaited<
+      ReturnType<(typeof calls)[key]>
+    >
+    type Result = { signInUrl?: string | undefined }
+
+    expectTypeOf<Resolved<'page'>>().toEqualTypeOf<Result>()
+    expectTypeOf<
+      [Resolved<'none'>] extends [void] ? true : false
+    >().toEqualTypeOf<true>()
+    expectTypeOf<Resolved<'either'>>().toEqualTypeOf<Result | undefined>()
+  })
+
   test('revokes the refresh token of a sign-out whose store is unreachable, such as a Redis that is down', async () => {
     const memory = Store.memory()
     const name =

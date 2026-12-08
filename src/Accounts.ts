@@ -1821,16 +1821,22 @@ export type Accounts<
     >(
       parameters?: parameters,
     ) => Promise<
-      parameters extends { returnTo: string }
-        ? {
-            /**
-             * The sign-in page that the logout started for `returnTo`, which `redirect.login` loads
-             * at once. Absent for a Tempo ID without a site proxy, for a logout that failed, or for a
-             * call that joined a sign-out in progress.
-             */
-            signInUrl?: string | undefined
-          }
-        : void
+      // Each member of a union of parameters decides its own result.
+      parameters extends undefined
+        ? void
+        : 'returnTo' extends keyof parameters
+          ?
+              | {
+                  /**
+                   * The sign-in page that the logout started for `returnTo`, which
+                   * `redirect.login` loads at once. Absent for a Tempo ID without a site proxy, for
+                   * a logout that failed, or for a call that joined a sign-out in progress.
+                   */
+                  signInUrl?: string | undefined
+                }
+              // A `returnTo` that the type leaves optional or `undefined` can resolve `undefined`.
+              | (parameters extends { returnTo: string } ? never : undefined)
+          : void
     >
     /**
      * Selects the instance's chain, which `config.chainId` then returns, and saves the selection to
