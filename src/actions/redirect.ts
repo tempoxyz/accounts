@@ -261,11 +261,15 @@ export function complete(
     })
     const body = await exchange
     // `start` takes only the app's own access key, so the result holds `accessKey`.
-    return (await finish_revoke(auth, {
+    const authorization = (await finish_revoke(auth, {
       accessKey: options.accessKey,
       body,
       pending: stored,
     })) as handleCallback.WithoutAccessKey | Authorization
+    // The mark of a silent redirect lets the `redirect` plugin restore no session after a sign-out.
+    // A redirect of an earlier version, without `silent`, counts as interactive.
+    if (stored.silent === true) SignIn.markSilentResult(authorization)
+    return authorization
   })()
   results.set(owner, result)
   return result
