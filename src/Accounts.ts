@@ -2132,17 +2132,16 @@ export function create<
   // A `cli:` client ID names a program of one user, so its instance without a store keeps its
   // session in the file that the user's CLIs share. Every reader of `config.store` then reads it.
   // `false` refuses the file, and a plugin's store with it, for an instance of many users.
-  // A plugin's store, such as the `expo` preset's, is no store that the app can pass to `dpop`.
-  const own = store_option || (store_option === undefined && !merged.store)
   if (store_option === false) delete merged.store
   else if (store_option) merged.store = store_option
   else merged.store ??= CliStore.get(merged.clientId)
-  // A `private` store, such as `Store.file`, keeps the session across runs, and the tokens refresh
-  // only with the DPoP key that bound them. A DPoP key of the process, such as the `dpop` plugin's
-  // without a store outside a browser, would leave the next run a session that it cannot refresh.
-  if (own && merged.store?.private && merged.dpop?.lifetime === 'process')
+  // A `private` store, such as `Store.file` or the `expo` preset's, keeps the session across runs,
+  // and the tokens refresh only with the DPoP key that bound them. A DPoP key of the process, such as
+  // the `dpop` plugin's without a store outside a browser, would leave the next run a session that
+  // it cannot refresh.
+  if (merged.store?.private && merged.dpop?.lifetime === 'process')
     throw new TypeError(
-      "Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as `dpop({ store: Store.file() })` for a `cli:` client ID.",
+      "Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID or the secure store of the `expo` preset, so the next run could not refresh the session. Pass the instance's store to the plugin, such as `dpop({ store: Store.file() })` for a `cli:` client ID, or `dpop({ store: secureStore() })` from `accounts/expo`.",
     )
   // The router compares each request's parsed `pathname` with paths that join `basePath` as text.
   // A `basePath` without a leading `/` would join the host. A `basePath` that parsing changes,

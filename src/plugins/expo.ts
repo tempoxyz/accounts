@@ -8,6 +8,7 @@ import * as SecureStore from 'expo-secure-store'
 import * as WebBrowser from 'expo-web-browser'
 import * as DeviceStore from '../internal/DeviceStore.js'
 import * as Plugin from '../Plugin.js'
+import type * as Store from '../Store.js'
 import { redirect } from './redirect.js'
 
 /**
@@ -23,6 +24,10 @@ import { redirect } from './redirect.js'
  * store's `lock` serializes their session refreshes, and a sign-out of one instance empties the
  * session of the others at once. A sign-in of one instance keeps the sign-out flag that another
  * instance writes during it, so the next sign-in sends `prompt=login`.
+ *
+ * With the `dpop` plugin, pass it the preset's store, `secureStore()`, so the DPoP key stays beside
+ * the session. `Accounts.create` throws for a DPoP key that lasts as long as the process beside the
+ * preset, since the next launch could not refresh the session.
  *
  * The preset has an entry of its own, since it imports Expo modules that only an Expo app installs,
  * so a React Native app without Expo never resolves them. `expo-secure-store`, `expo-web-browser`,
@@ -57,7 +62,7 @@ import { redirect } from './redirect.js'
 export function expo(options: expo.Options) {
   const { ephemeral = true, redirectUri } = options
 
-  const store = DeviceStore.create(SecureStore)
+  const store = secureStore()
 
   return [
     Plugin.from({ config: () => ({ redirectUri, store }), id: 'expo' }),
@@ -74,6 +79,32 @@ export function expo(options: expo.Options) {
       },
     }),
   ] as const
+}
+
+/**
+ * Returns the store of the `expo` preset, from `accounts/expo`: the device's secure store from
+ * `expo-secure-store`. Pass it to the `dpop` plugin, so the DPoP key stays beside the session, and a
+ * session that the app restores after a restart refreshes. The store keeps the private key as a
+ * JWK, which only the app reads. Every store that the function returns shares the device's secure
+ * store, its lock, and its sign-outs with the preset's store.
+ *
+ * @example
+ * ```ts
+ * import { Accounts } from 'accounts'
+ * import { expo, secureStore } from 'accounts/expo'
+ * import { dpop } from 'accounts/plugins'
+ *
+ * const accounts = Accounts.create({
+ *   clientId: 'client_…',
+ *   plugins: [
+ *     expo({ redirectUri: 'com.example.app:/callback' }),
+ *     await dpop({ store: secureStore() }),
+ *   ],
+ * })
+ * ```
+ */
+export function secureStore(): Store.Store {
+  return DeviceStore.create(SecureStore)
 }
 
 export declare namespace expo {

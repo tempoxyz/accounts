@@ -2386,6 +2386,17 @@ describe('create', () => {
       { clientId: 'cli:acme-deploy', plugins: [plugin] },
       { clientId: 'cli:acme-deploy', plugins: [plugin], store: Store.file() },
       { clientId: 'cli:acme-deploy', plugins: [memoryPlugin] },
+      // A plugin's store, such as the `expo` preset's, keeps the session across runs too.
+      {
+        clientId: 'cli:acme-deploy',
+        plugins: [
+          Plugin.from({
+            config: () => ({ store: Store.file() }),
+            id: 'platform',
+          }),
+          plugin,
+        ],
+      },
     ].map((options) => {
       try {
         Accounts.create({
@@ -2414,19 +2425,6 @@ describe('create', () => {
       store: false,
       url: 'http://127.0.0.1:9',
     })
-    // A plugin's store, such as the `expo` preset's, is none that the app can pass to `dpop`.
-    const platform = Accounts.create({
-      chain: 42431,
-      clientId: 'cli:acme-deploy',
-      plugins: [
-        Plugin.from({
-          config: () => ({ store: Store.file() }),
-          id: 'platform',
-        }),
-        plugin,
-      ],
-      url: 'http://127.0.0.1:9',
-    })
 
     // With the file passed to the plugin, each run holds the DPoP key that bound the session.
     const runs = await Promise.all(
@@ -2444,20 +2442,19 @@ describe('create', () => {
       errors,
       memory: Boolean(memory.config.dpop),
       none: Boolean(none.config.dpop),
-      platform: Boolean(platform.config.dpop),
       same:
         Dpop.thumbprint(runs[0]!.config.dpop!) ===
         Dpop.thumbprint(runs[1]!.config.dpop!),
     }).toMatchInlineSnapshot(`
       {
         "errors": [
-          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
-          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
-          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID or the secure store of the \`expo\` preset, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID, or \`dpop({ store: secureStore() })\` from \`accounts/expo\`.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID or the secure store of the \`expo\` preset, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID, or \`dpop({ store: secureStore() })\` from \`accounts/expo\`.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID or the secure store of the \`expo\` preset, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID, or \`dpop({ store: secureStore() })\` from \`accounts/expo\`.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID or the secure store of the \`expo\` preset, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID, or \`dpop({ store: secureStore() })\` from \`accounts/expo\`.",
         ],
         "memory": true,
         "none": true,
-        "platform": true,
         "same": true,
       }
     `)

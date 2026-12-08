@@ -25,8 +25,9 @@ const key = 'tempo-id:dpop'
  * browser, `store` defaults to IndexedDB, the instance's default store, which keeps the
  * non-extractable private key as it is. Outside a browser without `store`, each call creates a new
  * DPoP key, which lasts as long as the process. `Accounts.create` throws for such a DPoP key beside
- * a store that keeps the session across runs, such as `Store.file` or the default file of a `cli:`
- * client ID, since the next run could not refresh the session. Pass that store to the plugin.
+ * a store that keeps the session across runs, such as `Store.file`, the default file of a `cli:`
+ * client ID, or the secure store of the `expo` preset, since the next run could not refresh the
+ * session. Pass that store to the plugin, such as `secureStore()` from `accounts/expo`.
  *
  * An entry that holds no DPoP key, such as one that a store serialized, is replaced by a new DPoP
  * key, and a session that the old one bound cannot refresh. Outside a browser, a store with
@@ -126,7 +127,8 @@ export declare namespace dpop {
   type Options = {
     /**
      * Where the DPoP key stays across loads, under `tempo-id:dpop`. Pass the instance's `store` to
-     * keep the DPoP key beside the session, such as `Store.file()` for a CLI. Defaults to IndexedDB in
+     * keep the DPoP key beside the session, such as `Store.file()` for a CLI, or `secureStore()` from
+     * `accounts/expo` for an Expo app. Defaults to IndexedDB in
      * a browser. Outside a browser, absent or a store that is not `private`, such as
      * `Store.memory()`, the DPoP key lasts as long as the process, which `Accounts.create` refuses
      * beside a store that keeps the session across runs, such as the default file of a `cli:` client ID.
