@@ -104,6 +104,25 @@ describe('fromSession', () => {
       ]
     `)
   })
+  test("returns no owner signer for a linked wallet's account, which never signs through Tempo ID", async () => {
+    // A linked wallet signs only in the app that linked it, so without an access key the session's
+    // account signs nothing here.
+    const session = {
+      account: TempoAccount.deserialize({
+        address: owner.address,
+        keys: [{ address: owner.address, type: 'linked' }],
+        owner: 'linked',
+        realm: { id: 'default', name: 'Tempo' },
+      }),
+    }
+
+    const account = Signer.fromSession(config, session, {
+      chainId: 4217,
+      signer: 'fallback',
+    })
+
+    expect(account).toMatchInlineSnapshot(`undefined`)
+  })
 })
 
 /** Returns an access key of the owner's account on `options.chainId`, with its private key. */
