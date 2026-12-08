@@ -86,8 +86,9 @@ export function tempoAccount(
   // A configuration sorts its owners by address. A cloud wallet signs the account's access keys whenever it
   // is an owner, so it names the account's owner before a passkey does.
   const owner =
-    account.config.owners.find((entry) => entry.type !== 'webAuthn') ??
-    account.config.owners[0]
+    account.config.owners.find(
+      (entry) => entry.type !== 'linkedWallet' && entry.type !== 'webAuthn',
+    ) ?? account.config.owners[0]
   const keys = account.config.owners.map((entry) => ({
     address: entry.owner,
     // A credential whose key derives another address signs for no owner.

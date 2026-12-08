@@ -41,12 +41,13 @@ export type TempoAccount = Account.ConfigurableAccount & {
   keys: readonly TempoAccount.Key[]
   /**
    * Who signs the account's key authorizations: a cloud wallet (`privy`) or a development key
-   * (`secp256k1`), which Tempo ID signs with, or a passkey (`webAuthn`), which signs only on a
-   * Tempo ID page. An account with a cloud wallet among its owners names the cloud wallet. Treat
+   * (`secp256k1`), which Tempo ID signs with, a passkey (`webAuthn`), which signs only on a
+   * Tempo ID page, or a wallet that a first-party app linked (`linkedWallet`), which signs only in
+   * that app. An account with a cloud wallet among its owners names the cloud wallet. Treat
    * another value as an owner that may refuse a key authorization, such as with
    * `webauthn_required`.
    */
-  owner: 'privy' | 'secp256k1' | 'webAuthn' | (string & {})
+  owner: 'linkedWallet' | 'privy' | 'secp256k1' | 'webAuthn' | (string & {})
   /**
    * The account's [realm](https://github.com/tempoxyz/id/blob/main/docs/realms.md). An app reaches
    * only the accounts of its realms.
@@ -70,7 +71,7 @@ export declare namespace TempoAccount {
      */
     credential?: Key.Credential | undefined
     /** Who holds the key, as for `TempoAccount.owner`. */
-    type: 'privy' | 'secp256k1' | 'webAuthn' | (string & {})
+    type: 'linkedWallet' | 'privy' | 'secp256k1' | 'webAuthn' | (string & {})
   }
 
   namespace Key {

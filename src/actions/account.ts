@@ -14,6 +14,7 @@ import {
   type TypedData,
   type TypedDataDefinition,
 } from 'viem'
+import { createSiweMessage } from 'viem/siwe'
 import {
   type ActorRefFrom,
   assertEvent,
@@ -468,6 +469,98 @@ export declare namespace get {
 
   /** The account, or `undefined` when the user has none in the app's realms. */
   type ReturnType = TempoAccount | undefined
+}
+
+/**
+ * Links a wallet that the app holds for the user, such as an embedded Privy wallet, to the user of
+ * `accessToken`, at `POST /v1/account/link`. The action builds a Sign-In with Ethereum message that
+ * names Tempo ID, the user, the app, and `realm`, and `signMessage` signs it with the wallet. Tempo
+ * ID stores only the wallet's address, which becomes one of the user's Tempo Accounts. Tempo ID
+ * then signs nothing for that account: only the app signs for it. Only a first-party app links.
+ *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the link receives no
+ *   response, such as offline. `cause` holds the platform's error. Link again.
+ * @throws {Accounts.RequestError} When Tempo ID refuses the link, with one of these `reason`
+ *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
+ *   - `invalid_field`: A part of the message breaks a rule, such as a `realm` that the app does not
+ *     reach. `field` names it, such as `message.resources`.
+ *   - `invalid_token`: The access token is expired or revoked, or it belongs to a third-party app.
+ *   - `wallet_link_expired`: The device clock runs more than a minute ahead or behind. Link again.
+ *   - `wallet_linked`: Another user holds the wallet, or the user holds another one in `realm`.
+ *   - `wallet_signature_rejected`: `signMessage` signed with another wallet than `address`.
+ *
+ * @example
+ * ```ts
+ * const account = await Actions.account.link(auth, {
+ *   accessToken,
+ *   address: wallet.address,
+ *   chainId: 4217,
+ *   signMessage: (message) => wallet.signMessage({ message }),
+ *   userId,
+ * })
+ * ```
+ */
+export async function link(
+  auth: Config,
+  options: link.Options,
+): Promise<TempoAccount> {
+  const { accessToken, address, chainId, realm = 'default', userId } = options
+  const path = '/v1/account/link'
+  const issuer = new URL(auth.url)
+  const resource = new URL(path, issuer)
+  resource.searchParams.set('client_id', auth.clientId)
+  resource.searchParams.set('realm', realm)
+  const issuedAt = new Date()
+  const message = createSiweMessage({
+    address,
+    chainId,
+    domain: issuer.host,
+    expirationTime: new Date(issuedAt.getTime() + 5 * 60 * 1000),
+    issuedAt,
+    // Viem's `generateSiweNonce` draws from `Math.random`, so the nonce comes from the CSPRNG.
+    nonce: Hex.random(16).slice(2),
+    requestId: userId,
+    resources: [resource.href],
+    statement: 'Link this wallet to my Tempo ID account.',
+    uri: issuer.origin,
+    version: '1',
+  })
+  const signature = await options.signMessage(message)
+
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The wallet link received no response. Check the connection, and link again.',
+  })
+  const body = await Api.json<{ account: Api.TempoAccountResponse }>(
+    await Api.post(offline, path, {
+      credentials: 'omit',
+      headers: await Api.tokenHeaders(auth, {
+        accessToken,
+        method: 'POST',
+        url: new URL(path, auth.url),
+      }),
+      json: { client_id: auth.clientId, message, signature },
+    }),
+  )
+  return ApiAccount.tempoAccount(body.account)
+}
+
+export declare namespace link {
+  type Options = {
+    /** The app's access token for Tempo ID, from a sign-in or refresh. */
+    accessToken: string
+    /** The wallet's address. */
+    address: `0x${string}`
+    /** The chain that the message names, a chain of `GET /v1/chains`, such as 4217. */
+    chainId: number
+    /** The realm of the wallet's Tempo Account, which the app reaches. Defaults to `default`. */
+    realm?: string | undefined
+    /** Signs the message with the wallet, as EIP-191 `personal_sign` does. */
+    signMessage: (message: string) => Promise<`0x${string}`>
+    /** The user's ID, the `sub` claim of `accessToken`. */
+    userId: string
+  }
 }
 
 /**
@@ -1583,6 +1676,53 @@ export declare namespace signTypedData {
     chain?: number | string | undefined
     /** The typed data, as Viem's `signTypedData` takes it. */
     typedData: TypedDataDefinition<typedData, primaryType>
+  }
+}
+
+/**
+ * Removes the link of the wallet `address`, which the app linked with {@link link}, from the user
+ * of `accessToken`, at `POST /v1/account/unlink`. The wallet's Tempo Account leaves the user's
+ * accounts. Only the app that linked the wallet unlinks it.
+ *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the request receives no
+ *   response, such as offline. `cause` holds the platform's error. Unlink again.
+ * @throws {Accounts.RequestError} With `invalid_field` and the field `address`, when the user holds
+ *   no link of the wallet from the app.
+ *
+ * @example
+ * ```ts
+ * await Actions.account.unlink(auth, { accessToken, address: wallet.address })
+ * ```
+ */
+export async function unlink(
+  auth: Config,
+  options: unlink.Options,
+): Promise<void> {
+  const path = '/v1/account/unlink'
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The wallet unlink received no response. Check the connection, and unlink again.',
+  })
+  await Api.json<{ address: string }>(
+    await Api.post(offline, path, {
+      credentials: 'omit',
+      headers: await Api.tokenHeaders(auth, {
+        accessToken: options.accessToken,
+        method: 'POST',
+        url: new URL(path, auth.url),
+      }),
+      json: { address: options.address, client_id: auth.clientId },
+    }),
+  )
+}
+
+export declare namespace unlink {
+  type Options = {
+    /** The app's access token for Tempo ID, from a sign-in or refresh. */
+    accessToken: string
+    /** The linked wallet's address. */
+    address: `0x${string}`
   }
 }
 

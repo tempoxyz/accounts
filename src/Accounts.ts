@@ -458,6 +458,10 @@ export declare namespace RequestError {
     | 'unsupported_token'
     | 'upgrade_required'
     | 'upstream_unavailable'
+    | 'wallet_link_expired'
+    | 'wallet_linked'
+    | 'wallet_signature_rejected'
+    | 'wallet_signature_required'
     | 'webauthn_rejected'
     | 'webauthn_required'
 }
@@ -786,6 +790,45 @@ export type Accounts<
       get: (
         parameters?: Core.getAccount.Parameters,
       ) => Promise<TempoAccount.TempoAccount | undefined>
+      /**
+       * Links a wallet that the app holds for the user, such as an embedded Privy wallet, as
+       * `Actions.account.link` does, with the session's access token and the instance's chain. The
+       * wallet's address becomes one of the user's Tempo Accounts, which Tempo ID never signs for.
+       * Only a first-party app links. If Tempo ID refuses the live access token, the call refreshes
+       * the tokens once and links again, as `connection.disconnect` does.
+       *
+       * @throws {SignedOutError} Without a Tempo ID session.
+       * @throws {RequestError} The refusals of `Actions.account.link`.
+       *
+       * @example
+       * ```ts
+       * const account = await accounts.account.link({
+       *   address: wallet.address,
+       *   signMessage: (message) => wallet.signMessage({ message }),
+       * })
+       * ```
+       */
+      link: (
+        parameters: Omit<
+          AccountActions.link.Options,
+          'accessToken' | 'chainId' | 'userId'
+        >,
+      ) => Promise<TempoAccount.TempoAccount>
+      /**
+       * Removes the link of a wallet that the app linked, as `Actions.account.unlink` does, with the
+       * session's access token.
+       *
+       * @throws {SignedOutError} Without a Tempo ID session.
+       * @throws {RequestError} The refusals of `Actions.account.unlink`.
+       *
+       * @example
+       * ```ts
+       * await accounts.account.unlink({ address: wallet.address })
+       * ```
+       */
+      unlink: (
+        parameters: Omit<AccountActions.unlink.Options, 'accessToken'>,
+      ) => Promise<void>
       /**
        * Upgrades a wallet.tempo passkey's account to a
        * [configurable account](https://github.com/tempoxyz/id/blob/main/docs/configurable-accounts.md),
@@ -3021,6 +3064,32 @@ export function create<
    * token with `invalid_token`, refreshes once and retries for the same user and audience, or
    * throws `SignedOutError` when Tempo ID refuses the refresh token too.
    */
+  /**
+   * Runs `fn` with the account actions and the live session's access token, as
+   * `connection.disconnect` does. It refreshes the tokens once if Tempo ID refuses the token.
+   */
+  async function withSessionToken<value>(
+    noun: string,
+    fn: (
+      actions: typeof AccountActions,
+      token: string,
+      session: Session.Any,
+    ) => Promise<value>,
+  ): Promise<value> {
+    const captured = context.session.renewing() ?? context.session.get()
+    if (!captured && context.session.status.get().status === 'signedOut')
+      throw new SignedOutError()
+    const [actions, initial] = await Promise.all([
+      loadAccountActions().catch((error: unknown) =>
+        Api.unloaded(error, { noun }),
+      ),
+      accessTokenSessionFor(captured),
+    ])
+    return await withFreshToken(initial, (token, current) =>
+      fn(actions, token, current),
+    )
+  }
+
   async function withFreshToken<value>(
     initial: { session: Session.Any; token: string },
     fn: (token: string, session: Session.Any) => Promise<value>,
@@ -3217,6 +3286,26 @@ export function create<
     ...namespaces,
     account: {
       get: getAccount,
+      link: (
+        parameters: Omit<
+          AccountActions.link.Options,
+          'accessToken' | 'chainId' | 'userId'
+        >,
+      ) =>
+        withSessionToken('wallet link', (AccountActions, token, current) =>
+          AccountActions.link(config, {
+            ...parameters,
+            accessToken: token,
+            chainId: context.chain.get(),
+            userId: Session.subject(current),
+          }),
+        ),
+      unlink: (
+        parameters: Omit<AccountActions.unlink.Options, 'accessToken'>,
+      ) =>
+        withSessionToken('wallet unlink', (AccountActions, token) =>
+          AccountActions.unlink(config, { ...parameters, accessToken: token }),
+        ),
       upgrade: async (parameters?: Core.upgradeAccount.Parameters) => {
         const current = await context.session.load()
         const chainId = context.chain.get()

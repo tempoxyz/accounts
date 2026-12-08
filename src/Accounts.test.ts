@@ -4742,6 +4742,10 @@ describe('RequestError', () => {
       'unsupported_token',
       'upgrade_required',
       'upstream_unavailable',
+      'wallet_link_expired',
+      'wallet_linked',
+      'wallet_signature_rejected',
+      'wallet_signature_required',
       'webauthn_rejected',
       'webauthn_required',
     ] as const
