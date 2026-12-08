@@ -3365,43 +3365,32 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             ? {}
             : {
                 /**
-                 * Viem's `accessKey.revoke` and `accessKey.revokeSync`. Once the owner revokes an
-                 * access key that the instance's session holds, the session keeps it without its
-                 * private key, so the store holds no material that signs nothing.
+                 * Viem's `accessKey.revokeSync`. Once a successful receipt shows that the owner
+                 * revoked an access key that the instance's session holds, the session keeps it
+                 * without its private key, so the store holds no material that signs nothing.
+                 * `accessKey.revoke` returns only a transaction hash, which proves no revocation,
+                 * so it keeps the session as it is.
                  */
                 accessKey: {
                   ...client.accessKey,
-                  revoke: Object.assign(
-                    async (
-                      parameters: Parameters<typeof client.accessKey.revoke>[0],
-                    ) => {
-                      // Viem leaves the chain to the wallet for `chain: null`. The read runs before
-                      // the send, so nothing can throw between a landed revocation and `drop`.
-                      const chainId =
-                        parameters.chain === null
-                          ? await client.getChainId()
-                          : (parameters.chain ?? client.chain).id
-                      const result = await client.accessKey.revoke(parameters)
-                      await drop({ accessKey: parameters.accessKey, chainId })
-                      return result
-                    },
-                    client.accessKey.revoke,
-                  ),
                   revokeSync: Object.assign(
                     async (
                       parameters: Parameters<
                         typeof client.accessKey.revokeSync
                       >[0],
                     ) => {
-                      // Viem leaves the chain to the wallet for `chain: null`. The read runs before
-                      // the send, so nothing can throw between a landed revocation and `drop`.
-                      const chainId =
-                        parameters.chain === null
-                          ? await client.getChainId()
-                          : (parameters.chain ?? client.chain).id
                       const result =
                         await client.accessKey.revokeSync(parameters)
-                      await drop({ accessKey: parameters.accessKey, chainId })
+                      // With `chain: null`, the wallet picks the chain at the send, so no read
+                      // names the chain of the revocation, and the session stays as it is.
+                      if (
+                        parameters.chain !== null &&
+                        result.receipt.status === 'success'
+                      )
+                        await drop({
+                          accessKey: parameters.accessKey,
+                          chainId: (parameters.chain ?? client.chain).id,
+                        })
                       return result
                     },
                     client.accessKey.revokeSync,
