@@ -883,8 +883,8 @@ export type Accounts<
      *   - `webauthn_required`: A passkey owns the Tempo Account, and the call has no `passkey`,
      *     the passkey's relying party does not cover the page, or the ceremony failed, with its
      *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`. With
-     *     `passkey: 'skip'`, Tempo ID authorizes such an account without the access key in the
-     *     same request, and the session holds no access key.
+     *     `passkey: 'skip'`, a call with an access key and without a challenge authorizes such an
+     *     account without the access key in the same request, and the session holds no access key.
      *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent
      *     before.
      * @throws {RequestError} When Tempo ID refuses the access key, with one of these `reason`
@@ -4658,7 +4658,7 @@ export function create<
       returnTo?: string | undefined
       revoked?: string | undefined
     } = {},
-  ): Promise<{ signInUrl?: string | undefined }> {
+  ): Promise<{ signInUrl?: string | undefined } | undefined> {
     // Tempo ID refuses the logout from any other app's origin. The check runs first, so a refused
     // call ends no session.
     if (options.everywhere && ClientId.thirdParty(config.clientId))
@@ -4692,6 +4692,8 @@ export function create<
     }
     await before
     for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
+    // Without `returnTo`, the call resolves `undefined`, as its type states.
+    if (!options.returnTo) return undefined
     return signInUrl ? { signInUrl } : {}
   }
 

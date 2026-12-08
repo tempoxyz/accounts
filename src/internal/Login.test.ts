@@ -247,3 +247,51 @@ describe('Login.redirect', () => {
     )
   })
 })
+
+describe('Login.signInUrl', () => {
+  const origin = 'https://wallet.tempo.xyz'
+  const page = (search: string, base = 'https://tempo.com/login') =>
+    `${base}?${search}`
+  const rows = [
+    [
+      'a logout handoff to the page',
+      page(`return_to=${encodeURIComponent(`${origin}/`)}&handoff=abc`),
+    ],
+    ['a script URL', 'javascript:alert(document.domain)'],
+    [
+      'a page without handoff',
+      page(`return_to=${encodeURIComponent(`${origin}/`)}`),
+    ],
+    [
+      'a return to another origin',
+      page(
+        `return_to=${encodeURIComponent('https://evil.example/')}&handoff=abc`,
+      ),
+    ],
+    [
+      'another path',
+      page(
+        `return_to=${encodeURIComponent(`${origin}/`)}&handoff=abc`,
+        'https://tempo.com/phish',
+      ),
+    ],
+    ['no value', undefined],
+  ] as const
+
+  test("accepts only a sign-in page with a handoff that returns to the page's origin", () => {
+    const results = Object.fromEntries(
+      rows.map(([name, value]) => [name, Login.signInUrl(value, { origin })]),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "a logout handoff to the page": "https://tempo.com/login?return_to=https%3A%2F%2Fwallet.tempo.xyz%2F&handoff=abc",
+        "a page without handoff": undefined,
+        "a return to another origin": undefined,
+        "a script URL": undefined,
+        "another path": undefined,
+        "no value": undefined,
+      }
+    `)
+  })
+})

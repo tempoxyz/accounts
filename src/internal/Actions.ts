@@ -132,6 +132,8 @@ export async function authorize<
   // The access key's lifetime counts from the request, so a renewal after a slow response requests
   // the same lifetime again.
   const lifetime = Headless.lifetime(json)
+  const skipping =
+    !!resolved && options.passkey === 'skip' && options.challenge === undefined
   // With `passkey`, a passkey that owns the account signs the access key on the page. Tempo ID
   // issues the tokens during the request that returns them, so their lifetime counts from its start.
   // The states that the authorization sends, read at the same moment as its header.
@@ -145,11 +147,7 @@ export async function authorize<
       ...(resolved || auth.account === false ? {} : { chain_id: auth.chainId }),
       // Tempo ID drops an access key that only a passkey signs, and answers without it, so the
       // page sends no second request.
-      ...(resolved &&
-      options.passkey === 'skip' &&
-      options.challenge === undefined
-        ? { skip_passkey: true as const }
-        : {}),
+      ...(skipping ? { skip_passkey: true as const } : {}),
     },
     passkey: options.passkey === true,
   })
@@ -192,8 +190,9 @@ export async function authorize<
   const authorization = await Headless.revoking(auth, {
     body,
     fn: () =>
-      // A response to `skip_passkey` can hold no key authorization.
-      resolved && body.key_authorization
+      // Only a response to `skip_passkey` can hold no key authorization. Any other response without
+      // one fails the access key's validation.
+      resolved && (body.key_authorization || !skipping)
         ? ApiAccount.authorization(body, {
             ...resolved,
             challenged: options.challenge !== undefined,
@@ -216,6 +215,14 @@ export async function authorize<
       // A challenge names the chain that signs it, so Tempo ID lists the accounts also for an
       // instance with `account: false`, which reads none.
       if (!resolved && auth.account === false) return {}
+      // A dropped access key leaves the account on the access key's chain, which the instance's
+      // session holds only on the instance's chain.
+      if (
+        skipping &&
+        !body.key_authorization &&
+        (accessKey?.chainId ?? auth.chainId) !== auth.chainId
+      )
+        return {}
       if (!first) return resolved || !body.tempo ? {} : { account: undefined }
       try {
         return {
