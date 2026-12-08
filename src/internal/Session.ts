@@ -558,6 +558,8 @@ export function create(options: create.Options): create.ReturnType {
   // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise, which
   // resolves with the sign-in page of its logout.
   let latest: Promise<string | undefined> | undefined
+  // The page that the latest sign-out's sign-in page returns to.
+  let latestReturnTo: string | undefined
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
@@ -3074,7 +3076,9 @@ export function create(options: create.Options): create.ReturnType {
       if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
         actor.send({ everywhere, type: 'signOut.join' })
         // A sign-out runs, so `latest` holds its run, as `signOut.start` and `signOut.finish` show.
-        return latest!
+        // Its sign-in page returns to its own `returnTo`, so a call with another one gets no page.
+        if (options.returnTo === latestReturnTo) return latest!
+        return latest!.then(() => undefined)
       }
       const previous = latest
       // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
@@ -3125,6 +3129,7 @@ export function create(options: create.Options): create.ReturnType {
         if (latest === run) latest = undefined
       })
       latest = run
+      latestReturnTo = options.returnTo
       return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },

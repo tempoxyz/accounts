@@ -15996,7 +15996,8 @@ describe('signOut', () => {
     await accounts.session.get()
 
     try {
-      // Each click passes its result to `redirect.login`, so each one needs the sign-in page.
+      // Each click passes its result to `redirect.login`, so each one needs the sign-in page. A
+      // call with another `returnTo` gets no page, since the page returns to the first one's.
       const results = await Promise.all([
         accounts.signOut({
           everywhere: true,
@@ -16005,6 +16006,10 @@ describe('signOut', () => {
         accounts.signOut({
           everywhere: true,
           returnTo: 'https://wallet.example/',
+        }),
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/settings',
         }),
       ])
 
@@ -16021,6 +16026,7 @@ describe('signOut', () => {
             {
               "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
             },
+            {},
           ],
         }
       `)
