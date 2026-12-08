@@ -3174,9 +3174,9 @@ export function create<
     })
   }
 
-  // The time that `account.unlink` unlinked each wallet, by lowercase address. A read that started
-  // before the unlink never saves the wallet's account. A later read saves it, such as after a link
-  // from another instance.
+  // The monotonic time that `account.unlink` unlinked each wallet, by lowercase address. A step of
+  // the wall clock never reorders it. A read that started before the unlink never saves the
+  // wallet's account. A later read saves it, such as after a link from another instance.
   const unlinked = new Map<string, number>()
 
   /** Returns whether `account.unlink` unlinked `address` after a read began at `startedAt`. */
@@ -3191,7 +3191,7 @@ export function create<
     const read = async (accessToken: string | undefined) => {
       // The default resolves after the token, whose read loads the stored chain.
       const chainId = parameters.chainId ?? chain.get()
-      const startedAt = Date.now()
+      const startedAt = performance.now()
       const account = await (
         await loadCore().catch((error: unknown) =>
           Api.unloaded(error, { noun: 'account read' }),
@@ -3356,7 +3356,7 @@ export function create<
         await withSessionToken('wallet unlink', (AccountActions, token) =>
           AccountActions.unlink(config, { ...parameters, accessToken: token }),
         )
-        unlinked.set(parameters.address.toLowerCase(), Date.now())
+        unlinked.set(parameters.address.toLowerCase(), performance.now())
         // A session that holds the wallet's account drops it, since a later read replaces only an
         // absent account.
         await session.exclusive(async (hold) => {
@@ -4524,7 +4524,7 @@ export function create<
     // without a Tempo Account reads none either, so a page's read creates none.
     if (ClientId.thirdParty(config.clientId) || !withAccount(moved)) return
     const chainId = chain.get()
-    const startedAt = Date.now()
+    const startedAt = performance.now()
     void (async () => {
       const account = await (
         await loadCore().catch((error: unknown) =>
@@ -4574,7 +4574,7 @@ export function create<
         // access token, so it returns the session user's account, never the account of another
         // user's Tempo ID cookie. A failed read rejects, and selects nothing.
         const held = previous === chainId ? undefined : await session.load()
-        const startedAt = Date.now()
+        const startedAt = performance.now()
         // Tempo ID returns the account only for a first-party app's access token, and the page of a
         // third-party app has no CORS grant for the read, so the switch sends no read.
         const account =
