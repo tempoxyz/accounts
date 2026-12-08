@@ -793,15 +793,18 @@ export type Accounts<
         parameters?: Core.getAccount.Parameters,
       ) => Promise<TempoAccount.TempoAccount | undefined>
       /**
-       * Links a wallet that the app holds for the user, such as an embedded Privy wallet, as
-       * `Actions.account.linkMessage` and `Actions.account.link` do, with the session's user and
-       * access token. `account` signs the message once. `chainId` defaults to the instance's chain.
-       * The wallet's address becomes one of the user's Tempo Accounts, which Tempo ID never signs
-       * for. Only a first-party app with the `tempo-id:link` scope links. If Tempo ID refuses the
-       * live access token, the call refreshes the tokens once and sends the same signature again.
+       * Links a wallet that the app holds for the user, such as an embedded Privy wallet. It uses the
+       * session's user and access token, as `Actions.account.linkMessage` and `link` do.
        *
-       * @throws {SignedOutError} Without a Tempo ID session, or when the session ends or changes
-       *   user while the wallet signs. The call then sends no link.
+       * `account` signs the message once. `chainId` defaults to the instance's chain. The wallet's
+       * address becomes one of the user's Tempo Accounts, which Tempo ID never signs for.
+       *
+       * Only a first-party app with the `tempo-id:link` scope links. If Tempo ID refuses the live
+       * access token, the call refreshes the tokens once and sends the same signature again.
+       *
+       * @throws {SignedOutError} Without a Tempo ID session, or when no session of the same user
+       *   holds once the wallet signs. The call then sends no link. A new sign-in of the same user
+       *   sends it, since the message names that user, and its nonce links once.
        * @throws {RequestError} The refusals of `Actions.account.linkMessage` and
        *   `Actions.account.link`.
        *
@@ -3171,15 +3174,24 @@ export function create<
     })
   }
 
-  // The addresses of wallets that `account.unlink` unlinked, so a read that started before the
-  // unlink never saves the wallet's account again. A later link of the wallet removes its address.
-  const unlinked = new Set<string>()
+  // The time that `account.unlink` unlinked each wallet, by lowercase address. A read that started
+  // before the unlink never saves the wallet's account. A later read saves it, such as after a link
+  // from another instance.
+  const unlinked = new Map<string, number>()
+
+  /** Returns whether `account.unlink` unlinked `address` after a read began at `startedAt`. */
+  function unlinkedSince(address: string, options: { startedAt: number }) {
+    return (
+      (unlinked.get(address.toLowerCase()) ?? -Infinity) >= options.startedAt
+    )
+  }
 
   /** Returns the user's Tempo Account, and saves one that the session's access token read. */
   const getAccount = async (parameters: Core.getAccount.Parameters = {}) => {
     const read = async (accessToken: string | undefined) => {
       // The default resolves after the token, whose read loads the stored chain.
       const chainId = parameters.chainId ?? chain.get()
+      const startedAt = Date.now()
       const account = await (
         await loadCore().catch((error: unknown) =>
           Api.unloaded(error, { noun: 'account read' }),
@@ -3189,7 +3201,8 @@ export function create<
         accessToken,
         chainId,
       })
-      if (account && accessToken) keepAccount(account, { accessToken, chainId })
+      if (account && accessToken)
+        keepAccount(account, { accessToken, chainId, startedAt })
       return account
     }
     if (parameters.accessToken) return await read(parameters.accessToken)
@@ -3307,12 +3320,14 @@ export function create<
         chainId?: number | undefined
         realm?: string | undefined
       }) => {
-        const captured = context.session.renewing() ?? context.session.get()
-        if (!captured || !Session.tempoId(captured)) throw new SignedOutError()
+        // The read loads a stored session, as `account.unlink` does, so the message names its user.
+        const [actions, { session: captured }] = await Promise.all([
+          loadAccountActions().catch((error: unknown) =>
+            Api.unloaded(error, { noun: 'wallet link' }),
+          ),
+          accessTokenSessionFor(),
+        ])
         const subject = Session.subject(captured)
-        const actions = await loadAccountActions().catch((error: unknown) =>
-          Api.unloaded(error, { noun: 'wallet link' }),
-        )
         const message = actions.linkMessage(config, {
           address: parameters.account.address,
           chainId: parameters.chainId ?? context.chain.get(),
@@ -3323,7 +3338,7 @@ export function create<
         const signature = await parameters.account.signMessage({ message })
         // The wallet's prompt can outlast the session, such as at a sign-out or a switch of user in
         // another context. The link then sends nothing for the ended session.
-        const account = await withSessionToken(
+        return await withSessionToken(
           'wallet link',
           (AccountActions, token, current) => {
             if (Session.subject(current) !== subject) throw new SignedOutError()
@@ -3334,8 +3349,6 @@ export function create<
             })
           },
         )
-        unlinked.delete(account.address.toLowerCase())
-        return account
       },
       unlink: async (
         parameters: Omit<AccountActions.unlink.Options, 'accessToken'>,
@@ -3343,7 +3356,7 @@ export function create<
         await withSessionToken('wallet unlink', (AccountActions, token) =>
           AccountActions.unlink(config, { ...parameters, accessToken: token }),
         )
-        unlinked.add(parameters.address.toLowerCase())
+        unlinked.set(parameters.address.toLowerCase(), Date.now())
         // A session that holds the wallet's account drops it, since a later read replaces only an
         // absent account.
         await session.exclusive(async (hold) => {
@@ -4459,11 +4472,11 @@ export function create<
    */
   function keepAccount(
     account: TempoAccount.TempoAccount,
-    options: { accessToken: string; chainId: number },
+    options: { accessToken: string; chainId: number; startedAt: number },
   ) {
-    const { accessToken, chainId } = options
+    const { accessToken, chainId, startedAt } = options
     const keeps = (held: Session.Any | undefined) =>
-      !unlinked.has(account.address.toLowerCase()) &&
+      !unlinkedSince(account.address, { startedAt }) &&
       InternalSession.machines.keepsAccount({
         accessToken,
         account,
@@ -4511,6 +4524,7 @@ export function create<
     // without a Tempo Account reads none either, so a page's read creates none.
     if (ClientId.thirdParty(config.clientId) || !withAccount(moved)) return
     const chainId = chain.get()
+    const startedAt = Date.now()
     void (async () => {
       const account = await (
         await loadCore().catch((error: unknown) =>
@@ -4529,7 +4543,8 @@ export function create<
           Session.subject(latest) !== Session.subject(moved) ||
           latest.account ||
           latest.accessKey ||
-          chain.get() !== chainId
+          chain.get() !== chainId ||
+          unlinkedSince(account.address, { startedAt })
         )
           return
         await session
@@ -4559,6 +4574,7 @@ export function create<
         // access token, so it returns the session user's account, never the account of another
         // user's Tempo ID cookie. A failed read rejects, and selects nothing.
         const held = previous === chainId ? undefined : await session.load()
+        const startedAt = Date.now()
         // Tempo ID returns the account only for a first-party app's access token, and the page of a
         // third-party app has no CORS grant for the read, so the switch sends no read.
         const account =
@@ -4675,7 +4691,12 @@ export function create<
             // found none.
             const next = (() => {
               if (moved.accessKey) return moved
-              if (account && Session.same(held, latest))
+              // A wallet that `account.unlink` unlinked during the read stays out of the session.
+              if (
+                account &&
+                Session.same(held, latest) &&
+                !unlinkedSince(account.address, { startedAt })
+              )
                 return { ...moved, account }
               if (moved.account && !moved.accessKeys?.length) {
                 const { account: _, ...rest } = moved

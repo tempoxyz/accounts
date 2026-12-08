@@ -190,10 +190,12 @@ export declare namespace live {
 }
 
 /**
- * Returns the `signMessage` and `signTypedData` of the account's owner. A cloud wallet signs through
- * Tempo ID, without a prompt. Without one, the account's passkeys sign in the browser, when they
- * reach the threshold. A linked wallet signs only in the app that linked it, so an account that only
- * linked wallets own rejects with `Accounts.AccessKeyRequiredError`. Returns `undefined` when no owner can sign alone.
+ * Returns the `signMessage` and `signTypedData` of the account's owner, or `undefined` when no owner
+ * can sign alone. A cloud wallet signs through Tempo ID, without a prompt. Without one, the account's
+ * passkeys sign in the browser, when they reach the threshold.
+ *
+ * A linked wallet signs only in the app that linked it. An account that only linked wallets own
+ * rejects with `Accounts.AccessKeyRequiredError`.
  */
 function ownerSigners(
   config: Config,
