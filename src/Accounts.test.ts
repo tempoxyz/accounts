@@ -16418,6 +16418,220 @@ describe('signOut', () => {
     }
   })
 
+  test('rejects a call that joins a sign-out that the store starts as it writes the mark of a local sign-out, when Tempo ID refuses its logout', async () => {
+    // Tempo ID refuses the logout, so the browser's Tempo ID session stays.
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      let body = ''
+      request.on('data', (chunk: Buffer) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (parsed.pathname !== '/v1/auth/logout') {
+          requests.push(`${request.method} ${parsed.pathname}`)
+          return response.end('{}')
+        }
+        const { return_to } = JSON.parse(body) as { return_to: string }
+        requests.push(`${request.method} ${parsed.pathname} ${return_to}`)
+        response.writeHead(400).end('{"error":"invalid_request"}')
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const memory = Store.memory()
+    // The app's store signs out everywhere as it writes the local sign-out's mark, as a listener of
+    // its writes can.
+    let arming = true
+    let nested: Promise<unknown> | undefined
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      setItem(key, value) {
+        if (arming && key.endsWith(':signed-out')) {
+          arming = false
+          nested = accounts.signOut({ everywhere: true })
+        }
+        return memory.setItem(key, value)
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      store,
+      url,
+    })
+    await memory.setItem(`tempo-id:session:["${url}","client_test",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const local = accounts.signOut()
+      // A second click of a sign-out button with `everywhere` joins the logout, not the local sign-out.
+      const joined = accounts.signOut({ everywhere: true })
+      const results = await Promise.allSettled([local, nested, joined])
+
+      expect({
+        requests,
+        results: results.map((result) => result.status),
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout undefined",
+          ],
+          "results": [
+            "fulfilled",
+            "rejected",
+            "rejected",
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('settles a call that the store makes and awaits as it clears the logout mark of a sign-out that it starts as it writes the mark of a local sign-out', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      let body = ''
+      request.on('data', (chunk: Buffer) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (parsed.pathname !== '/v1/auth/logout') {
+          requests.push(`${request.method} ${parsed.pathname}`)
+          return response.end('{}')
+        }
+        const { return_to } = JSON.parse(body) as { return_to: string }
+        requests.push(`${request.method} ${parsed.pathname} ${return_to}`)
+        if (requests.length === 2) cleaning = true
+        response.end(
+          JSON.stringify({
+            sign_in_url: `https://tempo.example/login?handoff=state&return_to=${encodeURIComponent(return_to)}`,
+            signed_out: true,
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const memory = Store.memory()
+    // The app's store signs out everywhere as it writes the local sign-out's mark, and signs out
+    // everywhere again and waits for it as it reads the logout's mark after the logout's answer.
+    let arming = true
+    let cleaning = false
+    let nested: Promise<unknown> | undefined
+    let awaited: Promise<unknown> | undefined
+    const store = Store.from({
+      async getItem(key) {
+        if (cleaning && key.endsWith(':signed-out:logout')) {
+          cleaning = false
+          awaited = accounts.signOut({
+            everywhere: true,
+            returnTo: 'https://wallet.example/',
+          })
+          await awaited
+        }
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem(key, value) {
+        if (arming && key.endsWith(':signed-out')) {
+          arming = false
+          nested = accounts.signOut({
+            everywhere: true,
+            returnTo: 'https://wallet.example/',
+          })
+        }
+        return memory.setItem(key, value)
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      store,
+      url,
+    })
+    await memory.setItem(`tempo-id:session:["${url}","client_test",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      const local = accounts.signOut()
+      const results = await Promise.race([
+        (async () => {
+          await local
+          return Promise.allSettled([local, nested, awaited])
+        })(),
+        new Promise((resolve) => setTimeout(() => resolve('pending'), 2_000)),
+      ])
+
+      expect({ requests, results }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout https://wallet.example/",
+          ],
+          "results": [
+            {
+              "status": "fulfilled",
+              "value": undefined,
+            },
+            {
+              "status": "fulfilled",
+              "value": {
+                "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+              },
+            },
+            {
+              "status": "fulfilled",
+              "value": {
+                "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+              },
+            },
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('reads the revoked digests and the unanswered entry once, beside the session, and writes each once after the revocations', async () => {
     const memory = Store.memory()
     const calls: string[] = []

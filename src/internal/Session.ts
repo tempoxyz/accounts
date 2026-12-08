@@ -3105,8 +3105,11 @@ export function create(options: create.Options): create.ReturnType {
       else markedLocal = !everywhere
       const marked = logout ? markLogout(logout) : mark(true)
       // A sign-out that the start or mark started, such as from the store, follows the run before
-      // this one, and this run follows it too. Neither waits for the other's mark.
+      // this one, and this run follows it too. Neither waits for the other's mark. That sign-out
+      // stays the one that a later call joins.
       const reentrant = tail === previous ? undefined : tail
+      // The promise that a call joining this run gets.
+      let handle: Promise<string | undefined> | undefined
       const run: Promise<string | undefined> = (async () => {
         await Promise.all([
           previous?.catch(() => undefined),
@@ -3140,16 +3143,24 @@ export function create(options: create.Options): create.ReturnType {
         // `everywhere` set the instance's own since. A reload during the logout drops this step,
         // so its mark stays until the next sign-in, since no context knows whether the logout ended
         // the Tempo ID session.
+        // The logout's outcome holds from here, so a call that joins during the mark's cleanup, such
+        // as from the store, gets it without waiting for the cleanup, which can wait for the call.
+        if (latest === handle) latest = handle = Promise.resolve(signInUrl)
         if (logout && !holdsMark()) await unmark(logout)
         return signInUrl
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.
         actor?.send({ everywhere, type: 'signOut.finish' })
-        if (latest === run) latest = undefined
+        if (latest === handle) latest = undefined
         if (tail === run) tail = undefined
       })
-      latest = run
-      latestReturnTo = returnTo
+      handle = run
+      // A sign-out that the start or mark started began after this one, so a call joins it, as the
+      // machine's `joins` guard decides from the latest run.
+      if (!reentrant) {
+        latest = run
+        latestReturnTo = returnTo
+      }
       tail = run
       return run
     },
