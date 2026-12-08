@@ -1867,15 +1867,22 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Writes the signed-out mark to the store, or deletes it with the mark of any logout in progress,
    * such as at a sign-in. The caller sets the instance's own copy at once, before the write. A
-   * failed write fails nothing.
+   * failed write fails nothing. The mark holds an ID of its own, so the undo of a late write deletes
+   * no mark that another context wrote meanwhile, such as another tab's sign-out.
    */
   async function mark(value: boolean) {
     const key = `${name}:signed-out`
-    if (value)
+    if (value) {
+      const id = crypto.randomUUID()
       return trackMark(
-        (async () => store?.setItem(key, true))().catch(() => undefined),
-        () => (async () => store?.removeItem(key))().catch(() => undefined),
+        (async () => store?.setItem(key, id))().catch(() => undefined),
+        () =>
+          (async () => {
+            if ((await store?.getItem(key)) !== id) return
+            await store?.removeItem(key)
+          })().catch(() => undefined),
       )
+    }
     clearedAt = ++markOrder
     await Promise.all([
       (async () => store?.removeItem(key))().catch(() => undefined),
@@ -3096,8 +3103,13 @@ export function create(options: create.Options): create.ReturnType {
           (async () => store?.getItem(key))().catch(() => undefined),
         ),
       )
-      // A logout in progress marks the store with its ID.
-      return stored === true || typeof logout === 'string'
+      // A sign-out marks the store with an ID, as a logout in progress does. An earlier version
+      // marked it with `true`.
+      return (
+        stored === true ||
+        typeof stored === 'string' ||
+        typeof logout === 'string'
+      )
     },
     signOut(options = {}) {
       // A sign-out in progress ends the session that this call ends too, unless a change followed

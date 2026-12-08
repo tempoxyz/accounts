@@ -14908,9 +14908,10 @@ describe('signOut', () => {
     held[0]!()
     await Promise.all([committed, signedOut])
 
-    expect(await memory.getItem(`${name}:signed-out`)).toMatchInlineSnapshot(
-      `true`,
-    )
+    // The mark holds the ID of its sign-out.
+    expect(
+      typeof (await memory.getItem(`${name}:signed-out`)),
+    ).toMatchInlineSnapshot(`"string"`)
   })
 
   test('empties the session of another instance on the store at once, without a page to post to it, as in React Native', async () => {
@@ -14954,9 +14955,10 @@ describe('signOut', () => {
     held[0]!()
     await signedOut
 
-    expect(await memory.getItem(`${name}:signed-out`)).toMatchInlineSnapshot(
-      `true`,
-    )
+    // The mark holds the ID of its sign-out.
+    expect(
+      typeof (await memory.getItem(`${name}:signed-out`)),
+    ).toMatchInlineSnapshot(`"string"`)
   })
 
   test('resolves `context.session.ended` once the sign-out that runs settles, and at once without one', async () => {
@@ -16746,6 +16748,82 @@ describe('signOut', () => {
     }
   })
 
+  test('keeps the signed-out mark of a local sign-out in another instance on the store, which follows a sign-in after a local sign-out whose mark write ends late', async () => {
+    // Tempo ID answers each revocation.
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        response.end('{}')
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const name = `tempo-id:session:["${url}","client_test",42431]`
+    const memory = Store.memory()
+    // The first local sign-out's mark write waits until the test releases it. Later writes run at once.
+    let release: (() => void) | undefined
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      async setItem(key, value, options) {
+        if (key === `${name}:signed-out` && !release)
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+        return memory.setItem(key, value, options)
+      },
+    })
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'client_test',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({
+              async commit(session: Session.Any) {
+                await context.session.change().commit(session)
+              },
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url,
+      })
+    const session = () =>
+      Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+    const accounts = create()
+    await accounts.test.commit(session())
+
+    try {
+      const local = accounts.signOut()
+      await expect.poll(() => !!release).toBe(true)
+      // The user signs in again while the local sign-out still writes its mark.
+      await accounts.test.commit(session())
+      // Another instance on the store, such as another tab, then signs the user out.
+      const other = create()
+      await other.session.get()
+      await other.signOut()
+      release!()
+      await local
+
+      expect(
+        (await memory.getItem(`${name}:signed-out`)) !== undefined,
+      ).toMatchInlineSnapshot(`false`)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('keeps no signed-out mark that a local sign-out writes late, after a sign-in that follows a later sign-out with `everywhere`', async () => {
     const requests: string[] = []
     // Tempo ID answers each logout with the sign-in page of its handoff.
@@ -16926,7 +17004,7 @@ describe('signOut', () => {
 
       expect({
         requests,
-        signedOut: await memory.getItem(`${name}:signed-out`),
+        signedOut: typeof (await memory.getItem(`${name}:signed-out`)),
         status: accounts.session.status.get().status,
       }).toMatchInlineSnapshot(`
         {
@@ -16934,7 +17012,7 @@ describe('signOut', () => {
             "POST /oauth2/revoke",
             "POST /v1/auth/logout",
           ],
-          "signedOut": true,
+          "signedOut": "string",
           "status": "signedOut",
         }
       `)
