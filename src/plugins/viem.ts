@@ -1222,8 +1222,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               const held = carried ? await hold(carried) : undefined
               // A transaction of this instance registered the access key while this fill waited for
               // its hold, so the node would refuse the authorization. The fill refuses it as the node
-              // does, without the request, and Viem's recovery fills it again without it.
-              if (carried && registeredHere.has(carried)) {
+              // does, without the request, and Viem's recovery fills it again without it. A fill
+              // that `hold` returned without a hold never reaches the node, even if the mark went
+              // after `hold` returned, so no fill sends the authorization without a hold.
+              if (carried && (!held || registeredHere.has(carried))) {
                 // A hold taken before the registration ends, so it keeps no store lock.
                 held?.settle('fill.refused')
                 if (recovering.size >= registeredLimit)
