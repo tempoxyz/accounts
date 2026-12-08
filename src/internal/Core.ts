@@ -78,9 +78,11 @@ export declare namespace authorize {
     hint?: boolean | undefined
     /**
      * Whether a passkey that owns the account signs the access key on the page, so a call with
-     * `true` runs from a click. Defaults to `false`.
+     * `true` runs from a click. With `'skip'`, Tempo ID authorizes without the access key where
+     * only a passkey can sign it, in place of `webauthn_required`, in the same request. Defaults to
+     * `false`.
      */
-    passkey?: boolean | undefined
+    passkey?: boolean | 'skip' | undefined
   }
 
   type Options = Parameters & {

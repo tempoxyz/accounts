@@ -882,7 +882,9 @@ export type Accounts<
      *     or `redirect.signIn`, or from a `cli:` client ID with `device.signIn`.
      *   - `webauthn_required`: A passkey owns the Tempo Account, and the call has no `passkey`,
      *     the passkey's relying party does not cover the page, or the ceremony failed, with its
-     *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`.
+     *     error as `cause`. Pass `passkey: true`, or authorize through `redirect.signIn`. With
+     *     `passkey: 'skip'`, Tempo ID authorizes such an account without the access key in the
+     *     same request, and the session holds no access key.
      *   - `webauthn_rejected`: The assertion of the passkey step did not verify, or was spent
      *     before.
      * @throws {RequestError} When Tempo ID refuses the access key, with one of these `reason`
