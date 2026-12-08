@@ -328,6 +328,30 @@ describe('authorizeUrl', () => {
       }
     `)
 
+    // An access key on another chain than the instance's checks that chain's listing: alphaUSD is
+    // listed on testnet, not on mainnet.
+    const other = await Request.authorizeUrl(
+      Accounts.from({ chain: 4217, clientId: 'client_1' }),
+      {
+        accessKey: {
+          chainId: 42431,
+          expiry: '1d',
+          limits: [{ limit: '100', token: 'ousd' }],
+          scopes: [
+            {
+              address: '0x20c0000000000000000000000000000000000001',
+              selector: '0xa9059cbb',
+            },
+          ],
+        },
+        redirectUri: 'https://app.example/callback',
+      },
+    ).catch((error: unknown) => error)
+
+    expect((other as Accounts.RequestError).reason).toMatchInlineSnapshot(
+      `"scope_without_limit"`,
+    )
+
     // A scope on an unlisted contract, or on a listed token without any limits, is Tempo ID's to
     // check, so the request builds.
     const urls = await Promise.all(

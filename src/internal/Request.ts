@@ -459,7 +459,7 @@ export function permissions(
           Address.validate(scope.address, { strict: false }) &&
           Permissions.listed({
             address: scope.address,
-            chainId: auth.chainId,
+            chainId: resolved.chainId,
           }) &&
           !resolved.limits!.some((limit) =>
             Address.isEqual(limit.token, scope.address),
