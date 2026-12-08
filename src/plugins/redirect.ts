@@ -195,8 +195,9 @@ export function redirect(options: redirect.Options = {}) {
          * `undefined` for any other request, such as a frame, a fetch, or a request on `http:`. The
          * response goes to the session handoff on Tempo ID's origin, as the page's call does. Tempo
          * ID's finish then opens a step that waits, such as a wallet upgrade, before the page loads.
-         * Only a server under Tempo ID's account hint domain, such as `tempo.xyz`, receives the hint
-         * cookies.
+         * A cookie of the page's own host marks the sign-in, so the page signs in past an earlier
+         * sign-out of the app. Only a server under Tempo ID's account hint domain, such as
+         * `tempo.xyz`, receives the hint cookies.
          *
          * Without a `Request`, the page leaves with `location.replace`. Call it only for a browser
          * without a Tempo ID session, such as after an authorization that returned `undefined`.

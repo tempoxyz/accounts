@@ -5,16 +5,20 @@
  * sign-in, Tempo ID's finish opens a step that waits, such as a wallet upgrade, then returns to the
  * page, which authorizes through the session with no code to redeem.
  *
- * An earlier version kept the state in a cookie on the page's own host, and Tempo ID kept the
- * session pending until the page's authorization sent the state. The page still sends such a state,
- * so a handoff that started before an upgrade finishes. Tempo ID returns only to a page of an
+ * A server also keeps a state in a cookie on the page's own host, which marks the sign-in that the
+ * page started. The page's authorization sends it, which takes the pending session of a handoff
+ * that an earlier version started at the site's sign-in page. Tempo ID returns only to a page of an
  * enabled first-party app's origin.
  * @module
  */
+import { Base64, Bytes, Hash } from 'ox'
 import * as BackendCookie from './BackendCookie.js'
 
 /** The Tempo ID that a call without `url` signs in at. */
 const defaultUrl = 'https://id.tempo.xyz'
+
+/** Seconds that the page's state cookie lasts, as Tempo ID's own handoff state does. */
+const stateLifetime = 60 * 60
 
 /** The host and port of each Tempo ID with a site proxy, whose sign-in runs on the site's page. */
 const sites: ReadonlySet<string> = new Set(['id.tempo.xyz'])
@@ -56,8 +60,11 @@ export function hinted(cookie: string) {
  * and `undefined` for any other request. The response goes to the session handoff on Tempo ID's
  * origin, which keeps the handoff's state there and loads the site proxy's sign-in page, such as
  * `tempo.com/login`. After the sign-in, Tempo ID's finish opens a step that waits, such as a wallet
- * upgrade, then returns to the page with a session. A server returns it in place of a signed-out
- * page, so the browser loads no page that only leaves. The hint cookies, `tempo-id-signed-in` and
+ * upgrade, then returns to the page with a session. For a Tempo ID with a site proxy, it also sets
+ * `__Host-tempo-id-login.<slot>`, a cookie of the page's own host, which marks the sign-in that the
+ * page started, so the page's restore authorizes past an earlier sign-out of the app. A host holds
+ * at most eight such cookies. A server returns it in place of a signed-out page, so the browser
+ * loads no page that only leaves. The hint cookies, `tempo-id-signed-in` and
  * `tempo-id-account`, mark a browser with a Tempo ID session, and Tempo ID sets them on its account
  * hint domain, such as `tempo.xyz`. So only a server under that domain calls it.
  *
@@ -93,10 +100,10 @@ export function redirect(request: Request, options: redirect.Options = {}) {
     return undefined
   const cookie = request.headers.get('cookie') ?? ''
   if (hinted(cookie)) return undefined
-  // A handoff that an earlier version started keeps its state on the page's own host. Tempo ID's
-  // finish returns to the page from another origin, with a pending session that the page's
-  // authorization takes with that state. A typed URL or the app's own link starts a new handoff, so
-  // an unfinished or stale state never keeps a page signed out.
+  // Tempo ID's finish returns to the page from another origin, signed in, or with a pending session
+  // of an earlier version's handoff that the page's authorization takes with its state. A typed URL
+  // or the app's own link starts a new handoff, so an unfinished or stale state never keeps a page
+  // signed out.
   // Only a Tempo ID with a site takes the state, as `header` sends it to no other.
   const site = sites.has(issuer.host)
   const fetched = request.headers.get('sec-fetch-site')
@@ -110,13 +117,29 @@ export function redirect(request: Request, options: redirect.Options = {}) {
   // The handoff starts on Tempo ID's origin, which keeps its state there. Tempo ID's finish then
   // proves the browser itself, so it opens a step that waits, such as a wallet upgrade, before the
   // page loads.
+  const returnTo = options.returnTo ?? request.url
+  const location = url({ returnTo, url: options.url })
+  // The page's own state cookie marks the sign-in that the page started, as the page's call clears
+  // the signed-out mark. So the page's restore authorizes past an earlier sign-out of the app, and
+  // a stale return without a hint cookie renders the page instead of a loop. Only the page's own
+  // host reads it.
+  if (!site || URL.parse(returnTo)?.origin !== page.origin)
+    return new Response(null, {
+      headers: { 'cache-control': 'no-store', location },
+      status: 302,
+    })
+  // Each state takes one of a few cookie slots, picked by its digest, so concurrent sign-ins, such
+  // as one per tab, rarely overwrite another's, and the cookies stay bounded.
+  const state = Base64.fromBytes(crypto.getRandomValues(new Uint8Array(32)), {
+    pad: false,
+    url: true,
+  })
+  const digest = Hash.sha256(Bytes.fromString(state), { as: 'Hex' }).slice(2)
   return new Response(null, {
     headers: {
       'cache-control': 'no-store',
-      location: url({
-        returnTo: options.returnTo ?? request.url,
-        url: options.url,
-      }),
+      location,
+      'set-cookie': `${BackendCookie.login}.${Number.parseInt(digest.slice(0, 2), 16) % BackendCookie.loginSlots}=${state}; Path=/; Max-Age=${stateLifetime}; Secure; SameSite=Lax`,
     },
     status: 302,
   })

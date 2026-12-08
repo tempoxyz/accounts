@@ -65,7 +65,7 @@ describe('Login.redirect', () => {
     `)
   })
 
-  test("returns an uncached redirect through the handoff on Tempo ID's origin, which keeps the state, and passes a page that returns with an earlier version's state", () => {
+  test("returns an uncached redirect through the handoff on Tempo ID's origin, with a state in one of eight cookie slots of the page's own host that marks the page's sign-in, and passes a page that returns with a state", () => {
     const request = new Request('https://wallet.tempo.xyz/activity?tab=1', {
       headers: navigation,
     })
@@ -74,6 +74,20 @@ describe('Login.redirect', () => {
     const pair = `__Host-tempo-id-login.3=${state}`
 
     const response = Login.redirect(request)
+    const [set = '', ...attributes] = (
+      response?.headers.get('set-cookie') ?? ''
+    ).split('; ')
+    // Requests, such as one per tab, spread over eight slots, so the cookies stay bounded.
+    const names = new Set(
+      Array.from(
+        { length: 256 },
+        () => Login.redirect(request)?.headers.get('set-cookie')?.split('=')[0],
+      ),
+    )
+    // A return to another host could not read the page's cookie.
+    const other = Login.redirect(request, {
+      returnTo: 'https://dashboard.tempo.xyz/',
+    })?.headers.get('set-cookie')
     // Tempo ID's finish returned from another site to a page with such a state, whose authorization
     // takes the pending session. A typed URL with the same state starts a new handoff.
     const returned = (site: string) =>
@@ -95,9 +109,13 @@ describe('Login.redirect', () => {
     )?.headers.get('location')
 
     expect({
+      attributes,
       cacheControl: response?.headers.get('cache-control'),
-      cookie: response?.headers.get('set-cookie'),
+      // The page's restore reads the state, so it authorizes past an earlier sign-out of the app.
+      cookie: Login.states(set).length,
       location: response?.headers.get('location'),
+      names: names.size,
+      other,
       port,
       returned: {
         crossSite: returned('cross-site'),
@@ -113,9 +131,17 @@ describe('Login.redirect', () => {
       status: response?.status,
     }).toMatchInlineSnapshot(`
       {
+        "attributes": [
+          "Path=/",
+          "Max-Age=3600",
+          "Secure",
+          "SameSite=Lax",
+        ],
         "cacheControl": "no-store",
-        "cookie": null,
+        "cookie": 1,
         "location": "https://id.tempo.xyz/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity%3Ftab%3D1",
+        "names": 8,
+        "other": null,
         "port": "https://id.tempo.xyz:8443/i/session/handoff?return_to=https%3A%2F%2Fwallet.tempo.xyz%2Factivity%3Ftab%3D1",
         "returned": {
           "crossSite": undefined,
