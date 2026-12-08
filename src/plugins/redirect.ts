@@ -175,10 +175,18 @@ export function redirect(options: redirect.Options = {}) {
           throw new TypeError(
             'Missing page: the sign-in returns to a page. Pass the page request on a server, or sign in with `redirect.signIn` and `open`.',
           )
-        const url = Login.url({
-          returnTo: request?.returnTo ?? window.location.href,
-          url: context.config.url,
-        })
+        // The sign-in page of a logout's handoff skips the handoff's redirect. Only the page leaves
+        // for it, so a server's response always starts its own handoff. The site proxy's origin is
+        // Tempo ID's to choose, so only the page's shape decides: a sign-in page with a handoff that
+        // returns to this page's origin. Any other value starts a new handoff.
+        const url =
+          Login.signInUrl(request?.signInUrl, {
+            origin: window.location.origin,
+          }) ??
+          Login.url({
+            returnTo: request?.returnTo ?? window.location.href,
+            url: context.config.url,
+          })
         // The page returns with no state of its own host, so a signed-out mark of an earlier
         // sign-out of the app would keep it signed out. The call is a sign-in, so the mark goes
         // first. The write never rejects.
@@ -966,6 +974,14 @@ export declare namespace redirect {
        * origin. Defaults to the request's URL, or the page's.
        */
       returnTo?: string | undefined
+      /**
+       * The sign-in page that `signOut` with `returnTo` resolved with, whose session handoff the
+       * logout started. The page leaves for it in place of a new handoff, which saves a redirect.
+       * Only an `https` or `http` URL of a `/login` page with `handoff`, whose `return_to` is on the
+       * page's origin, counts. A server's response ignores it. Absent or otherwise, the sign-in
+       * starts a new handoff.
+       */
+      signInUrl?: string | undefined
     }
   }
 

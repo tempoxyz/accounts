@@ -1302,6 +1302,74 @@ describe('authorize', () => {
       }
     `)
   })
+
+  test("sends no `skip_passkey` with `passkey: 'skip'` for the renewal of an access key that the sign-in named, and returns its refusal", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890124'
+    const accessKey = Account.fromSecp256k1(privateKey)
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","tempo-example-web",42431]'
+    const store = Store.memory()
+    const keyAuthorization = await owner.signKeyAuthorization(
+      { address: accessKey.address, type: 'secp256k1' },
+      { chainId: 42431n, expiry: Math.floor(Date.now() / 1000) - 60 },
+    )
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessKey: {
+            account: owner.address,
+            chainId: 42431,
+            keyAuthorization: KeyAuthorization.toRpc(keyAuthorization),
+            lifetime: 3600,
+            privateKey,
+          },
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const sent: boolean[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        if (new URL(String(input)).pathname !== '/v1/authorize')
+          return Promise.resolve(new Response(null, { status: 404 }))
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        sent.push('skip_passkey' in body)
+        return Promise.resolve(
+          Response.json(
+            { error: 'access_denied', reason: 'webauthn_required' },
+            { status: 403 },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    // A read finds the session expired and keeps it as the renewing session.
+    await accounts.session.get()
+
+    const reason = await accounts.authorize({ passkey: 'skip' }).then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.reason,
+    )
+
+    expect({ reason, sent }).toMatchInlineSnapshot(`
+      {
+        "reason": "webauthn_required",
+        "sent": [
+          false,
+        ],
+      }
+    `)
+  })
 })
 
 describe('connection.get', () => {
@@ -14599,6 +14667,27 @@ describe('session.refresh', () => {
 })
 
 describe('signOut', () => {
+  test('types the result as `signInUrl` for a `returnTo`, `void` without one, and either for a `returnTo` that may be absent', () => {
+    const accounts = Accounts.create({ clientId: 'tempo-example-web' })
+    const returnTo = undefined as string | undefined
+    // Uncalled, so no request goes out. Each one infers the call's own type.
+    const calls = {
+      either: () => accounts.signOut({ everywhere: true, returnTo }),
+      none: () => accounts.signOut({ everywhere: true }),
+      page: () => accounts.signOut({ everywhere: true, returnTo: '/' }),
+    }
+    type Resolved<key extends keyof typeof calls> = Awaited<
+      ReturnType<(typeof calls)[key]>
+    >
+    type Result = { signInUrl?: string | undefined }
+
+    expectTypeOf<Resolved<'page'>>().toEqualTypeOf<Result>()
+    expectTypeOf<
+      [Resolved<'none'>] extends [void] ? true : false
+    >().toEqualTypeOf<true>()
+    expectTypeOf<Resolved<'either'>>().toEqualTypeOf<Result | undefined>()
+  })
+
   test('revokes the refresh token of a sign-out whose store is unreachable, such as a Redis that is down', async () => {
     const memory = Store.memory()
     const name =

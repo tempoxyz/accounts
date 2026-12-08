@@ -3089,7 +3089,12 @@ export function create(options: create.Options): create.ReturnType {
       const run: Promise<void> = (async () => {
         await previous?.catch(() => undefined)
         await Promise.all([
-          end({ everywhere, revoked: options.revoked }),
+          end({
+            everywhere,
+            onSignInUrl: options.onSignInUrl,
+            returnTo: options.returnTo,
+            revoked: options.revoked,
+          }),
           marked,
         ]).catch(async (error: unknown) => {
           // A sign-out with `everywhere` that rejects, such as for a logout without a response, can
@@ -3156,6 +3161,8 @@ export function create(options: create.Options): create.ReturnType {
   /** Ends the session: at once in this instance, then at Tempo ID under the refresh lock. */
   async function end(options: {
     everywhere: boolean
+    onSignInUrl?: ((url: string) => void) | undefined
+    returnTo?: string | undefined
     revoked?: string | undefined
   }) {
     const hydrated = await hydrate().catch(() => undefined)
@@ -3382,6 +3389,7 @@ export function create(options: create.Options): create.ReturnType {
           // that restore revokes its own tokens.
           onLoggedOut: () => actor?.send({ type: 'logout.succeed' }),
           onLogoutUnknown: () => actor?.send({ type: 'logout.unknown' }),
+          onSignInUrl: options.onSignInUrl,
           // Only an answered revocation marks its token, also when the logout after it fails. One
           // without an answer leaves the next sign-out to send it again.
           onRevoked: revoking
@@ -3400,6 +3408,7 @@ export function create(options: create.Options): create.ReturnType {
             },
             refreshToken,
           })),
+          returnTo: options.returnTo,
           unrevoked: skipped,
           keepalive,
         }),
@@ -3613,6 +3622,8 @@ export declare namespace create {
         logout?: boolean | (() => boolean) | undefined
         /** Runs once the logout succeeds, which ended the Tempo ID session and revoked its tokens. */
         onLoggedOut?: (() => void) | undefined
+        /** Receives the sign-in page that the logout started for `returnTo`. */
+        onSignInUrl?: ((url: string) => void) | undefined
         /**
          * Runs once the logout fails with an unknown outcome: without an answer, or with one that is
          * no refusal, such as a server error. Such a logout can have ended the Tempo ID session and
@@ -3647,6 +3658,11 @@ export declare namespace create {
          * a later sign-in, revokes them, so a first-party app skips the revocation.
          */
         restored?: boolean | undefined
+        /**
+         * The page that the next sign-in returns to. With it, the logout also starts that sign-in's
+         * session handoff, and `onSignInUrl` receives its sign-in page.
+         */
+        returnTo?: string | undefined
         /**
          * The error of an unanswered refresh that may have rotated the session's refresh token,
          * which the sign-out then leaves unrevoked. Absent when the sign-out revokes its tokens.
@@ -3826,6 +3842,10 @@ export declare namespace create {
     signOut: (options?: {
       /** Whether the user's Tempo ID session ends too, for every app. Defaults to `false`. */
       everywhere?: boolean | undefined
+      /** Receives the sign-in page that the logout started, with `returnTo`. */
+      onSignInUrl?: ((url: string) => void) | undefined
+      /** The page that the next sign-in returns to, whose session handoff the logout starts. */
+      returnTo?: string | undefined
       /**
        * A refresh token that Tempo ID revoked already, such as at a disconnection. The sign-out sends
        * no revocation of it. Absent, the sign-out revokes the session's refresh token.
