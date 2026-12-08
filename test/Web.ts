@@ -140,7 +140,7 @@ export declare namespace enter_dialog {
  * Signs `email` in as a new user with the app's own form on the custom page of the web test app, for
  * the app that holds `tempo-id:sign` unless the query names another, as the first step of a test.
  * The sign-in registers a passkey on `authenticator`, which owns the user's Tempo Account and signs
- * the access key. Returns the Tempo Account.
+ * the access key, if the query requests one. Returns the Tempo Account.
  */
 export function enroll(
   page: Page,
@@ -159,12 +159,12 @@ export function enroll(
     const session = await Playwright.signIn_custom(page, { code, email })
     expect(session).toMatchObject({
       state: 'fulfilled',
-      value: { key: { account: expect.stringMatching(/^0x/) } },
+      value: { address: expect.stringMatching(/^0x/) },
     })
     expect(await authenticator.credentials()).toHaveLength(1)
 
     await capture('registered a passkey')
-    return { account: session.value.key.account }
+    return { account: session.value.address }
   })
 }
 

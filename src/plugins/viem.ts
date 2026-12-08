@@ -1569,6 +1569,44 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
+       * Drops the material of the session's access key `accessKey` once an owner revoked it, and
+       * keeps the access key as data. The next transaction then rejects with
+       * `Accounts.AccessKeyRequiredError` before the node receives it, and the store keeps no
+       * private key that signs nothing.
+       */
+      async function drop(
+        accessKey: Address.Address | { accessKeyAddress: Address.Address },
+      ) {
+        const session = context.session.get()
+        // A guest session holds no access key.
+        if (!session || Session.guest(session)) return
+        const address = (
+          typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
+        ).toLowerCase()
+        const strip = <entry extends Session.Any['accessKey']>(
+          entry: entry,
+        ) => {
+          if (!entry || entry.keyAuthorization.keyId.toLowerCase() !== address)
+            return entry
+          const { keyPair: _keyPair, privateKey: _privateKey, ...data } = entry
+          return data as entry
+        }
+        const accessKeys = session.accessKeys?.map(strip)
+        const next = {
+          ...session,
+          accessKey: strip(session.accessKey),
+          ...(accessKeys ? { accessKeys } : {}),
+        }
+        if (
+          next.accessKey === session.accessKey &&
+          accessKeys?.every((entry, i) => entry === session.accessKeys![i]) !==
+            false
+        )
+          return
+        await context.session.change({ update: true }).commit(next)
+      }
+
+      /**
        * Returns a live access token of `session`, refreshed through the context when it expires
        * within 30 seconds.
        */
@@ -3318,6 +3356,37 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           ...(session
             ? {}
             : {
+                /**
+                 * Viem's `accessKey.revoke` and `accessKey.revokeSync`. Once the owner revokes an
+                 * access key that the instance's session holds, the session keeps it without its
+                 * private key, so the store holds no material that signs nothing.
+                 */
+                accessKey: {
+                  ...client.accessKey,
+                  revoke: Object.assign(
+                    async (
+                      parameters: Parameters<typeof client.accessKey.revoke>[0],
+                    ) => {
+                      const result = await client.accessKey.revoke(parameters)
+                      await drop(parameters.accessKey)
+                      return result
+                    },
+                    client.accessKey.revoke,
+                  ),
+                  revokeSync: Object.assign(
+                    async (
+                      parameters: Parameters<
+                        typeof client.accessKey.revokeSync
+                      >[0],
+                    ) => {
+                      const result =
+                        await client.accessKey.revokeSync(parameters)
+                      await drop(parameters.accessKey)
+                      return result
+                    },
+                    client.accessKey.revokeSync,
+                  ),
+                },
                 /**
                  * Viem's `sendTransaction` and `sendTransactionSync`, where the user's passkey
                  * approves a coordinated transaction of a configurable account (TIP-1107) that

@@ -4,6 +4,7 @@
  * sign-in requests, which the node registers at its first transfer.
  * @module
  */
+import * as TestPlaywright from 'accounts/test/playwright'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -250,7 +251,11 @@ test.describe('dialog', () => {
 
     await test.step('signs in in the frame, and holds the verification of the code', async () => {
       await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      // The test holds the verification's response, which `Playwright.signIn` awaits.
+      await TestPlaywright.signIn(await Playwright.dialog(page), {
+        code,
+        email,
+      })
       await verifying
       await capture('verifying')
     })
