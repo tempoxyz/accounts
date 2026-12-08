@@ -70,6 +70,20 @@ describe('authorization', () => {
     `)
   })
 
+  test('keeps the class of a local error, such as an access key without a signer', async () => {
+    const body = await response(other)
+
+    const error = (() => {
+      try {
+        ApiAccount.authorization(body, { material: {} })
+      } catch (error) {
+        return error as Error
+      }
+    })()
+
+    expect(error?.name).toMatchInlineSnapshot(`"AccessKey.SignerRequiredError"`)
+  })
+
   test("builds the authorization for a response whose key authorization names the request's access key", async () => {
     const body = await response(requested)
 

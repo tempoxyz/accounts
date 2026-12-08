@@ -299,8 +299,9 @@ export function device(options: device.Options = {}) {
          *   `invalid_grant`. The error quotes none of it. Update the package, then start a new grant.
          * @throws {Accounts.RequestError} With `server_error` and status 200, after the approval, when
          *   the key authorization authorizes another access key than `accessKey` names, such as the
-         *   access key of another grant. The approval redeemed the code, and the poll revoked its
-         *   tokens. Pass the access key of `authorize`, then start a new grant.
+         *   access key of another grant. The approval redeemed the code. The poll tries to revoke
+         *   the refresh token, and the access token stays live until it expires. Pass the access
+         *   key of `authorize`, then start a new grant.
          * @throws {Accounts.RequestError} With `invalid_public_key` and status 0, before any request,
          *   as `device.authorize` throws it.
          *

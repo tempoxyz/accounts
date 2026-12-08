@@ -11,6 +11,9 @@ import * as Api from './Api.js'
 import type { Authorization } from './Authorization.js'
 import * as TempoAccount from './TempoAccount.js'
 
+/** Viem's message for a key authorization that authorizes another access key. */
+const mismatchMessage = 'Key authorization does not authorize this access key.'
+
 /**
  * Builds an authorization from Tempo ID's response and the sign-in's access key: generated material, or
  * the app's `accessKey`. Throws `server_error` with status 200 for a response without the key
@@ -66,19 +69,18 @@ export function authorization<chainId extends number = number>(
       })
     }
   })()
-  // Viem refuses a key authorization of another access key with a plain `Error`. Such an approval
-  // names an access key that no instance holds, such as a device poll with another grant's access
-  // key, so it is a fault of the response. The refusals of this package keep their classes.
+  // Viem refuses a key authorization of another access key with a plain `Error`, which only its
+  // message identifies. Such an approval names an access key that no instance holds, such as a
+  // device poll with another grant's access key, so it is a fault of the response. Every other
+  // error is local, and keeps its class.
   const account = (() => {
     try {
       return AccessKey.toAccount(accessKey, { signer })
     } catch (error) {
-      if (
-        error instanceof AccessKey.KeyTypeError ||
-        error instanceof AccessKey.SignerRequiredError
-      )
+      if (!(error instanceof Error) || error.message !== mismatchMessage)
         throw error
       throw new RequestError({
+        cause: error,
         code: 'server_error',
         message:
           'Invalid key authorization: the response authorizes another access key than the request names. Pass the access key that the request named, then sign in again.',
