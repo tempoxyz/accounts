@@ -1879,17 +1879,24 @@ export function create(options: create.Options): create.ReturnType {
       // React Native's shim provides `getRandomValues` only, which `Bytes.random` needs, not
       // `randomUUID`.
       const id = Bytes.toHex(Bytes.random(16))
+      // An instance without a session ends none, so a stored mark with its ID stays as it is, and a
+      // second sign-out, such as a CLI's logout run again, writes nothing.
+      const sessionless = !actor || !context().session
       // The ID follows the mark, so a clear during the mark's write deletes no ID that the undo then
-      // misses. A mark that keeps its ID, such as a CLI's logout run again, keeps that ID, so the
-      // second sign-out writes nothing new. A clear deletes the ID before the mark, so a stored ID
-      // means that no clear deleted the mark before this write landed.
+      // misses. Each mark writes an ID of its own, so the undo of an earlier mark's late write
+      // never matches a later one.
       return trackMark(
         (async () => {
+          if (
+            sessionless &&
+            (await store?.getItem(key)) === true &&
+            (await store?.getItem(owner)) !== undefined
+          )
+            return
           await store?.setItem(key, true)
-          if ((await store?.getItem(owner)) !== undefined) return
           await store?.setItem(owner, id)
         })().catch(() => undefined),
-        () =>
+        (later) =>
           (async () => {
             if ((await store?.getItem(owner)) !== id) return
             // A sign-in of this instance that cleared the mark saves its session after its clear, so
@@ -1903,21 +1910,26 @@ export function create(options: create.Options): create.ReturnType {
               },
             })
             if (stored === undefined && !failed) return
-            await Promise.all([
-              store?.removeItem(key),
-              store?.removeItem(owner),
-            ])
+            // A later sign-out of this instance that started during the reads keeps its mark.
+            if (later()) return
+            await remove()
           })().catch(() => undefined),
       )
     }
     clearedAt = ++markOrder
-    await Promise.all([
-      (async () => {
-        await store?.removeItem(owner)
-        await store?.removeItem(key)
-      })().catch(() => undefined),
-      unmark(),
-    ])
+    await Promise.all([remove(), unmark()])
+
+    /**
+     * Deletes the mark and its ID at once, the ID first, so a sign-out that writes its mark during
+     * the clear keeps it. A failed delete of the ID still deletes the mark.
+     */
+    function remove() {
+      return Promise.all(
+        [owner, key].map((entry) =>
+          (async () => store?.removeItem(entry))().catch(() => undefined),
+        ),
+      )
+    }
   }
 
   /**
@@ -1927,12 +1939,13 @@ export function create(options: create.Options): create.ReturnType {
    */
   async function trackMark(
     write: Promise<unknown>,
-    undo: () => Promise<unknown>,
+    undo: (later: () => boolean) => Promise<unknown>,
   ) {
     const order = ++markOrder
     markedAt = order
     await write
-    if (clearedAt > order && markedAt < clearedAt) await undo()
+    if (clearedAt > order && markedAt < clearedAt)
+      await undo(() => markedAt > clearedAt)
   }
 
   /**
