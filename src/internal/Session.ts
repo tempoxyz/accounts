@@ -569,11 +569,13 @@ export function create(options: create.Options): create.ReturnType {
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
-  // The writes of signed-out marks in progress, which a later clear of the mark follows, so a write
-  // that ends late, such as a sign-out's after a sign-in, marks no session that signed in since.
-  const markWrites = new Set<Promise<unknown>>()
-  // The write of the mark that started last, so a clear that waits keeps a mark that started since.
-  let lastMark: Promise<unknown> | undefined
+  // The order of the mark writes and clears that started, so a write that ends after a later clear,
+  // such as a sign-out's after a sign-in, deletes its mark again, unless a later mark started since.
+  // A clear waits for no write, which the store can hold until a sign-in that the clear is part of.
+  let markOrder = 0
+  // The order of the latest clear of the mark, and of the latest mark write.
+  let clearedAt = 0
+  let markedAt = 0
 
   /** Returns whether this instance holds the signed-out mark, in its machine or without one. */
   function holdsMark() {
@@ -1872,27 +1874,28 @@ export function create(options: create.Options): create.ReturnType {
     if (value)
       return trackMark(
         (async () => store?.setItem(key, true))().catch(() => undefined),
+        () => (async () => store?.removeItem(key))().catch(() => undefined),
       )
-    // The clear follows the marks that started before it, such as a sign-out's that still writes. A
-    // mark that starts during the wait, such as a later sign-out's, stays.
-    const since = lastMark
-    await Promise.all(markWrites)
-    if (lastMark !== since) return
+    clearedAt = ++markOrder
     await Promise.all([
       (async () => store?.removeItem(key))().catch(() => undefined),
       unmark(),
     ])
   }
 
-  /** Tracks the write of a mark until it ends, so a later clear of the mark follows it. */
-  async function trackMark(write: Promise<unknown>) {
-    markWrites.add(write)
-    lastMark = write
-    try {
-      await write
-    } finally {
-      markWrites.delete(write)
-    }
+  /**
+   * Waits for the write of a mark. A clear that started during the write, such as a sign-in's, ran
+   * before the write ended, so `undo` deletes the mark again, unless a later mark started since,
+   * such as a later sign-out's.
+   */
+  async function trackMark(
+    write: Promise<unknown>,
+    undo: () => Promise<unknown>,
+  ) {
+    const order = ++markOrder
+    markedAt = order
+    await write
+    if (clearedAt > order && markedAt < clearedAt) await undo()
   }
 
   /**
@@ -1910,6 +1913,7 @@ export function create(options: create.Options): create.ReturnType {
           () => undefined,
         ),
       ]),
+      () => unmark(id),
     )
   }
 
