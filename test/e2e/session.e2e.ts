@@ -166,7 +166,7 @@ test.describe('session', () => {
     })
   })
 
-  test('keeps the session hint at the expiry of the access key in an open page, so the next load renews the session', async ({
+  test('keeps the session hint at the expiry of the access key in an open page, so the next load restores the session', async ({
     capture,
     code,
     email,
@@ -187,14 +187,16 @@ test.describe('session', () => {
       await capture('expired')
     })
 
-    await test.step('renews the session at the next load', async () => {
+    await test.step('restores the session without an access key at the next load', async () => {
       await page.goto(`${url}?hint=1`)
 
       await expect(page.locator('#status')).toHaveText('signedIn')
       const after = (await Playwright.run(page, { name: 'Session' })).value
-      expect(after.key.id).not.toBe(before.key.id)
+      // Only the passkey signs an access key, and the restore runs no prompt.
+      expect(after).toMatchObject({ email, key: null })
+      expect(before.key.id).toMatch(/^0x/)
       expect(await hinted()).toBe(true)
-      await capture('renewed')
+      await capture('restored')
     })
   })
 
@@ -933,7 +935,7 @@ test.describe('useSession', () => {
     })
   })
 
-  test('signs in at a mount with the browser’s Tempo ID session, with no dialog', async ({
+  test('signs in at a mount with the browser’s Tempo ID session, with no dialog and no access key', async ({
     capture,
     code,
     email,
@@ -955,8 +957,9 @@ test.describe('useSession', () => {
       await expect(page.locator('#history')).toHaveText('pending signedIn')
       await expect(page.locator('#email')).toHaveText(email)
       const second = (await Playwright.run(page, { name: 'Session' })).value
-      expect(second.key.account).toBe(first.key.account)
-      expect(second.key.id).not.toBe(first.key.id)
+      // Only the passkey signs an access key, and a mount runs no prompt.
+      expect(second).toMatchObject({ email, key: null })
+      expect(first.key.account).toMatch(/^0x/)
       await capture('second app')
     })
   })
@@ -991,7 +994,9 @@ test.describe('useSession', () => {
             (await Playwright.run(target, { name: 'Session' })).value,
         ),
       )
-      expect(second.key.id).toBe(first.key.id)
+      // Only the passkey signs an access key, and a mount runs no prompt.
+      expect([first.key, second.key]).toEqual([null, null])
+      expect(second.accessToken).toBe(first.accessToken)
       expect(
         [...requests[0], ...requests[1]].filter(
           (request) => request === 'POST /v1/authorize',
@@ -1074,7 +1079,7 @@ test.describe('useSession', () => {
       })
     })
 
-  test('renews a held session whose access key expired, with no reload, and shows reauthorizing with no pending', async ({
+  test('restores a held session whose access key expired without an access key, with no reload, and shows reauthorizing with no pending', async ({
     capture,
     code,
     email,
@@ -1093,7 +1098,7 @@ test.describe('useSession', () => {
       await capture('expired')
     })
 
-    await test.step('renews the held session with reauthorizing and no pending', async () => {
+    await test.step('restores the held session without an access key, with reauthorizing and no pending', async () => {
       const renewed = (
         await Playwright.run(page, { name: 'Mount a session reader' })
       ).value
@@ -1101,19 +1106,18 @@ test.describe('useSession', () => {
       await expect(page.locator('#history')).toHaveText(
         'pending signedOut signedIn signedOut reauthorizing signedIn',
       )
-      expect(renewed.email).toBe(email)
-      expect(renewed.key.id).not.toBe(before.key.id)
-      await capture('renewed')
+      // Only the passkey signs an access key, and the restore runs no prompt.
+      expect(renewed).toMatchObject({ email, key: null })
+      await capture('restored')
     })
   })
 
-  test('renews a session whose access key expired at a mount, and shows it meanwhile', async ({
+  test('restores a session whose access key expired at a mount without an access key, and shows it meanwhile', async ({
     capture,
     code,
     email,
     page,
   }) => {
-    const recipient = privateKeyToAddress(generatePrivateKey())
     // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
     await page.goto(`${url}?expiry=15s`)
     const before = await enter(page, { code, email })
@@ -1125,32 +1129,16 @@ test.describe('useSession', () => {
       await capture('expired')
     })
 
-    await test.step('authorizes a new access key at the next page load', async () => {
-      // The page now requests an access key of a day, so the transfer below meets no expiry.
+    await test.step('restores the session without an access key at the next page load', async () => {
       await page.goto(url)
 
       await expect(page.locator('#history')).toHaveText(
         'pending reauthorizing signedIn',
       )
       const after = (await Playwright.run(page, { name: 'Session' })).value
-      expect(after.email).toBe(email)
-      expect(after.key.id).not.toBe(before.key.id)
-      expect(after.key.expiry).toBeGreaterThan(before.key.expiry)
-      await capture('renewed')
-    })
-
-    await test.step('sends OUSD with the new access key', async () => {
-      await Chain.fund({ address: before.key.account })
-      const transfer = await Playwright.send(page, {
-        amount: '1',
-        to: recipient,
-      })
-
-      expect(transfer.state).toBe('fulfilled')
-      expect(
-        await Chain.balance({ address: recipient, token: Chain.ousd }),
-      ).toBe(1_000_000n)
-      await capture('sent')
+      // Only the passkey signs an access key, and the restore runs no prompt.
+      expect(after).toMatchObject({ email, key: null })
+      await capture('restored')
     })
   })
 })

@@ -11,6 +11,7 @@ import * as Chain from '../Chain.js'
 import * as Playwright from '../Playwright.js'
 import { expect, test } from '../Playwright.js'
 import * as TempoId from '../TempoId.js'
+import * as Web from '../Web.js'
 
 /** The URL of the redirect page, which is its redirect URI. */
 const url = `${Apps.web.url}${Apps.web.paths.redirect}`
@@ -67,10 +68,11 @@ test.describe('redirect', () => {
     })
   })
 
-  test('renews an access key that only the sign-in named for the lifetime that the sign-in requested', async ({
+  test('requests the renewal of an access key that only the sign-in named for the lifetime that the sign-in requested, and ends the session at its refusal', async ({
     capture,
     code,
     email,
+    errors,
     page,
   }) => {
     // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
@@ -99,7 +101,7 @@ test.describe('redirect', () => {
       await capture('expired')
     })
 
-    await test.step('renews the access key for 15 seconds at the next page load', async () => {
+    await test.step('requests the access key for 15 seconds at the next page load, and signs out at the refusal', async () => {
       const renewal = page.waitForRequest(
         (request) => request.url() === `${TempoId.url}/v1/authorize`,
       )
@@ -107,15 +109,17 @@ test.describe('redirect', () => {
       const request = await renewal
       await request.response()
 
+      // Only the passkey signs the access key, so Tempo ID refuses the renewal with no page.
       await expect(page.locator('#history')).toHaveText(
-        'pending reauthorizing signedIn',
+        'pending reauthorizing signedOut',
       )
+      expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
       const { expiry } = request.postDataJSON().key_authorization
       // The page reads its clock in whole seconds before the request starts.
       const lifetime = expiry - Math.floor(request.timing().startTime / 1000)
       expect(lifetime).toBeGreaterThanOrEqual(14)
       expect(lifetime).toBeLessThanOrEqual(15)
-      await capture('renewed')
+      await capture('refused')
     })
   })
 
