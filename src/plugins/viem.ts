@@ -1569,24 +1569,32 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       }
 
       /**
-       * Drops the material of the session's access key `accessKey` once an owner revoked it, and
-       * keeps the access key as data. The next transaction then rejects with
+       * Drops the material of the session's access key `accessKey` on chain `chainId` once an owner
+       * revoked it there, and keeps the access key as data. Its entries on other chains keep
+       * their material. The next transaction then rejects with
        * `Accounts.AccessKeyRequiredError` before the node receives it, and the store keeps no
        * private key that signs nothing.
        */
-      async function drop(
-        accessKey: Address.Address | { accessKeyAddress: Address.Address },
-      ) {
+      async function drop(options: {
+        accessKey: Address.Address | { accessKeyAddress: Address.Address }
+        chainId: number
+      }) {
+        const { accessKey, chainId } = options
         const session = context.session.get()
         // A guest session holds no access key.
         if (!session || Session.guest(session)) return
         const address = (
           typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
         ).toLowerCase()
+        // One public access key can act on several chains, and a revocation covers only its own.
         const strip = <entry extends Session.Any['accessKey']>(
           entry: entry,
         ) => {
-          if (!entry || entry.keyAuthorization.keyId.toLowerCase() !== address)
+          if (
+            !entry ||
+            Number(entry.chainId) !== chainId ||
+            entry.keyAuthorization.keyId.toLowerCase() !== address
+          )
             return entry
           const { keyPair: _keyPair, privateKey: _privateKey, ...data } = entry
           return data as entry
@@ -3368,7 +3376,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       parameters: Parameters<typeof client.accessKey.revoke>[0],
                     ) => {
                       const result = await client.accessKey.revoke(parameters)
-                      await drop(parameters.accessKey)
+                      await drop({
+                        accessKey: parameters.accessKey,
+                        chainId: parameters.chain?.id ?? client.chain.id,
+                      })
                       return result
                     },
                     client.accessKey.revoke,
@@ -3381,7 +3392,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                     ) => {
                       const result =
                         await client.accessKey.revokeSync(parameters)
-                      await drop(parameters.accessKey)
+                      await drop({
+                        accessKey: parameters.accessKey,
+                        chainId: parameters.chain?.id ?? client.chain.id,
+                      })
                       return result
                     },
                     client.accessKey.revokeSync,
