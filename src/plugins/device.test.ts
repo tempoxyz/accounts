@@ -706,4 +706,98 @@ describe('device', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
+  test("signIn of an instance that holds no session rejects with SupersededError at another instance's sign-out on the same file, and sends no further poll", async () => {
+    // The server answers each poll with `authorization_pending`, as before the user approves the code.
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      requests.push(request.url ?? '')
+      response.setHeader('content-type', 'application/json')
+      if (request.url === '/device/code') {
+        response.end(
+          JSON.stringify({
+            device_code: 'code',
+            expires_in: 600,
+            interval: 1,
+            user_code: 'BCDF-GHJK',
+            verification_uri: 'https://id.tempo.xyz/device',
+            verification_uri_complete:
+              'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
+          }),
+        )
+        return
+      }
+      if (request.url === '/oauth2/token') {
+        response.statusCode = 400
+        response.end(JSON.stringify({ error: 'authorization_pending' }))
+        return
+      }
+      response.end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-device-'))
+    const file = Path.join(directory, 'store.json')
+    // Each instance runs on the local chain, as a CLI against a local Tempo node does.
+    const create = () =>
+      Accounts.create({
+        accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+        chain: 1337,
+        clientId: 'cli:acme-example',
+        plugins: [device({ onCode: () => {} })],
+        store: Store.file(file),
+        url,
+      })
+    await Store.file(file).setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 1337])}`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 3_600_000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+
+    try {
+      const signedIn = create()
+      await signedIn.session.get()
+      // The second instance reads no session before its sign-in, as a second run of a CLI's `login` does.
+      const signingIn = create()
+      let result: unknown = 'pending'
+      void signingIn.device.signIn().then(
+        () => (result = 'signedIn'),
+        (error: unknown) => (result = error),
+      )
+      await expect
+        .poll(() => requests, { timeout: 3_000 })
+        .toContain('/oauth2/token')
+
+      await signedIn.signOut()
+      const polls = requests.filter((entry) => entry === '/oauth2/token').length
+      await expect.poll(() => result, { timeout: 2_500 }).not.toBe('pending')
+
+      expect({
+        later:
+          requests.filter((entry) => entry === '/oauth2/token').length - polls,
+        result,
+        session: await signingIn.session.get(),
+      }).toMatchInlineSnapshot(`
+        {
+          "later": 0,
+          "result": [Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.],
+          "session": undefined,
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  }, 10_000)
 })

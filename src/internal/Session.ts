@@ -78,6 +78,12 @@ export type ChangeOptions = {
    */
   sent?: string | undefined
   /**
+   * Whether the change is a sign-in that stays in progress until it commits or fails, such as the
+   * polls of a device grant. Another context's sign-out that overtakes it runs the sign-out hooks
+   * also where the instance holds no session, so a plugin ends the sign-in. Defaults to `false`.
+   */
+  signIn?: boolean | undefined
+  /**
    * Whether the store holds the session that an update commits, such as tokens that a refresh read
    * from the store. The commit of an update then writes nothing, and posts no message. A change
    * without `update`, such as a sign-in, always writes. After a failed write, the commit writes too.
@@ -637,6 +643,10 @@ export function create(options: create.Options): create.ReturnType {
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
+  // The sign-ins in progress, by the check of whether a sign-out overtook each. Another context's
+  // sign-out that overtakes one runs the hooks also where the instance holds no session, so a plugin
+  // ends its sign-in, such as the polls of a device grant.
+  const signIns = new Set<() => boolean>()
 
   /** Returns whether this instance holds the signed-out mark, in its machine or without one. */
   function holdsMark() {
@@ -1088,6 +1098,10 @@ export function create(options: create.Options): create.ReturnType {
       })
     ) {
       const { session: shown } = machines.status(actor.getSnapshot())
+      let signingIn = false
+      for (const overtaken of signIns)
+        if (overtaken()) signIns.delete(overtaken)
+        else signingIn = true
       // A logout that ended the Tempo ID session leaves no mark, as a sign-out with `everywhere` does.
       // One without an answer can leave the Tempo ID session, so it marks the instance as a sign-out
       // without `everywhere` does.
@@ -1100,7 +1114,9 @@ export function create(options: create.Options): create.ReturnType {
       // A local store still holds the session that the logout revoked, so the write empties it, and
       // no later read of the store sets it again.
       if (read?.stored) actor.send({ type: 'save' })
-      return current || shown ? async () => onSignOut?.() : undefined
+      return current || shown || signingIn
+        ? async () => onSignOut?.()
+        : undefined
     }
     if (options.logout || !read) return undefined
     const { stored } = read
@@ -2528,11 +2544,13 @@ export function create(options: create.Options): create.ReturnType {
         }
         return new SupersededError()
       }
+      if (options.signIn) signIns.add(overtaken)
       return {
         async check() {
           if (overtaken()) throw await superseded()
         },
         async commit(session, failure) {
+          signIns.delete(overtaken)
           if (overtaken()) {
             if (session) throw await superseded(session)
             // A refusal after an unanswered attempt leaves the rotation of the sent token unknown, so
@@ -2841,6 +2859,7 @@ export function create(options: create.Options): create.ReturnType {
           if (kept && unread) onMoved?.(kept)
         },
         fail: async (error, failure = {}) => {
+          signIns.delete(overtaken)
           if (overtaken()) throw await superseded(undefined, error, failure)
           // A refusal empties only the session that this change started from, not a newer sign-in's.
           if (

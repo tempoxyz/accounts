@@ -442,6 +442,7 @@ export function device(options: device.Options = {}) {
           const loading = context.chain.load()
           const change = context.session.change({
             loading: loading.catch(() => undefined),
+            signIn: true,
           })
           // The sign-in registers before its first await, so a sign-out at any later point ends it.
           const controller = new AbortController()
