@@ -26,7 +26,7 @@ import { redirect } from './redirect.js'
  *
  * On iOS, the store writes each keychain entry readable after the first unlock of the device. So a
  * request while the device is locked, such as a sync in the background, refreshes the session and
- * saves the rotated refresh token. An entry that an earlier version wrote changes at its next write.
+ * saves the rotated refresh token. An existing entry takes this accessibility at its next write.
  *
  * The preset has an entry of its own, since it imports Expo modules that only an Expo app installs,
  * so a React Native app without Expo never resolves them. `expo-secure-store`, `expo-web-browser`,
