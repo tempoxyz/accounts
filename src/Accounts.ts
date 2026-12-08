@@ -3174,24 +3174,12 @@ export function create<
     })
   }
 
-  // The monotonic time that `account.unlink` unlinked each wallet, by lowercase address. A step of
-  // the wall clock never reorders it. A read that started before the unlink never saves the
-  // wallet's account. A later read saves it, such as after a link from another instance.
-  const unlinked = new Map<string, number>()
-
-  /** Returns whether `account.unlink` unlinked `address` after a read began at `startedAt`. */
-  function unlinkedSince(address: string, options: { startedAt: number }) {
-    return (
-      (unlinked.get(address.toLowerCase()) ?? -Infinity) >= options.startedAt
-    )
-  }
-
   /** Returns the user's Tempo Account, and saves one that the session's access token read. */
   const getAccount = async (parameters: Core.getAccount.Parameters = {}) => {
     const read = async (accessToken: string | undefined) => {
       // The default resolves after the token, whose read loads the stored chain.
       const chainId = parameters.chainId ?? chain.get()
-      const startedAt = performance.now()
+      const unlinks = InternalSession.machines.unlinks(session.get())
       const account = await (
         await loadCore().catch((error: unknown) =>
           Api.unloaded(error, { noun: 'account read' }),
@@ -3202,7 +3190,7 @@ export function create<
         chainId,
       })
       if (account && accessToken)
-        keepAccount(account, { accessToken, chainId, startedAt })
+        keepAccount(account, { accessToken, chainId, unlinks })
       return account
     }
     if (parameters.accessToken) return await read(parameters.accessToken)
@@ -3356,20 +3344,20 @@ export function create<
         await withSessionToken('wallet unlink', (AccountActions, token) =>
           AccountActions.unlink(config, { ...parameters, accessToken: token }),
         )
-        unlinked.set(parameters.address.toLowerCase(), performance.now())
-        // A session that holds the wallet's account drops it, since a later read replaces only an
-        // absent account.
+        // The stored count of unlinks rises, so a read that began before the unlink, in any
+        // instance that shares the store, saves no account. A session that holds the wallet's
+        // account drops it, since a later read replaces only an absent account.
         await session.exclusive(async (hold) => {
           const latest = await session.reload()
-          if (
-            !latest?.account ||
-            latest.account.address.toLowerCase() !==
-              parameters.address.toLowerCase()
-          )
-            return
-          await session
-            .change({ hold, locked: true, update: true })
-            .commit({ ...latest, account: undefined })
+          if (!latest || !Session.tempoId(latest)) return
+          const held =
+            latest.account?.address.toLowerCase() ===
+            parameters.address.toLowerCase()
+          await session.change({ hold, locked: true, update: true }).commit({
+            ...latest,
+            ...(held ? { account: undefined } : {}),
+            unlinks: InternalSession.machines.unlinks(latest) + 1,
+          })
         })
       },
       upgrade: async (parameters?: Core.upgradeAccount.Parameters) => {
@@ -4472,17 +4460,17 @@ export function create<
    */
   function keepAccount(
     account: TempoAccount.TempoAccount,
-    options: { accessToken: string; chainId: number; startedAt: number },
+    options: { accessToken: string; chainId: number; unlinks: number },
   ) {
-    const { accessToken, chainId, startedAt } = options
+    const { accessToken, chainId, unlinks } = options
     const keeps = (held: Session.Any | undefined) =>
-      !unlinkedSince(account.address, { startedAt }) &&
       InternalSession.machines.keepsAccount({
         accessToken,
         account,
         chainId,
         selected: chain.get(),
         session: held,
+        unlinks,
       })
     if (!keeps(session.get())) return
     void session
@@ -4524,7 +4512,7 @@ export function create<
     // without a Tempo Account reads none either, so a page's read creates none.
     if (ClientId.thirdParty(config.clientId) || !withAccount(moved)) return
     const chainId = chain.get()
-    const startedAt = performance.now()
+    const unlinks = InternalSession.machines.unlinks(session.get())
     void (async () => {
       const account = await (
         await loadCore().catch((error: unknown) =>
@@ -4544,7 +4532,7 @@ export function create<
           latest.account ||
           latest.accessKey ||
           chain.get() !== chainId ||
-          unlinkedSince(account.address, { startedAt })
+          InternalSession.machines.unlinked(latest, { unlinks })
         )
           return
         await session
@@ -4574,7 +4562,7 @@ export function create<
         // access token, so it returns the session user's account, never the account of another
         // user's Tempo ID cookie. A failed read rejects, and selects nothing.
         const held = previous === chainId ? undefined : await session.load()
-        const startedAt = performance.now()
+        const unlinks = InternalSession.machines.unlinks(held)
         // Tempo ID returns the account only for a first-party app's access token, and the page of a
         // third-party app has no CORS grant for the read, so the switch sends no read.
         const account =
@@ -4695,7 +4683,7 @@ export function create<
               if (
                 account &&
                 Session.same(held, latest) &&
-                !unlinkedSince(account.address, { startedAt })
+                !InternalSession.machines.unlinked(latest, { unlinks })
               )
                 return { ...moved, account }
               if (moved.account && !moved.accessKeys?.length) {

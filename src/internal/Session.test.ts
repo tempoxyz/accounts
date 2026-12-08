@@ -2590,6 +2590,20 @@ describe('machines.session', () => {
       ['an empty store', false, undefined, expired, true],
       ['earlier tokens of the same user', false, expired, renewed, false],
       [
+        'the same tokens after an unlink',
+        false,
+        { ...renewed, unlinks: 1 },
+        renewed,
+        true,
+      ],
+      [
+        'the same tokens before an unlink',
+        false,
+        renewed,
+        { ...renewed, unlinks: 1 },
+        false,
+      ],
+      [
         'later tokens of the same user, after a failed write',
         true,
         renewed,
@@ -2690,27 +2704,31 @@ describe('machines.session', () => {
     const base = { accessToken: 'A0', user: { id: 'a' } }
     const accessKey = { account: address.toLowerCase(), chainId: 1 }
     const cases = [
-      ['a session without an account', base, 1, true],
-      ['no session', undefined, 1, false],
-      ['a session with an account', { ...base, account: {} }, 1, false],
-      ['another access token', { ...base, accessToken: 'A1' }, 1, false],
-      ['another selected chain', base, 2, false],
-      ['the access key of the account', { ...base, accessKey }, 1, true],
+      ['a session without an account', base, 1, 0, true],
+      ['no session', undefined, 1, 0, false],
+      ['a session with an account', { ...base, account: {} }, 1, 0, false],
+      ['another access token', { ...base, accessToken: 'A1' }, 1, 0, false],
+      ['another selected chain', base, 2, 0, false],
+      ['the access key of the account', { ...base, accessKey }, 1, 0, true],
       [
         'an access key on another chain',
         { ...base, accessKey: { ...accessKey, chainId: 2 } },
         1,
+        0,
         false,
       ],
       [
         'an access key of another account',
         { ...base, accessKey: { ...accessKey, account: '0xbb' } },
         1,
+        0,
         false,
       ],
+      ['an unlink after the read began', { ...base, unlinks: 1 }, 1, 0, false],
+      ['an unlink before the read began', { ...base, unlinks: 1 }, 1, 1, true],
     ] as const
 
-    for (const [name, session, selected, expected] of cases)
+    for (const [name, session, selected, unlinks, expected] of cases)
       test(`returns ${expected} for ${name}`, () => {
         const result = machines.keepsAccount({
           accessToken: 'A0',
@@ -2718,6 +2736,7 @@ describe('machines.session', () => {
           chainId: 1,
           selected,
           session: session as never,
+          unlinks,
         })
 
         expect(result).toBe(expected)

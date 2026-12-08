@@ -139,6 +139,12 @@ export type TempoIdSession = Tokens & {
    * and the next sign-in or authorization replaces it.
    */
   challengeSignature?: `0x${string}` | undefined
+  /**
+   * The count of wallet unlinks that `accounts.account.unlink` made in the session, in any
+   * instance that shares its store. A read of the account that began at another count saves no
+   * account. A refresh keeps it. Absent before the first unlink.
+   */
+  unlinks?: number | undefined
   /** The signed-in user, from the ID token. */
   user: User
 }

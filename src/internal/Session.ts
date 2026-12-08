@@ -5816,7 +5816,8 @@ export namespace machines {
   /**
    * Returns whether the stored session is newer than the instance's: another tab's sign-out, another
    * user's session, or the same user's session with later tokens, such as a refresh's, or another
-   * tab's sign-in that received its tokens later.
+   * tab's sign-in that received its tokens later. The same tokens with more unlinks are newer too,
+   * since another context's `account.unlink` saved them.
    */
   export function newer(
     stored: Session.Any | undefined,
@@ -5824,7 +5825,13 @@ export namespace machines {
   ) {
     if (!stored || !current) return stored !== current
     if (Session.subject(stored) !== Session.subject(current)) return true
-    return later(stored, { other: current })
+    if (later(stored, { other: current })) return true
+    return (
+      Session.tempoId(stored) &&
+      Session.tempoId(current) &&
+      stored.accessToken === current.accessToken &&
+      unlinks(stored) > unlinks(current)
+    )
   }
 
   /**
@@ -6373,8 +6380,10 @@ export namespace machines {
   export function keepsAccount(
     options: machines.keepsAccount.Options,
   ): machines.keepsAccount.ReturnType {
-    const { accessToken, account, chainId, selected, session } = options
+    const { accessToken, account, chainId, selected, session, unlinks } =
+      options
     if (!session || session.account) return false
+    if (unlinked(session, { unlinks })) return false
     if (session.accessToken !== accessToken) return false
     if (selected !== chainId) return false
     if (!session.accessKey) return true
@@ -6396,9 +6405,39 @@ export namespace machines {
       selected: number
       /** The session that the instance holds now. */
       session: Session.Any | undefined
+      /** The session's count of unlinks when the read began, from {@link machines.unlinks}. */
+      unlinks: number
     }
 
     type ReturnType = boolean
+  }
+
+  /**
+   * Returns the count of wallet unlinks of `session`, which `accounts.account.unlink` raises. A
+   * guest or local session holds no linked wallet, so its count is 0.
+   */
+  export function unlinks(session: Session.Any | undefined): number {
+    if (!session || !Session.tempoId(session)) return 0
+    return session.unlinks ?? 0
+  }
+
+  /**
+   * Returns whether `session` unlinked a wallet after a read of the account began at the count
+   * `options.unlinks`. Such a read saves no account, since the account can be the unlinked wallet's.
+   * A later read saves it.
+   */
+  export function unlinked(
+    session: Session.Any | undefined,
+    options: unlinked.Options,
+  ): boolean {
+    return unlinks(session) !== options.unlinks
+  }
+
+  export declare namespace unlinked {
+    type Options = {
+      /** The session's count of unlinks when the read began. */
+      unlinks: number
+    }
   }
 
   export function idle(snapshot: machines.session.Snapshot) {
