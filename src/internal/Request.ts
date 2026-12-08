@@ -453,17 +453,17 @@ export function permissions(
   // Tempo ID refuses a scope on a token that it lists when the limits leave the token out, since
   // the call moves that token. A page's sign-in shows the refusal only in a popup after a click, and
   // its callback holds no `reason`, so it is refused before any request.
-  const unlimited = resolved.limits
+  const isListed = resolved.limits
+    ? Permissions.listed({ chainId: resolved.chainId })
+    : undefined
+  const unlimited = isListed
     ? scopes.findIndex(
         (scope) =>
           Address.validate(scope.address, { strict: false }) &&
-          Permissions.listed({
-            address: scope.address,
-            chainId: resolved.chainId,
-          }) &&
           !resolved.limits!.some((limit) =>
             Address.isEqual(limit.token, scope.address),
-          ),
+          ) &&
+          isListed(scope.address),
       )
     : -1
   if (unlimited !== -1)
