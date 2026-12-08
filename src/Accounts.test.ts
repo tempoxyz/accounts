@@ -22,6 +22,7 @@ import {
   expect,
   expectTypeOf,
   test,
+  vi,
 } from 'vite-plus/test'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
 import { Account } from 'viem/tempo'
@@ -14914,6 +14915,26 @@ describe('signOut', () => {
     ).toMatchInlineSnapshot(`"string"`)
   })
 
+  test('writes the signed-out mark of a local sign-out without `crypto.randomUUID`, as in React Native', async () => {
+    const memory = Store.memory()
+    const accounts = create(memory)
+    await accounts.test.commit(session())
+    // React Native's shim provides `getRandomValues` only.
+    const randomUUID = vi.spyOn(crypto, 'randomUUID').mockImplementation(() => {
+      throw new Error('crypto.randomUUID is not a function')
+    })
+    try {
+      // Nothing listens at the URL, so the revocation rejects with a network error.
+      await accounts.signOut().catch(() => undefined)
+    } finally {
+      randomUUID.mockRestore()
+    }
+
+    expect(
+      typeof (await memory.getItem(`${name}:signed-out`)),
+    ).toMatchInlineSnapshot(`"string"`)
+  })
+
   test('empties the session of another instance on the store at once, without a page to post to it, as in React Native', async () => {
     const store = Store.memory()
     const accounts = create(store)
@@ -16817,7 +16838,7 @@ describe('signOut', () => {
 
       expect(
         (await memory.getItem(`${name}:signed-out`)) !== undefined,
-      ).toMatchInlineSnapshot(`false`)
+      ).toMatchInlineSnapshot(`true`)
     } finally {
       server.closeAllConnections()
       await new Promise((resolve) => server.close(resolve))

@@ -1868,17 +1868,22 @@ export function create(options: create.Options): create.ReturnType {
    * Writes the signed-out mark to the store, or deletes it with the mark of any logout in progress,
    * such as at a sign-in. The caller sets the instance's own copy at once, before the write. A
    * failed write fails nothing. The mark holds an ID of its own, so the undo of a late write deletes
-   * no mark that another context wrote meanwhile, such as another tab's sign-out.
+   * no mark that another context wrote after it, such as another tab's sign-out. A sign-out in
+   * another context that the late write replaced empties the stored session, so the undo then keeps
+   * the mark too.
    */
   async function mark(value: boolean) {
     const key = `${name}:signed-out`
     if (value) {
-      const id = crypto.randomUUID()
+      // React Native's shim provides `getRandomValues` only, which `Bytes.random` needs, not
+      // `randomUUID`.
+      const id = Bytes.toHex(Bytes.random(16))
       return trackMark(
         (async () => store?.setItem(key, id))().catch(() => undefined),
         () =>
           (async () => {
             if ((await store?.getItem(key)) !== id) return
+            if ((await read()) === undefined) return
             await store?.removeItem(key)
           })().catch(() => undefined),
       )
