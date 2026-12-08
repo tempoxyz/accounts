@@ -671,8 +671,8 @@ test.describe('requests', () => {
       page,
     }) => {
       const { domain, message, nonce } = Messages.from({ shape: 'signIn' })
+      // A new user's emailed code registers the passkey account only with an access key.
       const passkey = await Web.enroll(page, {
-        accessKey: false,
         authenticator,
         capture,
         challenge: message,
@@ -682,6 +682,13 @@ test.describe('requests', () => {
       })
 
       await test.step('returns the passkey’s account and its signature after one assertion', async () => {
+        await page.goto(
+          Web.url({
+            accessKey: false,
+            challenge: message,
+            clientId: Apps.web.clientIdSign,
+          }),
+        )
         await Playwright.run(page, { name: 'Sign out' })
         await expect(page.locator('#status')).toHaveText('signedOut')
         const [before] = await authenticator.credentials()
