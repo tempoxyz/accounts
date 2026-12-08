@@ -2389,6 +2389,131 @@ describe('backend', () => {
     `)
   })
 
+  test('get reads no session that an instance of another client ID stored in a shared store, and keeps it', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ store })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id } = await own!.backend.save({
+      session: session({ expiry: 60 }),
+    })
+    const request = (origin: string) =>
+      new Request(`${origin}/me`, {
+        headers: { cookie: `__Host-tempo-id.sid=${id}` },
+      })
+
+    const read = await other!.session.get(request('https://other.example.com'))
+    const kept = await own!.session.get(request('https://app.example.com'))
+
+    expect({
+      kept: kept?.method === 'tempo-id' && kept.user.id,
+      read,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "user_1",
+        "read": undefined,
+      }
+    `)
+  })
+
+  test("get sends no refresh of a session that another Tempo ID deployment's instance stored in a shared store, and keeps it", async () => {
+    const store = Store.memory()
+    const requests: string[] = []
+    const own = instance({ store })
+    const other = Accounts.create({
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(new URL(String(input)).origin)
+        return globalThis.fetch(input, init)
+      },
+      plugins: [backend({ store })],
+      url: 'http://127.0.0.2:9',
+    })
+    // The access token expires within the refresh margin, so a read refreshes it.
+    const { id } = await own.backend.save({
+      session: session({
+        expiresAt: Date.now() + 10_000,
+        expiry: 60,
+        refreshToken: 'refresh-token',
+      }),
+    })
+
+    const read = await other.backend.get({ id })
+    const kept = (await store.getItem(`tempo-id:session:${id}`)) as
+      | { refreshToken?: string | undefined }
+      | undefined
+
+    expect({
+      kept: kept?.refreshToken,
+      read,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "refresh-token",
+        "read": undefined,
+        "requests": [],
+      }
+    `)
+  })
+
+  test('get reads a session of an earlier release only at the client ID of its access token', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ store })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const { id } = await own!.backend.save({
+      session: {
+        ...session({ expiry: 60 }),
+        accessToken: [
+          part({ alg: 'RS256', typ: 'at+jwt' }),
+          part({ client_id: 'https://app.example.com', sub: 'user_1' }),
+          'signature',
+        ].join('.'),
+      },
+    })
+    // An earlier release records no owner beside the session.
+    const {
+      clientId: _,
+      issuer: __,
+      ...earlier
+    } = (await store.getItem(`tempo-id:session:${id}`)) as Record<
+      string,
+      unknown
+    >
+    await store.setItem(`tempo-id:session:${id}`, earlier)
+
+    const [read, kept] = await Promise.all([
+      other!.backend.get({ id }),
+      own!.backend.get({ id }),
+    ])
+
+    expect({
+      kept: kept?.method === 'tempo-id' && kept.user.id,
+      read,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "user_1",
+        "read": undefined,
+      }
+    `)
+  })
+
   test('complete redeems the code of a redirect in progress once for concurrent callbacks of two processes that share a store', async () => {
     const database = new PGlite()
     // Each process holds its own client of the same table.

@@ -320,6 +320,42 @@ describe('BackendSessions.create', () => {
       ]
     `)
   })
+
+  test('reads a SIWE session only at the client ID of the instance that stored it', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      BackendSessions.create(
+        Accounts.create({ clientId, url: 'http://127.0.0.1:9' }).config,
+        { store },
+      ),
+    )
+    const now = Date.now()
+    const { id } = await own!.save({
+      session: {
+        address: '0x0000000000000000000000000000000000000001',
+        chainId: 42431,
+        expiresAt: now + 3_600_000,
+        issuedAt: now,
+        message: 'message',
+        method: 'siwe',
+      },
+    })
+
+    const [read, kept] = await Promise.all([
+      other!.get({ id }),
+      own!.get({ id }),
+    ])
+
+    expect({ kept: kept?.method, read }).toMatchInlineSnapshot(`
+      {
+        "kept": "siwe",
+        "read": undefined,
+      }
+    `)
+  })
 })
 
 /**

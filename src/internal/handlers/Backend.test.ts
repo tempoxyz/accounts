@@ -1528,14 +1528,12 @@ describe('fetch', () => {
     // Another process on the shared store signs the user in again under the same session ID while
     // this process's refresh is in flight. The token endpoint then drops the connection, so the
     // refresh receives no response.
-    const other = Accounts.create({
-      ...options,
-      plugins: [backend({ store })],
-      url: 'http://127.0.0.1:9',
-    })
+    const create = (url: string) =>
+      Accounts.create({ ...options, plugins: [backend({ store })], url })
+    let other: ReturnType<typeof create> | undefined
     let id = ''
     const server = Http.createServer((request) => {
-      void other.backend
+      void other!.backend
         .save({
           id,
           session: Session.from({
@@ -1552,11 +1550,9 @@ describe('fetch', () => {
       () => new Promise<void>((resolve) => server.close(() => resolve())),
     )
     const { port } = server.address() as { port: number }
-    const accounts = Accounts.create({
-      ...options,
-      plugins: [backend({ store })],
-      url: `http://127.0.0.1:${port}`,
-    })
+    // Both processes run one deployment, at one Tempo ID `url`.
+    const accounts = create(`http://127.0.0.1:${port}`)
+    other = create(`http://127.0.0.1:${port}`)
     ;({ id } = await accounts.backend.save({
       session: Session.from({
         ...session(),
