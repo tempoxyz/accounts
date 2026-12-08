@@ -293,7 +293,7 @@ describe('redirect', () => {
     `)
   })
 
-  test('reads the stored chain selection, the saved session, the login hint, and the sign-out flag in one store round before open', async () => {
+  test('reads the stored chain selection, the saved session, the login hint, the sign-out flag, and its answer on a store without update in one store round before open', async () => {
     const memory = Store.memory()
     // Each read records the reads in flight when it starts, so sequential reads record 0.
     const reads: string[] = []
@@ -330,6 +330,7 @@ describe('redirect', () => {
         "session 1",
         "login-hint 2",
         "signed-out 3",
+        "signed-out-answered 4",
       ]
     `)
   })
@@ -929,12 +930,84 @@ describe('redirect', () => {
     await next.session.get()
     await next.redirect.signIn({ accessKey: false })
 
-    expect(interleaved).toBeDefined()
-    expect(flag).toBeTypeOf('string')
+    expect({ flag }).toMatchInlineSnapshot(
+      { flag: expect.any(String) },
+      `
+      {
+        "flag": Any<String>,
+      }
+    `,
+    )
     expect(prompts).toMatchInlineSnapshot(`
       [
         "login",
         "login",
+      ]
+    `)
+  })
+
+  test('signs in silently after a sign-in answers the sign-out flag on a store without update, also in a new instance', async () => {
+    const memory = Store.memory()
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value) => memory.setItem(key, value),
+    })
+    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
+    const prompts: (string | null)[] = []
+    const create = () =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        fetch: (input, init) => {
+          const { pathname } = new URL(new Request(input, init).url)
+          if (pathname !== '/oauth2/token')
+            return Promise.resolve(new Response(null, { status: 404 }))
+          return Promise.resolve(
+            Response.json({
+              access_token: 'access-token',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: crypto.randomUUID(),
+              token_type: 'Bearer',
+            }),
+          )
+        },
+        plugins: [
+          redirect({
+            open(url, options) {
+              const params = new URL(url).searchParams
+              prompts.push(params.get('prompt'))
+              return Promise.resolve(
+                `${options.redirectUri}?code=code&state=${params.get('state')}`,
+              )
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create()
+    await accounts.session.get()
+
+    await accounts.signOut()
+    await accounts.redirect.signIn({ accessKey: false })
+    // The app restarts, and its next sign-in is silent.
+    const next = create()
+    await next.session.get()
+    await next.signOut()
+    await next.redirect.signIn({ accessKey: false })
+    const restarted = create()
+    await restarted.session.get()
+    await restarted.redirect.signIn({ prompt: 'none' })
+
+    expect(prompts).toMatchInlineSnapshot(`
+      [
+        "login",
+        "login",
+        "none",
       ]
     `)
   })
