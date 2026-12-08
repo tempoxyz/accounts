@@ -29,7 +29,10 @@ const session = DeviceStore.encode('tempo-id:session:')
  *
  * On iOS, the store writes the session's keychain entry readable after the first unlock of the device. So a
  * request while the device is locked, such as a sync in the background, refreshes the session and
- * saves the rotated refresh token. An existing entry takes this accessibility at its next write.
+ * saves the rotated refresh token. The entry holds the session's access keys too, so their private
+ * keys share this accessibility. Every other entry, such as the guest account's private key, stays
+ * readable only while the device is unlocked. An existing entry takes this accessibility at its
+ * next write.
  *
  * The preset has an entry of its own, since it imports Expo modules that only an Expo app installs,
  * so a React Native app without Expo never resolves them. `expo-secure-store`, `expo-web-browser`,
@@ -68,7 +71,8 @@ export function expo(options: expo.Options) {
   // its refresh rotates the refresh token. On iOS, the keychain refuses each read and write of an
   // entry that only an unlocked device reads, its default. So the store writes the session's entry
   // readable after the first unlock, and a refresh while locked saves its rotated refresh token.
-  // Every other entry, such as the guest account's private key, keeps the default.
+  // The entry holds the session's access keys too. Every other entry, such as the guest account's
+  // private key, keeps the default.
   const store = DeviceStore.create({
     deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
     getItemAsync: (key) => SecureStore.getItemAsync(key),
