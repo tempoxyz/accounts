@@ -972,7 +972,7 @@ async function verify(auth: Config, options: verify.Options) {
     sentAt,
   })
   // A response without the accounts, as from a server that predates them or where
-  // `POST /v1/account` refuses them, leaves `account` out. Tempo ID lists the authorization's
+  // `GET /v1/account` refuses them, leaves `account` out. Tempo ID lists the authorization's
   // account first.
   if (!body.tempo) return authorization
   const [first] = body.tempo
