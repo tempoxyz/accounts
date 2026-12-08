@@ -2141,7 +2141,7 @@ export function create<
   // it cannot refresh.
   if (merged.store?.private && merged.dpop?.lifetime === 'process')
     throw new TypeError(
-      "Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID or the secure store of the `expo` preset, so the next run could not refresh the session. Pass the instance's store to the plugin, such as `dpop({ store: Store.file() })` for a `cli:` client ID, or `dpop({ store: secureStore() })` from `accounts/expo`.",
+      "Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as `dpop({ store: Store.file() })` for a `cli:` client ID.",
     )
   // The router compares each request's parsed `pathname` with paths that join `basePath` as text.
   // A `basePath` without a leading `/` would join the host. A `basePath` that parsing changes,
