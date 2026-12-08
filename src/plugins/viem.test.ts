@@ -16,6 +16,7 @@ import {
   type BaseError,
   custom,
   encodeErrorResult,
+  encodeFunctionData,
   encodeFunctionResult,
   http,
   multicall3Abi,
@@ -466,6 +467,121 @@ describe('viem', () => {
         "codes": [],
         "error": [Plugins.viem.RetryAccountError: The sign-in for a new access key returned another account. The transaction did not send. Sign in with the same account, then send it again.],
       }
+    `)
+  })
+
+  test('reads once whether the token of an unfunded transfer pays its fees', async () => {
+    const token = '0x20c0000000000000000000000000000000000001' as const
+    const tempoId = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        response.writeHead(400, { 'Content-Type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            error: 'invalid_request',
+            reason: 'funding_not_allowed',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) =>
+      tempoId.listen(0, '127.0.0.1', resolve),
+    )
+    onTestFinished(
+      () => new Promise<void>((resolve) => tempoId.close(() => resolve())),
+    )
+    const url = `http://127.0.0.1:${(tempoId.address() as { port: number }).port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'cli:acme-example', 42431])}`,
+      {
+        state: {
+          session: Session.from({
+            accessKey: createAccessKey({
+              chainId: 42431,
+              limits: [{ limit: 10_000_000n, token }],
+              owner: Secp256k1.randomPrivateKey(),
+            }),
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    // The reads of the retry, by the contract and selector that each calls.
+    const reads: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          transport: custom(
+            {
+              request(args: { method: string; params?: unknown }) {
+                const [first] = (args.params ?? []) as readonly {
+                  data?: string | undefined
+                  to?: string | undefined
+                }[]
+                if (args.method === 'eth_chainId')
+                  return Promise.resolve('0xa5bf')
+                if (args.method === 'eth_fillTransaction')
+                  return Promise.reject(
+                    Object.assign(new Error('execution reverted'), {
+                      code: 3,
+                      data: encodeErrorResult({
+                        abi: Abis.tip20,
+                        args: [0n, 1_000_000n, token],
+                        errorName: 'InsufficientBalance',
+                      }),
+                    }),
+                  )
+                if (args.method === 'eth_call') {
+                  const to = first?.to?.toLowerCase()
+                  reads.push(
+                    `${to === Addresses.feeManager ? 'feeManager' : to === token ? 'token' : 'deployless'} ${first?.data?.slice(0, 10)}`,
+                  )
+                  // The account sets no fee token.
+                  if (to === Addresses.feeManager)
+                    return Promise.resolve(`0x${'00'.repeat(32)}`)
+                  return Promise.reject(new Error('rpc unavailable'))
+                }
+                return Promise.reject(
+                  new Error(`Unexpected request: ${args.method}`),
+                )
+              },
+            },
+            // The retry's reads run once each.
+            { retryCount: 0 },
+          ),
+        }),
+      ],
+      store,
+      url,
+    })
+    await accounts.session.get()
+
+    // A transfer in a transaction request, such as the one that `transferSync` of `wagmi/tempo`
+    // sends.
+    await accounts.viem
+      .sendTransactionSync({
+        data: encodeFunctionData({
+          abi: Abis.tip20,
+          args: ['0x00000000000000000000000000000000000000b0', 1_000_000n],
+          functionName: 'transfer',
+        }),
+        to: token,
+      })
+      .catch(() => undefined)
+
+    expect(reads.sort()).toMatchInlineSnapshot(`
+      [
+        "deployless 0x60806040",
+        "feeManager 0xed498fa8",
+        "token 0x70a08231",
+      ]
     `)
   })
 

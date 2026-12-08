@@ -1947,6 +1947,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * Returns the fee allowance that a deposit of `token` holds besides a call, in base units:
        * {@link Retry.fees} if `options.feeToken` is `token`, or without `options.feeToken`, if
        * `token` pays the network fees of `options.account`, else `0n`. A failed read returns `0n`.
+       * `options.paying`, a read of {@link pays} for `token` that already started, takes the place of
+       * a read.
        */
       async function fee(
         token: `0x${string}`,
@@ -1954,14 +1956,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           account: `0x${string}`
           chainId: number
           feeToken: `0x${string}` | undefined
+          paying?: Promise<boolean> | undefined
           transport: Transport
         },
       ) {
         const { account, chainId, feeToken, transport } = options
         if (feeToken) return Address.isEqual(feeToken, token) ? Retry.fees : 0n
-        const paying = await pays(token, { account, chainId, transport }).catch(
-          () => false,
-        )
+        const paying = await (options.paying ??
+          pays(token, { account, chainId, transport }).catch(() => false))
         return paying ? Retry.fees : 0n
       }
 
@@ -3009,6 +3011,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 account: address,
                 chainId,
                 feeToken,
+                // The read of whether the named spend's token pays the fees, which started above,
+                // answers for the same token.
+                paying:
+                  named && Address.isEqual(named.token, failure.token)
+                    ? paying
+                    : undefined,
                 transport: options.transport,
               })
             : Promise.resolve(0n)
