@@ -572,6 +572,8 @@ export function create(options: create.Options): create.ReturnType {
   // The writes of signed-out marks in progress, which a later clear of the mark follows, so a write
   // that ends late, such as a sign-out's after a sign-in, marks no session that signed in since.
   const markWrites = new Set<Promise<unknown>>()
+  // The write of the mark that started last, so a clear that waits keeps a mark that started since.
+  let lastMark: Promise<unknown> | undefined
 
   /** Returns whether this instance holds the signed-out mark, in its machine or without one. */
   function holdsMark() {
@@ -1871,8 +1873,11 @@ export function create(options: create.Options): create.ReturnType {
       return trackMark(
         (async () => store?.setItem(key, true))().catch(() => undefined),
       )
-    // The clear follows the marks that started before it, such as a sign-out's that still writes.
+    // The clear follows the marks that started before it, such as a sign-out's that still writes. A
+    // mark that starts during the wait, such as a later sign-out's, stays.
+    const since = lastMark
     await Promise.all(markWrites)
+    if (lastMark !== since) return
     await Promise.all([
       (async () => store?.removeItem(key))().catch(() => undefined),
       unmark(),
@@ -1882,6 +1887,7 @@ export function create(options: create.Options): create.ReturnType {
   /** Tracks the write of a mark until it ends, so a later clear of the mark follows it. */
   async function trackMark(write: Promise<unknown>) {
     markWrites.add(write)
+    lastMark = write
     try {
       await write
     } finally {
