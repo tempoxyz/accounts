@@ -1717,13 +1717,20 @@ export function create(options: create.Options): create.ReturnType {
       await waitFor(
         actor,
         (snapshot) =>
-          machines.restored({ current: snapshot.context, started }) !==
-          undefined,
+          machines.restored({
+            current: snapshot.context,
+            started,
+            starts: [...remotes.values()],
+          }) !== undefined,
       )
       const settled = await exclusive(
         async () => {
           const current = context()
-          const restored = machines.restored({ current, started })
+          const restored = machines.restored({
+            current,
+            started,
+            starts: [...remotes.values()],
+          })
           // A sign-out with `everywhere` that started since waits for the lock, so the revocation
           // frees it, and waits for that logout's outcome.
           if (restored === undefined) return false
@@ -1807,13 +1814,20 @@ export function create(options: create.Options): create.ReturnType {
       await waitFor(
         actor,
         (snapshot) =>
-          machines.restored({ current: snapshot.context, started }) !==
-          undefined,
+          machines.restored({
+            current: snapshot.context,
+            started,
+            starts: [...remotes.values()],
+          }) !== undefined,
       )
       const result = await exclusive(
         async () => {
           const current = context()
-          const restored = machines.restored({ current, started })
+          const restored = machines.restored({
+            current,
+            started,
+            starts: [...remotes.values()],
+          })
           // A sign-out with `everywhere` that started since waits for the lock, so the revocation
           // frees it, and waits for that logout's outcome.
           if (restored === undefined)
@@ -1923,14 +1937,21 @@ export function create(options: create.Options): create.ReturnType {
       await waitFor(
         actor,
         (snapshot) =>
-          machines.restored({ current: snapshot.context, started }) !==
-          undefined,
+          machines.restored({
+            current: snapshot.context,
+            started,
+            starts: [...remotes.values()],
+          }) !== undefined,
       )
       // The lock holds a later sign-out's logout until the revocation's answer.
       const settled = await exclusive(
         async () => {
           const current = context()
-          const restored = machines.restored({ current, started })
+          const restored = machines.restored({
+            current,
+            started,
+            starts: [...remotes.values()],
+          })
           // A sign-out with `everywhere` that started since waits for the lock, so the restore
           // frees it, and waits for that logout's outcome.
           if (restored === undefined) return false
@@ -2614,8 +2635,11 @@ export function create(options: create.Options): create.ReturnType {
                           )?.locks
                         const decision =
                           kept.refreshToken &&
-                          machines.restored({ current: context(), started }) !==
-                            true
+                          machines.restored({
+                            current: context(),
+                            started,
+                            starts: [...remotes.values()],
+                          }) !== true
                             ? machines.revokesExpired({
                                 digest: digest(kept.refreshToken),
                                 digests,
@@ -3497,8 +3521,11 @@ export function create(options: create.Options): create.ReturnType {
             token === revoking?.refreshToken ||
             token === options.revoked ||
             (now &&
-              machines.restored({ current: now, started: meta.started }) ===
-                true)
+              machines.restored({
+                current: now,
+                started: meta.started,
+                starts: [...remotes.values()],
+              }) === true)
           ) {
             deferredSuccessors.delete(token)
             continue
@@ -3620,8 +3647,11 @@ export function create(options: create.Options): create.ReturnType {
         const after = context()
         for (const [token, meta] of deferredSuccessors) {
           if (
-            machines.restored({ current: after, started: meta.started }) ===
-            true
+            machines.restored({
+              current: after,
+              started: meta.started,
+              starts: [...remotes.values()],
+            }) === true
           )
             deferredSuccessors.delete(token)
         }
@@ -5867,20 +5897,28 @@ export namespace machines {
    * the restore sends no revocation, which would count as a reuse. Returns `undefined` while a
    * sign-out with `everywhere` of this instance runs. The first row that applies decides.
    *
-   * | Since the restore started                                 | Result      |
-   * | --------------------------------------------------------- | ----------- |
-   * | Another tab's logout started, whatever its outcome        | `true`      |
-   * | Another tab's logout ended, also one that started before  | `true`      |
-   * | A logout of this instance succeeded                       | `true`      |
-   * | A logout of this instance has an unknown outcome          | `true`      |
-   * | A sign-out with `everywhere` of this instance runs now    | `undefined` |
-   * | Otherwise, such as after a logout that Tempo ID refused   | `false`     |
+   * A logout of another tab counts from its start until its tab reports that Tempo ID refused it,
+   * as {@link covered} counts it. A tab of an earlier version names no ID and reports no refusal, so
+   * its logout counts from its start, whatever its outcome.
+   *
+   * | Since the restore started                                     | Result      |
+   * | ------------------------------------------------------------- | ----------- |
+   * | Another tab's logout started that reported no refusal         | `true`      |
+   * | Another tab's logout ended, also one that started before      | `true`      |
+   * | A logout of this instance succeeded                           | `true`      |
+   * | A logout of this instance has an unknown outcome              | `true`      |
+   * | A sign-out with `everywhere` of this instance runs now        | `undefined` |
+   * | Otherwise, such as after a logout that Tempo ID refused       | `false`     |
    */
   export function restored(
     options: machines.restored.Options,
   ): machines.restored.ReturnType {
-    const { current, started } = options
-    if (current.logouts.remote !== started.logouts.remote) return true
+    const { current, started, starts } = options
+    // Each start counts once, so the starts since beyond the refused ones reported no refusal.
+    const refused = starts.filter(
+      (start) => start.refused && start.remote > started.logouts.remote,
+    ).length
+    if (current.logouts.remote - started.logouts.remote > refused) return true
     if (current.logouts.ended !== started.logouts.ended) return true
     if (current.logouts.succeeded !== started.logouts.succeeded) return true
     if (current.logouts.unknown !== started.logouts.unknown) return true
@@ -5894,6 +5932,11 @@ export namespace machines {
       current: session.Context
       /** The instance's context when the restore started. */
       started: session.Context
+      /**
+       * The other tabs' logouts whose messages named an ID: whether their refusal counted, and the
+       * count of other tabs' logouts once each started.
+       */
+      starts: machines.covered.Options['starts']
     }
 
     type ReturnType = boolean | undefined

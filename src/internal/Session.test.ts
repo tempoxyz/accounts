@@ -2412,6 +2412,43 @@ describe('machines.session', () => {
         const result = machines.restored({
           current: context({ logouts: { ended: 0, refused: 0, ...current } }),
           started: context({ logouts: { ended: 0, refused: 0, ...started } }),
+          starts: [],
+        })
+
+        expect(result).toBe(expected)
+      })
+
+    // Each start names the count of other tabs' logouts once it started, and whether its refusal
+    // counted. One logout of another tab started since the restore started, unless a case says two.
+    const refusals = [
+      [
+        "another tab's logout with an ID that Tempo ID refused",
+        1,
+        [{ refused: true, remote: 1 }],
+        false,
+      ],
+      [
+        "another tab's logout with an ID that reported no refusal",
+        1,
+        [{ refused: false, remote: 1 }],
+        true,
+      ],
+      [
+        "another tab's logout without an ID beside one that Tempo ID refused",
+        2,
+        [{ refused: true, remote: 1 }],
+        true,
+      ],
+    ] as const
+
+    for (const [name, remote, starts, expected] of refusals)
+      test(`returns ${expected} when ${name}`, () => {
+        const result = machines.restored({
+          current: context({
+            logouts: { ...none, ended: 0, refused: 1, remote, started: 0 },
+          }),
+          started: context({ logouts: { ...none, ended: 0, refused: 0 } }),
+          starts,
         })
 
         expect(result).toBe(expected)

@@ -17092,6 +17092,98 @@ describe('signOut', () => {
       }
     `)
   }, 20_000)
+
+  test("revokes a token that a caller discards while another tab's logout, which Tempo ID refused, holds the lock", async () => {
+    // A refused logout revoked no token, so the discard revokes the token once the lock frees.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          'const store = Store.memory()',
+          "await store.setItem(key, { state: { session: from('refresh-b') }, version: 0 })",
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') return Response.json({})",
+          '  return new Response(null, { status: 200 })',
+          '}',
+          'const b = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'tempo-wallet',",
+          '  fetch,',
+          "  plugins: [Plugin.from({ actions: (context) => ({ discard: (session) => context.session.discard(session) }), id: 'tab' })],",
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await b.session.get()',
+          // The other tab holds the lock through its logout.
+          'let release',
+          'const held = new Promise((resolve) => {',
+          '  release = resolve',
+          '})',
+          'let locked',
+          'const taken = new Promise((resolve) => {',
+          '  locked = resolve',
+          '})',
+          "void navigator.locks.request(key + ':exclusive', () => {",
+          '  locked()',
+          '  return held',
+          '})',
+          'await taken',
+          "b.tab.discard(from('refresh-x'))",
+          "const channel = new BroadcastChannel(key + ':session')",
+          'const refused = until(b, (snapshot) => snapshot.context.logouts.refused > 0)',
+          "channel.postMessage({ at: Date.now(), everywhere: true, id: 'other', signOut: true })",
+          "channel.postMessage({ at: Date.now(), id: 'other', refused: true, signOut: false })",
+          'await refused',
+          'channel.close()',
+          'release()',
+          // The sign-out takes the lock after the discard, so the discard's revocation ended.
+          'await b.signOut()',
+          'console.log(JSON.stringify({ revoked }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "revoked": [
+          "refresh-x",
+          "refresh-b",
+        ],
+      }
+    `)
+  }, 20_000)
 })
 
 describe('switchChain', () => {
