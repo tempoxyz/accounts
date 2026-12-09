@@ -1394,7 +1394,10 @@ export function mpp(options: mpp.Options = {}) {
           // A missing session or access key rejects the request, as a failed fetch does. The
           // instance reads its stored session only at `load`, so a payment loads it first, as the
           // core actions do.
-          fetch: async (input, init) => {
+          fetch: async (input, request) => {
+            // The request sends, and decides whether it can send again, from one read of its
+            // `init`, so a getter that answers another body later decides nothing.
+            const init = request && membersOf(request)
             if (!overrides.session && !overrides.account)
               await context.session.load()
             // A fixed session signs for a backend, which shows no screen.
@@ -1409,7 +1412,7 @@ export function mpp(options: mpp.Options = {}) {
             // first credential, so no retry pays a settled charge again.
             let sent = false
             const tracked = {
-              ...membersOf(init),
+              ...init,
               [credentialCreated]: () => {
                 sent = true
               },
@@ -3358,11 +3361,13 @@ function create(options: {
   }
 
   const created: mpp.Payer = {
-    async fetch(input, init) {
+    async fetch(input, request) {
       // No charge makes a malformed `maxAmount` valid, so the payer refuses it before any request.
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
+      // The charge sends, and decides whether it can send again, from one read of its `init`.
+      const init = request && membersOf(request)
       const call: Turn = {}
-      const tracked = { ...membersOf(init), [turnOf]: call }
+      const tracked = { ...init, [turnOf]: call }
       // A credential that the endpoint did not answer with success can still land, such as a
       // transaction that the endpoint broadcast before it failed. So its turn lasts until it expires,
       // and the next charge then finds the registration on the chain.
@@ -3399,7 +3404,7 @@ function create(options: {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
         return created.fetch(input, {
-          ...membersOf(init),
+          ...init,
           [resent]: true,
         } as RequestInit)
       }

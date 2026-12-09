@@ -493,6 +493,35 @@ describe('mpp', () => {
   )
 
   test.each(['fixed', 'stored'] as const)(
+    'reads the body of `init` once for a payer of a %s session, also to decide whether it can send again',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      let reads = 0
+      const init: RequestInit = {
+        get body() {
+          reads++
+          return 'hello'
+        },
+        method: 'POST',
+      }
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect(reads).toMatchInlineSnapshot(`1`)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
     'reads a member of `init` that answers `undefined` once for a payer of a %s session',
     async (payer) => {
       const store = Store.memory()
