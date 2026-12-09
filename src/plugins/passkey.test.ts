@@ -1364,26 +1364,10 @@ describe('passkey', () => {
     }
   })
 
-  test("signIn, prepare's signIn and register with accessKey keep the session, and throw the error, for a read of the store that rejects with a refusal of Tempo ID", async () => {
+  test("signIn, prepare's signIn and register with accessKey keep the session, throw the store's error, and send no request, for a file that the process cannot read", async () => {
     const paths: string[] = []
-    const memory = Store.memory()
-    const store = Store.from({
-      // A custom store that rejects with an error marked as a refusal after a sign-in.
-      getItem: (key) =>
-        key.endsWith(':chain')
-          ? Promise.reject(
-              new Accounts.RequestError({
-                code: 'invalid_token',
-                message: 'The access token is invalid.',
-                reason: 'invalid_token',
-                signedIn: true,
-                status: 401,
-              }),
-            )
-          : memory.getItem(key),
-      removeItem: (key) => memory.removeItem(key),
-      setItem: (key, value, options) => memory.setItem(key, value, options),
-    })
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -1394,56 +1378,59 @@ describe('passkey', () => {
         return fetch(input, init)
       },
       plugins: [passkey(), committer()],
-      store,
+      store: Store.file(file),
       url: 'http://127.0.0.1:9',
     })
-    await accounts.test.commit()
 
-    const reason = (error: unknown) => (error as Accounts.RequestError).reason
-    const signIn = await accounts.passkey
-      .signIn({ accessKey: false })
-      .catch(reason)
-    const prepared = await accounts.passkey
-      .prepare({ accessKey: false, available: true })
-      .signIn()
-      .catch(reason)
-    const register = await accounts.passkey
-      .register({ accessKey: { expiry: '1h' }, name: 'User' })
-      .catch(reason)
-    const session = await accounts.session.get().catch(String)
+    try {
+      await accounts.test.commit()
+      // The file loses its read permission, as after a change of its owner.
+      Fs.chmodSync(file, 0o000)
+      const name = (error: unknown) => (error as NodeJS.ErrnoException).code
+      const signIn = await accounts.passkey
+        .signIn({ accessKey: false })
+        .catch(name)
+      const prepared = accounts.passkey.prepare({
+        accessKey: false,
+        available: true,
+      })
+      await expect
+        .poll(() => paths.includes('/v1/auth/passkey/options'))
+        .toBe(true)
+      const before = paths.length
+      const preparedSignIn = await prepared.signIn().catch(name)
+      const register = await accounts.passkey
+        .register({ accessKey: { expiry: '1h' }, name: 'User' })
+        .catch(name)
+      paths.splice(0, before)
+      Fs.chmodSync(file, 0o600)
+      const session = await accounts.session.get()
 
-    expect({
-      paths,
-      prepared,
-      register,
-      session: typeof session === 'string' ? session : session?.refreshToken,
-      signIn,
-    }).toMatchInlineSnapshot(`
-      {
-        "paths": [
-          "/v1/auth/passkey/options",
-        ],
-        "prepared": "invalid_token",
-        "register": "invalid_token",
-        "session": "refresh-token",
-        "signIn": "invalid_token",
-      }
-    `)
+      expect({
+        paths,
+        preparedSignIn,
+        register,
+        session: session?.refreshToken,
+        signIn,
+      }).toMatchInlineSnapshot(`
+        {
+          "paths": [],
+          "preparedSignIn": "EACCES",
+          "register": "EACCES",
+          "session": "refresh-token",
+          "signIn": "EACCES",
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
   })
 
-  test("prepare's signIn requests the chain of a read of the store that succeeds after the prepare's read failed", async () => {
+  test("prepare's signIn requests the chain that a file selects once it holds valid JSON again, after the prepare's read failed", async () => {
     const chains: number[] = []
-    const memory = Store.memory()
-    let fails = true
-    const store = Store.from({
-      // The read of the chain selection fails until the test lets the store recover.
-      getItem: (key) =>
-        key.endsWith(':chain') && fails
-          ? Promise.reject(new Error('The database does not respond.'))
-          : memory.getItem(key),
-      removeItem: (key) => memory.removeItem(key),
-      setItem: (key, value, options) => memory.setItem(key, value, options),
-    })
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -1466,40 +1453,44 @@ describe('passkey', () => {
         return fetch(input, init)
       },
       plugins: [passkey()],
-      store,
+      store: Store.file(file),
       url: 'http://127.0.0.1:9',
     })
-    // Another tab selected chain 1337.
-    const other = Accounts.create({
-      chain: 42431,
-      clientId: 'https://app.example.com',
-      plugins: [passkey()],
-      store: memory,
-      url: 'http://127.0.0.1:9',
-    })
-    await other.switchChain({ chainId: 1337 })
 
-    const prepared = accounts.passkey.prepare({
-      accessKey: { expiry: '1h' },
-      available: true,
-    })
-    await expect.poll(() => chains.length).toBe(1)
-    fails = false
-    await prepared.signIn().catch(() => undefined)
+    try {
+      const prepared = accounts.passkey.prepare({
+        accessKey: { expiry: '1h' },
+        available: true,
+      })
+      await expect.poll(() => chains.length).toBe(1)
+      // The damaged file is removed, and another process on the file selects chain 1337.
+      Fs.rmSync(file)
+      const other = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [passkey()],
+        store: Store.file(file),
+        url: 'http://127.0.0.1:9',
+      })
+      await other.switchChain({ chainId: 1337 })
+      await prepared.signIn().catch(() => undefined)
 
-    expect({
-      chainId: accounts.config.chainId,
-      chains,
-    }).toMatchInlineSnapshot(`
-      {
-        "chainId": 1337,
-        "chains": [
-          42431,
-          1337,
-          1337,
-        ],
-      }
-    `)
+      expect({
+        chainId: accounts.config.chainId,
+        chains,
+      }).toMatchInlineSnapshot(`
+        {
+          "chainId": 1337,
+          "chains": [
+            42431,
+            1337,
+            1337,
+          ],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
   })
 
   test('register throws session_required, and sends no request, after a sign-out when the store refuses each read', async () => {
