@@ -422,11 +422,13 @@ export function backend(options: backend.Options) {
           const send = async (tokenHeaders: Record<string, string>) => {
             const response = await Api.tokenFetch(
               config.fetch ?? globalThis.fetch,
-              url,
               {
-                ...init,
-                headers: Api.requestHeaders(init.headers, { tokenHeaders }),
-                method,
+                init: {
+                  ...init,
+                  headers: Api.requestHeaders(init.headers, { tokenHeaders }),
+                  method,
+                },
+                url,
               },
             )
             // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. After the

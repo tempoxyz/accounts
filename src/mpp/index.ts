@@ -16,7 +16,7 @@
  * ```
  * @module
  */
-import { type Challenge, Credential, Expires, Receipt } from 'mppx'
+import { Challenge, Credential, Expires, Receipt } from 'mppx'
 import { Mppx, Transport as MppxTransport, tempo } from 'mppx/client'
 import * as TempoId from 'mppx/extensions/identity/tempo'
 import { McpClient } from 'mppx/mcp/client'
@@ -333,11 +333,13 @@ const turnOf = Symbol('turn')
 const limitSpent = Symbol('limitSpent')
 
 /**
- * The blocks before the latest one whose logs a charge reads for another transaction's registration
- * of its access key. That registration lands during the charge, after the fill found no
- * registration, so the window spans minutes beyond the charge's 25 second validity.
+ * The number of blocks, up to the latest one that the charge reads, whose logs a charge reads for
+ * another transaction's registration of its access key. That registration lands during the charge,
+ * after the fill found no registration, so the window spans minutes beyond the charge's 25 second
+ * validity. The log read ends at its node's own latest block, which can be above the height that the
+ * charge read, so the window leaves 100 blocks of a provider's cap of 1,000 to the blocks above it.
  */
-const registrationBlocks = 1_000n
+const registrationBlocks = 900n
 
 /**
  * The property of a request's `init` that marks its second send, after the chain refused the key
@@ -359,8 +361,9 @@ type Challenged = {
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
   /**
-   * The challenges of the request, by ID. A retry of the same challenge reuses its credential, as
-   * mppx's own credential does.
+   * The challenges of the request, by their serialized form. A retry of the same challenge reuses
+   * its credential, as mppx's own credential does. A challenge of the same ID with another field,
+   * such as another amount, receives a new credential.
    */
   challenges?: Map<string, Challenged> | undefined
   /** The amount and token of the latest charge that the access key pays. Absent before one. */
@@ -824,12 +827,10 @@ export function mpp(options: mpp.Options = {}) {
             witness: parameters.witness,
           },
           // mppx reads only the key authorization, so the request names no resource and asks for no
-          // refresh token, which nothing would keep or revoke.
+          // refresh token, which nothing would keep or revoke. Without a resource, the request asks
+          // only for the scopes that need none, which the instance's scope always holds.
           resource: [],
-          scope: context.config.scope
-            .split(' ')
-            .filter((entry) => entry !== 'offline_access')
-            .join(' '),
+          scope: 'openid email',
         })
         // mppx refuses a configurable signature with a generic error, so the payer names the fault.
         const { signature } = KeyAuthorization.fromRpc(
@@ -2303,61 +2304,82 @@ function answered(
     (typeof options === 'boolean' ? options : options?.capture)
       ? 'capture'
       : 'bubble'
-  return {
-    ...parameters,
-    // mppx's `webSocket` option takes a constructor, which it calls with `new`, so a subclass wraps
-    // the listeners of each socket.
-    webSocket: class extends WebSocket {
-      // The wrapper of each function listener of `message`, by its phase. A second addition reuses
-      // it, so the socket runs the listener once, and a removal removes it.
-      readonly #wrappers = {
-        bubble: new WeakMap<EventListener, EventListener>(),
-        capture: new WeakMap<EventListener, EventListener>(),
-      }
+  // mppx's `webSocket` option takes a constructor, which it calls with `new`, so a subclass wraps
+  // the listeners of each socket.
+  const webSocket = class extends WebSocket {
+    // The wrapper of each function listener of `message`, by its phase. A second addition reuses
+    // it, so the socket runs the listener once, and a removal removes it.
+    readonly #wrappers = {
+      bubble: new WeakMap<EventListener, EventListener>(),
+      capture: new WeakMap<EventListener, EventListener>(),
+    }
 
-      override addEventListener(
-        type: string,
-        listener: EventListenerOrEventListenerObject,
-        options?: AddEventListenerOptions | boolean,
-      ) {
-        if (type !== 'message' || typeof listener !== 'function')
-          return super.addEventListener(type, listener, options)
-        const wrappers = this.#wrappers[phase(options)]
-        const answer = listener as (this: WebSocket, event: Event) => unknown
-        const done = () => {
-          answering.count -= 1
-        }
-        const wrapper =
-          wrappers.get(listener) ??
-          ((event: Event) => {
-            if (!requests(event)) return answer.call(this, event)
-            answering.count += 1
-            // mppx answers a voucher request in an async listener, which signs before it settles.
-            try {
-              void Promise.resolve(answer.call(this, event)).then(done, done)
-            } catch (error) {
-              done()
-              throw error
-            }
-          })
-        wrappers.set(listener, wrapper)
-
-        return super.addEventListener(type, wrapper, options)
+    override addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: AddEventListenerOptions | boolean,
+    ) {
+      if (type !== 'message' || typeof listener !== 'function')
+        return super.addEventListener(type, listener, options)
+      const wrappers = this.#wrappers[phase(options)]
+      const answer = listener as (this: WebSocket, event: Event) => unknown
+      const done = () => {
+        answering.count -= 1
       }
+      const wrapper =
+        wrappers.get(listener) ??
+        ((event: Event) => {
+          if (!requests(event)) return answer.call(this, event)
+          answering.count += 1
+          // mppx answers a voucher request in an async listener, which signs before it settles.
+          try {
+            void Promise.resolve(answer.call(this, event)).then(done, done)
+          } catch (error) {
+            done()
+            throw error
+          }
+        })
+      wrappers.set(listener, wrapper)
 
-      override removeEventListener(
-        type: string,
-        listener: EventListenerOrEventListenerObject,
-        options?: EventListenerOptions | boolean,
-      ) {
-        const wrapper =
-          type === 'message' && typeof listener === 'function'
-            ? this.#wrappers[phase(options)].get(listener)
-            : undefined
-        return super.removeEventListener(type, wrapper ?? listener, options)
-      }
-    },
+      return super.addEventListener(type, wrapper, options)
+    }
+
+    override removeEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: EventListenerOptions | boolean,
+    ) {
+      const wrapper =
+        type === 'message' && typeof listener === 'function'
+          ? this.#wrappers[phase(options)].get(listener)
+          : undefined
+      return super.removeEventListener(type, wrapper ?? listener, options)
+    }
   }
+  if (!parameters) return { webSocket }
+  const source = parameters
+  // The payer reads some options by name, also an inherited or non-enumerable one, and spreads the
+  // rest into the manager's. So each option but `webSocket` reads from `parameters` itself, with
+  // it as the receiver of a getter, and the payer and the manager's guard read the same value. The
+  // proxy's own target is empty, so a frozen `parameters` holds no property that it must report.
+  const own = (key: PropertyKey) => key === 'webSocket'
+  return new Proxy(Object.create(null) as typeof source, {
+    get: (_, key) => (own(key) ? webSocket : Reflect.get(source, key, source)),
+    getOwnPropertyDescriptor(_, key) {
+      if (own(key))
+        return {
+          configurable: true,
+          enumerable: true,
+          value: webSocket,
+          writable: true,
+        }
+      const descriptor = Reflect.getOwnPropertyDescriptor(source, key)
+      return descriptor && { ...descriptor, configurable: true }
+    },
+    getPrototypeOf: () => Reflect.getPrototypeOf(source),
+    has: (_, key) => own(key) || Reflect.has(source, key),
+    ownKeys: () => [...new Set([...Reflect.ownKeys(source), 'webSocket'])],
+  })
 }
 
 /**
@@ -2803,8 +2825,9 @@ function create(options: {
       // sends it. So the access key reads the signal before each signature and after it, and an
       // abort during the preparation signs and sends nothing. The account is the request's own,
       // so another request's abort refuses no signature. A retry of the same challenge reuses its
-      // credential, as mppx's own credential does.
+      // credential, as mppx's own credential does, and an abort refuses the reuse too.
       const { signal } = request
+      signal.throwIfAborted()
       request.credential ??= createCredential({
         account: checked(account, { check: () => signal.throwIfAborted() }),
       })
@@ -2841,9 +2864,11 @@ function create(options: {
     // A selected offer's failure keeps its own error, so the request reads no other chain.
     if (call) call.offers = undefined
     if (call && signal) {
+      // The endpoint chooses the challenge's ID, so only an identical challenge reuses an entry.
+      const key = Challenge.serialize(payload.challenge)
       const challenges = (call.challenges ??= new Map())
-      const request = challenges.get(payload.challenge.id) ?? { signal }
-      challenges.set(payload.challenge.id, request)
+      const request = challenges.get(key) ?? { signal }
+      challenges.set(key, request)
       requests.set(payload.createCredential, request)
     }
     if (!keyed || !call) return undefined
@@ -2945,12 +2970,11 @@ function create(options: {
     const receipt: Inclusion = {
       read() {
         pending ??= getTransactionReceipt(client, { hash: signed.hash }).then(
-          (value) => (receipt.settled = { receipt: value }),
-          (error: unknown) => (receipt.settled = { error }),
+          (value) => ({ receipt: value }),
+          (error: unknown) => ({ error }),
         )
         return pending
       },
-      settled: undefined,
     }
     return receipt
   }
@@ -2969,42 +2993,42 @@ function create(options: {
 
     const client = getClient({ chainId })
     const { accessKeyAddress } = keyed
-    const registered = await Actions.accessKey
-      .getMetadata(client, {
-        accessKey: accessKeyAddress,
-        account: keyed.address,
-      })
-      .then(
-        (metadata) =>
-          !metadata.isRevoked &&
-          Address.isEqual(metadata.address, accessKeyAddress),
-        () => false,
-      )
-    if (!registered) return false
+    // The height starts the log read only, so it runs beside the registration read. Viem's cached
+    // height can be below the registration's block, so the read skips the cache.
+    const [registered, latest] = await Promise.all([
+      Actions.accessKey
+        .getMetadata(client, {
+          accessKey: accessKeyAddress,
+          account: keyed.address,
+        })
+        .then(
+          (metadata) =>
+            !metadata.isRevoked &&
+            Address.isEqual(metadata.address, accessKeyAddress),
+          () => false,
+        ),
+      getBlockNumber(client, { cacheTime: 0 }).catch(() => undefined),
+    ])
+    if (!registered || latest === undefined) return false
     // A missing receipt proves nothing, since the receipt read can reach a node behind the one of
     // the registration read. A log of the registration names its transaction on any node. Once the
     // chain holds the access key, a transaction that attaches its key authorization never lands.
-    const other = await getBlockNumber(client)
-      .then((latest) =>
-        getContractEvents(client, {
-          abi: Abis.accountKeychain,
-          address: Addresses.accountKeychain,
-          args: { account: keyed.address, publicKey: accessKeyAddress },
-          eventName: 'KeyAuthorized',
-          fromBlock:
-            latest > registrationBlocks ? latest - registrationBlocks : 0n,
-          toBlock: latest,
-        }),
-      )
-      .then(
-        (logs) =>
-          logs.some(
-            (log) =>
-              !!log.transactionHash &&
-              log.transactionHash.toLowerCase() !== signed.hash.toLowerCase(),
-          ),
-        () => false,
-      )
+    // The log read names no upper block, so its node reads up to its own latest block, and a lower
+    // height of another node drops no registration.
+    const logs = await getContractEvents(client, {
+      abi: Abis.accountKeychain,
+      address: Addresses.accountKeychain,
+      args: { account: keyed.address, publicKey: accessKeyAddress },
+      eventName: 'KeyAuthorized',
+      fromBlock:
+        latest >= registrationBlocks ? latest - registrationBlocks + 1n : 0n,
+    }).catch(() => undefined)
+    // A node can answer a malformed log, which proves nothing.
+    const other = logs?.some(
+      (log) =>
+        typeof log.transactionHash === 'string' &&
+        log.transactionHash.toLowerCase() !== signed.hash.toLowerCase(),
+    )
     if (!other) return false
     landed(signed.serialized, () => Promise.resolve(true))
     return true
@@ -3014,9 +3038,8 @@ function create(options: {
    * Returns {@link LimitError} for a charge whose transaction landed and reverted since the limit
    * that remains no longer covers it, such as after a concurrent charge of the same access key
    * spent the limit between the fill and the broadcast. Only a failed response reads the receipt and
-   * the limit, in parallel. A successful receipt reads no limit. Returns `undefined` for a
-   * transaction that succeeded or that the chain holds no receipt of, for another credential, and
-   * after a failed read.
+   * the limit, in parallel. Returns `undefined` for a transaction that succeeded or that the chain
+   * holds no receipt of, for another credential, and after a failed read.
    */
   async function reverted(
     receipt: Inclusion,
@@ -3024,7 +3047,6 @@ function create(options: {
   ) {
     // Without signed limits, the access key spends any amount, so a revert is not of a limit.
     if (!keyed || !charge || !limits) return undefined
-    if (receipt.settled && !failed(receipt.settled)) return undefined
     const client = getClient({ chainId })
     const [settled, read] = await Promise.all([
       receipt.read(),
@@ -3420,8 +3442,6 @@ function create(options: {
 type Inclusion = {
   /** Reads the receipt, once. A later call returns the same read. */
   read: () => Promise<Inclusion.Settled>
-  /** The settled read. Absent before the read settles. */
-  settled: Inclusion.Settled | undefined
 }
 
 declare namespace Inclusion {

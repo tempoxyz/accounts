@@ -342,27 +342,36 @@ export function create(
         // statement, so of concurrent updates that read one value only one writes, and each
         // other reads again. A row that expired counts as absent, also one that expired after
         // the read, so the write reads the clock again.
-        const written = await (async () => {
-          const now = Date.now()
+        const at = Date.now()
+        const write = () => {
           if (row && next === undefined)
             return query(
               `delete from ${table} where key = $1 and value = $2 and (expires_at is null or expires_at > $3) returning key`,
-              [key, row.value, now],
+              [key, row.value, at],
             )
           if (row)
             return query(
               `update ${table} set value = $2, expires_at = $3 where key = $1 and value = $4 and (expires_at is null or expires_at > $5) returning key`,
-              [key, next, expires, row.value, now],
+              [key, next, expires, row.value, at],
             )
           if (next === undefined)
             // An absent entry that stays absent is already written.
             return { rows: [key] }
           return query(
             `insert into ${table} (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at where ${table}.expires_at <= $4 returning key`,
-            [key, next, expires, now],
+            [key, next, expires, at],
           )
-        })()
-        if (written.rows.length > 0) return result
+        }
+        // A write with an expiry sweeps the expired rows beside it, as `setItem` does, in the same
+        // order. A failed sweep fails no write.
+        const [, written] = await Promise.allSettled([
+          expires === null || next === undefined
+            ? undefined
+            : query(`delete from ${table} where expires_at <= $1`, [at]),
+          write(),
+        ])
+        if (written.status === 'rejected') throw written.reason
+        if (written.value.rows.length > 0) return result
         previous = row?.value ?? null
       }
     },

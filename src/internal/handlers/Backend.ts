@@ -1208,14 +1208,18 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Ends the cookie's session, deletes the cookie, and answers 204. The route also ends each sign-in
-   * in progress, and deletes its cookie, so no callback of a sign-in that started before the sign-out
-   * signs the browser in again. Only a request from the app's own origin may sign out, since the
-   * browser sends the cookie with a cross-site form post. In the
-   * token mode, ends the session of the bearer token without a cookie, also for a request from the
-   * plugin's `origin`. A request with both the cookie and a bearer token ends the cookie's session,
-   * and needs the app's own origin. If the revocation or the store fails, the route answers 503
-   * `temporarily_unavailable`, and deletes the cookie anyway.
+   * Ends the cookie's session, deletes the cookie, and answers 204. Only a request from the app's own
+   * origin may sign out, since the browser sends the cookie with a cross-site form post.
+   *
+   * In the token mode, ends the session of the bearer token without a cookie, also for a request from
+   * the plugin's `origin`. A request with both the cookie and a bearer token ends the cookie's
+   * session, and needs the app's own origin.
+   *
+   * The route also ends each sign-in in progress, and deletes its cookie. Thus no callback of a
+   * sign-in that started before the sign-out signs the browser in again.
+   *
+   * If a revocation or the store fails for any session that the route ends, the route answers 503
+   * `temporarily_unavailable`. It deletes the cookies anyway.
    */
   async function logout(request: Request) {
     const cookie = BackendCookie.get(request, {
@@ -1263,20 +1267,19 @@ export function create(options: create.Options): create.ReturnType {
     if (entries.length > 0)
       for (const cookie of pendingCookies(request, { entries: [], scope }))
         headers.append('set-cookie', cookie)
-    // The cookie goes either way. A failed revocation, store, or Durable Object call keeps the
-    // session in the store until it expires, but the browser no longer names it.
-    const [ended] = await Promise.all([
-      id
-        ? backend.end({ id }).then(
+    // The cookies go either way. A failed revocation, store, or Durable Object call keeps a session
+    // in the store until it expires, and the 503 reports it, also for the session of a sign-in that
+    // a callback the sign-out overtook stored.
+    const ended = await Promise.all(
+      [...(id ? [id] : []), ...entries.map((entry) => entry.id)].map(
+        (session) =>
+          backend.end({ id: session }).then(
             () => true,
             () => false,
-          )
-        : true,
-      ...entries.map((entry) =>
-        backend.end({ id: entry.id }).catch(() => undefined),
+          ),
       ),
-    ])
-    if (!ended)
+    )
+    if (ended.includes(false))
       return Response.json(
         { error: 'temporarily_unavailable' },
         { headers, status: 503 },

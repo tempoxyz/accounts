@@ -389,21 +389,26 @@ export function create(
      * are one step, so an `end` of another process between them keeps the session ended.
      */
     async function settle(next: Stored | undefined) {
-      if (store.update) {
+      const update = store.update?.bind(store)
+      if (update) {
         const replaced = Symbol('replaced')
-        return await store
-          .update(sessionKey(id), (value) => {
-            const parsed = parse(id, value)
-            // A session of another owner reads as absent, as `read` reads it.
-            const current = parsed && owns(owner, parsed) ? parsed : undefined
-            if (refreshTokenOf(current) !== refreshToken)
-              throw { current, tag: replaced }
-            return {
-              ...(next ? lifetime(next) : {}),
-              result: next,
-              value: next,
-            }
-          })
+        // A custom store's `update` can run `fn` and throw before it returns a promise, so the
+        // call runs in one, and the `catch` below also receives that throw.
+        return await Promise.resolve()
+          .then(() =>
+            update(sessionKey(id), (value) => {
+              const parsed = parse(id, value)
+              // A session of another owner reads as absent, as `read` reads it.
+              const current = parsed && owns(owner, parsed) ? parsed : undefined
+              if (refreshTokenOf(current) !== refreshToken)
+                throw { current, tag: replaced }
+              return {
+                ...(next ? lifetime(next) : {}),
+                result: next,
+                value: next,
+              }
+            }),
+          )
           .catch((error: unknown) => {
             if ((error as { tag?: unknown } | null)?.tag !== replaced)
               throw error

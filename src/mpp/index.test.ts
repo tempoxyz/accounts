@@ -108,6 +108,43 @@ describe('mpp', () => {
     },
   )
 
+  test('refuses an inherited allowlist excluding the payer before requests, as an own one', () => {
+    const accounts = instance({})
+    // An options object that inherits `allowedChainIds`, as one that a class or `Object.create` makes.
+    const parameters = Object.create({ allowedChainIds: [4217] }) as {
+      allowedChainIds?: readonly number[] | undefined
+    }
+
+    expect(() =>
+      accounts.mpp({ session: session({ expiry: 3600 }) }).session(parameters),
+    ).toThrowErrorMatchingInlineSnapshot(
+      `[RangeError: The session excludes payer chain 42431. Include chain 42431 in allowedChainIds.]`,
+    )
+  })
+
+  test("reads each option of a session manager from the caller's options, with them as a getter's receiver", () => {
+    const accounts = instance({})
+    // Whether each read of `maxDeposit` ran with the caller's options as the getter's receiver.
+    const receivers: boolean[] = []
+    // Frozen, as an app's constant options can be.
+    const parameters: { readonly maxDeposit: string } = Object.freeze({
+      get maxDeposit(): string {
+        receivers.push(this === parameters)
+        return this === parameters ? '1' : 'another'
+      },
+    })
+
+    accounts.mpp({ session: session({ expiry: 3600 }) }).session(parameters)
+
+    expect(receivers).toMatchInlineSnapshot(`
+      [
+        true,
+        true,
+        true,
+      ]
+    `)
+  })
+
   test.each([
     { chainless: false, skip: false },
     { chainless: true, skip: false },
@@ -1398,6 +1435,67 @@ describe('mpp', () => {
           "first settled",
           "second settled",
         ],
+      }
+    `)
+  })
+
+  test('signs a new charge for a challenge of the same ID with another amount, which the endpoint answers to the paid request', async () => {
+    const transport = fill()
+    const endpoint = repriced({ amounts: ['10000', '20000'] })
+    const store = Store.memory()
+    const accounts = instance({ fetch: endpoint.fetch, store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    // The payer reuses the credential of a challenge only for a request with a signal.
+    const response = await accounts.mpp().fetch('http://mpp.test/fortune', {
+      signal: new AbortController().signal,
+    })
+
+    expect({
+      amounts: endpoint.amounts,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "amounts": [
+          "10000000000",
+          "20000000000",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test("sends no credential again for the same challenge once the request's signal aborts", async () => {
+    const controller = new AbortController()
+    const transport = fill()
+    // The endpoint answers the paid request with the same challenge, and the request aborts then.
+    const endpoint = repriced({
+      amounts: ['10000', '10000'],
+      paid: () => controller.abort(new Error('The request was cancelled.')),
+    })
+    const store = Store.memory()
+    const accounts = instance({ fetch: endpoint.fetch, store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .mpp()
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({ amounts: endpoint.amounts, error }).toMatchInlineSnapshot(`
+      {
+        "amounts": [
+          "10000000000",
+        ],
+        "error": [Error: The request was cancelled.],
       }
     `)
   })
@@ -3165,6 +3263,12 @@ describe('mpp', () => {
         "credentials": [
           true,
         ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c7d",
+            "toBlock": undefined,
+          },
+        ],
         "status": 500,
       }
     `)
@@ -3179,7 +3283,52 @@ describe('mpp', () => {
           true,
           false,
         ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c7d",
+            "toBlock": undefined,
+          },
+        ],
         "status": 200,
+      }
+    `)
+  })
+
+  test('sends a charge once more without the key authorization once another transaction registered its access key in a block above the height that the payer read, also from a node that caps a log read at 1,000 blocks', async () => {
+    const result = await registration({ lag: true, other: true })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+          false,
+        ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c7b",
+            "toBlock": undefined,
+          },
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test("returns the endpoint's failure once the node answers a registration log whose transaction hash is no string", async () => {
+    const result = await registration({ malformed: true, other: true })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+        ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c7d",
+            "toBlock": undefined,
+          },
+        ],
+        "status": 500,
       }
     `)
   })
@@ -3463,6 +3612,8 @@ async function stream(accessKey: NonNullable<Session.Session['accessKey']>) {
       // A client masks each frame. Its frames here hold less than 64 KiB.
       while (buffer.length >= 2) {
         const short = buffer[1]! & 0x7f
+        // A frame of 126 bytes or more holds its length in the 2 bytes after the first 2.
+        if (short === 126 && buffer.length < 4) return
         const offset = short === 126 ? 4 : 2
         const length = short === 126 ? buffer.readUInt16BE(2) : short
         if (buffer.length < offset + 4 + length) return
@@ -3530,6 +3681,73 @@ async function stream(accessKey: NonNullable<Session.Session['accessKey']>) {
   }
 }
 
+/** Returns a transport of a node that answers only the fill of each charge's transaction. */
+function fill() {
+  return custom(
+    {
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string; params?: unknown }) {
+        if (request.method === 'eth_chainId') return '0xa5bf'
+        if (request.method !== 'eth_fillTransaction')
+          throw new Error(`The node does not answer ${request.method}.`)
+        const [tx] = request.params as [Record<string, unknown>]
+        return {
+          tx: {
+            ...tx,
+            gas: '0x30d40',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x3b9aca00',
+            nonce: '0x0',
+          },
+        }
+      },
+    },
+    { retryCount: 0 },
+  )
+}
+
+/**
+ * Returns an endpoint that challenges each request with a charge of ID `same`, at the amount of
+ * `options.amounts` for the number of credentials so far. It answers the credential of the last
+ * amount with success. `amounts` records the amount of each credential's challenge, and
+ * `options.paid` runs at each credential.
+ */
+function repriced(options: {
+  /** The amount of each challenge, in units of its token. */
+  amounts: readonly string[]
+  paid?: (() => void) | undefined
+}) {
+  const amounts: string[] = []
+  const challenge = (amount: string) =>
+    Challenge.fromMethod(Methods.charge, {
+      id: 'same',
+      realm: 'mpp.test',
+      request: {
+        amount,
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+  // oxlint-disable-next-line typescript/require-await
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const header = new Request(input, init).headers.get('authorization')
+    if (header) {
+      const credential = Credential.deserialize(header)
+      amounts.push(String(credential.challenge.request.amount))
+      options.paid?.()
+    }
+    const amount = options.amounts[amounts.length]
+    if (amount === undefined) return new Response('paid')
+    return new Response(null, {
+      headers: { 'WWW-Authenticate': Challenge.serialize(challenge(amount)) },
+      status: 402,
+    })
+  }) as typeof globalThis.fetch
+  return { amounts, fetch }
+}
+
 /** Returns a plugin whose `commit` commits a session, as the `viem` plugin's limit renewal does. */
 function renew() {
   return Plugin.from({
@@ -3591,9 +3809,16 @@ function session(options: {
  * Runs one `fetch` of an access key that the chain does not hold, against an endpoint that answers
  * 500 to its first credential. The chain registers the access key through the first credential's
  * transaction, or with `options.other` through another transaction before it, which refuses the
- * first credential's. The node finds no receipt of any transaction.
+ * first credential's. The node finds no receipt of any transaction. Its log read takes the range
+ * that the request names, up to its latest block where the request names none.
  */
-async function registration(options: { other: boolean }) {
+async function registration(options: {
+  /** Whether the height read reaches a node behind the block of the registration. */
+  lag?: boolean | undefined
+  /** Whether each registration log names a number as its transaction hash. */
+  malformed?: boolean | undefined
+  other: boolean
+}) {
   const token = '0x20c0000000000000000000000000000000000000'
   const owner = Secp256k1.randomPrivateKey()
   const fixed = session({
@@ -3605,13 +3830,22 @@ async function registration(options: { other: boolean }) {
   const accessKey = fixed.accessKey!.keyAuthorization.keyId as Address.Address
   // The hashes of the transactions that registered the access key.
   const registrations: Hex.Hex[] = options.other ? [`0x${'22'.repeat(32)}`] : []
+  // The latest block of the log read's node, and the block of each registration, which lands just
+  // below it.
+  const head = 0x2000n
+  // The range of each log read.
+  const ranges: {
+    fromBlock?: string | undefined
+    toBlock?: string | undefined
+  }[] = []
   const transport = custom(
     {
       // oxlint-disable-next-line typescript/require-await
       async request(args: { method: string; params?: unknown }) {
         const [first] = (args.params ?? []) as [Record<string, unknown>]
         if (args.method === 'eth_chainId') return '0xa5bf'
-        if (args.method === 'eth_blockNumber') return '0x100'
+        if (args.method === 'eth_blockNumber')
+          return `0x${(options.lag ? head - 2n : head).toString(16)}`
         if (args.method === 'eth_fillTransaction')
           return {
             tx: {
@@ -3639,11 +3873,22 @@ async function registration(options: { other: boolean }) {
         }
         // The node is behind the one of the registration read, so it holds no receipt.
         if (args.method === 'eth_getTransactionReceipt') return null
-        if (args.method === 'eth_getLogs')
+        if (args.method === 'eth_getLogs') {
+          const { fromBlock, toBlock } = first as {
+            fromBlock?: Hex.Hex | undefined
+            toBlock?: Hex.Hex | undefined
+          }
+          ranges.push({ fromBlock, toBlock })
+          // The node caps a log read at 1,000 blocks, as many providers do.
+          if (BigInt(toBlock ?? head) - BigInt(fromBlock ?? 0) + 1n > 1_000n)
+            throw new Error('The range exceeds 1,000 blocks.')
+          const block = head - 1n
+          if (block < BigInt(fromBlock ?? 0) || block > BigInt(toBlock ?? head))
+            return []
           return registrations.map((transactionHash, index) => ({
             address: Addresses.accountKeychain,
             blockHash: `0x${'11'.repeat(32)}`,
-            blockNumber: '0xff',
+            blockNumber: `0x${block.toString(16)}`,
             data: encodeAbiParameters(
               [{ type: 'uint8' }, { type: 'uint64' }],
               [0, BigInt(Math.floor(Date.now() / 1000) + 3600)],
@@ -3655,9 +3900,10 @@ async function registration(options: { other: boolean }) {
               args: { account, publicKey: accessKey },
               eventName: 'KeyAuthorized',
             }),
-            transactionHash,
+            transactionHash: options.malformed ? 1 : transactionHash,
             transactionIndex: '0x0',
           }))
+        }
         throw new Error(`The node does not answer ${args.method}.`)
       },
     },
@@ -3706,6 +3952,11 @@ async function registration(options: { other: boolean }) {
   const response = await accounts
     .mpp({ session: fixed })
     .fetch('http://mpp.test/paid')
+    .catch((error: unknown) => error)
 
-  return { credentials, status: response.status }
+  return {
+    credentials,
+    ranges,
+    status: response instanceof Response ? response.status : response,
+  }
 }

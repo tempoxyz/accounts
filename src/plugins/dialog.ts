@@ -731,6 +731,9 @@ export function create<const options extends dialog.Options = {}>(
          *     and `POST /oauth2/par` receives no response, such as offline.
          *   - With `invalid_request`, when the `state` of the callback or of the posted
          *     authorization does not match the pending sign-in. Start the sign-in again.
+         *   - With `invalid_request` and the `field` `response_mode`, when the frame or the popup
+         *     posts an authorization for a request that asked for a code. The call revokes the
+         *     posted refresh token. Start the sign-in again.
          *   - With the callback's `error` and status 0, for a callback without a `code`, such as
          *     `access_denied` when the user denies the approval page. An access key that Tempo ID
          *     refuses before sign-in returns its own `error`, such as

@@ -394,10 +394,9 @@ export async function fetch(
       url,
     })
     const headers = Api.requestHeaders(init.headers, { tokenHeaders })
-    const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, url, {
-      ...init,
-      headers,
-      method,
+    const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
+      init: { ...init, headers, method },
+      url,
     })
     const proved = 'dpop' in tokenHeaders
     // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. An API that sends
