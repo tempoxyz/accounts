@@ -1410,7 +1410,7 @@ export function mpp(options: mpp.Options = {}) {
             let sent = false
             const tracked = {
               ...init,
-              ...headersOf(init),
+              ...membersOf(init),
               [credentialCreated]: () => {
                 sent = true
               },
@@ -3363,7 +3363,7 @@ function create(options: {
       // No charge makes a malformed `maxAmount` valid, so the payer refuses it before any request.
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
       const call: Turn = {}
-      const tracked = { ...init, ...headersOf(init), [turnOf]: call }
+      const tracked = { ...init, ...membersOf(init), [turnOf]: call }
       // A credential that the endpoint did not answer with success can still land, such as a
       // transaction that the endpoint broadcast before it failed. So its turn lasts until it expires,
       // and the next charge then finds the registration on the chain.
@@ -3401,7 +3401,7 @@ function create(options: {
         void response.body?.cancel().catch(() => undefined)
         return created.fetch(input, {
           ...init,
-          ...headersOf(init),
+          ...membersOf(init),
           [resent]: true,
         } as RequestInit)
       }
@@ -3671,15 +3671,38 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   return !(input instanceof Request && input.body instanceof ReadableStream)
 }
 
+/** The members of a `RequestInit` that `Request` reads. */
+const initMembers = [
+  'body',
+  'cache',
+  'credentials',
+  'duplex',
+  'headers',
+  'integrity',
+  'keepalive',
+  'method',
+  'mode',
+  'priority',
+  'redirect',
+  'referrer',
+  'referrerPolicy',
+  'signal',
+  'window',
+] as const
+
 /**
- * Returns the own `headers` of `init` for a copy of it. A spread drops inherited and non-enumerable
- * `headers`, and with them a refusal of a payment method in `Accept-Payment`.
+ * Returns the members of `init` that `Request` reads, for a copy of it. A spread drops inherited and
+ * non-enumerable members, such as the `method` and `body` of the request, or a refusal of a payment
+ * method in `Accept-Payment` of its `headers`.
  */
-function headersOf(
-  init: RequestInit | undefined,
-): Pick<RequestInit, 'headers'> {
-  const headers = init?.headers
-  return headers === undefined ? {} : { headers }
+function membersOf(init: RequestInit | undefined): RequestInit {
+  const members: Record<string, unknown> = {}
+  if (!init) return members
+  for (const member of initMembers) {
+    const value = (init as Record<string, unknown>)[member]
+    if (value !== undefined) members[member] = value
+  }
+  return members
 }
 
 /**

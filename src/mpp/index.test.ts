@@ -375,6 +375,57 @@ describe('mpp', () => {
     },
   )
 
+  test.each(['fixed', 'stored'] as const)(
+    'sends the inherited method and body of `init` of a payer of a %s session',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      const init: RequestInit = Object.create({
+        body: 'hello',
+        method: 'POST',
+      })
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect(
+        await Promise.all(
+          endpoint.requests.map(async (request) => ({
+            body: await request.text(),
+            method: request.method,
+          })),
+        ),
+      ).toMatchInlineSnapshot(`
+        [
+          {
+            "body": "hello",
+            "method": "POST",
+          },
+          {
+            "body": "hello",
+            "method": "POST",
+          },
+          {
+            "body": "hello",
+            "method": "POST",
+          },
+          {
+            "body": "hello",
+            "method": "POST",
+          },
+        ]
+      `)
+    },
+  )
+
   test('preserves the receiver of inherited SSE signal getters', async () => {
     class Options {
       #controller = new AbortController()
