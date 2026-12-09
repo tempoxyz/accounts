@@ -3689,18 +3689,33 @@ const requestMembers = [
 ] as const
 
 /**
- * Returns the members of `init` for a copy of it: the members that `Request` reads, and each other
- * member that `init` or its prototypes hold, enumerable or not, such as the `dispatcher` or `cf`
- * option of the runtime's `fetch`. A spread drops inherited and non-enumerable members, such as
- * the `method` and `body` of the request, or a refusal of a payment method in `Accept-Payment`.
- * It reads each member once, as `fetch` does, so a getter that answers differently on each read
- * gives the copy one value.
+ * Returns the members of `init` for a copy of it. A spread drops inherited and non-enumerable
+ * members, such as the `method` and `body` of the request, or a refusal of a payment method in
+ * `Accept-Payment`. The copy reads each member that `Request` reads once, as `fetch` does, so a
+ * getter that answers differently on each read gives the copy one value. It also takes each other
+ * data member of `init` and its prototypes, such as the `dispatcher` or `cf` option of the
+ * runtime's `fetch`. It calls no other getter, since `fetch` reads none, and a getter of a
+ * `Request` subclass can throw.
  */
 function membersOf(init: RequestInit | undefined): RequestInit {
   const members: Record<PropertyKey, unknown> = {}
   if (!init) return members
 
-  const keys = new Set<PropertyKey>(requestMembers)
+  const read = new Set<PropertyKey>()
+  // A key such as `__proto__` is a member of the copy, not its prototype.
+  const copy = (key: PropertyKey, value: unknown) => {
+    read.add(key)
+    if (value !== undefined)
+      Object.defineProperty(members, key, {
+        configurable: true,
+        enumerable: true,
+        value,
+        writable: true,
+      })
+  }
+  for (const key of requestMembers)
+    // A getter reads with `init` as its receiver, as `Request` reads it.
+    copy(key, (init as Record<PropertyKey, unknown>)[key])
   // A proxy can give a cycle of prototypes, so the walk visits each object once.
   const visited = new Set<object>()
   for (
@@ -3709,14 +3724,13 @@ function membersOf(init: RequestInit | undefined): RequestInit {
     object = Object.getPrototypeOf(object)
   ) {
     visited.add(object)
-    for (const key of Reflect.ownKeys(object))
-      if (key !== 'constructor') keys.add(key)
-  }
-
-  for (const key of keys) {
-    // A getter reads with `init` as its receiver, as `Request` reads it.
-    const value = (init as Record<PropertyKey, unknown>)[key]
-    if (value !== undefined) members[key] = value
+    for (const key of Reflect.ownKeys(object)) {
+      if (key === 'constructor' || read.has(key)) continue
+      const descriptor = Reflect.getOwnPropertyDescriptor(object, key)
+      // A nearer accessor shadows a data member of a farther prototype.
+      if (!descriptor || !('value' in descriptor)) read.add(key)
+      else copy(key, descriptor.value)
+    }
   }
   return members
 }
