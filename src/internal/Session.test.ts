@@ -3770,6 +3770,29 @@ describe('create', () => {
     expect(await instance.reads()).toMatchInlineSnapshot(`false`)
   })
 
+  test('resolves `reads` without a rejection once the actor stops during a read', async () => {
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    let resolve = () => {}
+    const reading = instance.read(
+      () =>
+        new Promise<void>((resolve_) => {
+          resolve = resolve_
+        }),
+    )
+    const reads = instance.reads()
+    instance.actor!.stop()
+
+    expect(await reads).toMatchInlineSnapshot(`false`)
+    resolve()
+    await reading
+  })
+
   test('empties an expired session on update commit without flashing signedIn and revokes the new refresh token', async () => {
     const store = Store.memory()
     const revoked: (string | undefined)[] = []

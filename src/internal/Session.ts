@@ -3051,8 +3051,10 @@ export function create(options: create.Options): create.ReturnType {
     },
     async reads() {
       if (!actor || actor.getSnapshot().context.reads === 0) return false
-      await waitFor(actor, (snapshot) => snapshot.context.reads === 0)
-      return true
+      // An actor that stops ends its reads with it, so the wait resolves, and never rejects.
+      return await waitFor(actor, (snapshot) => snapshot.context.reads === 0)
+        .then(() => true)
+        .catch(() => false)
     },
     async contended() {
       const locks = (
