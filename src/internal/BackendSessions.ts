@@ -91,8 +91,9 @@ export type Challenge = {
  * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
  * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
  * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
- * lands only over the index it read, so no session drops out either. Without either, instances that
- * share `store` can lose a `link` that runs at the same time as another write to the same index, so
+ * lands only over the index it read, so no session drops out either. A refresh then writes its
+ * tokens only over the session it read, so an `end` of another process keeps the session ended.
+ * Without either, instances that share `store` can lose a `link` that runs at the same time as another write to the same index, so
  * `end` writes no index there, and the ended session's entry stays until a logout token drops it.
  *
  * @example
@@ -262,7 +263,14 @@ export function create(
    * such as the session of an instance that shares the store.
    */
   async function read(id: string): Promise<Stored | undefined> {
-    const value = await store.getItem(sessionKey(id))
+    return parse(id, await store.getItem(sessionKey(id)))
+  }
+
+  /**
+   * Returns the session that `value`, the store's entry of the session `id`, holds, as `read`
+   * does.
+   */
+  function parse(id: string, value: unknown): Stored | undefined {
     if (!sessionIdPattern.test(id) && !holdsSession(value)) return undefined
 
     const stored = value as
@@ -360,10 +368,30 @@ export function create(
 
     /**
      * Writes the refresh's result, or deletes the session when `next` is absent, only while the store
-     * still holds the refresh token that the refresh read. Otherwise a save or another sign-in
-     * replaced the session, which stays.
+     * still holds the refresh token that the refresh read. Otherwise a save, another sign-in, or an
+     * `end` replaced or deleted the session, which stays so. With `update`, the check and the write
+     * are one step, so an `end` of another process between them keeps the session ended.
      */
     async function settle(next: Stored | undefined) {
+      if (store.update) {
+        const replaced = Symbol('replaced')
+        return await store
+          .update(sessionKey(id), (value) => {
+            const current = parse(id, value)
+            if (refreshTokenOf(current) !== refreshToken)
+              throw { current, tag: replaced }
+            return {
+              ...(next ? lifetime(next) : {}),
+              result: next,
+              value: next,
+            }
+          })
+          .catch((error: unknown) => {
+            if ((error as { tag?: unknown } | null)?.tag !== replaced)
+              throw error
+            return (error as { current: Stored | undefined }).current
+          })
+      }
       const current = await read(id)
       if (refreshTokenOf(current) !== refreshToken) return current
       if (next) await store.setItem(sessionKey(id), next, lifetime(next))
@@ -611,15 +639,17 @@ export function create(
       })
 
       /**
-       * Checks the callback's `state` against `pending`. Another Tempo ID deployment's redirect in a
-       * shared store redeems its code only at that deployment, so this instance leaves it for that
-       * deployment's instance. The check follows the state's, so a callback of another `state`
-       * refuses on `state`, and the handler keeps that redirect's cookie. A redirect that names no
+       * Checks the callback's `state` against `pending`. The redirect of another app or another
+       * Tempo ID deployment in a shared store completes only at its own instance, so this instance
+       * leaves it there. The check follows the state's, so a callback of another `state` refuses on
+       * `state`, and the handler keeps that redirect's cookie. A redirect that names no app or no
        * issuer completes.
        */
       function check(pending: StoredPending['pending']) {
         Callback.checkState(parsed, { state: pending.state })
-        const { issuer } = pending
+        const { clientId, issuer } = pending
+        if (clientId !== undefined && clientId !== auth.clientId)
+          throw new PendingNotFoundError()
         if (issuer !== undefined && issuer !== Verifier.issuerOf(auth))
           throw new PendingNotFoundError()
       }

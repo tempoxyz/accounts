@@ -5,7 +5,9 @@
  * @module
  */
 import { Address, Hex } from 'ox'
-import { SignatureEnvelope } from 'ox/tempo'
+import { SignatureErc6492 } from 'ox/erc6492'
+import { SignatureErc8010 } from 'ox/erc8010'
+import { SignatureEnvelope, SignaturePreAuthorized } from 'ox/tempo'
 import {
   type Chain,
   type Client,
@@ -30,12 +32,17 @@ import type * as AccessToken from '../../AccessToken.js'
 /**
  * Returns whether `signature` signs `hash` for `address` on the client's chain. With `accessToken`, an
  * access key's signature counts only when the verified token's `access_keys` names the access key
- * for the account and the chain, so another app's access key on the same account does not. Without
- * it, Viem's default mode refuses an access key's signature. A `mode` of the call skips the token,
- * and Viem verifies the signature with it alone. A signature that is no access key's, or does not
- * parse, verifies in Viem's default mode. The zero address signs nothing, so the call returns
- * `false` for it in each mode, before any request and without a read of the token. Throws
- * `AccessToken.InvalidError` for a token that does not verify.
+ * for the account and the chain, so another app's access key on the same account does not. A `mode`
+ * of the call skips the token, and Viem verifies the signature with it alone. A signature that is no
+ * access key's, or does not parse, verifies in Viem's default mode. Without a `mode`, the call
+ * returns `false` before any request and without a read of the token for:
+ *
+ * - The zero address, which signs nothing, also with a `mode`.
+ * - A signature in an ERC-6492 or ERC-8010 wrapper that does not parse, or in more than two wrappers.
+ * - An access key's keychain envelope without `accessToken`, or in a wrapper.
+ * - A pre-authorized signature (TIP-1165), whose access key the token does not bind.
+ *
+ * Throws `AccessToken.InvalidError` for a token that does not verify.
  */
 export async function hash(
   client: Client<Transport, Chain>,
@@ -45,8 +52,7 @@ export async function hash(
   // The chain's `ecrecover` returns the zero address for a signature that recovers no key, so the
   // zero address signs nothing.
   if (isAddressEqual(parameters.address, zeroAddress)) return false
-  if (options.mode !== undefined || accessToken === undefined)
-    return await verifyHash(client, parameters)
+  if (options.mode !== undefined) return await verifyHash(client, parameters)
 
   // A keychain envelope arrives as hex or as bytes. A signature object holds no envelope.
   const signature = (() => {
@@ -55,14 +61,26 @@ export async function hash(
       return Hex.fromBytes(parameters.signature)
     return undefined
   })()
+  // An access key signs for an app, not as the account. Viem sends a wrapped signature, and any
+  // signature in its default mode, to the account's code, so the refusal is local.
+  const unwrapped = signature === undefined ? undefined : unwrap(signature)
+  if (unwrapped === null) return false
+  if (unwrapped !== undefined && preAuthorized(unwrapped)) return false
   const envelope = (() => {
-    if (!signature) return undefined
+    if (!unwrapped) return undefined
     try {
-      return SignatureEnvelope.deserialize(signature)
+      return SignatureEnvelope.deserialize(unwrapped)
     } catch {
       return undefined
     }
   })()
+  if (
+    envelope?.type === 'keychain' &&
+    (unwrapped !== signature || accessToken === undefined)
+  )
+    return false
+  if (accessToken === undefined) return await verifyHash(client, parameters)
+
   const token = verifier().then((entry) => entry.verify({ accessToken, dpop }))
   // Any signature that is not an access key's verifies in Viem's default mode, which refuses an
   // access key's, so a signature that does not parse fails closed.
@@ -96,6 +114,42 @@ export async function hash(
 
 export declare namespace hash {
   type Options = VerifyHashParameters & Bound
+}
+
+/** The most wrappers of a signature: one of ERC-6492 and one of ERC-8010. */
+const wrapperLimit = 2
+
+/**
+ * Returns whether `signature` ends with the suffix of a pre-authorized signature (TIP-1165): an
+ * access key's keychain envelope with the key authorization of the access key.
+ */
+function preAuthorized(signature: `0x${string}`) {
+  return signature
+    .toLowerCase()
+    .endsWith(SignaturePreAuthorized.magicBytes.slice(2))
+}
+
+/**
+ * Returns the signature inside the ERC-6492 and ERC-8010 wrappers of `signature`, or the signature
+ * itself without one. Returns `null` for a wrapper that does not parse, and for more wrappers than
+ * `wrapperLimit`, since each wrapper costs a decode of the whole signature.
+ */
+function unwrap(
+  signature: `0x${string}`,
+  options: { depth?: number | undefined } = {},
+): `0x${string}` | null {
+  const { depth = 0 } = options
+  const wrapper = [SignatureErc6492, SignatureErc8010].find((wrapper) =>
+    wrapper.validate(signature),
+  )
+  if (!wrapper) return signature
+  if (depth === wrapperLimit) return null
+
+  try {
+    return unwrap(wrapper.unwrap(signature).signature, { depth: depth + 1 })
+  } catch {
+    return null
+  }
 }
 
 /** Returns whether `signature` signs `message` for `address`, as {@link hash} decides. */

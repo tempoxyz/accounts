@@ -81,6 +81,7 @@ export async function authorizeUrl(
         }
       : {}),
     redirectUri,
+    ...(options.responseMode ? { responseMode: options.responseMode } : {}),
     silent: options.prompt === 'none',
     // `Bytes.random` needs only `crypto.getRandomValues`, which React Native polyfills.
     state: Base64.fromBytes(Bytes.random(16), base64url),

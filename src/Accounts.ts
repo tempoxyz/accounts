@@ -2072,7 +2072,8 @@ export declare namespace from {
  *   `switchChain`.
  * @throws {Error} With `connections.metadata`, for `clientAssertion`, `clientId`, or
  *   `clientSecret`, for a `connections.resource` with a query or a fragment, and for a `basePath`
- *   that does not start with `/` or sits inside `/.well-known/oauth-protected-resource`.
+ *   that does not start with `/`, changes when a URL parses it, or sits inside
+ *   `/.well-known/oauth-protected-resource`.
  * @throws {Error} For `handler.relay` without the `relay` plugin in `plugins`.
  *
  * @example
@@ -2171,6 +2172,15 @@ export function create<
     )
       throw new Error(
         `Invalid \`handler.basePath\`: ${base} does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.`,
+      )
+    // The metadata and the router key each path by its parsed `pathname`, so a `basePath` that
+    // parsing changes, such as one with a `..` segment, would place the client ID at another path.
+    if (
+      new URL(`${resource.origin}${base}/client.json`).pathname !==
+      `${base}/client.json`
+    )
+      throw new Error(
+        `Invalid \`handler.basePath\`: ${base} changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.`,
       )
     merged.clientId = `${resource.origin}${base}/client.json`
     // Tempo ID accepts only its issuer as the audience, so an instance that reaches it at another
