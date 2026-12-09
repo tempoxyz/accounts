@@ -249,10 +249,18 @@ export function interactive(error: unknown): boolean {
 /** Private property marking an interactive OIDC refusal of a `prompt=none` redirect. */
 const silentRefusalKey = Symbol('tempo-id:silent-refusal')
 
+/** Private property marking the authorization of a `prompt=none` redirect. */
+const silentResultKey = Symbol('tempo-id:silent-result')
+
 /** Marks `error` as an interactive refusal of a `prompt=none` redirect. */
 export function markSilent(error: Error): void {
   if (Reflect.get(error, silentRefusalKey) === true) return
   Object.defineProperty(error, silentRefusalKey, { value: true })
+}
+
+/** Marks `result` as the authorization of a `prompt=none` redirect. */
+export function markSilentResult(result: object): void {
+  Object.defineProperty(result, silentResultKey, { value: true })
 }
 
 /** Returns whether `error` is an interactive refusal of a `prompt=none` redirect. */
@@ -261,6 +269,15 @@ export function silentRefusal(error: unknown): boolean {
     error instanceof Error &&
     Reflect.get(error, silentRefusalKey) === true &&
     interactive(error)
+  )
+}
+
+/** Returns whether `result` is the authorization of a `prompt=none` redirect. */
+export function silentResult(result: unknown): boolean {
+  return (
+    typeof result === 'object' &&
+    result !== null &&
+    Reflect.get(result, silentResultKey) === true
   )
 }
 

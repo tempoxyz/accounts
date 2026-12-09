@@ -29,12 +29,21 @@ import {
   custom,
   formatUnits,
   parseUnits,
-  TransactionReceiptNotFoundError,
   UnknownRpcError,
 } from 'viem'
-import { getTransactionReceipt } from 'viem/actions'
+import {
+  getBlockNumber,
+  getContractEvents,
+  getTransactionReceipt,
+} from 'viem/actions'
 import { tempoModerato } from 'viem/chains'
-import { type Account, Actions, ExecutionError } from 'viem/tempo'
+import {
+  Abis,
+  type Account,
+  Actions,
+  Addresses,
+  ExecutionError,
+} from 'viem/tempo'
 import * as AccountActions from '../actions/account.js'
 import * as Guest from '../actions/guest.js'
 import * as AccessKey from '../internal/AccessKey.js'
@@ -324,6 +333,13 @@ const turnOf = Symbol('turn')
 const limitSpent = Symbol('limitSpent')
 
 /**
+ * The blocks before the latest one whose logs a charge reads for another transaction's registration
+ * of its access key. That registration lands during the charge, after the fill found no
+ * registration, so the window spans minutes beyond the charge's 25 second validity.
+ */
+const registrationBlocks = 1_000n
+
+/**
  * The property of a request's `init` that marks its second send, after the chain refused the key
  * authorization of the first send for good. Each request sends once more at most.
  */
@@ -332,10 +348,21 @@ const resent = Symbol('resent')
 /** The symbol of mppx's fetch wrapper, which names the fetch it wraps. */
 const wrapper = Symbol.for('mppx.fetch.wrapper')
 
+/** A challenge of one request of a payer, which its `onChallenge` reads. */
+type Challenged = {
+  /** The credential of the challenge's charge, once the access key creates one. */
+  credential?: Promise<string> | undefined
+  /** The signal of the request. */
+  signal: AbortSignal
+}
+
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
-  /** The IDs of the challenges whose signals the request recorded in the payer's `requests`. */
-  challenges?: string[] | undefined
+  /**
+   * The challenges of the request, by ID. A retry of the same challenge reuses its credential, as
+   * mppx's own credential does.
+   */
+  challenges?: Map<string, Challenged> | undefined
   /** The amount and token of the latest charge that the access key pays. Absent before one. */
   charge?: { amount: bigint; token: Address.Address } | undefined
   /** The latest credential that the request sent. Absent before its signature. */
@@ -796,6 +823,13 @@ export function mpp(options: mpp.Options = {}) {
             type: parameters.keyType,
             witness: parameters.witness,
           },
+          // mppx reads only the key authorization, so the request names no resource and asks for no
+          // refresh token, which nothing would keep or revoke.
+          resource: [],
+          scope: context.config.scope
+            .split(' ')
+            .filter((entry) => entry !== 'offline_access')
+            .join(' '),
         })
         // mppx refuses a configurable signature with a generic error, so the payer names the fault.
         const { signature } = KeyAuthorization.fromRpc(
@@ -1460,14 +1494,17 @@ export function mpp(options: mpp.Options = {}) {
         }
         // The calls of `close` in progress, whose final voucher the access key signs.
         const closing = { count: 0 }
+        // The voucher requests of the manager's streams that it answers. mppx answers one also during
+        // a `close`, so the check refuses its voucher once the access key expires.
+        const answering = { count: 0 }
         const manager = payer(overrides, {
           check: () => {
-            if (closing.count === 0) check()
+            if (closing.count === 0 || answering.count > 0) check()
           },
           // A session manager sends each request through one prover, which mppx reads at each send,
           // so the prover keeps no `retry`, and a streamed body has no copy in memory.
           resend: false,
-        }).session(parameters)
+        }).session(answered(parameters, { answering }))
         // The manager's getters read its own state, so the guard inherits them.
         return Object.create(manager, {
           close: {
@@ -1588,17 +1625,20 @@ export function mpp(options: mpp.Options = {}) {
           await context.session.reload().catch(() => undefined)
           check()
         }
-        // The calls of `close` in progress. Their final voucher signs the amount spent, and the
-        // manager refuses new vouchers while it closes, so the access key signs for them.
+        // The calls of `close` in progress. Their final voucher signs the amount spent, so the access
+        // key signs for them.
         const closing = { count: 0 }
+        // The voucher requests of the manager's streams that it answers. mppx answers one also during
+        // a `close`, so the check refuses its voucher once the session ends.
+        const answering = { count: 0 }
         const manager = payer(overrides, {
           check: () => {
-            if (closing.count === 0) check()
+            if (closing.count === 0 || answering.count > 0) check()
           },
           // A session manager sends each request through one prover, which mppx reads at each send,
           // so the prover keeps no `retry`, and a streamed body has no copy in memory.
           resend: false,
-        }).session(parameters)
+        }).session(answered(parameters, { answering }))
         // The manager keeps its access key, so only a deposit resolves a failure of its channel's
         // open or top-up, which the manager signs again at the next call.
         const funded = <value>(
@@ -2233,6 +2273,93 @@ function messaged(store: Store.Store | undefined) {
 }
 
 /**
+ * Returns `parameters` of a session manager whose WebSocket counts in `answering` each voucher
+ * request of the endpoint while mppx answers it, so the manager's check reads which signatures
+ * answer one. Without a WebSocket implementation, the manager opens no stream, so it returns
+ * `parameters` as they are.
+ */
+function answered(
+  parameters: Parameters<mpp.Payer['session']>[0],
+  options: { answering: { count: number } },
+): Parameters<mpp.Payer['session']>[0] {
+  const { answering } = options
+  const WebSocket = parameters?.webSocket ?? globalThis.WebSocket
+  if (!WebSocket) return parameters
+  const requests = (event: Event) => {
+    const { data } = event as MessageEvent
+    if (typeof data !== 'string') return false
+    try {
+      return (
+        (JSON.parse(data) as { mpp?: unknown } | null)?.mpp ===
+        'payment-need-voucher'
+      )
+    } catch {
+      return false
+    }
+  }
+  // A socket identifies each registration of a listener by the listener and its `capture` flag.
+  const phase = (options: EventListenerOptions | boolean | undefined) =>
+    (typeof options === 'boolean' ? options : options?.capture)
+      ? 'capture'
+      : 'bubble'
+  return {
+    ...parameters,
+    // mppx's `webSocket` option takes a constructor, which it calls with `new`, so a subclass wraps
+    // the listeners of each socket.
+    webSocket: class extends WebSocket {
+      // The wrapper of each function listener of `message`, by its phase. A second addition reuses
+      // it, so the socket runs the listener once, and a removal removes it.
+      readonly #wrappers = {
+        bubble: new WeakMap<EventListener, EventListener>(),
+        capture: new WeakMap<EventListener, EventListener>(),
+      }
+
+      override addEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: AddEventListenerOptions | boolean,
+      ) {
+        if (type !== 'message' || typeof listener !== 'function')
+          return super.addEventListener(type, listener, options)
+        const wrappers = this.#wrappers[phase(options)]
+        const answer = listener as (this: WebSocket, event: Event) => unknown
+        const done = () => {
+          answering.count -= 1
+        }
+        const wrapper =
+          wrappers.get(listener) ??
+          ((event: Event) => {
+            if (!requests(event)) return answer.call(this, event)
+            answering.count += 1
+            // mppx answers a voucher request in an async listener, which signs before it settles.
+            try {
+              void Promise.resolve(answer.call(this, event)).then(done, done)
+            } catch (error) {
+              done()
+              throw error
+            }
+          })
+        wrappers.set(listener, wrapper)
+
+        return super.addEventListener(type, wrapper, options)
+      }
+
+      override removeEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: EventListenerOptions | boolean,
+      ) {
+        const wrapper =
+          type === 'message' && typeof listener === 'function'
+            ? this.#wrappers[phase(options)].get(listener)
+            : undefined
+        return super.removeEventListener(type, wrapper ?? listener, options)
+      }
+    },
+  }
+}
+
+/**
  * Returns `account`, which runs `options.check` before each signature and after it, so a check that
  * throws keeps the access key, or a guest session's key pair, from signing, and a sign-out during an
  * async signature, such as a guest key pair's read or a WebCrypto signature, releases no signature.
@@ -2601,12 +2728,12 @@ function create(options: {
     return undefined
   }
 
-  // The request of each challenge in progress, by the challenge's ID, which `onChallenge` reads:
-  // its signal, and the credential of its charge once the access key creates one.
-  const requests = new Map<
-    string,
-    { credential?: Promise<string> | undefined; signal: AbortSignal }
-  >()
+  // The request of each challenge in progress, which `onChallenge` reads, by the challenge's
+  // `createCredential`, which mppx creates for each challenge of each request and passes to both
+  // `onChallengeReceived` and `onChallenge`. The endpoint names the challenge's ID, so
+  // concurrent requests can receive challenges of the same ID, and each reads only its own.
+  // The challenge's entry is removed with `createCredential` once the request settles.
+  const requests = new WeakMap<object, Challenged>()
   const http = MppxTransport.http()
   const mppx = Mppx.create({
     ...(fetch ? { fetch } : {}),
@@ -2660,7 +2787,7 @@ function create(options: {
     ],
     // mppx passes no signal to `onChallenge`, so each request's signal comes from its event.
     onChallenge: async (challenge, { createCredential }) => {
-      const request = requests.get(challenge.id)
+      const request = requests.get(createCredential)
       const paid = await check(challenge, { signal: request?.signal })
       // A subscription's credential is the Tempo Account's own signature, which no access key signs.
       if (
@@ -2713,8 +2840,10 @@ function create(options: {
     // A selected offer's failure keeps its own error, so the request reads no other chain.
     if (call) call.offers = undefined
     if (call && signal) {
-      requests.set(payload.challenge.id, { signal })
-      ;(call.challenges ??= []).push(payload.challenge.id)
+      const challenges = (call.challenges ??= new Map())
+      const request = challenges.get(payload.challenge.id) ?? { signal }
+      challenges.set(payload.challenge.id, request)
+      requests.set(payload.createCredential, request)
     }
     if (!keyed || !call) return undefined
     const { intent, request } = payload.challenge
@@ -2805,8 +2934,7 @@ function create(options: {
 
   /**
    * Returns the receipt read of the transaction of a charge's credential, which reads the chain at
-   * most once, so `superseded` and `reverted` share one read. Returns `undefined` for a
-   * credential that names no transaction.
+   * most once. Returns `undefined` for a credential that names no transaction.
    */
   function receiptOf(serialized: string): Inclusion | undefined {
     const signed = transaction(serialized)
@@ -2829,10 +2957,11 @@ function create(options: {
   /**
    * Returns whether the chain refuses the signed transaction of `serialized` for good, since it
    * attaches the key authorization of an access key that another sender registered, such as a
-   * charge of another instance on the same `store`. Records the registration then, so the next
-   * charge attaches no key authorization. Returns `false` after a failed read.
+   * charge of another instance on the same `store`. Only a `KeyAuthorized` log of another
+   * transaction in the last {@link registrationBlocks} blocks proves it. Records the registration
+   * then, so the next charge attaches no key authorization. Returns `false` after a failed read.
    */
-  async function superseded(serialized: string, receipt: Inclusion) {
+  async function superseded(serialized: string) {
     if (!keyed) return false
     const signed = transaction(serialized)
     if (!signed?.keyAuthorization) return false
@@ -2851,14 +2980,31 @@ function create(options: {
         () => false,
       )
     if (!registered) return false
-    // The receipt read follows the registration read, so a transaction of this request that
-    // registered the access key shows its receipt. Once the chain holds the access key, a
-    // transaction that attaches its key authorization never lands.
-    const read = await receipt.read()
-    const included =
-      'receipt' in read ||
-      !(read.error instanceof TransactionReceiptNotFoundError)
-    if (included) return false
+    // A missing receipt proves nothing, since the receipt read can reach a node behind the one of
+    // the registration read. A log of the registration names its transaction on any node. Once the
+    // chain holds the access key, a transaction that attaches its key authorization never lands.
+    const other = await getBlockNumber(client)
+      .then((latest) =>
+        getContractEvents(client, {
+          abi: Abis.accountKeychain,
+          address: Addresses.accountKeychain,
+          args: { account: keyed.address, publicKey: accessKeyAddress },
+          eventName: 'KeyAuthorized',
+          fromBlock:
+            latest > registrationBlocks ? latest - registrationBlocks : 0n,
+          toBlock: latest,
+        }),
+      )
+      .then(
+        (logs) =>
+          logs.some(
+            (log) =>
+              !!log.transactionHash &&
+              log.transactionHash.toLowerCase() !== signed.hash.toLowerCase(),
+          ),
+        () => false,
+      )
+    if (!other) return false
     landed(signed.serialized, () => Promise.resolve(true))
     return true
   }
@@ -2867,9 +3013,9 @@ function create(options: {
    * Returns {@link LimitError} for a charge whose transaction landed and reverted since the limit
    * that remains no longer covers it, such as after a concurrent charge of the same access key
    * spent the limit between the fill and the broadcast. Only a failed response reads the receipt and
-   * the limit, in parallel. A receipt that `superseded` read is not read again, and a successful one
-   * reads no limit. Returns `undefined` for a transaction that succeeded or that the chain
-   * holds no receipt of, for another credential, and after a failed read.
+   * the limit, in parallel. A successful receipt reads no limit. Returns `undefined` for a
+   * transaction that succeeded or that the chain holds no receipt of, for another credential, and
+   * after a failed read.
    */
   async function reverted(
     receipt: Inclusion,
@@ -3038,11 +3184,6 @@ function create(options: {
             refusal(error)
           )
         })
-        .finally(() => {
-          // The request of each challenge stays until the request settles, since a retry of the
-          // same challenge reuses its credential.
-          for (const id of call.challenges ?? []) requests.delete(id)
-        })
       if (response.ok || !call.sent) {
         call.end?.()
         return response
@@ -3058,8 +3199,7 @@ function create(options: {
         // sends again.
         call.credentials === 1 &&
         resendable(input, init) &&
-        receipt &&
-        (await superseded(call.credential, receipt))
+        (await superseded(call.credential))
       ) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
