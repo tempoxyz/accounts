@@ -606,7 +606,7 @@ test.describe('cli', () => {
             'Sign a message as your Tempo Account',
           )
           await expect(device.note).toContainText(
-            /Signs as 0x[0-9a-fA-F]{40} on chain local\./,
+            /Signs as 0x[0-9a-fA-F]{40} on Local\./,
           )
           await expect(device.message).toHaveText(challenge)
           await capture('challenge')
