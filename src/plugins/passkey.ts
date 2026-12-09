@@ -374,9 +374,12 @@ export function passkey(options: passkey.Options = {}) {
 
           // The store also holds the session, so after a failed read its save fails too, and the
           // registration rejects before the creation prompt. An entry that holds no valid value
-          // fails its own read only, and keeps the chain.
-          if (read && !(read.error instanceof StoreValue.InvalidValueError))
-            return change.fail(read.error)
+          // fails its own read only, and keeps the chain. The registration sent nothing, so the error
+          // ends no session, whatever it is.
+          if (read && !(read.error instanceof StoreValue.InvalidValueError)) {
+            if (change.overtaken()) throw new Accounts.SupersededError()
+            throw read.error
+          }
           const result = await PasskeyActions.register(config, {
             ...rest,
             accessKey,
@@ -532,24 +535,26 @@ export function passkey(options: passkey.Options = {}) {
             signIn() {
               if (running) return running
               const current = (async (): Promise<passkey.signIn.ReturnType> => {
-                // The prepared request and the session change bind to the same chain at the start
-                // of sign-in. Until the stored selection loads, both wait on it.
-                const next = chain === undefined ? undefined : config.chainId
-                const change = context.session.change(
-                  next === undefined ? { loading: loaded } : { chainId: next },
-                )
                 // The store also holds the session, so after a failed read its save fails too, and
                 // the sign-in rejects before the passkey prompt. A read that succeeded settles at
-                // once. A failed read reads the store again.
-                const read = await context.chain.load().then(
+                // once. A failed read reads the store again, which can select another chain.
+                const reading = context.chain.load().then(
                   () => undefined,
                   (error: unknown) => ({ error }),
                 )
+                // The change starts at the call, so a sign-out during the read supersedes the
+                // sign-in. It binds to the chain once the read settles, as the prepared request does.
+                const change = context.session.change({ loading: reading })
+                const read = await reading
                 if (
                   read &&
                   !(read.error instanceof StoreValue.InvalidValueError)
-                )
-                  return change.fail(read.error)
+                ) {
+                  // The sign-in sent nothing, so the error ends no session, whatever it is.
+                  if (change.overtaken()) throw new Accounts.SupersededError()
+                  throw read.error
+                }
+                const next = chain === undefined ? undefined : config.chainId
                 if (prepared.stale(next))
                   // The realms read of the handle answered already, so the new options need none.
                   prepared = request(prepared.available, next)
@@ -714,8 +719,11 @@ export function passkey(options: passkey.Options = {}) {
           const read = await reading
           // An abort during the chain read rejects once the read settles, before the module loads.
           if (signal?.aborted) throw reason()
-          if (read && !(read.error instanceof StoreValue.InvalidValueError))
-            return change.fail(read.error)
+          // The sign-in sent nothing, so the error ends no session, whatever it is.
+          if (read && !(read.error instanceof StoreValue.InvalidValueError)) {
+            if (change.overtaken()) throw new Accounts.SupersededError()
+            throw read.error
+          }
           // An abort during the wait rejects at once with its reason. The wait removes its listener
           // once it settles, so a long-lived signal keeps none.
           const emptied = await (signal
