@@ -1195,8 +1195,8 @@ export type TokenResponse = {
 
 /**
  * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
- * `exp` has passed, or whose `aud` names an app other than `options.clientId` throws `server_error`
- * with status 200, since the response arrived.
+ * `exp` passed more than `expirySkew` ago, or whose `aud` names an app other than
+ * `options.clientId` throws `server_error` with status 200, since the response arrived.
  */
 export function user(tokens: Tokens, options: user.Options = {}): User {
   const { clientId } = options
@@ -1235,10 +1235,12 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
   })()
 
   // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
-  // expired, names no user of this sign-in.
+  // expired, names no user of this sign-in. A device clock that runs fast keeps a fresh token
+  // for `expirySkew`, as in `expired`.
   if (
     claims.exp !== undefined &&
-    (typeof claims.exp !== 'number' || claims.exp * 1000 <= Date.now())
+    (typeof claims.exp !== 'number' ||
+      claims.exp * 1_000 + expirySkew <= Date.now())
   )
     throw new RequestError({
       code: 'server_error',
