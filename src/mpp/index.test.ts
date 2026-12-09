@@ -2249,7 +2249,9 @@ describe('mpp', () => {
         request: {
           ...challenge.request,
           methodDetails: {
-            ...challenge.request.methodDetails,
+            ...(challenge.request.methodDetails as
+              | Record<string, unknown>
+              | undefined),
             machineTokenEnabled: true,
           },
         },
