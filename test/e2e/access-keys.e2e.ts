@@ -425,6 +425,65 @@ test.describe('access keys', () => {
       errors.splice(0)
     })
 
+    test('attaches no key authorization at the first transfer after a reload of a page that only sends, whose access key the chain holds', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      await Web.enter_dialog(page, {
+        capture,
+        code,
+        email,
+        path: Apps.web.paths.send,
+      })
+
+      await test.step('sends a transfer, which registers the access key on the chain', async () => {
+        const transfer = await Playwright.send(page, {
+          amount: '1',
+          to: recipient,
+        })
+        expect(transfer.state).toBe('fulfilled')
+        await capture('registered')
+      })
+
+      await test.step('reloads, and sends a transfer that carries no key authorization', async () => {
+        await page.reload()
+        // The fills of the transfer that carry the key authorization, which the node refuses for an
+        // access key that it holds, so the transfer fills again without it.
+        const carried: string[] = []
+        // Each request to the node.
+        const methods: string[] = []
+        page.on('request', (request) => {
+          if (!request.url().startsWith(Chain.rpcUrl)) return
+          const body = request.postDataJSON() as
+            | {
+                method?: string
+                params?: readonly { keyAuthorization?: unknown }[]
+              }
+            | undefined
+          if (body?.method) methods.push(body.method)
+          if (body?.params?.[0]?.keyAuthorization) carried.push(body.method!)
+        })
+        const transfer = await Playwright.send(page, {
+          amount: '1',
+          to: recipient,
+        })
+
+        expect(transfer.state).toBe('fulfilled')
+        expect(carried).toEqual([])
+        expect(methods).toEqual([
+          'eth_fillTransaction',
+          'eth_sendRawTransactionSync',
+        ])
+        expect(
+          await Chain.balance({ address: recipient, token: Chain.ousd }),
+        ).toBe(2_000_000n)
+        await capture('sent after the reload')
+      })
+    })
+
     test('requests a new access key for a transfer above the limit, and sends it again', async ({
       capture,
       code,

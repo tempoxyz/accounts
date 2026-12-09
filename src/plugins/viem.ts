@@ -442,6 +442,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The store reads of registration marks in progress, by registration, which `hydrate` starts
       // when a client of the session is created, and which the access key's next fill awaits.
       const reads_mark = new Map<string, Promise<void>>()
+      // The marks of a restored session that a fill read before the session's status left
+      // `pending`. A fill reads each once, so a mark that `forget` dropped stays dropped, also
+      // while the deletion from the store runs or after it failed.
+      const restored = new Set<string>()
       // On a backend, the marks live in the backend plugin's store, which replicas and the instances
       // of other requests share, also when the instance has a store of its own process.
       const store = () =>
@@ -1007,8 +1011,28 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 ? removed.get(registrationName(key))
                 : undefined)
             // The store's mark reaches `registrations` through `hydrate`, which starts its read when
-            // the client is created, so a transaction starts no store read.
+            // the client is created, so a transaction of a followed session starts no store read.
             if (!pending) return undefined
+            // A page reads its saved session at its start without a status, which stays `pending`
+            // until the first `session.get` or status subscription, so `follow` read no mark of a
+            // session that only a transaction reads, such as after a reload. Its first fill on a chain
+            // reads the mark of each access key of that chain, once. An access key of another chain
+            // stays unparsed until a fill on its own chain.
+            const session = context.session.get()
+            if (session && context.session.status.get().status === 'pending')
+              for (const accessKey of [
+                session.accessKey,
+                ...(session.accessKeys ?? []),
+              ]) {
+                if (!accessKey) continue
+                if (Number(accessKey.chainId) !== Number(key.chainId)) continue
+                const name = markName(accessKey)
+                if (restored.has(name)) continue
+                if (restored.size >= registeredLimit)
+                  restored.delete(restored.values().next().value!)
+                restored.add(name)
+                hydrateAccessKey(accessKey)
+              }
             // An instance that already holds the registration waits for no store.
             if (!registrations.has(registrationName(key)))
               await reads_mark.get(registrationName(key))
