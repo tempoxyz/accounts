@@ -391,6 +391,9 @@ export function device(options: device.Options = {}) {
          *     name one call on a target, or `spenders` or a scope's `recipients` hold the zero
          *     address or a repeated address. The call throws before the request that carries the
          *     access key.
+         *   - `scope_without_limit` with status 0: An `accessKey.scopes` entry names a token that
+         *     Tempo ID lists, such as pathUSD, which `accessKey.limits` leaves out. The call throws
+         *     before the request that carries the access key.
          *   - `invalid_field`, `rate_limited`, `upstream_unavailable`, `unexpected`: A field is
          *     missing or malformed, or a retry later may succeed.
          * @throws {Accounts.RequestError} With `server_error` and status 0, when the code request
