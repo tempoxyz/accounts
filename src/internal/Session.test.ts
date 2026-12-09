@@ -2158,6 +2158,31 @@ describe('machines.session', () => {
       })
   })
 
+  describe('outlived', () => {
+    const marked = new Map([
+      ['m1', { ended: 0, remote: 1 }],
+      ['m2', { ended: 1, remote: 1 }],
+    ])
+    const cases = [
+      ['no logout since the tokens entered', { ended: 1, remote: 1 }, ['m1']],
+      [
+        "another tab's logout that started since",
+        { ended: 1, remote: 2 },
+        ['m1', 'm2'],
+      ],
+      [
+        "another tab's logout that ended since",
+        { ended: 2, remote: 1 },
+        ['m1', 'm2'],
+      ],
+    ] as const
+
+    for (const [name, current, expected] of cases)
+      test(`returns ${JSON.stringify(expected)} for ${name}`, () => {
+        expect(machines.outlived({ current, marked })).toEqual(expected)
+      })
+  })
+
   describe('retains', () => {
     const base = {
       live: ['u1'],

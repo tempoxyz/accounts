@@ -1687,8 +1687,8 @@ export function create(options: create.Options): create.ReturnType {
    * caller discards, under the lock, unless a logout since `started`, the commit that received it,
    * can have revoked it, or a context revoked it. It ends no Tempo ID session. While the store holds
    * the mark of a logout, the token enters the unanswered entry, or the instance's retained tokens
-   * when the store refuses the entry, so the next sign-out sends it. So does a revocation without an
-   * answer.
+   * when the store refuses the entry, so the next sign-out sends it, unless another tab's logout
+   * started or ended since. So does a revocation without an answer.
    */
   async function revokeUnsaved(
     session: Session.Any,
@@ -1728,6 +1728,10 @@ export function create(options: create.Options): create.ReturnType {
           // of a tab that closed during it. The token then waits for the next sign-out, which sends
           // no revocation once this instance hears of a logout that ended it.
           if (typeof logout === 'string') {
+            marked.set(refreshToken, {
+              ended: current.logouts.ended,
+              remote: current.logouts.remote,
+            })
             await retain(refreshToken, { logouts: current.logouts.remote })
             return true
           }
@@ -1757,6 +1761,7 @@ export function create(options: create.Options): create.ReturnType {
   ) {
     deferredSuccessors.delete(refreshToken)
     retained.delete(refreshToken)
+    marked.delete(refreshToken)
     if (!store) return
     const tokens = current ?? (await unanswered.read())
     if (!tokens?.includes(refreshToken)) return
@@ -2055,6 +2060,10 @@ export function create(options: create.Options): create.ReturnType {
   // Each token maps to the count of other tabs' logouts when it entered, since a later logout ends
   // it, and a second revocation counts as a reuse.
   const retained = new Map<string, number>()
+  // The refresh tokens that entered the unanswered entry, or the retained tokens, while the store
+  // held the mark of a logout, each with the counts of other tabs' logouts then. That logout can
+  // still run, and its end revokes them, so a sign-out after it sends them no more.
+  const marked = new Map<string, machines.outlived.Counts>()
   // The refresh tokens of expired updates whose rotation check could not run because the rotations
   // read failed, keyed by refresh token. They stay out of `unanswered` and `retained` until a later
   // rotations read confirms they are unshared and unrotated, so no sign-out revokes a rotated token.
@@ -3343,7 +3352,7 @@ export function create(options: create.Options): create.ReturnType {
       // The revoked digests and the unanswered entry change only under the lock, so they are read
       // once, beside the store's session.
       let deferredReadError: unknown
-      const [{ failed, stored }, earlier, digests, entries] = await Promise.all(
+      const [{ failed, stored }, entry, digests, entries] = await Promise.all(
         [
           emptied.then(async (failed) => ({ failed, stored: await read() })),
           unanswered.read(),
@@ -3364,6 +3373,13 @@ export function create(options: create.Options): create.ReturnType {
       // A store that holds an earlier copy of the instance's user never held the instance's tokens.
       const held =
         !before || !local || Session.subject(before) !== Session.subject(local)
+      // A token that entered while the store held the mark of a logout is sent no more once another
+      // tab's logout started or ended since, which can be that logout. A second revocation counts as
+      // a reuse. The entry then drops it.
+      const outlived = actor
+        ? machines.outlived({ current: context().logouts, marked })
+        : []
+      const earlier = entry?.filter((token) => !outlived.includes(token))
       const revocable = (token: string | undefined) =>
         machines.revocable({
           entries,
@@ -3434,10 +3450,12 @@ export function create(options: create.Options): create.ReturnType {
       const unsavedToken = revocable(ending.unsaved?.refreshToken)
         ? ending.unsaved?.refreshToken
         : undefined
-      const resent = machines.resent({
-        remote: actor ? context().logouts.remote : undefined,
-        retained,
-      })
+      const resent = machines
+        .resent({
+          remote: actor ? context().logouts.remote : undefined,
+          retained,
+        })
+        .filter((token) => !outlived.includes(token))
       // Deferred expired-update tokens re-check rotations once readable; those confirmed unshared
       // and unrotated join this sign-out's pending revocations, and those shared or rotated drop.
       const deferredRevoking: { remote: number; token: string }[] = []
@@ -3601,11 +3619,13 @@ export function create(options: create.Options): create.ReturnType {
             const again = live.length > 0 ? await unanswered.read() : undefined
             if (!again) return live.length === 0 ? [] : undefined
             return unanswered.write([
-              ...again.filter((token) => !live.includes(token)),
+              ...again.filter(
+                (token) => !live.includes(token) && !outlived.includes(token),
+              ),
               ...live,
             ])
           }
-          if (earlier.length > 0 || live.length > 0)
+          if (entry!.length > 0 || live.length > 0)
             return unanswered.write(live)
           return []
         })(),
@@ -3642,6 +3662,7 @@ export function create(options: create.Options): create.ReturnType {
       })
       retained.clear()
       for (const [token, remote] of kept) retained.set(token, remote)
+      for (const token of [...outlived, ...answered]) marked.delete(token)
       if (erased) throw erased.error
       if (signedOut) throw signedOut.error
       // The revocation of an unsaved session's token, or of a retained one, is the only end of that
@@ -5622,6 +5643,43 @@ export namespace machines {
    * - A token whose lineage leads elsewhere, or is unknown: `false`.
    * - Otherwise: `true`.
    */
+  /**
+   * Returns the tokens that entered while the store held the mark of a logout, which a sign-out
+   * sends no more. That logout can have run then, so its end revokes them, and a second revocation
+   * counts as a reuse.
+   *
+   * | Since the token entered                        | Sent again |
+   * | ---------------------------------------------- | ---------- |
+   * | No other tab's logout started or ended         | yes        |
+   * | Another tab's logout started                   | no         |
+   * | Another tab's logout ended, such as the mark's | no         |
+   */
+  export function outlived(
+    options: machines.outlived.Options,
+  ): machines.outlived.ReturnType {
+    const { current, marked } = options
+    return [...marked]
+      .filter(
+        ([, entered]) =>
+          current.ended !== entered.ended || current.remote !== entered.remote,
+      )
+      .map(([token]) => token)
+  }
+
+  export declare namespace outlived {
+    /** The counts of other tabs' logouts. */
+    type Counts = Pick<session.Context['logouts'], 'ended' | 'remote'>
+
+    type Options = {
+      /** The counts of other tabs' logouts now. */
+      current: Counts
+      /** The tokens that entered while the store held the mark, each with the counts then. */
+      marked: ReadonlyMap<string, Counts>
+    }
+
+    type ReturnType = string[]
+  }
+
   /**
    * Returns the retained tokens that a sign-out sends again: those that no other tab's logout ended
    * since they entered. That logout revoked them, and a second revocation counts as a reuse.
