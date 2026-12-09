@@ -26,6 +26,7 @@ import {
 import { getCode, verifyHash } from 'viem/actions'
 import {
   parseSiweMessage,
+  validateSiweMessage,
   verifySiweMessage,
   type VerifySiweMessageParameters,
 } from 'viem/siwe'
@@ -328,13 +329,30 @@ export declare namespace message {
  * On a Tempo chain, a signature of a keychain type that does not parse counts only for a contract,
  * as for {@link hash}. The call reads the code of the address that the message names, and returns
  * `false` for a message that names none.
+ *
+ * The call checks the message itself first, as Viem's action does: the address it names, and the
+ * `address`, `domain`, `nonce`, `scheme` and `time` of `options`. So it reads no signature of a
+ * message that fails them.
  */
 export async function siweMessage(
   client: Client<Transport, Chain>,
   options: siweMessage.Options,
 ) {
-  const { address } = parseSiweMessage(options.message)
-  if (address && isAddressEqual(address, zeroAddress)) return false
+  const parsed = parseSiweMessage(options.message)
+  const { address } = parsed
+  if (!address || isAddressEqual(address, zeroAddress)) return false
+  const { domain, nonce, scheme, time = new Date() } = options
+  if (
+    !validateSiweMessage({
+      address: options.address,
+      domain,
+      message: parsed,
+      nonce,
+      scheme,
+      time,
+    })
+  )
+    return false
   // An access key signs for an app, not as the account. Viem sends a wrapped signature to the
   // account's code, so the refusal is local.
   const inspected = inspect(options.signature, { chain: client.chain })
