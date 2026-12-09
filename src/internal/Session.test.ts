@@ -3721,6 +3721,51 @@ describe('create', () => {
     `)
   })
 
+  test('resolves `reads` once the last read ends, also a read that starts before an earlier one ends', async () => {
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    const deferred = () => {
+      let resolve = () => {}
+      const promise = new Promise<void>((resolve_) => {
+        resolve = resolve_
+      })
+      return { promise, resolve }
+    }
+    const events: string[] = []
+
+    expect(await instance.reads()).toMatchInlineSnapshot(`false`)
+
+    const first = deferred()
+    const second = deferred()
+    const reading = instance.read(() => first.promise)
+    const reads = instance.reads().then((read) => {
+      events.push('reads')
+      return read
+    })
+    const next = instance.read(() => second.promise)
+    first.resolve()
+    await reading
+    events.push('first')
+    second.resolve()
+    await next
+    events.push('second')
+
+    expect(await reads).toMatchInlineSnapshot(`true`)
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+        "reads",
+      ]
+    `)
+    expect(await instance.reads()).toMatchInlineSnapshot(`false`)
+  })
+
   test('empties an expired session on update commit without flashing signedIn and revokes the new refresh token', async () => {
     const store = Store.memory()
     const revoked: (string | undefined)[] = []
