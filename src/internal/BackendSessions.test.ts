@@ -420,6 +420,180 @@ describe('BackendSessions.create', () => {
       ]
     `)
   })
+
+  test('reads a SIWE session only at the client ID of the instance that stored it', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      BackendSessions.create(
+        Accounts.create({ clientId, url: 'http://127.0.0.1:9' }).config,
+        { store },
+      ),
+    )
+    const now = Date.now()
+    const { id } = await own!.save({
+      session: {
+        address: '0x0000000000000000000000000000000000000001',
+        chainId: 42431,
+        expiresAt: now + 3_600_000,
+        issuedAt: now,
+        message: 'message',
+        method: 'siwe',
+      },
+    })
+
+    const [read, kept] = await Promise.all([
+      other!.get({ id }),
+      own!.get({ id }),
+    ])
+
+    expect({ kept: kept?.method, read }).toMatchInlineSnapshot(`
+      {
+        "kept": "siwe",
+        "read": undefined,
+      }
+    `)
+  })
+
+  test('ends a session of another app at a logout token with an ended marker when the store refuses its deletion, and sends its refresh token nowhere', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const memory = Store.memory()
+    const id = 'session_1'
+    // The store refuses the deletion of the session during the end, so the end writes its marker.
+    let refuse = true
+    const store = Store.from({
+      ...memory,
+      removeItem(key) {
+        if (refuse && key === `tempo-id:session:${id}`)
+          return Promise.reject(new Error('Refused deletion.'))
+        return memory.removeItem(key)
+      },
+    })
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      BackendSessions.create(
+        Accounts.create({ clientId, url: `http://127.0.0.1:${port}` }).config,
+        { store },
+      ),
+    )
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    await own!.save({
+      id,
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 3_600_000,
+        idToken: [
+          part({ alg: 'RS256' }),
+          part({ sid: 'sid_1' }),
+          'signature',
+        ].join('.'),
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    const ended = await other!
+      .end({ id, issuedAt: Date.now(), revoke: false, sid: 'sid_1' })
+      .catch((error: unknown) => (error as Error).message)
+    refuse = false
+    const stored = await memory.getItem(`tempo-id:session:${id}`)
+
+    expect({
+      ended,
+      read: await own!.get({ id }),
+      requests,
+      stored,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": "Refused deletion.",
+        "read": undefined,
+        "requests": [],
+        "stored": {
+          "expiresAt": 0,
+        },
+      }
+    `)
+  })
+
+  test('reads a SIWE session of an earlier release at each client ID, also with a `clientId` that the app added', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      BackendSessions.create(
+        Accounts.create({ clientId, url: 'http://127.0.0.1:9' }).config,
+        { store },
+      ),
+    )
+    const now = Date.now()
+    // An earlier release stored a SIWE session as the app passed it, with no owner.
+    await store.setItem('tempo-id:session:session_1', {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      clientId: 'tenant_1',
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    })
+
+    const reads = await Promise.all(
+      [own!, other!].map((sessions) => sessions.get({ id: 'session_1' })),
+    )
+
+    expect(
+      reads.map((read) => ({
+        clientId: (read as { clientId?: unknown } | undefined)?.clientId,
+        method: read?.method,
+      })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "clientId": "tenant_1",
+          "method": "siwe",
+        },
+        {
+          "clientId": "tenant_1",
+          "method": "siwe",
+        },
+      ]
+    `)
+  })
+})
+
+describe('BackendSessions.issuedAt', () => {
+  test('reads the `iat` of an unpadded base64url payload, in milliseconds', () => {
+    expect(
+      BackendSessions.issuedAt('e30.eyJpYXQiOjF9.signature'),
+    ).toMatchInlineSnapshot(`1000`)
+  })
+
+  test('reads no `iat` of a padded payload', () => {
+    expect(
+      BackendSessions.issuedAt('e30.eyJpYXQiOjEwfQ==.signature'),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('reads no `iat` of a payload with a long run of `=` before another character', () => {
+    expect(
+      BackendSessions.issuedAt(`e30.${'='.repeat(100_000)}e30.signature`),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
 })
 
 /**
