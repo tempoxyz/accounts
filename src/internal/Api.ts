@@ -1194,10 +1194,12 @@ export type TokenResponse = {
 }
 
 /**
- * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse
- * throws `server_error` with status 200, since the response arrived.
+ * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
+ * `exp` has passed, or whose `aud` names an app other than `options.clientId` throws `server_error`
+ * with status 200, since the response arrived.
  */
-export function user(tokens: Tokens): User {
+export function user(tokens: Tokens, options: user.Options = {}): User {
+  const { clientId } = options
   // The parser's error quotes the claims, which are part of the token, so the refusal quotes none
   // of them and has no `cause`.
   const claims = (() => {
@@ -1224,9 +1226,50 @@ export function user(tokens: Tokens): User {
       typeof (parsed as { sub?: unknown }).sub !== 'string'
     )
       throw refusal()
-    return parsed as { email: string; sub: string }
+    return parsed as {
+      aud?: unknown
+      email: string
+      exp?: unknown
+      sub: string
+    }
   })()
+
+  // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
+  // expired, names no user of this sign-in.
+  if (
+    claims.exp !== undefined &&
+    (typeof claims.exp !== 'number' || claims.exp * 1000 <= Date.now())
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        'Expired ID token: the response holds an ID token whose `exp` has passed. Check the device clock, then sign in again.',
+      status: 200,
+    })
+  const audiences = [claims.aud].flat()
+  if (
+    clientId !== undefined &&
+    claims.aud !== undefined &&
+    (audiences.length === 0 || audiences.some((entry) => entry !== clientId))
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        "Invalid ID token: the response holds an ID token for another app than the instance's `clientId`. Check the `clientId`, then sign in again.",
+      status: 200,
+    })
+
   return { email: claims.email, id: claims.sub }
+}
+
+export declare namespace user {
+  type Options = {
+    /**
+     * The app that the ID token names in `aud`, such as the `clientId` of the redirect that issued it.
+     * Absent, `user` reads an ID token of any `aud`.
+     */
+    clientId?: string | undefined
+  }
 }
 
 /**

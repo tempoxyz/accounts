@@ -2407,6 +2407,68 @@ describe('backend', () => {
     `)
   })
 
+  test("complete redeems no callback of another app's redirect in a shared store, sends no request, and keeps the redirect for its own instance", async () => {
+    const store = Store.memory()
+    const requests: string[] = []
+    const [own, other] = ['https://a.example.com', 'https://b.example.com'].map(
+      (clientId) =>
+        Accounts.create({
+          clientId,
+          fetch: (input, init) => {
+            requests.push(`${clientId} ${new URL(String(input)).pathname}`)
+            return globalThis.fetch(input, init)
+          },
+          plugins: [backend({ store })],
+          url: 'http://127.0.0.1:9',
+        }),
+    )
+    const { id, url } = await own!.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://a.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    const errors = []
+    for (const query of [
+      `error=access_denied&state=${state}`,
+      `code=1&state=${state}`,
+    ])
+      errors.push(
+        await other!.backend
+          .complete({ id, url: `https://b.example.com/callback?${query}` })
+          .then(
+            () => undefined,
+            (error: Error) => error.name,
+          ),
+      )
+    const kept = (await store.getItem(`tempo-id:pending:${id}`)) !== undefined
+    // Nothing listens at the URL, so the redemption of its own instance rejects without a response.
+    const ownError = await own!.backend
+      .complete({
+        id,
+        url: `https://a.example.com/callback?code=1&state=${state}`,
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect({ errors, kept, ownError, requests }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "Accounts.PendingNotFoundError",
+          "Accounts.PendingNotFoundError",
+        ],
+        "kept": true,
+        "ownError": "Accounts.RequestError",
+        "requests": [
+          "https://a.example.com /oauth2/token",
+        ],
+      }
+    `)
+  })
+
   test('complete redeems the code of a redirect in progress that names no Tempo ID issuer', async () => {
     const store = Store.memory()
     const requests: string[] = []

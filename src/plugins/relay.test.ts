@@ -426,6 +426,56 @@ describe('relay guard', () => {
     `)
   })
 
+  test('answers a method outside those of `withRelay` with -32601, before `authorize` and the relay', async () => {
+    const keys = await issuer()
+    const users: string[] = []
+    const api = instance(keys, {
+      authorize: (options) => {
+        users.push(options.token.userId)
+      },
+    })
+    const policy = refusal()
+    const self = sponsor(keys, { plugins: [policy.plugin] })
+    const token = await keys.sign()
+
+    const responses: unknown[] = []
+    for (const accounts of [api, self])
+      for (const method of ['eth_getLogs', 'debug_traceBlockByNumber']) {
+        const response = await accounts.relay.fetch(rpc(token, method, {}))
+        responses.push({
+          ...(await failure(response)),
+          status: response.status,
+        })
+      }
+
+    expect(users).toMatchInlineSnapshot(`[]`)
+    expect(policy.methods).toMatchInlineSnapshot(`[]`)
+    expect(responses).toMatchInlineSnapshot(`
+      [
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods that Viem's \`withRelay\` sends.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods that Viem's \`withRelay\` sends.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods that Viem's \`withRelay\` sends.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods that Viem's \`withRelay\` sends.",
+          "status": 200,
+        },
+      ]
+    `)
+  })
+
   test('gives `authorize` the JSON object of the body, as the route relays it', async () => {
     const keys = await issuer()
     const bodies: string[] = []
