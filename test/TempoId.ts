@@ -86,11 +86,11 @@ export const external = process.env.TEMPO_ID_URL || undefined
 
 /**
  * The image: `TEMPO_ID_IMAGE`, or a commit of `tempoxyz/id` that serves the deferred siwe challenge,
- * and Continue as guest in the frame.
+ * Continue as guest in the frame, and the device name of each access key.
  */
 export const image =
   process.env.TEMPO_ID_IMAGE ||
-  'ghcr.io/tempoxyz/id-dev:c08a341ab3b0294882a6da24f90be7a8e2e53c2e'
+  'ghcr.io/tempoxyz/id-dev:bea37697da6fe5116390386ea96cfc9b5772d150'
 
 /** The port that the container serves on, and publishes on the host. */
 export const port = 8787

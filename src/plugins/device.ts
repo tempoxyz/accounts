@@ -135,6 +135,7 @@ export function device(options: device.Options = {}) {
             DeviceActions.authorize(context.config, {
               accessKey,
               challenge: parameters.challenge,
+              device: parameters.device,
               funding: parameters.funding,
               resource: parameters.resource,
               scope: parameters.scope,
@@ -656,6 +657,12 @@ export declare namespace device {
        * Tempo ID's page shows the message, from any app, with or without an access key.
        */
       challenge?: string | undefined
+      /**
+       * The name of the access key, up to 64 characters, such as `laptop`. Tempo ID's device page
+       * and connections page show it, and `connection.get` returns it as the access key's `device`.
+       * Defaults to the hostname in Node, Bun, and Deno, or `Unknown device`.
+       */
+      device?: string | undefined
       /**
        * The amount that the app needs in the user's Tempo Account. After the approval, an account
        * that holds less opens Tempo ID's funding page in place of the approved screen, as
