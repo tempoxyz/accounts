@@ -3582,11 +3582,15 @@ describe('create', () => {
   test("overtakes a restore at another instance's sign-in of the same user for another Tempo Account", async () => {
     const store = Store.memory()
     const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
-    const session = (address: `0x${string}`) =>
+    const expiresAt = Date.now() + 3_600_000
+    // Both sessions expire at once, so only the later `receivedAt` of the second sign-in makes it
+    // newer, also where both are created in the same millisecond.
+    const session = (address: `0x${string}`, options: { receivedAt: number }) =>
       Session.from({
         accessToken: `access-${address}`,
         address,
-        expiresAt: Date.now() + 3_600_000,
+        expiresAt,
+        receivedAt: options.receivedAt,
         refreshToken: `refresh-${address}`,
         user,
       })
@@ -3600,11 +3604,11 @@ describe('create', () => {
       })
     const a = instance()
     const b = instance()
-    await a.change().commit(session('0xa'))
+    await a.change().commit(session('0xa', { receivedAt: 1 }))
     await b.load()
 
     const restore = a.change({ restore: true })
-    await b.change().commit(session('0xb'))
+    await b.change().commit(session('0xb', { receivedAt: 2 }))
     await expect.poll(() => a.get()?.address).toBe('0xb')
 
     expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
