@@ -504,6 +504,26 @@ describe('BackendSessions.create', () => {
   })
 })
 
+describe('BackendSessions.issuedAt', () => {
+  test('reads the `iat` of an unpadded base64url payload, in milliseconds', () => {
+    expect(
+      BackendSessions.issuedAt('e30.eyJpYXQiOjF9.signature'),
+    ).toMatchInlineSnapshot(`1000`)
+  })
+
+  test('reads no `iat` of a padded payload', () => {
+    expect(
+      BackendSessions.issuedAt('e30.eyJpYXQiOjEwfQ==.signature'),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('reads no `iat` of a payload with a long run of `=` before another character', () => {
+    expect(
+      BackendSessions.issuedAt(`e30.${'='.repeat(100_000)}e30.signature`),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+})
+
 /**
  * Returns the data of `store` as another process reads it, without the `lock` that orders the
  * calls of one process.

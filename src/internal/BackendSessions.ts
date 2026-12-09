@@ -1696,10 +1696,12 @@ function owns(owner: Owner, stored: Stored) {
 
 /** Reads the claims of a JSON Web Token, or `undefined` for a value that is none. */
 function claims(token: string | undefined) {
+  const payload = token?.split('.')[1] ?? ''
+  // The decode strips padding in quadratic time on a long run of `=`, so a payload that is no
+  // unpadded base64url (RFC 7515 §2) holds no claims, and no decode runs.
+  if (!/^[\w-]*$/.test(payload)) return undefined
   try {
-    const value: unknown = JSON.parse(
-      Base64.toString(token?.split('.')[1] ?? ''),
-    )
+    const value: unknown = JSON.parse(Base64.toString(payload))
     return typeof value === 'object' && value !== null
       ? (value as Record<string, unknown>)
       : undefined
