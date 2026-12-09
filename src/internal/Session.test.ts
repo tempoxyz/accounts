@@ -605,6 +605,7 @@ describe('machines.session', () => {
         .toMatchInlineSnapshot(`
           [
             {
+              "ended": 0,
               "remote": 0,
               "running": 1,
               "started": 1,
@@ -612,6 +613,7 @@ describe('machines.session', () => {
               "unknown": 0,
             },
             {
+              "ended": 0,
               "remote": 0,
               "running": 1,
               "started": 1,
@@ -619,6 +621,7 @@ describe('machines.session', () => {
               "unknown": 0,
             },
             {
+              "ended": 0,
               "remote": 0,
               "running": 0,
               "started": 1,
@@ -768,6 +771,7 @@ describe('machines.session', () => {
       expect([refused, succeeded, ended]).toMatchInlineSnapshot(`
         [
           {
+            "ended": 0,
             "remote": 0,
             "running": 0,
             "started": 1,
@@ -775,6 +779,7 @@ describe('machines.session', () => {
             "unknown": 0,
           },
           {
+            "ended": 0,
             "remote": 0,
             "running": 1,
             "started": 2,
@@ -782,6 +787,7 @@ describe('machines.session', () => {
             "unknown": 0,
           },
           {
+            "ended": 0,
             "remote": 0,
             "running": 0,
             "started": 2,
@@ -805,6 +811,7 @@ describe('machines.session', () => {
       expect([unanswered, overtaken]).toMatchInlineSnapshot(`
         [
           {
+            "ended": 0,
             "remote": 0,
             "running": 1,
             "started": 1,
@@ -812,6 +819,7 @@ describe('machines.session', () => {
             "unknown": 1,
           },
           {
+            "ended": 0,
             "remote": 0,
             "running": 0,
             "started": 1,
@@ -828,6 +836,7 @@ describe('machines.session', () => {
       actor.send({ type: 'logout.remote' })
 
       expect(actor.getSnapshot().context.logouts).toEqual({
+        ended: 0,
         remote: 1,
         running: 0,
         started: 1,
@@ -835,6 +844,22 @@ describe('machines.session', () => {
         unknown: 0,
       })
       expect(actor.getSnapshot().context.signingOut).toBeUndefined()
+    })
+
+    test("counts the end of another tab's logout apart from its start", () => {
+      const actor = createActor(machines.session).start()
+
+      actor.send({ type: 'logout.remote' })
+      actor.send({ type: 'logout.remote_end' })
+
+      expect(actor.getSnapshot().context.logouts).toEqual({
+        ended: 1,
+        remote: 1,
+        running: 0,
+        started: 1,
+        succeeded: 0,
+        unknown: 0,
+      })
     })
 
     test("holds reauthorizing when another tab empties the expired session during this tab's authorization, then signedIn with the new session", () => {
@@ -2274,8 +2299,8 @@ describe('machines.session', () => {
     for (const [name, started, current, expected] of cases)
       test(`returns ${expected} when ${name}`, () => {
         const result = machines.restored({
-          current: context({ logouts: current }),
-          started: context({ logouts: started }),
+          current: context({ logouts: { ended: 0, ...current } }),
+          started: context({ logouts: { ended: 0, ...started } }),
         })
 
         expect(result).toBe(expected)
@@ -2313,8 +2338,8 @@ describe('machines.session', () => {
     for (const [name, started, current, expected] of cases)
       test(`returns ${expected} when ${name}`, () => {
         const result = machines.loggedOut({
-          current: context({ logouts: current }),
-          started: context({ logouts: started }),
+          current: context({ logouts: { ended: 0, ...current } }),
+          started: context({ logouts: { ended: 0, ...started } }),
         })
 
         expect(result).toBe(expected)
@@ -3077,12 +3102,7 @@ describe('machines.session', () => {
         false,
       ],
       [
-        'a sign-out with everywhere on a shared store',
-        { everywhere: true, signOut: true, stored: renewed },
-        false,
-      ],
-      [
-        'a sign-out with everywhere on a local store, after the sign-in and before a refresh',
+        'a sign-out with everywhere on a local store, before its logout ended',
         {
           at: 2,
           everywhere: true,
@@ -3091,40 +3111,62 @@ describe('machines.session', () => {
           signOut: true,
           stored: renewed,
         },
+        false,
+      ],
+      [
+        "the end of another tab's logout with an empty store",
+        { logout: true, signOut: false },
+        false,
+      ],
+      [
+        "the end of another tab's logout on a shared store",
+        { logout: true, signOut: false, stored: renewed },
+        false,
+      ],
+      [
+        "the end of another tab's logout on a local store, after the sign-in and before a refresh",
+        {
+          at: 2,
+          local: true,
+          logout: true,
+          signedIn: 1,
+          signOut: false,
+          stored: renewed,
+        },
         true,
       ],
       [
-        'a sign-out with everywhere on a local store, before a later sign-in',
+        "the end of another tab's logout on a local store, before a later sign-in",
         {
           at: 1,
-          everywhere: true,
           local: true,
+          logout: true,
           signedIn: 2,
-          signOut: true,
+          signOut: false,
           stored: renewed,
         },
         false,
       ],
       [
-        'a sign-out with everywhere on a local store, from a message without a time',
+        "the end of another tab's logout on a local store, from a message without a time",
         {
-          everywhere: true,
           local: true,
+          logout: true,
           signedIn: 2,
-          signOut: true,
+          signOut: false,
           stored: renewed,
         },
         true,
       ],
       [
-        "a sign-out with everywhere on a local store, through the store's connect, before a later sign-in of the sender",
+        "the end of another tab's logout on a local store, through the store's connect, before a later sign-in of the sender",
         {
           at: 2,
           connected: true,
-          everywhere: true,
           local: true,
+          logout: true,
           signedIn: 0,
-          signOut: true,
+          signOut: false,
           stored: renewed,
         },
         false,
@@ -3141,8 +3183,8 @@ describe('machines.session', () => {
         const result = machines.signsOut({
           at: undefined,
           connected: undefined,
-          everywhere: undefined,
           local: undefined,
+          logout: undefined,
           signedIn: 0,
           stored: undefined,
           ...options,
@@ -3237,6 +3279,7 @@ describe('machines.session', () => {
         : [],
     load: () => [{ type: 'load' }],
     'logout.remote': () => [{ type: 'logout.remote' }],
+    'logout.remote_end': () => [{ type: 'logout.remote_end' }],
     // A logout succeeds only while its run is in progress.
     'logout.succeed': (snapshot) =>
       snapshot.context.logouts.running > 0 ? [{ type: 'logout.succeed' }] : [],
@@ -3369,6 +3412,7 @@ describe('machines.session', () => {
             ...events['lapsed.loaded'](snapshot),
             ...events.load(snapshot),
             ...events['logout.remote'](snapshot),
+            ...events['logout.remote_end'](snapshot),
             ...events['logout.succeed'](snapshot),
             ...events['logout.unknown'](snapshot),
             ...events['preflight.end'](snapshot),
