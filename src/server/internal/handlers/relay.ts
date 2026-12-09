@@ -349,12 +349,14 @@ export function relay(options: relay.Options = {}): Handler {
           }
 
           // When the app provides its own fee payer URL, route the fill
-          // through that service so it can sign the transaction.
+          // through that service so it can sign the transaction. Redirects
+          // aren't followed: the URL was checked above, a redirect target
+          // wasn't, so a 3xx response fails the fill.
           const fillClient = externalFeePayerUrl
             ? createClient({
                 batch: client.batch,
                 chain: client.chain,
-                transport: http(externalFeePayerUrl),
+                transport: http(externalFeePayerUrl, { fetchOptions: { redirect: 'manual' } }),
               })
             : client
 

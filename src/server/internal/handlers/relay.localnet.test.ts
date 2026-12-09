@@ -556,6 +556,63 @@ describe('behavior: with app-provided feePayer URL', () => {
   })
 })
 
+describe('behavior: app-provided feePayer URL that redirects', () => {
+  let appServer: Server
+  let redirectServer: Server
+  let walletServer: Server
+  let client: ReturnType<typeof getClient<typeof chain>>
+
+  beforeAll(async () => {
+    // App relay that signs, reachable only through the redirect below.
+    appServer = await createServer(
+      relay({
+        chains: [chain],
+        transports: { [chain.id]: http() },
+        feePayer: {
+          account: feePayerAccount,
+          name: 'App Sponsor',
+          url: 'https://app.example.com',
+        },
+      }).listener,
+    )
+
+    // Answers every request with a redirect to the app relay.
+    redirectServer = await createServer((_request, response) => {
+      response.writeHead(307, { location: appServer.url })
+      response.end()
+    })
+
+    walletServer = await createServer(
+      relay({
+        chains: [chain],
+        internal_allowUnsafeUrls: true,
+        transports: { [chain.id]: http() },
+      }).listener,
+    )
+
+    client = getClient({ transport: http(walletServer.url) })
+  })
+
+  afterAll(() => {
+    appServer.close()
+    redirectServer.close()
+    walletServer.close()
+  })
+
+  test('behavior: does not follow the redirect', async () => {
+    const result = await fillTransaction(client, {
+      account: userAccount.address,
+      calls: [transferCall()],
+      feePayer: redirectServer.url as never,
+    }).then(
+      ({ transaction }) => ({ feePayerSignature: transaction.feePayerSignature !== undefined }),
+      (error: BaseError) => error.name,
+    )
+
+    expect(result).toMatchInlineSnapshot(`"TransactionExecutionError"`)
+  })
+})
+
 describe('behavior: with app-provided feePayer URL + autoSwap', () => {
   let appServer: Server
   let walletServer: Server
