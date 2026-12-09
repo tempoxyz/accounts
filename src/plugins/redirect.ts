@@ -841,7 +841,14 @@ export function redirect(options: redirect.Options = {}) {
                 // redirect that started before it restores no session, as a silent sign-in after it
                 // starts none. No session holds the refresh token, so the session revokes it under
                 // the lock, unless a logout can have ended it, and keeps one without an answer.
-                if (SignIn.signedOutResult(result)) {
+                // An earlier call of `complete` without `signedOut`, such as the app's own, ran no
+                // read, so the plugin reads the sign-out itself.
+                const silent = SignIn.silentResult(result)
+                const signedOut =
+                  silent !== undefined &&
+                  (silent.signedOut ??
+                    (await context.session.signedOut().catch(() => false)))
+                if (signedOut) {
                   context.session.discard(SignIn.toSession(result))
                   return
                 }

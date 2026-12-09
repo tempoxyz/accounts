@@ -1527,7 +1527,7 @@ describe('redirect', () => {
     }
   }, 20_000)
 
-  test('session.get on the callback page of a redirect without open restores no session of a silent sign-in that a sign-out followed, and revokes its refresh token only outside a logout in another tab', async () => {
+  test('session.get on the callback page of a redirect without open restores no session of a silent sign-in that a sign-out followed, and revokes its refresh token only outside a logout in another tab, also after the app completed the redirect first', async () => {
     const directory = Fs.mkdtempSync(
       Path.join(Os.tmpdir(), 'accounts-redirect-'),
     )
@@ -1544,6 +1544,7 @@ describe('redirect', () => {
           "import * as Path from 'node:path'",
           "import { Base64 } from 'ox'",
           "import * as Accounts from '../Accounts.ts'",
+          "import * as Actions from '../actions/index.ts'",
           "import * as Store from '../Store.ts'",
           "import { redirect } from './index.ts'",
           'const storage = new Map()',
@@ -1607,7 +1608,10 @@ describe('redirect', () => {
           '  load(`https://app.example/callback?code=code&state=${state}`)',
           '  // The revocation runs beside session.get, so the program waits a bounded time for it.',
           '  const revocation = new Promise((resolve) => { revoked = resolve; setTimeout(resolve, 1_000) })',
-          '  const session = await create().session.get()',
+          '  const callback = create()',
+          '  // The app completes the redirect itself before the plugin, which then receives its result.',
+          '  if (options.app) Actions.redirect.complete(callback.config).catch(() => undefined)',
+          '  const session = await callback.session.get()',
           '  await revocation',
           '  return { requests: [...requests], session: session?.user?.email ?? null }',
           '}',
@@ -1615,6 +1619,8 @@ describe('redirect', () => {
           "  interactiveAfterSignOut: await run('interactive', { signOut: true, silent: false }),",
           "  silent: await run('silent', { signOut: false, silent: true }),",
           "  silentAfterSignOut: await run('signed-out', { signOut: true, silent: true }),",
+          "  silentAfterSignOutCompletedByApp: await run('app', { app: true, signOut: true, silent: true }),",
+          "  silentCompletedByApp: await run('app-signed-in', { app: true, signOut: false, silent: true }),",
           "  silentDuringLogout: await run('logout', { logout: true, signOut: true, silent: true }),",
           '}',
           'server.closeAllConnections()',
@@ -1655,6 +1661,19 @@ describe('redirect', () => {
               "/oauth2/revoke",
             ],
             "session": null,
+          },
+          "silentAfterSignOutCompletedByApp": {
+            "requests": [
+              "/oauth2/token",
+              "/oauth2/revoke",
+            ],
+            "session": null,
+          },
+          "silentCompletedByApp": {
+            "requests": [
+              "/oauth2/token",
+            ],
+            "session": "user@example.com",
           },
           "silentDuringLogout": {
             "requests": [

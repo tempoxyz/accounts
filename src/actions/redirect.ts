@@ -93,7 +93,9 @@ export function complete(
     const state = url.searchParams.getAll('state').at(-1)
     // Only a silent redirect reads the sign-out mark, beside the code exchange. The tab's ticket or
     // mark shows a silent redirect before the store's first read. A failed read counts as none.
-    const read = () => (async () => options.signedOut?.())().catch(() => false)
+    // Without `signedOut`, the read resolves `undefined`, and the result's reader reads it.
+    const read = () =>
+      (async () => options.signedOut?.())().catch(() => false as const)
     const signedOut_early =
       (ticket?.state === state ? ticket : started)?.silent === true
         ? read()
@@ -277,7 +279,10 @@ export function complete(
       pending: stored,
     })) as handleCallback.WithoutAccessKey | Authorization
     // The mark lets the `redirect` plugin restore no session of a silent redirect after a sign-out.
-    if (await signedOut) SignIn.markSignedOut(authorization)
+    // A later caller receives this result, whatever its options, so a mark without a read lets the
+    // plugin read the sign-out itself.
+    if (signedOut)
+      SignIn.markSilentResult(authorization, { signedOut: await signedOut })
     return authorization
   })()
   results.set(owner, result)
@@ -294,7 +299,8 @@ export declare namespace complete {
     /**
      * Resolves whether a sign-out followed the sign-in, such as `session.signedOut` of a plugin's
      * context. Only the callback of a `prompt=none` redirect calls it, beside the code exchange. A
-     * rejection counts as `false`. Absent, no read runs.
+     * rejection counts as `false`. Absent, no read runs. A page completes each redirect once, so a
+     * later call receives the first call's result, read with the first call's `signedOut`.
      */
     signedOut?: (() => Promise<boolean>) | undefined
   }
