@@ -4,6 +4,7 @@
  * @module
  */
 import { Address, PublicKey } from 'ox'
+import { KeyAuthorization } from 'ox/tempo'
 import type { Account } from 'viem/tempo'
 import { RequestError } from '../Accounts.js'
 import * as AccessKey from './AccessKey.js'
@@ -17,8 +18,8 @@ const mismatchMessage = 'Key authorization does not authorize this access key.'
 /**
  * Builds an authorization from Tempo ID's response and the sign-in's access key: generated material, or
  * the app's `accessKey`. Throws `server_error` with status 200 for a response without the key
- * authorization, with one that does not parse or that authorizes another access key, with an account
- * that is no address, or with an ID token that `Api.user` refuses.
+ * authorization, with one that does not parse, whose key ID is no address, or that authorizes another
+ * access key, with an account that is no address, or with an ID token that `Api.user` refuses.
  */
 export function authorization<chainId extends number = number>(
   body: Omit<Api.Headless, 'type'>,
@@ -69,6 +70,19 @@ export function authorization<chainId extends number = number>(
       })
     }
   })()
+  // A key ID that is no address is a fault of the response. The parser's error quotes the key ID,
+  // so the refusal has no `cause`.
+  const authorized = KeyAuthorization.fromRpc(accessKey.keyAuthorization)
+  if (
+    'address' in authorized &&
+    !Address.validate(authorized.address, { strict: false })
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        'Invalid key authorization: the response holds a key authorization whose key ID is no address. Sign in again.',
+      status: 200,
+    })
   // Viem refuses a key authorization of another access key with a plain `Error`, which only its
   // message identifies. Such an approval names an access key that no instance holds, such as a
   // device poll with another grant's access key, so it is a fault of the response. Every other
