@@ -600,16 +600,23 @@ describe('behavior: app-provided feePayer URL that redirects', () => {
   })
 
   test('behavior: does not follow the redirect', async () => {
-    const result = await fillTransaction(client, {
+    const error = await fillTransaction(client, {
       account: userAccount.address,
       calls: [transferCall()],
       feePayer: redirectServer.url as never,
     }).then(
-      ({ transaction }) => ({ feePayerSignature: transaction.feePayerSignature !== undefined }),
-      (error: BaseError) => error.name,
+      () => undefined,
+      (error: BaseError) => error,
     )
 
-    expect(result).toMatchInlineSnapshot(`"TransactionExecutionError"`)
+    // The fill fails on the redirect response itself, not elsewhere.
+    expect(error?.name).toMatchInlineSnapshot(`"TransactionExecutionError"`)
+    expect(error?.details.match(/(Status|Details): [\w ]+/g)).toMatchInlineSnapshot(`
+      [
+        "Status: 307",
+        "Details: Temporary Redirect",
+      ]
+    `)
   })
 })
 
