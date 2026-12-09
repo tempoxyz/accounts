@@ -606,6 +606,7 @@ describe('machines.session', () => {
           [
             {
               "ended": 0,
+              "refused": 0,
               "remote": 0,
               "running": 1,
               "started": 1,
@@ -614,6 +615,7 @@ describe('machines.session', () => {
             },
             {
               "ended": 0,
+              "refused": 0,
               "remote": 0,
               "running": 1,
               "started": 1,
@@ -622,6 +624,7 @@ describe('machines.session', () => {
             },
             {
               "ended": 0,
+              "refused": 0,
               "remote": 0,
               "running": 0,
               "started": 1,
@@ -772,6 +775,7 @@ describe('machines.session', () => {
         [
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 0,
             "started": 1,
@@ -780,6 +784,7 @@ describe('machines.session', () => {
           },
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 1,
             "started": 2,
@@ -788,6 +793,7 @@ describe('machines.session', () => {
           },
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 0,
             "started": 2,
@@ -812,6 +818,7 @@ describe('machines.session', () => {
         [
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 1,
             "started": 1,
@@ -820,6 +827,7 @@ describe('machines.session', () => {
           },
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 0,
             "started": 1,
@@ -837,6 +845,7 @@ describe('machines.session', () => {
 
       expect(actor.getSnapshot().context.logouts).toEqual({
         ended: 0,
+        refused: 0,
         remote: 1,
         running: 0,
         started: 1,
@@ -854,6 +863,24 @@ describe('machines.session', () => {
 
       expect(actor.getSnapshot().context.logouts).toEqual({
         ended: 1,
+        refused: 0,
+        remote: 1,
+        running: 0,
+        started: 1,
+        succeeded: 0,
+        unknown: 0,
+      })
+    })
+
+    test("counts another tab's logout that revoked no token apart from its start", () => {
+      const actor = createActor(machines.session).start()
+
+      actor.send({ type: 'logout.remote' })
+      actor.send({ type: 'logout.remote_refuse' })
+
+      expect(actor.getSnapshot().context.logouts).toEqual({
+        ended: 0,
+        refused: 1,
         remote: 1,
         running: 0,
         started: 1,
@@ -2312,7 +2339,7 @@ describe('machines.session', () => {
         { remote: 1, running: 0, started: 1, succeeded: 0, unknown: 0 },
         {
           ended: 1,
-          remote: 0,
+          remote: 1,
           running: 0,
           started: 1,
           succeeded: 0,
@@ -2325,8 +2352,49 @@ describe('machines.session', () => {
     for (const [name, started, current, expected] of cases)
       test(`returns ${expected} when ${name}`, () => {
         const result = machines.restored({
-          current: context({ logouts: { ended: 0, ...current } }),
-          started: context({ logouts: { ended: 0, ...started } }),
+          current: context({ logouts: { ended: 0, refused: 0, ...current } }),
+          started: context({ logouts: { ended: 0, refused: 0, ...started } }),
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
+  describe('covered', () => {
+    const cases = [
+      ['no logout of another tab started', [0, 0], [0, 0], false],
+      ["another tab's logout started", [0, 0], [1, 0], true],
+      [
+        "another tab's logout started, and Tempo ID refused it",
+        [0, 0],
+        [1, 1],
+        false,
+      ],
+      [
+        "another tab's logout started before, and Tempo ID refused it after",
+        [1, 0],
+        [1, 1],
+        false,
+      ],
+      [
+        "another tab's logout started before, and one more since",
+        [1, 0],
+        [2, 0],
+        true,
+      ],
+      [
+        'two logouts of other tabs started, and Tempo ID refused one',
+        [0, 0],
+        [2, 1],
+        true,
+      ],
+    ] as const
+
+    for (const [name, obtained, current, expected] of cases)
+      test(`returns ${expected} when ${name}`, () => {
+        const result = machines.covered({
+          current: { refused: current[1], remote: current[0] },
+          obtained: { refused: obtained[1], remote: obtained[0] },
         })
 
         expect(result).toBe(expected)
@@ -2364,8 +2432,8 @@ describe('machines.session', () => {
     for (const [name, started, current, expected] of cases)
       test(`returns ${expected} when ${name}`, () => {
         const result = machines.loggedOut({
-          current: context({ logouts: { ended: 0, ...current } }),
-          started: context({ logouts: { ended: 0, ...started } }),
+          current: context({ logouts: { ended: 0, refused: 0, ...current } }),
+          started: context({ logouts: { ended: 0, refused: 0, ...started } }),
         })
 
         expect(result).toBe(expected)
@@ -3174,6 +3242,32 @@ describe('machines.session', () => {
         false,
       ],
       [
+        "the end of another tab's logout on a local store, during a sign-in that started after it",
+        {
+          at: 2,
+          local: true,
+          logout: true,
+          signedIn: 1,
+          signingIn: 3,
+          signOut: false,
+          stored: renewed,
+        },
+        false,
+      ],
+      [
+        "the end of another tab's logout on a local store, after a sign-in that started before it",
+        {
+          at: 2,
+          local: true,
+          logout: true,
+          signedIn: 1,
+          signingIn: 1,
+          signOut: false,
+          stored: renewed,
+        },
+        true,
+      ],
+      [
         "the end of another tab's logout on a local store, from a message without a time",
         {
           local: true,
@@ -3212,6 +3306,7 @@ describe('machines.session', () => {
           local: undefined,
           logout: undefined,
           signedIn: 0,
+          signingIn: 0,
           stored: undefined,
           ...options,
         })
@@ -3306,6 +3401,7 @@ describe('machines.session', () => {
     load: () => [{ type: 'load' }],
     'logout.remote': () => [{ type: 'logout.remote' }],
     'logout.remote_end': () => [{ type: 'logout.remote_end' }],
+    'logout.remote_refuse': () => [{ type: 'logout.remote_refuse' }],
     // A logout succeeds only while its run is in progress.
     'logout.succeed': (snapshot) =>
       snapshot.context.logouts.running > 0 ? [{ type: 'logout.succeed' }] : [],
@@ -3439,6 +3535,7 @@ describe('machines.session', () => {
             ...events.load(snapshot),
             ...events['logout.remote'](snapshot),
             ...events['logout.remote_end'](snapshot),
+            ...events['logout.remote_refuse'](snapshot),
             ...events['logout.succeed'](snapshot),
             ...events['logout.unknown'](snapshot),
             ...events['preflight.end'](snapshot),
