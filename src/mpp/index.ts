@@ -1494,14 +1494,17 @@ export function mpp(options: mpp.Options = {}) {
         }
         // The calls of `close` in progress, whose final voucher the access key signs.
         const closing = { count: 0 }
+        // The voucher requests of the manager's streams that it answers. mppx answers one also during
+        // a `close`, so the check refuses its voucher once the access key expires.
+        const answering = { count: 0 }
         const manager = payer(overrides, {
           check: () => {
-            if (closing.count === 0) check()
+            if (closing.count === 0 || answering.count > 0) check()
           },
           // A session manager sends each request through one prover, which mppx reads at each send,
           // so the prover keeps no `retry`, and a streamed body has no copy in memory.
           resend: false,
-        }).session(parameters)
+        }).session(answered(parameters, { answering }))
         // The manager's getters read its own state, so the guard inherits them.
         return Object.create(manager, {
           close: {
@@ -1622,17 +1625,20 @@ export function mpp(options: mpp.Options = {}) {
           await context.session.reload().catch(() => undefined)
           check()
         }
-        // The calls of `close` in progress. Their final voucher signs the amount spent, and the
-        // manager refuses new vouchers while it closes, so the access key signs for them.
+        // The calls of `close` in progress. Their final voucher signs the amount spent, so the access
+        // key signs for them.
         const closing = { count: 0 }
+        // The voucher requests of the manager's streams that it answers. mppx answers one also during
+        // a `close`, so the check refuses its voucher once the session ends.
+        const answering = { count: 0 }
         const manager = payer(overrides, {
           check: () => {
-            if (closing.count === 0) check()
+            if (closing.count === 0 || answering.count > 0) check()
           },
           // A session manager sends each request through one prover, which mppx reads at each send,
           // so the prover keeps no `retry`, and a streamed body has no copy in memory.
           resend: false,
-        }).session(parameters)
+        }).session(answered(parameters, { answering }))
         // The manager keeps its access key, so only a deposit resolves a failure of its channel's
         // open or top-up, which the manager signs again at the next call.
         const funded = <value>(
@@ -2264,6 +2270,93 @@ function messaged(store: Store.Store | undefined) {
   if (typeof document !== 'undefined')
     return typeof BroadcastChannel !== 'undefined'
   return store?.local === true && store.connect !== undefined
+}
+
+/**
+ * Returns `parameters` of a session manager whose WebSocket counts in `answering` each voucher
+ * request of the endpoint while mppx answers it, so the manager's check reads which signatures
+ * answer one. Without a WebSocket implementation, the manager opens no stream, so it returns
+ * `parameters` as they are.
+ */
+function answered(
+  parameters: Parameters<mpp.Payer['session']>[0],
+  options: { answering: { count: number } },
+): Parameters<mpp.Payer['session']>[0] {
+  const { answering } = options
+  const WebSocket = parameters?.webSocket ?? globalThis.WebSocket
+  if (!WebSocket) return parameters
+  const requests = (event: Event) => {
+    const { data } = event as MessageEvent
+    if (typeof data !== 'string') return false
+    try {
+      return (
+        (JSON.parse(data) as { mpp?: unknown } | null)?.mpp ===
+        'payment-need-voucher'
+      )
+    } catch {
+      return false
+    }
+  }
+  // A socket identifies each registration of a listener by the listener and its `capture` flag.
+  const phase = (options: EventListenerOptions | boolean | undefined) =>
+    (typeof options === 'boolean' ? options : options?.capture)
+      ? 'capture'
+      : 'bubble'
+  return {
+    ...parameters,
+    // mppx's `webSocket` option takes a constructor, which it calls with `new`, so a subclass wraps
+    // the listeners of each socket.
+    webSocket: class extends WebSocket {
+      // The wrapper of each function listener of `message`, by its phase. A second addition reuses
+      // it, so the socket runs the listener once, and a removal removes it.
+      readonly #wrappers = {
+        bubble: new WeakMap<EventListener, EventListener>(),
+        capture: new WeakMap<EventListener, EventListener>(),
+      }
+
+      override addEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: AddEventListenerOptions | boolean,
+      ) {
+        if (type !== 'message' || typeof listener !== 'function')
+          return super.addEventListener(type, listener, options)
+        const wrappers = this.#wrappers[phase(options)]
+        const answer = listener as (this: WebSocket, event: Event) => unknown
+        const done = () => {
+          answering.count -= 1
+        }
+        const wrapper =
+          wrappers.get(listener) ??
+          ((event: Event) => {
+            if (!requests(event)) return answer.call(this, event)
+            answering.count += 1
+            // mppx answers a voucher request in an async listener, which signs before it settles.
+            try {
+              void Promise.resolve(answer.call(this, event)).then(done, done)
+            } catch (error) {
+              done()
+              throw error
+            }
+          })
+        wrappers.set(listener, wrapper)
+
+        return super.addEventListener(type, wrapper, options)
+      }
+
+      override removeEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: EventListenerOptions | boolean,
+      ) {
+        const wrapper =
+          type === 'message' && typeof listener === 'function'
+            ? this.#wrappers[phase(options)].get(listener)
+            : undefined
+        return super.removeEventListener(type, wrapper ?? listener, options)
+      }
+    },
+  }
 }
 
 /**
