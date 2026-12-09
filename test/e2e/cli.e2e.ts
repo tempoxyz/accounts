@@ -287,9 +287,10 @@ test.describe('cli', () => {
       await test.step('lists the device of the sign-in for the access key of the connection', async () => {
         const connection = await cli.run({ args: ['connection'] })
 
+        // The connection holds the access key of the sign-in beside keys of its own, with no device.
         expect(connection.outcome).toEqual({
           state: 'fulfilled',
-          value: ['Build server'],
+          value: expect.arrayContaining(['Build server']),
         })
         await terminal('connection')
       })
