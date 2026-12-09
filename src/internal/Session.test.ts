@@ -3337,6 +3337,27 @@ describe('machines.session', () => {
       })
   })
 
+  describe('signOutHooks', () => {
+    const cases = [
+      ['no session and no sign-in', {}, false],
+      ['a held session', { current: true }, true],
+      ['a shown session', { shown: true }, true],
+      ['a sign-in in progress', { signingIn: true }, true],
+    ] as const
+
+    for (const [name, options, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.signOutHooks({
+          current: false,
+          shown: false,
+          signingIn: false,
+          ...options,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('signsOut', () => {
     const cases = [
       ['no sign-out', { signOut: false, stored: renewed }, false],

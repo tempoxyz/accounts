@@ -347,6 +347,82 @@ test.describe('cli', () => {
         await terminal('signed out')
       })
     })
+
+    test('stops the polls of a sign-in at the sign-out of another instance of the program, which holds the session', async ({
+      capture,
+      cli,
+      code,
+      email,
+      page,
+      terminal,
+    }) => {
+      await enter(page, { capture, cli, code, email, terminal })
+      // The instance of the sign-in reads no session. A second instance reads the one of the file.
+      const login = cli.start({
+        args: ['login', '--polls', '--sign-out-other'],
+      })
+
+      await test.step('polls Tempo ID while no user approves the code', async () => {
+        await login.line({ pattern: /^Poll 2\.$/ })
+
+        await terminal('polls')
+      })
+
+      await test.step('signs out in the other instance, which rejects the sign-in and sends no further poll', async () => {
+        const sent = polls(login)
+        login.write({ text: 'sign out' })
+        // The exit proves the end of the polls, as for a sign-out of the instance of the sign-in.
+        const result = await login.result
+
+        expect(result.outcome).toMatchObject({
+          state: 'rejected',
+          value: { name: 'Accounts.SupersededError' },
+        })
+        expect(polls(login)).toBeLessThanOrEqual(sent + 1)
+        const whoami = await cli.run({ args: ['whoami'] })
+        expect(whoami.outcome).toMatchObject(signedOut)
+        await terminal('signed out')
+      })
+    })
+
+    test('runs no afterSignOut for a sign-in that the app aborted, at a later sign-out of another instance', async ({
+      capture,
+      cli,
+      code,
+      email,
+      page,
+      terminal,
+    }) => {
+      await enter(page, { capture, cli, code, email, terminal })
+      const login = cli.start({
+        args: ['login', '--abort', '--hooks', '--polls', '--sign-out-other'],
+      })
+
+      await test.step('aborts the sign-in while it polls', async () => {
+        await login.line({ pattern: /^Poll 1\.$/ })
+        login.write({ text: 'abort' })
+        await login.line({ pattern: /^Aborted\.$/ })
+
+        await terminal('aborted')
+      })
+
+      await test.step('signs out in the other instance, which runs the hooks of the instances with a session only', async () => {
+        login.write({ text: 'sign out' })
+        const result = await login.result
+
+        expect(result.outcome).toMatchObject({
+          state: 'rejected',
+          value: { message: 'The app aborted the sign-in.' },
+        })
+        expect(
+          login.lines.filter((line) => line.startsWith('Hook ')).toSorted(),
+        ).toEqual([
+          'Hook afterSignOut of other.',
+          'Hook afterSignOut of witness.',
+        ])
+        await terminal('signed out')
+      })
+    })
   })
 
   test.describe('session', () => {
