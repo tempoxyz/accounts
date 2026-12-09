@@ -299,15 +299,30 @@ export async function runAuthorize(
   // Another tab's sign-in takes no lock here, so the store is read again. A sign-in there of another
   // user overtakes this authorization, as one in this instance does. Another tab's restore of the
   // same user does not.
+  // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
+  // session that the reload adopts in place of its result, so the adoption runs the plugins'
+  // `afterSignIn` hooks, as the commit would. A call with a challenge always commits its result,
+  // whose `challengeSignature` the app verifies.
+  const keeps = !session.accessKey && parameters.challenge === undefined
   const latest = change.overtaken()
     ? undefined
-    : await context.session.reload().catch(() => undefined)
-  if (
-    latest &&
-    latest !== held &&
-    Session.subject(latest) !== Session.subject(session)
-  )
-    throw new SupersededError()
+    : await context.session.reload({ hooks: keeps }).catch(() => undefined)
+  if (latest && latest !== held) {
+    if (Session.subject(latest) !== Session.subject(session))
+      throw new SupersededError()
+    // The result keeps the same user's session that another context saved with an access key
+    // during the call, such as another tab's sign-in, only for the account that the call names,
+    // or that the result holds.
+    const wanted = parameters.account ?? session.account?.address
+    const kept = latest.accessKey?.account ?? latest.account?.address
+    if (
+      keeps &&
+      Session.tempoId(latest) &&
+      latest.accessKey &&
+      (wanted === undefined || (!!kept && Address.isEqual(kept, wanted)))
+    )
+      return { ...latest, upgradeAvailable: result.upgradeAvailable }
+  }
   const committed = InternalSession.machines.authorized(session, {
     held,
     latest,

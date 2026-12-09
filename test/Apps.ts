@@ -173,6 +173,7 @@ export const web = {
     openCallback: '/open/callback/',
     popup: '/popup/',
     redirect: '/redirect/',
+    send: '/send/',
     severed: '/severed/',
     wagmi: '/wagmi/',
   },

@@ -1528,14 +1528,12 @@ describe('fetch', () => {
     // Another process on the shared store signs the user in again under the same session ID while
     // this process's refresh is in flight. The token endpoint then drops the connection, so the
     // refresh receives no response.
-    const other = Accounts.create({
-      ...options,
-      plugins: [backend({ store })],
-      url: 'http://127.0.0.1:9',
-    })
+    const create = (url: string) =>
+      Accounts.create({ ...options, plugins: [backend({ store })], url })
+    let other: ReturnType<typeof create> | undefined
     let id = ''
     const server = Http.createServer((request) => {
-      void other.backend
+      void other!.backend
         .save({
           id,
           session: Session.from({
@@ -1552,11 +1550,9 @@ describe('fetch', () => {
       () => new Promise<void>((resolve) => server.close(() => resolve())),
     )
     const { port } = server.address() as { port: number }
-    const accounts = Accounts.create({
-      ...options,
-      plugins: [backend({ store })],
-      url: `http://127.0.0.1:${port}`,
-    })
+    // Both processes run one deployment, at one Tempo ID `url`.
+    const accounts = create(`http://127.0.0.1:${port}`)
+    other = create(`http://127.0.0.1:${port}`)
     ;({ id } = await accounts.backend.save({
       session: Session.from({
         ...session(),
@@ -1684,6 +1680,96 @@ describe('fetch', () => {
     expect(await accounts.backend.get({ id })).toMatchInlineSnapshot(
       `undefined`,
     )
+  })
+
+  test('POST /logout ends each sign-in in progress, so its callback signs nobody in, and the session that its callback stored ends', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
+    )
+    const state = new URL(login.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const pending = login.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith(BackendCookie.pendingPrefix))!
+      .split('=')[0]!
+      .slice(BackendCookie.pendingPrefix.length)
+    // A callback that the sign-out overtakes stores its session under the ID of the sign-in.
+    await accounts.backend.save({ id: pending, session: session() })
+
+    const logout = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: {
+          cookie: `${cookies(login)}; __Host-tempo-id.sid=${id}`,
+          origin,
+        },
+        method: 'POST',
+      }),
+    )
+    const callback = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/callback?code=code&state=${state}`, {
+        headers: { cookie: cookies(login, logout) },
+      }),
+    )
+
+    expect(logout.headers.getSetCookie().map(masked)).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+        "__Host-tempo-id.pending.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.pending=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.return=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+      ]
+    `)
+    expect(await accounts.backend.get({ id: pending })).toMatchInlineSnapshot(
+      `undefined`,
+    )
+    expect(
+      `${callback.status} ${callback.headers.get('location')}`,
+    ).toMatchInlineSnapshot(`"200 null"`)
+  })
+
+  test('POST /logout answers 503, and deletes the cookies, when the end of the session that a sign-in in progress stored fails', async () => {
+    const accounts = instance()
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
+    )
+    const pending = login.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith(BackendCookie.pendingPrefix))!
+      .split('=')[0]!
+      .slice(BackendCookie.pendingPrefix.length)
+    // A callback that the sign-out overtakes stores its session under the ID of the sign-in. Its
+    // revocation fails, since nothing listens at the URL of Tempo ID.
+    await accounts.backend.save({
+      id: pending,
+      session: Session.from({ ...session(), refreshToken: 'refresh-token' }),
+    })
+
+    const logout = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: { cookie: cookies(login), origin },
+        method: 'POST',
+      }),
+    )
+
+    expect(logout.status).toMatchInlineSnapshot(`503`)
+    expect(logout.headers.getSetCookie().map(masked)).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+        "__Host-tempo-id.pending.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.pending=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.return=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+      ]
+    `)
+    expect(
+      Boolean(await accounts.backend.get({ id: pending })),
+    ).toMatchInlineSnapshot(`true`)
   })
 
   test('POST /backchannel-logout answers 400 for a body without a logout token, and for a token that does not verify, and keeps the session', async () => {
@@ -2486,6 +2572,53 @@ describe('fetch with siwe', () => {
       expect(page.headers.get('access-control-allow-origin')).toBe(origin)
       expect(logout.status).toBe(204)
       expect(ended).toBeUndefined()
+    })
+
+    test("POST /logout refuses the plugin's origin for a request with the cookie and a bearer token, keeps the cookie's session, and ends it from the routes' own origin", async () => {
+      const accounts = tokenInstance()
+      const { id } = await accounts.backend.save({ session: session() })
+      const logout = (from: string) =>
+        accounts.handler.fetch(
+          new Request(`${api}/accounts/auth/logout`, {
+            headers: {
+              authorization: `Bearer ${'A'.repeat(43)}`,
+              cookie: `__Host-tempo-id.sid=${id}`,
+              origin: from,
+            },
+            method: 'POST',
+          }),
+        )
+
+      const page = await logout(origin)
+      const kept = Boolean(await accounts.backend.get({ id }))
+      const own = await logout(api)
+      const ended = await accounts.backend.get({ id })
+
+      expect({
+        kept,
+        page: page.status,
+        set: page.headers.getSetCookie(),
+      }).toMatchInlineSnapshot(`
+        {
+          "kept": true,
+          "page": 403,
+          "set": [],
+        }
+      `)
+      expect({
+        ended,
+        own: own.status,
+        set: own.headers.getSetCookie(),
+      }).toMatchInlineSnapshot(`
+        {
+          "ended": undefined,
+          "own": 204,
+          "set": [
+            "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+            "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+          ],
+        }
+      `)
     })
 
     test("refuses another origin, a body without the challenge's id, a spent id, and a bearer token of a Tempo ID session", async () => {

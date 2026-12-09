@@ -23,6 +23,12 @@ The scripts run Vite, which reads `vite.config.ts`. The demos import `viem/tempo
 
 Through a proxy that names another host, the dev server responds with an error. Serve the build with `pnpm --dir site preview` there.
 
+If the proxy ends TLS, the Worker receives each request at an `http:` URL. A route whose client ID is the request's origin, such as the one of the Verify ID tokens demo, then refuses each token of the page. Give Wrangler the page's host and protocol, so the Worker receives the page's origin:
+
+```sh
+pnpm --dir site preview --local-upstream <host> --upstream-protocol https
+```
+
 ## Deployment
 
 `.github/workflows/site.yml` deploys the Worker `accounts-site` to the production Cloudflare account. No job holds a long-lived Cloudflare token.

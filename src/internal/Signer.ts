@@ -5,6 +5,7 @@
  * @module
  */
 import { Address } from 'ox'
+import { AccountConfig } from 'ox/tempo'
 import {
   type LocalAccount,
   type SignableMessage,
@@ -217,14 +218,18 @@ function ownerSigners(
     return { signMessage: required, signTypedData: required }
   }
   if (configuration) {
-    // Only the user's own passkeys sign, and together they must reach the threshold.
+    // Only the user's own passkeys sign, and the heaviest of them that one signature holds must
+    // reach the threshold.
     const weight = configuration.owners
       .filter((owner) =>
         account.owners.some((signer) =>
           Address.isEqual(signer.address, owner.owner),
         ),
       )
-      .reduce((total, owner) => total + Number(owner.weight), 0)
+      .map((owner) => Number(owner.weight))
+      .sort((a, b) => b - a)
+      .slice(0, AccountConfig.maxSignatures)
+      .reduce((total, weight) => total + weight, 0)
     if (weight < Number(configuration.threshold)) return undefined
     return {
       signMessage: (parameters) => account.signMessage(parameters),

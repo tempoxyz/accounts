@@ -6,6 +6,7 @@ import * as Accounts from '../Accounts.js'
 import type * as PasskeyActions from '../actions/passkey.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 
@@ -254,8 +255,8 @@ export function passkey(options: passkey.Options = {}) {
          *   - `foreign_account`: The app's realms do not reach the new passkey's account, after the
          *     store.
          *   - `code: 'server_error'`, without a `reason`, after the store: Tempo ID returned no
-         *     authorization, or one for another account, whose refresh token the call revokes.
-         *     Sign in with the new passkey.
+         *     authorization, or one for another account or for another access key, whose refresh
+         *     token the call revokes. Sign in with the new passkey.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. If the last request receives no response, Tempo
          *   ID can hold the passkey, so the authenticator keeps it.
@@ -271,6 +272,12 @@ export function passkey(options: passkey.Options = {}) {
          *   and the authenticator drops the new passkey. With `accessKey`, a sign-out that completes
          *   after the proof's assertion also throws it. Tempo ID then holds the passkey, and the call
          *   revokes the new tokens, so the user can sign in with the new passkey.
+         * @throws {Store.InvalidFileError} With `accessKey`, before any request, when the
+         *   `Store.file` file holds no valid JSON object. Remove the file, and sign in again.
+         * @throws {Error} With `accessKey`, before any request, with the store's error, when the
+         *   read of the store fails, such as for a database that does not respond. The store also
+         *   holds the session, so its save would fail after the creation prompt. A stored chain
+         *   selection that throws `Store.InvalidValueError` keeps the configured chain instead.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -306,11 +313,15 @@ export function passkey(options: passkey.Options = {}) {
           // The access key names the instance's chain, so the stored selection loads beside the read
           // of the mark. A failed read keeps the chain. The change starts before both reads, so a
           // sign-out that completes during a read or a prompt overtakes the registration.
-          const loading = context.chain.load().catch(() => undefined)
+          const reading = context.chain.load().then(
+            () => undefined,
+            (error: unknown) => ({ error }),
+          )
+          const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
-          const [signedOut] = await Promise.all([
+          const [signedOut, read] = await Promise.all([
             context.session.signedOut(),
-            loading,
+            reading,
           ])
           if (signedOut)
             throw new Accounts.RequestError({
@@ -353,6 +364,14 @@ export function passkey(options: passkey.Options = {}) {
               superseded,
             )) as passkey.register.ReturnType<parameters>
 
+          // The store also holds the session, so after a failed read its save fails too, and the
+          // registration rejects before the creation prompt. An entry that holds no valid value
+          // fails its own read only, and keeps the chain. The registration sent nothing, so the error
+          // ends no session, whatever it is.
+          if (read && !(read.error instanceof StoreValue.InvalidValueError)) {
+            if (change.overtaken()) throw new Accounts.SupersededError()
+            throw read.error
+          }
           const result = await PasskeyActions.register(config, {
             ...rest,
             accessKey,
@@ -380,8 +399,8 @@ export function passkey(options: passkey.Options = {}) {
          * `switchChain` selected, also in another instance on the same store, once that selection
          * loads. The handle's `signIn` starts the
          * ceremony without a request, except as below, and sets the instance's session as
-         * `passkey.signIn` does. Never throws. If Tempo ID refuses the options request, the handle's
-         * next `signIn` within 4 minutes, on the same chain, throws that refusal without a request.
+         * `passkey.signIn` does. Never throws. If Tempo ID refuses the options request, each `signIn`
+         * of the handle within 4 minutes, on the same chain, throws that refusal without a request.
          * Create a new handle when `accessKey` changes. If the signed-in user changes, or a
          * `signOut` completes here or in another tab, after the options request, the handle's next
          * `signIn` requests options of its own before the ceremony. Their `select` defaults as
@@ -390,7 +409,9 @@ export function passkey(options: passkey.Options = {}) {
          * handle's next `signIn` also requests options on that chain. Prepare a new handle after a
          * `signOut` or `switchChain` to keep that request out of the gesture. A `signIn` during
          * the passkey prompt of the handle's sign-in, such as at a double click, returns that
-         * sign-in's promise, with no request or prompt of its own.
+         * sign-in's promise, with no request or prompt of its own. If the read of the store fails,
+         * such as for a `Store.file` file that holds no valid JSON, the handle's `signIn` throws
+         * the store's error before any request or prompt, as `passkey.signIn` does.
          *
          * @example
          * ```ts
@@ -506,12 +527,26 @@ export function passkey(options: passkey.Options = {}) {
             signIn() {
               if (running) return running
               const current = (async (): Promise<passkey.signIn.ReturnType> => {
-                // The prepared request and the session change bind to the same chain at the start
-                // of sign-in. Until the stored selection loads, both wait on it.
-                const next = chain === undefined ? undefined : config.chainId
-                const change = context.session.change(
-                  next === undefined ? { loading: loaded } : { chainId: next },
+                // The store also holds the session, so after a failed read its save fails too, and
+                // the sign-in rejects before the passkey prompt. A read that succeeded settles at
+                // once. A failed read reads the store again, which can select another chain.
+                const reading = context.chain.load().then(
+                  () => undefined,
+                  (error: unknown) => ({ error }),
                 )
+                // The change starts at the call, so a sign-out during the read supersedes the
+                // sign-in. It binds to the chain once the read settles, as the prepared request does.
+                const change = context.session.change({ loading: reading })
+                const read = await reading
+                // The sign-in sent nothing, so a sign-out during the read, or the error of a failed
+                // read, ends no session, and the handle requests no new options.
+                if (change.overtaken()) throw new Accounts.SupersededError()
+                if (
+                  read &&
+                  !(read.error instanceof StoreValue.InvalidValueError)
+                )
+                  throw read.error
+                const next = chain === undefined ? undefined : config.chainId
                 if (prepared.stale(next))
                   // The realms read of the handle answered already, so the new options need none.
                   prepared = request(prepared.available, next)
@@ -589,6 +624,9 @@ export function passkey(options: passkey.Options = {}) {
          *     name one call on a target, or `spenders` or a scope's `recipients` hold the zero
          *     address or a repeated address. The call throws before the request that carries the
          *     access key.
+         *   - `scope_without_limit` with status 0: An `accessKey.scopes` entry names a token that
+         *     Tempo ID lists, such as pathUSD, which `accessKey.limits` leaves out. The call throws
+         *     before the request that carries the access key.
          *   - `expiry_exceeds_maximum`, `limit_exceeds_maximum`: The access key exceeds the
          *     headless
          *     [ceiling](https://github.com/tempoxyz/id/blob/main/docs/errors.md#headless-ceiling).
@@ -601,6 +639,10 @@ export function passkey(options: passkey.Options = {}) {
          * @throws {Accounts.RequestError} With `invalid_field`, `rate_limited`,
          *   `upstream_unavailable`, or `unexpected`, when a field is missing or malformed, such as
          *   a padded `credentialId`, or a retry later may succeed.
+         * @throws {Accounts.RequestError} With `server_error` and `status` 200, when the response
+         *   holds a key authorization of another access key, or whose key ID is no address. The
+         *   user is signed in, and `signedIn` is `true`: the call revokes the refresh token of its
+         *   authorization, saves no new session, and empties the current one.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. Before the sign-in verifies, `signedIn` is
          *   `false` and the session does not change.
@@ -615,6 +657,12 @@ export function passkey(options: passkey.Options = {}) {
          *   the passkey prompt, the call shows no prompt. If it completes during the prompt, the
          *   call sends no assertion. A sign-in that starts before a sign-out empties the
          *   session sends no request, and throws it once the session empties.
+         * @throws {Store.InvalidFileError} Before any request, when the `Store.file` file holds no
+         *   valid JSON object. Remove the file, and sign in again.
+         * @throws {Error} Before any request, with the store's error, when the read of the store
+         *   fails, such as for a database that does not respond. The store also holds the session,
+         *   so its save would fail after the passkey prompt. A stored chain selection that throws
+         *   `Store.InvalidValueError` keeps the configured chain instead.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -641,14 +689,20 @@ export function passkey(options: passkey.Options = {}) {
                   name: 'AbortError',
                 })
           if (signal?.aborted) throw reason()
-          // The request names the instance's chain, so the stored selection loads first. A failed
-          // read keeps the chain. The change starts first, so a sign-out that starts during a read
-          // supersedes the sign-in.
+          // The request names the instance's chain, so the stored selection loads first. The store
+          // also holds the session, so after a failed read its save fails too, and the sign-in
+          // rejects before the passkey prompt. An entry that holds no valid value fails its own read
+          // only, and keeps the chain. The change starts first, so a sign-out that starts during a
+          // read supersedes the sign-in.
           //
           // The action module loads beside the chain read, while the sign-out mark read runs beside
           // access-key creation. An abort before the options request throws its reason and sends no
           // request.
-          const loading = context.chain.load().catch(() => undefined)
+          const reading = context.chain.load().then(
+            () => undefined,
+            (error: unknown) => ({ error }),
+          )
+          const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
           // A sign-out that has not emptied the session yet overtakes the sign-in once it does, so the
           // sign-in waits for that beside the read of the chain, and sends no options request in vain.
@@ -661,9 +715,14 @@ export function passkey(options: passkey.Options = {}) {
           const importing = import('../actions/passkey.js')
           // An abort during the chain read leaves `importing` unawaited, so swallow its rejection.
           void importing.catch(() => undefined)
-          await loading
+          const read = await reading
           // An abort during the chain read rejects once the read settles, before the module loads.
           if (signal?.aborted) throw reason()
+          // The sign-in sent nothing, so the error ends no session, whatever it is.
+          if (read && !(read.error instanceof StoreValue.InvalidValueError)) {
+            if (change.overtaken()) throw new Accounts.SupersededError()
+            throw read.error
+          }
           // An abort during the wait rejects at once with its reason. The wait removes its listener
           // once it settles, so a long-lived signal keeps none.
           const emptied = await (signal

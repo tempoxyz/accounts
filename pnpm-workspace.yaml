@@ -269,12 +269,13 @@ overrides:
   'example-web>typescript': 'catalog:'
   'example-web>viem': 'catalog:'
   'example-web>vite': 'catalog:examples'
-  # mermaid 11 pins katex 0.16, which GHSA-238p-pmpm-9mq7 affects.
+  # mermaid 11 pins dompurify 3.4.17, and katex 0.16, which GHSA-238p-pmpm-9mq7 affects.
+  mermaid>dompurify: 3.5.1
   mermaid>katex: 0.18.10
   # oxfmt 0.51, which zile pins, depends on tinypool 2.1.0, which GHSA-85c8-ppgw-ccpr affects.
   oxfmt>tinypool: 2.2.0
-  # prool pins tar 7.2.0, which GHSA-23hp-3jrh-7fpw affects.
-  prool>tar: 7.5.22
+  # prool pins tar 7.2.0, which GHSA-23hp-3jrh-7fpw affects. prool does not import tar.
+  prool>tar: 8.1.5
   # remark-mdx-frontmatter 5, which Vocs pins, depends on toml 3, which GHSA-h895-cgqg-jf52 and five
   # more advisories affect.
   remark-mdx-frontmatter>toml: 5.0.1
@@ -289,11 +290,13 @@ overrides:
   body-parser@>=2.0.0 <2.4.0: 2.4.0
   postal-mime@>=3.0.0 <4.0.8: 4.0.8
   esbuild@<0.25.0: 0.25.12
+  node-forge@<1.4.4: 1.4.4
+  terser@>=5.0.0 <5.51.3: 5.51.4
   uuid@<11.1.1: 11.1.1
   # Expo 57 (@expo/cli, config, fingerprint) pins glob 13 and minimatch 10, and archiver 7 (testcontainers)
   # pins glob 10 and minimatch 5, which GHSA-3g3m-2fjr-6pw4 and GHSA-g3hv-75wg-m249 affect.
-  glob@>=9.0.0 <14.0.2: 14.0.3
-  minimatch@>=5.0.0 <11.0.1: 11.0.3
+  glob@>=9.0.0 <14.0.6: 14.0.7
+  minimatch@>=5.0.0 <11.0.8: 11.0.10
   'hono@<4.13.16': 4.13.16
   '@hono/node-server@<2.1.6': 2.1.6
 

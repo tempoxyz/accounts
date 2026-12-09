@@ -89,11 +89,12 @@ export type Policy = {
 export const external = process.env.TEMPO_ID_URL || undefined
 
 /**
- * The image: `TEMPO_ID_IMAGE`, or the image of tempoxyz/id#1449, whose sign-in creates only passkey
- * accounts.
+ * The image: `TEMPO_ID_IMAGE`, or the id-dev image of the head of tempoxyz/id#1449, whose sign-in
+ * creates only passkey accounts.
  */
 export const image =
-  process.env.TEMPO_ID_IMAGE || 'ghcr.io/tempoxyz/id-dev:pr-1449'
+  process.env.TEMPO_ID_IMAGE ||
+  'ghcr.io/tempoxyz/id-dev:f8346219df39df6dfb9450d47a9515929c5c32a3'
 
 /** The port that the container serves on, and publishes on the host. */
 export const port = 8787

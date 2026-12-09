@@ -19,6 +19,7 @@ import type { dialog, Handoff } from '../plugins/dialog.js'
 import * as Session from '../Session.js'
 import * as Api from './Api.js'
 import type * as Funding from './Funding.js'
+import * as Mount from './Mount.js'
 import * as PopupWindow from './PopupWindow.js'
 import * as SignIn from './SignIn.js'
 
@@ -644,10 +645,10 @@ export function plugin(): Dialog {
       void context.session.reload().then(
         async (session) => {
           if (session && !Session.expired(session)) return
-          // The page starts its mount authorization as it renders, after this read, so the chunk
-          // waits for the page first, as the loaded `dialog` plugin does.
-          await rendered()
-          await context.session.settled()
+          // The page starts its mount authorization as it renders, after this read, and can start
+          // it after a read of its own, so the chunk waits for the page and for its reads first, as
+          // the loaded `dialog` plugin does.
+          await Mount.settled(context.session)
           // Without an authorization, the instance can keep the expired session, which shows a
           // sign-in.
           const current = context.session.get()
@@ -799,6 +800,21 @@ function needsFullValidation(accessKey: Permissions) {
     accessKey.scopes.some(
       (scope) =>
         typeof scope.selector === 'string' && !scope.selector.startsWith('0x'),
+    )
+  )
+    return true
+  // `Request.permissions` refuses a scope on a listed token that the limits leave out, and only the
+  // loaded chunk holds the token list.
+  const limits = accessKey.limits
+  if (
+    limits &&
+    Array.isArray(accessKey.scopes) &&
+    accessKey.scopes.some(
+      (scope) =>
+        Address.validate(scope.address, { strict: false }) &&
+        !limits.some(
+          (entry) => entry.token.toLowerCase() === scope.address.toLowerCase(),
+        ),
     )
   )
     return true
@@ -967,22 +983,6 @@ function validPermissions(accessKey: Permissions) {
     }
   }
   return true
-}
-
-/**
- * Resolves once the page finishes its load and its main thread is idle (within 1 second), so an
- * authorization that runs at mount starts before the default dialog loads its chunk.
- */
-async function rendered() {
-  if (document.readyState !== 'complete')
-    await new Promise((resolve) =>
-      window.addEventListener('load', resolve, { once: true }),
-    )
-  await new Promise<void>((resolve) => {
-    if (typeof requestIdleCallback === 'function')
-      requestIdleCallback(() => resolve(), { timeout: 1_000 })
-    else setTimeout(resolve, 0)
-  })
 }
 
 /**

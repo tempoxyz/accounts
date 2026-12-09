@@ -674,6 +674,36 @@ describe('raise', () => {
     `)
   })
 
+  test('raises the limit by a spend above a whole limit below the fee allowance and the allowance that the whole limit lacks, whose token pays the fee', () => {
+    expect(
+      Retry.raise(spend, {
+        band: true,
+        limits: [{ limit: 40_000n, token: pathUsd }],
+        within: false,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 2060000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('raises the limit by a spend above a whole limit that holds the fee allowance', () => {
+    expect(
+      Retry.raise(spend, {
+        band: true,
+        limits: [{ limit: 1_000_000n, token: pathUsd }],
+        within: false,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 2000000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
   test('raises the limit by the fee allowance for a spend whose fee takes it above the whole limit', () => {
     expect(Retry.raise(spend, { band: true, within: true }))
       .toMatchInlineSnapshot(`

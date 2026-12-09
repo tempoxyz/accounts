@@ -957,9 +957,13 @@ test.describe('useSession', () => {
       await expect(page.locator('#history')).toHaveText('pending signedIn')
       await expect(page.locator('#email')).toHaveText(email)
       const second = (await Playwright.run(page, { name: 'Session' })).value
-      // Only the passkey signs an access key, and a mount runs no prompt.
-      expect(second).toMatchObject({ email, key: null })
-      expect(first.key.account).toMatch(/^0x/)
+      // Only the passkey signs an access key, and a mount runs no prompt. The session still holds
+      // the account that Tempo ID selects for the user.
+      expect(second).toMatchObject({
+        account: first.key.account,
+        email,
+        key: null,
+      })
       await capture('second app')
     })
   })

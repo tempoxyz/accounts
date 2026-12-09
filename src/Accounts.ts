@@ -887,6 +887,9 @@ export type Accounts<
      *   - `duplicate_scope` or `invalid_recipients` with status 0: Two `accessKey.scopes` name
      *     one call on a target, or `spenders` or a scope's `recipients` hold the zero address or
      *     a repeated address. The call throws before any request, also without a Tempo ID session.
+     *   - `scope_without_limit` with status 0: An `accessKey.scopes` entry names a token that
+     *     Tempo ID lists, such as pathUSD, which `accessKey.limits` leaves out. The call throws
+     *     before any request, also without a Tempo ID session.
      *   - `expiry_exceeds_maximum`, `limit_exceeds_maximum`: The access key exceeds the headless
      *     [ceiling](https://github.com/tempoxyz/id/blob/main/docs/errors.md#headless-ceiling). An
      *     app with `tempo-id:sign` has no ceiling.
@@ -1989,9 +1992,11 @@ export declare namespace from {
  * @throws {Error} For a plugin whose `id` is a member of every instance: `account`, `authorize`,
  *   `chain`, `config`, `connection`, `connections`, `handler`, `session`, `signOut`, or
  *   `switchChain`.
+ * @throws {Error} For a `handler.basePath` that does not start with `/`, or changes when a URL
+ *   parses it.
  * @throws {Error} With `connections.metadata`, for `clientAssertion`, `clientId`, or
  *   `clientSecret`, for a `connections.resource` with a query or a fragment, and for a `basePath`
- *   that does not start with `/` or sits inside `/.well-known/oauth-protected-resource`.
+ *   that sits inside `/.well-known/oauth-protected-resource`.
  * @throws {Error} For `handler.relay` without the `relay` plugin in `plugins`.
  *
  * @example
@@ -2061,6 +2066,18 @@ export function create<
     throw new TypeError(
       "Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as `dpop({ store: Store.file() })` for a `cli:` client ID.",
     )
+  // The router compares each request's parsed `pathname` with paths that join `basePath` as text.
+  // A `basePath` without a leading `/` would join the host. A `basePath` that parsing changes,
+  // such as one with a `..` segment, would match no request.
+  const base = (handlerOptions.basePath ?? Handler.basePath).replace(/\/+$/, '')
+  if (base && !base.startsWith('/'))
+    throw new Error(
+      `Invalid \`handler.basePath\`: ${base} does not start with /. Use a \`basePath\` that starts with /, such as /api.`,
+    )
+  if (new URL(`http://localhost${base}/`).pathname !== `${base}/`)
+    throw new Error(
+      `Invalid \`handler.basePath\`: ${base} changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.`,
+    )
   // An API that Tempo ID discovers authenticates as the app of the document that the handler
   // serves, with the document's key. The signer loads at its first call, so a page's bundle holds
   // no signing code.
@@ -2078,18 +2095,10 @@ export function create<
         `Invalid \`connections.resource\`: ${connectionsOptions.resource} holds a query or a fragment, which Tempo ID discovers no resource with. Remove them.`,
       )
     const resource = new URL(connectionsOptions.resource)
-    // The paths join the origin as text, so a `basePath` without a leading `/` would join the
-    // host. A `basePath` inside the metadata's path would share a path with the metadata.
-    const base = (handlerOptions.basePath ?? Handler.basePath).replace(
-      /\/+$/,
-      '',
-    )
-    if (
-      (base && !base.startsWith('/')) ||
-      `${base}/`.startsWith('/.well-known/oauth-protected-resource/')
-    )
+    // A `basePath` inside the metadata's path would share a path with the metadata.
+    if (`${base}/`.startsWith('/.well-known/oauth-protected-resource/'))
       throw new Error(
-        `Invalid \`handler.basePath\`: ${base} does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.`,
+        `Invalid \`handler.basePath\`: ${base} sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.`,
       )
     merged.clientId = `${resource.origin}${base}/client.json`
     // Tempo ID accepts only its issuer as the audience, so an instance that reaches it at another
@@ -2417,6 +2426,7 @@ export function create<
       configured: chain.configured,
       get: chain.get,
       load: chain.load,
+      stored: chain.stored,
       subscribe: chain.subscribe,
     },
     challenge() {
@@ -2444,6 +2454,7 @@ export function create<
         return loaded
       },
       name,
+      reads: session.reads,
       // A refresh after a refusal joins a refresh in progress, and `session.accessToken` joins it,
       // so the tokens rotate once. If the joined refresh resolves with the refused refresh token,
       // such as a margin refresh that returned stored tokens or a refresh that committed them
@@ -4380,10 +4391,10 @@ export function create<
     if (!keeps(session.get())) return
     void session
       .exclusive(async (hold) => {
-        const [latest, stored] = await Promise.all([
-          session.reload(),
-          chain.stored(),
-        ])
+        const [, stored] = await Promise.all([session.reload(), chain.stored()])
+        // A sign-out can end the session after the reload, while the stored chain reads, so the
+        // checks read the session that the instance holds now, with no await before the change.
+        const latest = session.get()
         // A guest session holds its own account, which no read replaces.
         if (!latest || Session.guest(latest) || !keeps(latest)) return
         if (stored !== chainId) return

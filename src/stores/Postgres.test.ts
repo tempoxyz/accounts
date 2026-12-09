@@ -90,6 +90,56 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: an update with an expiry sweeps the expired rows beside its write', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // Each query records the queries in flight when it starts, so sequential queries record 0.
+    const queries: string[] = []
+    let inFlight = 0
+    const store = Postgres.create({
+      async query(text, values) {
+        queries.push(`${text.split(' ')[0]} ${inFlight}`)
+        inFlight++
+        try {
+          return await database.query(text, [...values])
+        } finally {
+          inFlight--
+        }
+      },
+    })
+    await store.setItem('expired', 'stale', { expiresAt: Date.now() - 1 })
+    await store.setItem('session', 'old', { expiresAt: Date.now() + 60_000 })
+    queries.length = 0
+
+    await store.update!('session', () => ({
+      expiresAt: Date.now() + 60_000,
+      result: undefined,
+      value: 'new',
+    }))
+
+    expect(queries).toMatchInlineSnapshot(`
+      [
+        "select 0",
+        "delete 0",
+        "update 1",
+      ]
+    `)
+    expect(
+      (
+        await database.query(
+          'select key, value from tempo_id_store order by key',
+        )
+      ).rows,
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "key": "session",
+          "value": ""new"",
+        },
+      ]
+    `)
+  })
+
   test('behavior: a store on a table that exists sends no check before its first query, as the store of each request of a Worker', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())
@@ -365,6 +415,7 @@ describe('Store.postgres', () => {
     expect(queries).toMatchInlineSnapshot(`
       [
         "select value from "tempo_id_store" where",
+        "delete from "tempo_id_store" where expir",
         "insert into "tempo_id_store" (key, value",
         "select value from "tempo_id_store" where",
         "select value from "tempo_id_store" where",

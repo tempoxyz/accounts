@@ -110,8 +110,9 @@ export const query = new URLSearchParams(window.location.search)
 export const url: string = import.meta.env.VITE_TEMPO_ID_URL
 
 /**
- * Returns what a spec reads of `session`: its user, its expiry, and its access key. Each token shows
- * as the first bytes of its SHA-256 hash, so a spec compares tokens, and the proof holds none.
+ * Returns what a spec reads of `session`: its user, its account, its expiry, and its access key.
+ * Each token shows as the first bytes of its SHA-256 hash, so a spec compares tokens, and the proof
+ * holds none.
  */
 export async function describe(session: Session.Session | undefined) {
   if (!session) return null
@@ -121,6 +122,7 @@ export async function describe(session: Session.Session | undefined) {
   ])
   return {
     accessToken,
+    account: session.account?.address ?? null,
     address: session.address ?? null,
     challengeSignature: session.challengeSignature ?? null,
     email: session.user.email,

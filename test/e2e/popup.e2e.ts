@@ -733,6 +733,14 @@ test.describe('popup', () => {
         await Playwright.start(page, {
           name: 'Sign in with duplicate token alias limits',
         })
+        // Only the loaded chunk knows that pathUSD is a listed token, so this sign-in reserves its
+        // popup but replaces no earlier sign-in until the chunk refuses it.
+        const scopeWindow = await Playwright.popup(page, {
+          open: () =>
+            Playwright.start(page, {
+              name: 'Sign in with a scope on pathUSD without its limit',
+            }),
+        })
         await Playwright.start(page, {
           name: 'Sign in aborting during funding read',
         })
@@ -771,6 +779,18 @@ test.describe('popup', () => {
             reason: 'duplicate_limit',
           }),
         })
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in with a scope on pathUSD without its limit',
+          }),
+        ).toEqual({
+          state: 'rejected',
+          value: expect.objectContaining({
+            name: 'Accounts.RequestError',
+            reason: 'scope_without_limit',
+          }),
+        })
+        await expect.poll(() => scopeWindow.isClosed()).toBe(true)
         expect(signInWindow.isClosed()).toBe(false)
         await signInWindow.waitForURL(`${TempoId.url}/**`)
         const closing = signInWindow.waitForEvent('close')
