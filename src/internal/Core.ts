@@ -299,14 +299,20 @@ export async function runAuthorize(
   // user overtakes this authorization, as one in this instance does. Another tab's restore of the
   // same user does not.
   if (!change.overtaken()) {
-    const latest = await context.session.reload().catch(() => undefined)
+    // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
+    // session that the reload adopts in place of its result, so the adoption runs the plugins'
+    // `afterSignIn` hooks, as the commit would. A call with a challenge always commits its result,
+    // whose `challengeSignature` the app verifies.
+    const keeps = !session.accessKey && parameters.challenge === undefined
+    const latest = await context.session
+      .reload({ hooks: keeps })
+      .catch(() => undefined)
     if (latest && latest !== held) {
       if (Session.subject(latest) !== Session.subject(session))
         throw new SupersededError()
-      // A result without an access key, such as for `passkey: 'skip'`, keeps the same user's
-      // session that another context saved with an access key during the call, such as another
-      // tab's sign-in. Adopting it from no session counts as no sign-in, so it overtakes nothing.
-      if (Session.tempoId(latest) && latest.accessKey && !session.accessKey)
+      // The result keeps the same user's session that another context saved with an access key
+      // during the call, such as another tab's sign-in.
+      if (keeps && Session.tempoId(latest) && latest.accessKey)
         return { ...latest, upgradeAvailable: result.upgradeAvailable }
     }
   }

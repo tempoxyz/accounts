@@ -996,7 +996,7 @@ describe('getSession', () => {
 
     await expect.poll(() => signedIn).toEqual(['b'])
   })
-  test("keeps another context's sign-in with an access key that the store saves during a restore whose result holds none, in an instance without a session", async () => {
+  test("keeps another context's sign-in with an access key that the store saves during a restore whose result holds none, in an instance without a session, and runs the plugins' afterSignIn hooks for it", async () => {
     const memory = Store.memory()
     const name =
       'tempo-id:session:["https://id.invalid","tempo-example-web",42431]'
@@ -1018,8 +1018,20 @@ describe('getSession', () => {
       JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
       { pad: false, url: true },
     )}.sig`
+    const hooked: string[] = []
     const accounts = Accounts.create({
       ...options,
+      plugins: [
+        lock(),
+        Plugin.from({
+          hooks: {
+            afterSignIn: (_, session) => {
+              hooked.push(session.accessToken!)
+            },
+          },
+          id: 'hooks',
+        }),
+      ],
       fetch: async (input) => {
         const { pathname } = new URL(String(input))
         if (pathname === '/v1/auth/session')
@@ -1050,14 +1062,19 @@ describe('getSession', () => {
       state: { session?: Session.Any | undefined }
     }
 
+    await expect.poll(() => hooked).toEqual(['other'])
     expect({
       accessKey: session?.accessKey?.account,
       accessToken: session?.accessToken,
+      hooked,
       stored: stored.state.session?.accessToken,
     }).toMatchInlineSnapshot(`
       {
         "accessKey": "0x14791697260E4c9A71f18484C9f997B308e59325",
         "accessToken": "other",
+        "hooked": [
+          "other",
+        ],
         "stored": "other",
       }
     `)
