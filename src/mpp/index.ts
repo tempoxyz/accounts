@@ -520,17 +520,30 @@ export function mpp(options: mpp.Options = {}) {
       // The DPoP nonce of each origin of `identity.scope` that refused a proof with
       // `use_dpop_nonce` (RFC 9449 §9), so each later proof to it holds the current nonce.
       const nonces = new Map<string, string>()
+      // The unpaid DPoP requests of the prover that can go again. mppx resends a refused request once,
+      // so the wrapper below sends one of them again at a `use_dpop_nonce` refusal, as
+      // `session.fetch` does, and the resend of mppx stays for a refusal of the access token.
+      const resends = new WeakSet<Request>()
       // After a `use_dpop_nonce` refusal, each `DPoP-Nonce` header of the API names the nonce of
       // the next proof (RFC 9449 §8.2), also on a success, as `session.fetch` reads it.
       // mppx unwraps a payment-aware fetch, which would pay a 402 with its own signer, so this
       // wrapper unwraps it too, at each request, as it reads `globalThis.fetch`.
       const fetch_identity = scope
-        ? async (input: RequestInfo | URL, init?: RequestInit) => {
+        ? async function identity(
+            input: RequestInfo | URL,
+            init?: RequestInit,
+          ): Promise<Response> {
+            const request = input instanceof Request ? input : undefined
+            // An `init` with headers or a body replaces those of the request, so only a request
+            // without them goes again.
+            const copy =
+              request && resends.has(request) && !init?.body && !init?.headers
+                ? (request.clone() as Request)
+                : undefined
             const response = await unwrap(fetch ?? globalThis.fetch)(
               input,
               init,
             )
-            const request = input instanceof Request ? input : undefined
             const headers = new Headers(init?.headers ?? request?.headers)
             const next = response.headers.get('dpop-nonce')
             if (!next || !proves(headers)) return response
@@ -542,9 +555,24 @@ export function mpp(options: mpp.Options = {}) {
             } catch {
               return response
             }
-            if (nonces.has(origin) || Api.dpopNonce(response))
+            const nonce = Api.dpopNonce(response)
+            if (nonces.has(origin) || nonce !== undefined)
               nonces.set(origin, next)
-            return response
+            const accessToken = headers.get('Authorization')?.split(' ')[1]
+            if (!copy || nonce === undefined || !accessToken) return response
+            // The resend holds a new proof with the nonce, and goes out once, since the copy is no
+            // request that the prover returned.
+            await response.body?.cancel()
+            const resent = new Headers(copy.headers)
+            const tokenHeaders = await Api.tokenHeaders(instance.config, {
+              accessToken,
+              method: copy.method,
+              nonce,
+              url: copy.url,
+            })
+            for (const [key, value] of Object.entries(tokenHeaders))
+              resent.set(key, value)
+            return identity(copy, { ...init, headers: resent })
           }
         : fetch
       instance.session.subscribe((next, before) => {
@@ -910,20 +938,31 @@ export function mpp(options: mpp.Options = {}) {
             })
             if (accessToken === undefined) return request
             const proved = await from(accessToken).prove(request, attempt)
+            if (!proves(proved.headers)) return proved
             // An API that requires a DPoP nonce refuses a proof without it, so a proof to an origin
             // that named one holds it. mppx signs proofs without a nonce.
             const nonce = nonces.get(new URL(request.url).origin)
-            if (nonce === undefined || !proves(proved.headers)) return proved
             const headers = new Headers(proved.headers)
-            const tokenHeaders = await Api.tokenHeaders(instance.config, {
-              accessToken,
-              method: request.method,
-              nonce,
-              url: request.url,
-            })
-            for (const [key, value] of Object.entries(tokenHeaders))
-              headers.set(key, value)
-            return new Request(proved, { headers })
+            if (nonce !== undefined) {
+              const tokenHeaders = await Api.tokenHeaders(instance.config, {
+                accessToken,
+                method: request.method,
+                nonce,
+                url: request.url,
+              })
+              for (const [key, value] of Object.entries(tokenHeaders))
+                headers.set(key, value)
+            }
+            const result =
+              nonce === undefined ? proved : new Request(proved, { headers })
+            // A paid request never goes again, since its credential can pay once only.
+            if (
+              options.resend !== false &&
+              !attempt.challenge &&
+              !paid(request)
+            )
+              resends.add(result)
+            return result
           },
           // The endpoint refused a live access token, such as one that expired at the endpoint
           // first. One refresh separates that case from a Tempo ID session that ended elsewhere, as

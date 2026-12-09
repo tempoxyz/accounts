@@ -3842,6 +3842,133 @@ describe('mpp', () => {
     `)
   })
 
+  test('refreshes the access token and sends the current nonce from `fetch` to an origin of `identity.scope` that refuses the DPoP nonce and the access token in either order, as `session.fetch` does', async () => {
+    const dpop = await Dpop.create()
+    // Runs a request against Tempo ID's token endpoint and an API that refuses the first access
+    // token and each proof without the nonce `nonce-1`, with the check of the nonce first or not.
+    async function run(nonceFirst: boolean) {
+      const requests: string[] = []
+      let origin = ''
+      // The token of each version binds the instance's DPoP key, and names Tempo ID's origin.
+      const token = (version: number) =>
+        [
+          { alg: 'RS256', typ: 'at+jwt' },
+          {
+            aud: [origin],
+            cnf: { jkt: Dpop.thumbprint(dpop) },
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            iss: origin,
+            sub: 'user_1',
+            version,
+          },
+        ]
+          .map((part) =>
+            Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+          )
+          .concat('signature')
+          .join('.')
+      const server = Http.createServer((request, response) => {
+        const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+        if (pathname === '/oauth2/token') {
+          requests.push('POST /oauth2/token')
+          response.setHeader('content-type', 'application/json')
+          return response.end(
+            JSON.stringify({
+              access_token: token(2),
+              expires_in: 3600,
+              refresh_token: 'refresh-token-2',
+              token_type: 'DPoP',
+            }),
+          )
+        }
+        const read = (value: string | undefined) =>
+          JSON.parse(Base64.toString(value?.split('.')[1] ?? '')) as {
+            nonce?: string | undefined
+            version?: number | undefined
+          }
+        const { nonce } = read(request.headers.dpop as string | undefined)
+        const { version } = read(request.headers.authorization?.split(' ')[1])
+        requests.push(
+          `${request.method} ${pathname} token ${version} nonce ${nonce}`,
+        )
+        const refuse = (error: string) => {
+          response.writeHead(401, {
+            'dpop-nonce': 'nonce-1',
+            'www-authenticate': `DPoP error="${error}"`,
+          })
+          response.end()
+          return true
+        }
+        const checks = [
+          () => nonce !== 'nonce-1' && refuse('use_dpop_nonce'),
+          () => version === 1 && refuse('invalid_token'),
+        ]
+        if (!nonceFirst) checks.reverse()
+        if (checks.some((check) => check())) return
+        response.end('notes')
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+      onTestFinished(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+      )
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+        {
+          state: {
+            session: {
+              ...session({ chainId: 1337, expiry: 3600 }),
+              accessToken: token(1),
+              refreshToken: 'refresh-token-1',
+            },
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        dpop,
+        plugins: [
+          viem({ transport: http('http://127.0.0.1:9') }),
+          mpp({ identity: { scope: [origin] } }),
+        ],
+        store,
+        url: origin,
+      })
+      const response = await accounts.mpp().fetch(`${origin}/notes`)
+      return { requests, status: response.status }
+    }
+
+    const [nonceFirst, tokenFirst] = await Promise.all([run(true), run(false)])
+
+    expect({ nonceFirst, tokenFirst }).toMatchInlineSnapshot(`
+      {
+        "nonceFirst": {
+          "requests": [
+            "GET /notes token 1 nonce undefined",
+            "GET /notes token 1 nonce nonce-1",
+            "POST /oauth2/token",
+            "GET /notes token 2 nonce nonce-1",
+          ],
+          "status": 200,
+        },
+        "tokenFirst": {
+          "requests": [
+            "GET /notes token 1 nonce undefined",
+            "POST /oauth2/token",
+            "GET /notes token 2 nonce undefined",
+            "GET /notes token 2 nonce nonce-1",
+          ],
+          "status": 200,
+        },
+      }
+    `)
+  })
+
   test('sends the requests of a payer with `identity.scope` through the fetch that an mppx fetch wrapper wraps, as mppx does without `identity.scope`', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()
