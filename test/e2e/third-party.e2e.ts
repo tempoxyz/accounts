@@ -123,7 +123,12 @@ test.describe('third-party app', () => {
         await expect(Playwright.form(frame)).toBeVisible()
         await expect(Playwright.grant(frame)).toContainText(['Spend $100'])
         await capture('grant on the sign-in form')
-        await Playwright.signIn(frame, { code, email, held: true })
+        await Playwright.signIn(frame, {
+          approval: false,
+          code,
+          email,
+          held: true,
+        })
 
         const session = await Playwright.outcome(page, { name: 'Sign in' })
         expect(session).toMatchObject({
