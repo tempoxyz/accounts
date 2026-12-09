@@ -3049,6 +3049,17 @@ export function create(options: create.Options): create.ReturnType {
         actor.send({ type: 'read.end' })
       }
     },
+    async reads() {
+      // An actor that stopped ends its reads with it, and notifies no later wait.
+      if (!actor) return false
+      const snapshot = actor.getSnapshot()
+      if (snapshot.status !== 'active' || snapshot.context.reads === 0)
+        return false
+      // An actor that stops during the wait ends it, so the wait resolves, and never rejects.
+      return await waitFor(actor, (snapshot) => snapshot.context.reads === 0)
+        .then(() => true)
+        .catch(() => false)
+    },
     async contended() {
       const locks = (
         globalThis.navigator as { locks?: LockManager } | undefined
@@ -3844,6 +3855,12 @@ export declare namespace create {
      * any deferred subscription load runs then.
      */
     read: <value>(fn: () => Promise<value>) => Promise<value>
+    /**
+     * Resolves once every `read` that runs now ends, with whether one ran. A `read` that starts
+     * before the last one ends also counts. Resolves at once with `false` without one. Never
+     * rejects.
+     */
+    reads: () => Promise<boolean>
     /**
      * Returns whether a nested refresh would deadlock with an exclusive lock run whose commit is
      * awaiting `onSignIn` hooks.

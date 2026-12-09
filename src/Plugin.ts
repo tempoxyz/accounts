@@ -284,6 +284,12 @@ export type Context = {
      */
     name: string
     /**
+     * Resolves once every `session.get` and `authorize` call that runs now settles, with whether
+     * one ran. A call that starts before the last one settles also counts. Resolves at once with
+     * `false` without one. Never rejects.
+     */
+    reads: () => Promise<boolean>
+    /**
      * Refreshes the session's tokens after Tempo ID refused its live access token, and returns the
      * session. The call joins a refresh in progress in the instance, which then sends no second
      * request, and `session.accessToken` joins this one. If a joined refresh resolves while the
