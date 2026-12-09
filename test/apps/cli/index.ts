@@ -15,6 +15,7 @@
  * | Command              | Effect                                                                     |
  * | -------------------- | -------------------------------------------------------------------------- |
  * | `authorize`          | Starts a grant for an access key of its own, and saves the device code     |
+ * | `connection`         | Prints the connection's access keys, with each one's device name           |
  * | `login`              | Signs in with `device.signIn`, and saves the session                       |
  * | `logout`             | Signs out                                                                  |
  * | `mcp <url> <tool>`   | Calls a tool of an MCP server, and pays its charge with the access key     |
@@ -28,6 +29,7 @@
  * | Flag               | Effect                                                                       |
  * | ------------------ | ---------------------------------------------------------------------------- |
  * | `--challenge`      | A message that the sign-in signs                                             |
+ * | `--device`         | The name of the sign-in's access key. Defaults to the hostname               |
  * | `--expiry`         | The expiry of each access key, such as `15s`. Defaults to `1d`               |
  * | `--funding`        | The amount that the sign-in needs in the account, as JSON                    |
  * | `--limit`          | The OUSD that each access key may send. Defaults to `100`                    |
@@ -113,11 +115,19 @@ const commands = {
     prompt(grant)
     return { expiresIn: grant.expiresIn, interval: grant.interval }
   },
+  async connection(context) {
+    const { accessKeys } = await context.accounts.connection.get()
+    return accessKeys.map((accessKey) => ({
+      address: accessKey.address,
+      device: accessKey.device,
+    }))
+  },
   async login(context) {
     const { accounts, flags } = context
     const request = {
       ...(flags['no-access-key'] ? { accessKey: false as const } : {}),
       ...(flags.challenge === undefined ? {} : { challenge: flags.challenge }),
+      ...(flags.device === undefined ? {} : { device: flags.device }),
       ...funding(flags),
     }
     if (!flags['sign-out'])
@@ -360,6 +370,7 @@ function parse() {
     allowPositionals: true,
     options: {
       challenge: { type: 'string' },
+      device: { type: 'string' },
       expiry: { default: '1d', type: 'string' },
       funding: { type: 'string' },
       limit: { default: '100', type: 'string' },
