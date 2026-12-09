@@ -1166,6 +1166,93 @@ describe('mpp', () => {
     `)
   })
 
+  test('signs and sends no charge of a request in `push` mode once its signal aborts, when another request of the payer receives a challenge of the same ID', async () => {
+    const first = new AbortController()
+    const events: string[] = []
+    // The node aborts the first request at the first read of a charge's preparation.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string; params?: unknown }) {
+        if (request.method === 'eth_sendRawTransactionSync') {
+          events.push('broadcast')
+          throw new Error('The node refused the transaction.')
+        }
+        if (!first.signal.aborted) {
+          events.push(`abort first at ${request.method}`)
+          first.abort(new Error('The first request was cancelled.'))
+        }
+        if (request.method === 'eth_chainId') return '0xa5bf'
+        if (request.method !== 'eth_fillTransaction')
+          throw new Error(`The node does not answer ${request.method}.`)
+        const [tx] = request.params as [Record<string, unknown>]
+        return {
+          tx: {
+            ...tx,
+            gas: '0x30d40',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x3b9aca00',
+            nonce: '0x0',
+          },
+        }
+      },
+    })
+    // The endpoint answers both requests, once both arrived, with the same challenge.
+    const endpoint = server({ amount: '0.01' })
+    let arrive: () => void = () => {}
+    const arrived = new Promise<void>((resolve) => {
+      let count = 0
+      arrive = () => {
+        if (++count === 2) resolve()
+      }
+    })
+    let challenge: Promise<Response> | undefined
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      arrive()
+      await arrived
+      challenge ??= endpoint.fetch(input, init)
+      return (await challenge).clone()
+    }) as typeof globalThis.fetch
+    const store = Store.memory()
+    const accounts = instance({ fetch, store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+    const payer = accounts.mpp({ mode: 'push' })
+
+    const second = new AbortController()
+    const results = await Promise.all([
+      payer
+        .fetch('http://mpp.test/fortune', { signal: first.signal })
+        .catch((error: unknown) => {
+          events.push('first settled')
+          second.abort(new Error('The second request was cancelled.'))
+          return error
+        }),
+      payer
+        .fetch('http://mpp.test/fortune', { signal: second.signal })
+        .catch((error: unknown) => {
+          events.push('second settled')
+          return error
+        }),
+    ])
+
+    expect({ errors: results, events }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          [Error: The first request was cancelled.],
+          [Error: The second request was cancelled.],
+        ],
+        "events": [
+          "abort first at eth_fillTransaction",
+          "first settled",
+          "second settled",
+        ],
+      }
+    `)
+  })
+
   test('refuses each request of a session manager with Accounts.SignedOutError, before any request, once another instance on the store signs out', async () => {
     const store = Store.memory()
     const first = instance({ store })
