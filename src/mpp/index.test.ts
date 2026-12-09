@@ -2064,6 +2064,270 @@ describe('mpp', () => {
     `)
   })
 
+  test("passes the call's `resolveAccount` over the plugin's to a proof, and signs and sends no credential once it throws", async () => {
+    const endpoint = server()
+    const fixed = session({ expiry: 3600 })
+    const calls: unknown[] = []
+    const accounts = instance({
+      fetch: endpoint.fetch,
+      resolveAccount: () => {
+        calls.push('plugin')
+      },
+    })
+
+    const error = await accounts
+      .mpp({
+        resolveAccount: (info) => {
+          calls.push({
+            account: Address.isEqual(info.account, fixed.accessKey.account),
+            chainId: info.chainId,
+            operation: info.operation,
+          })
+          throw new Error('Refused.')
+        },
+        session: fixed,
+      })
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      calls,
+      credentials: endpoint.credentials,
+      error,
+    }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          {
+            "account": true,
+            "chainId": 42431,
+            "operation": {
+              "kind": "signPaymentProof",
+            },
+          },
+        ],
+        "credentials": [
+          false,
+        ],
+        "error": [Error: Refused.],
+      }
+    `)
+  })
+
+  test("passes the payer's `resolveAccount` to a session manager's channel, which the manager's own replaces, and sends no credential once it throws", async () => {
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'channel',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        sessionProtocol: 'v2',
+        suggestedDeposit: '5',
+        unitType: 'request',
+      },
+    })
+    const credentials: boolean[] = []
+    const calls: unknown[] = []
+    const accounts = instance({
+      fetch: ((input, init) => {
+        credentials.push(
+          new Headers(
+            init?.headers ??
+              (input instanceof Request ? input.headers : undefined),
+          ).has('Authorization'),
+        )
+        return Promise.resolve(
+          new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          }),
+        )
+      }) as typeof globalThis.fetch,
+    })
+    const payer = accounts.mpp({
+      resolveAccount: ({ operation }) => {
+        calls.push(['payer', operation.kind])
+        throw new Error('Refused by the payer.')
+      },
+      session: session({ expiry: 3600 }),
+    })
+
+    // The managers pay in turn, so `calls` holds their hooks in order.
+    const errors = [
+      await payer
+        .session()
+        .fetch('https://mpp.test/paid')
+        .catch((error: unknown) => error),
+      await payer
+        .session({
+          resolveAccount: ({ operation }) => {
+            calls.push(['manager', operation.kind])
+            throw new Error('Refused by the manager.')
+          },
+        })
+        .fetch('https://mpp.test/paid')
+        .catch((error: unknown) => error),
+    ]
+
+    expect({ calls, credentials, errors }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          [
+            "payer",
+            "authorizePaymentChannel",
+          ],
+          [
+            "manager",
+            "authorizePaymentChannel",
+          ],
+        ],
+        "credentials": [
+          false,
+          false,
+        ],
+        "errors": [
+          [Error: Refused by the payer.],
+          [Error: Refused by the manager.],
+        ],
+      }
+    `)
+  })
+
+  test("signs a proof with the payer's account when `resolveAccount` returns another account", async () => {
+    const endpoint = server()
+    const fixed = session({ expiry: 3600 })
+    const other = Address.fromPublicKey(
+      Secp256k1.getPublicKey({ privateKey: Secp256k1.randomPrivateKey() }),
+    )
+    // A caller that bypasses the type, such as in JavaScript, can return an account.
+    const resolveAccount = (() => ({
+      address: other,
+      type: 'json-rpc',
+    })) as unknown as mpp.ResolveAccount
+
+    await instance({ fetch: endpoint.fetch })
+      .mpp({ resolveAccount, session: fixed })
+      .fetch('http://mpp.test/proof')
+      .catch(() => undefined)
+    const header = endpoint.requests[1]?.headers.get('authorization')
+    const source = header ? Credential.deserialize(header).source : undefined
+    const payer = source?.replace(
+      'did:pkh:eip155:42431:',
+      '',
+    ) as Address.Address
+
+    expect({
+      credentials: endpoint.credentials,
+      payer: Address.isEqual(payer, fixed.accessKey.account),
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+          true,
+          true,
+          true,
+        ],
+        "payer": true,
+      }
+    `)
+  })
+
+  test("offers a charge's machine-token route to `resolveAccount`, and refuses the direct payment that follows before the access key signs", async () => {
+    const endpoint = server({ amount: '0.5' })
+    const fixed = session({ expiry: 3600 })
+    const routes: unknown[] = []
+
+    // The endpoint offers the machine-token route, which mppx reads from the challenge.
+    const machine = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await endpoint.fetch(input, init)
+      if (response.status !== 402) return response
+      const challenge = Challenge.fromResponse(response)
+      const rewritten = Challenge.from({
+        ...challenge,
+        request: {
+          ...challenge.request,
+          methodDetails: {
+            ...challenge.request.methodDetails,
+            machineTokenEnabled: true,
+          },
+        },
+      })
+      return new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(rewritten) },
+        status: 402,
+      })
+    }
+    // Nothing listens at the chain's URL, so the route's simulation fails, and mppx pays directly.
+    const error = await instance({ fetch: machine })
+      .mpp({
+        resolveAccount: ({ operation }) => {
+          if (operation.kind !== 'executeCalls') return
+          const to = operation.calls?.map((call) => call.to) ?? []
+          routes.push(to)
+          if (!to.includes('0xd05f8EdFBB54Da0d765C9fE9b2B3f7d2E3a8C466'))
+            throw new Error('Refused.')
+        },
+        session: fixed,
+      })
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error,
+      routes,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Error: Refused.],
+        "routes": [
+          [
+            "0x20c000000000000000000000f37de3740ADec032",
+            "0xd05f8EdFBB54Da0d765C9fE9b2B3f7d2E3a8C466",
+          ],
+          [
+            "0x20c0000000000000000000000000000000000000",
+          ],
+        ],
+      }
+    `)
+  })
+
+  test('reads no `resolveAccount` for a charge of a guest session that the missing `maxAmount` refuses', async () => {
+    const endpoint = server({ amount: '1' })
+    const calls: unknown[] = []
+    const accounts = instance({
+      fetch: endpoint.fetch,
+      resolveAccount: (info) => {
+        calls.push(info.operation)
+      },
+      store: Store.memory(),
+    })
+    await accounts.renew.commit(await Guest.session(accounts.config))
+
+    const error = await accounts
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      calls,
+      credentials: endpoint.credentials,
+      error: error instanceof MaxAmountRequiredError,
+    }).toMatchInlineSnapshot(`
+      {
+        "calls": [],
+        "credentials": [
+          false,
+        ],
+        "error": true,
+      }
+    `)
+  })
+
   test('holds the amount, the limit that is left, and the token of mpp.LimitError', () => {
     const error = new LimitError({
       amount: '0.5',
@@ -3048,6 +3312,8 @@ function instance(
     dpop?: Dpop.Dpop | undefined
     fetch?: typeof globalThis.fetch | undefined
     identity?: mpp.Identity | undefined
+    /** The plugin's hook of the signing account. Absent, the plugin holds none. */
+    resolveAccount?: mpp.ResolveAccount | undefined
     store?: Store.Store | undefined
     /** The transport of the chain's clients. Defaults to one to the URL where nothing listens. */
     transport?: Transport | undefined
@@ -3061,7 +3327,11 @@ function instance(
     ...(options.store ? { store: options.store } : {}),
     plugins: [
       viem({ transport: options.transport ?? http('http://127.0.0.1:9') }),
-      mpp({ fetch: options.fetch, identity: options.identity }),
+      mpp({
+        fetch: options.fetch,
+        identity: options.identity,
+        resolveAccount: options.resolveAccount,
+      }),
       renew(),
     ],
     url: 'http://127.0.0.1:9',

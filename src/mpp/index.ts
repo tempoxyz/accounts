@@ -1002,6 +1002,7 @@ export function mpp(options: mpp.Options = {}) {
           maxDeposit: overrides.maxDeposit ?? options.maxDeposit,
           mode: overrides.mode ?? options.mode,
           orderChallenges: overrides.orderChallenges ?? options.orderChallenges,
+          resolveAccount: overrides.resolveAccount ?? options.resolveAccount,
         }
         // A named Tempo Account without a session, such as a backend session's, holds no access
         // key, so only the dialog's approval of a subscription pays for it.
@@ -1264,14 +1265,15 @@ export function mpp(options: mpp.Options = {}) {
               pay(transfer, { chainId, signal: signing.signal })
           : undefined
         // A payer of an app's own access key is not cached, since the session's access key does not
-        // name it. Nor is a payer of a call's own `autoSwap` or `orderChallenges`, which no name
-        // holds, a payer whose access key runs a check, a payer whose payment page closes at a
-        // request's abort, or a payer of an untyped `maxAmount` that is not a string, whose name
-        // could match a valid payer's.
+        // name it. Nor is a payer of a call's own `autoSwap`, `orderChallenges`, or
+        // `resolveAccount`, which no name holds, a payer whose access key runs a check, a payer
+        // whose payment page closes at a request's abort, or a payer of an untyped `maxAmount` that
+        // is not a string, whose name could match a valid payer's.
         if (
           overrides.signer ||
           overrides.autoSwap !== undefined ||
           overrides.orderChallenges ||
+          overrides.resolveAccount ||
           signing.check ||
           (paged && signing.signal) ||
           (maxAmount !== undefined && typeof maxAmount !== 'string')
@@ -1780,7 +1782,7 @@ export declare namespace mpp {
   /**
    * The settings of the payments, which the plugin's options set for every payer and a call
    * overrides. A call's settings win over the plugin's. The plugin passes `autoSwap` and
-   * `orderChallenges` to mppx as they are.
+   * `orderChallenges` to mppx as they are, and `resolveAccount` without its return value.
    */
   type Settings = {
     /**
@@ -1828,6 +1830,12 @@ export declare namespace mpp {
      * endpoint's order.
      */
     orderChallenges?: OrderChallenges | undefined
+    /**
+     * Reads the signing account and the operation of each Tempo charge, proof, and channel before
+     * the access key signs. A throw refuses the operation, as {@link ResolveAccount} describes. The
+     * payer signs with its own account, whatever the hook returns. Defaults to no hook.
+     */
+    resolveAccount?: ResolveAccount | undefined
     /**
      * Which failures of a payment show a screen of Tempo ID in a page, then pay again, with no
      * other action from the app: the deposit page in a frame for a balance below the payment, and
@@ -1914,6 +1922,70 @@ export declare namespace mpp {
       ]
     >['orderChallenges']
   >
+
+  /**
+   * Reads the account and the operation that mppx's Tempo charge and session methods sign, after the
+   * payer's checks, such as `maxAmount` and the access key's limits, and before the signature. A
+   * throw refuses the operation, except for the machine-token route below. The call that pays then
+   * rejects with the hook's error and signs nothing.
+   *
+   * mppx's own hook can return another account to sign. The payer ignores the return value, so the
+   * access key, or a guest session's root account, signs within the payer's checks.
+   *
+   * The `operation` of each payment:
+   *
+   * | Payment                    | `operation`                                                     |
+   * | -------------------------- | --------------------------------------------------------------- |
+   * | A charge of zero, a proof  | `{ kind: 'signPaymentProof' }`                                  |
+   * | A charge                   | `{ kind: 'executeCalls', calls }`, without `calls` for `autoSwap` |
+   * | A session's channel        | `{ kind: 'authorizePaymentChannel', authority }`                |
+   *
+   * If an endpoint sets `machineTokenEnabled` on a charge, mppx first offers the machine-token route:
+   * the MACH approval and the swapper's `swapTo` call. If the hook throws there, mppx pays directly
+   * instead. If the route fails, such as for a low MACH balance, mppx reads the hook again for the
+   * direct payment.
+   *
+   * @example
+   * ```ts
+   * import { Accounts } from 'accounts'
+   * import { mpp } from 'accounts/mpp'
+   * import { machineTokenDeployments } from 'mppx/tempo'
+   *
+   * const accounts = Accounts.create({ plugins: [mpp()] })
+   * const swap = machineTokenDeployments[4217].swap.toLowerCase()
+   *
+   * // Pays a charge only through the machine-token route.
+   * await accounts
+   *   .mpp({
+   *     resolveAccount: ({ operation }) => {
+   *       if (operation.kind !== 'executeCalls') return
+   *       if (operation.calls?.some((call) => call.to.toLowerCase() === swap)) return
+   *       throw new Error('The charge offers no MACH payment. Pay without `--mach`.')
+   *     },
+   *   })
+   *   .fetch('https://api.example.com/fortune')
+   * ```
+   */
+  type ResolveAccount = (info: ResolveAccount.Info) => void | Promise<void>
+
+  namespace ResolveAccount {
+    /** The account and the operation that the payer signs. */
+    type Info = {
+      /** The Tempo Account that signs: the access key's account, or a guest session's root account. */
+      account: Address.Address
+      /** The chain of the operation. */
+      chainId: number
+      /** What the account signs, as mppx's `ResolveAccountOperation` describes. */
+      operation: Operation
+    }
+
+    /** What the account signs, as mppx's `ResolveAccountOperation` describes. */
+    type Operation = Parameters<
+      NonNullable<
+        NonNullable<Parameters<typeof tempo.charge>[0]>['resolveAccount']
+      >
+    >[0]['operation']
+  }
 
   /** The overrides of a payer, for one call. */
   type Overrides = Settings & {
@@ -2131,8 +2203,14 @@ export declare namespace mpp {
     session: (
       parameters?: Omit<
         Parameters<typeof tempo.session.manager>[0],
-        'account' | 'client' | 'getClient'
-      >,
+        'account' | 'client' | 'getClient' | 'resolveAccount'
+      > & {
+        /**
+         * Reads the signing account of each channel, and replaces the payer's
+         * {@link Settings.resolveAccount}. The manager ignores its return value.
+         */
+        resolveAccount?: ResolveAccount | undefined
+      },
     ) => SessionManager
   }
 
@@ -2460,6 +2538,7 @@ function create(options: {
   maxDeposit: string | undefined
   mode: 'pull' | 'push' | undefined
   orderChallenges: mpp.OrderChallenges | undefined
+  resolveAccount: mpp.ResolveAccount | undefined
   /**
    * Sends a charge's transfer through Tempo ID's payment page, and returns the Tempo Account that
    * paid and the hash of its transaction. Absent, the payer shows no payment page.
@@ -2504,6 +2583,7 @@ function create(options: {
     mode,
     orderChallenges,
     pay,
+    resolveAccount,
     subscribe,
     turn,
     verify,
@@ -2523,6 +2603,9 @@ function create(options: {
             ...(autoSwap !== undefined ? { autoSwap } : {}),
             ...(clientId !== undefined ? { clientId } : {}),
             ...(mode ? { mode } : {}),
+            ...(resolveAccount
+              ? { resolveAccount: resolved(resolveAccount) }
+              : {}),
           }),
         ] as const)
       : ([] as readonly ReturnType<typeof tempo.charge>[])
@@ -3203,6 +3286,7 @@ function create(options: {
           `The session excludes payer chain ${chainId}. Include chain ${chainId} in allowedChainIds.`,
         )
       const deposit = maxDepositOf(parameters, { fallback: maxDeposit })
+      const resolver = parameters.resolveAccount ?? resolveAccount
       const order: NonNullable<
         Mppx.create.Config<
           readonly [ReturnType<typeof tempo.session>]
@@ -3276,6 +3360,8 @@ function create(options: {
         account,
         allowedChainIds: [chainId],
         getClient,
+        // The wrapped hook replaces the raw hook of `parameters`, so no hook selects another signer.
+        resolveAccount: resolver ? resolved(resolver) : undefined,
       })
       return Object.create(manager, {
         fetch: {
@@ -3458,4 +3544,25 @@ function refusal(error: unknown) {
   if (wrapped.cause instanceof Error && !(wrapped.cause instanceof BaseError))
     return wrapped.cause
   return error
+}
+
+/**
+ * Returns mppx's `resolveAccount` for the payer's hook. The hook reads the address of the signing
+ * account and the operation, and can throw to refuse it. mppx's own hook can return another
+ * account, which would sign outside the access key's checks, so the returned hook returns
+ * `undefined`, and mppx signs with the payer's account.
+ */
+function resolved(
+  resolveAccount: mpp.ResolveAccount,
+): NonNullable<
+  NonNullable<Parameters<typeof tempo.charge>[0]>['resolveAccount']
+> {
+  return async (info) => {
+    await resolveAccount({
+      account: info.account.address,
+      chainId: info.chainId,
+      operation: info.operation,
+    })
+    return undefined
+  }
 }
