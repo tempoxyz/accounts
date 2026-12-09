@@ -1402,6 +1402,67 @@ describe('mpp', () => {
     `)
   })
 
+  test('signs a new charge for a challenge of the same ID with another amount, which the endpoint answers to the paid request', async () => {
+    const transport = fill()
+    const endpoint = repriced({ amounts: ['10000', '20000'] })
+    const store = Store.memory()
+    const accounts = instance({ fetch: endpoint.fetch, store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    // The payer reuses the credential of a challenge only for a request with a signal.
+    const response = await accounts.mpp().fetch('http://mpp.test/fortune', {
+      signal: new AbortController().signal,
+    })
+
+    expect({
+      amounts: endpoint.amounts,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "amounts": [
+          "10000000000",
+          "20000000000",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test("sends no credential again for the same challenge once the request's signal aborts", async () => {
+    const controller = new AbortController()
+    const transport = fill()
+    // The endpoint answers the paid request with the same challenge, and the request aborts then.
+    const endpoint = repriced({
+      amounts: ['10000', '10000'],
+      paid: () => controller.abort(new Error('The request was cancelled.')),
+    })
+    const store = Store.memory()
+    const accounts = instance({ fetch: endpoint.fetch, store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .mpp()
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({ amounts: endpoint.amounts, error }).toMatchInlineSnapshot(`
+      {
+        "amounts": [
+          "10000000000",
+        ],
+        "error": [Error: The request was cancelled.],
+      }
+    `)
+  })
+
   test('refuses each request of a session manager with Accounts.SignedOutError, before any request, once another instance on the store signs out', async () => {
     const store = Store.memory()
     const first = instance({ store })
@@ -3579,6 +3640,73 @@ async function stream(accessKey: NonNullable<Session.Session['accessKey']>) {
       ),
     url,
   }
+}
+
+/** Returns a transport of a node that answers only the fill of each charge's transaction. */
+function fill() {
+  return custom(
+    {
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string; params?: unknown }) {
+        if (request.method === 'eth_chainId') return '0xa5bf'
+        if (request.method !== 'eth_fillTransaction')
+          throw new Error(`The node does not answer ${request.method}.`)
+        const [tx] = request.params as [Record<string, unknown>]
+        return {
+          tx: {
+            ...tx,
+            gas: '0x30d40',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x3b9aca00',
+            nonce: '0x0',
+          },
+        }
+      },
+    },
+    { retryCount: 0 },
+  )
+}
+
+/**
+ * Returns an endpoint that challenges each request with a charge of ID `same`, at the amount of
+ * `options.amounts` for the number of credentials so far. It answers the credential of the last
+ * amount with success. `amounts` records the amount of each credential's challenge, and
+ * `options.paid` runs at each credential.
+ */
+function repriced(options: {
+  /** The amount of each challenge, in units of its token. */
+  amounts: readonly string[]
+  paid?: (() => void) | undefined
+}) {
+  const amounts: string[] = []
+  const challenge = (amount: string) =>
+    Challenge.fromMethod(Methods.charge, {
+      id: 'same',
+      realm: 'mpp.test',
+      request: {
+        amount,
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+  // oxlint-disable-next-line typescript/require-await
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const header = new Request(input, init).headers.get('authorization')
+    if (header) {
+      const credential = Credential.deserialize(header)
+      amounts.push(String(credential.challenge.request.amount))
+      options.paid?.()
+    }
+    const amount = options.amounts[amounts.length]
+    if (amount === undefined) return new Response('paid')
+    return new Response(null, {
+      headers: { 'WWW-Authenticate': Challenge.serialize(challenge(amount)) },
+      status: 402,
+    })
+  }) as typeof globalThis.fetch
+  return { amounts, fetch }
 }
 
 /** Returns a plugin whose `commit` commits a session, as the `viem` plugin's limit renewal does. */

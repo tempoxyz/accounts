@@ -16,7 +16,7 @@
  * ```
  * @module
  */
-import { type Challenge, Credential, Expires, Receipt } from 'mppx'
+import { Challenge, Credential, Expires, Receipt } from 'mppx'
 import { Mppx, Transport as MppxTransport, tempo } from 'mppx/client'
 import * as TempoId from 'mppx/extensions/identity/tempo'
 import { McpClient } from 'mppx/mcp/client'
@@ -360,8 +360,9 @@ type Challenged = {
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
   /**
-   * The challenges of the request, by ID. A retry of the same challenge reuses its credential, as
-   * mppx's own credential does.
+   * The challenges of the request, by their serialized form. A retry of the same challenge reuses
+   * its credential, as mppx's own credential does. A challenge of the same ID with another field,
+   * such as another amount, receives a new credential.
    */
   challenges?: Map<string, Challenged> | undefined
   /** The amount and token of the latest charge that the access key pays. Absent before one. */
@@ -2804,8 +2805,9 @@ function create(options: {
       // sends it. So the access key reads the signal before each signature and after it, and an
       // abort during the preparation signs and sends nothing. The account is the request's own,
       // so another request's abort refuses no signature. A retry of the same challenge reuses its
-      // credential, as mppx's own credential does.
+      // credential, as mppx's own credential does, and an abort refuses the reuse too.
       const { signal } = request
+      signal.throwIfAborted()
       request.credential ??= createCredential({
         account: checked(account, { check: () => signal.throwIfAborted() }),
       })
@@ -2842,9 +2844,11 @@ function create(options: {
     // A selected offer's failure keeps its own error, so the request reads no other chain.
     if (call) call.offers = undefined
     if (call && signal) {
+      // The endpoint chooses the challenge's ID, so only an identical challenge reuses an entry.
+      const key = Challenge.serialize(payload.challenge)
       const challenges = (call.challenges ??= new Map())
-      const request = challenges.get(payload.challenge.id) ?? { signal }
-      challenges.set(payload.challenge.id, request)
+      const request = challenges.get(key) ?? { signal }
+      challenges.set(key, request)
       requests.set(payload.createCredential, request)
     }
     if (!keyed || !call) return undefined
