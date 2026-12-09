@@ -311,8 +311,16 @@ export async function runAuthorize(
       if (Session.subject(latest) !== Session.subject(session))
         throw new SupersededError()
       // The result keeps the same user's session that another context saved with an access key
-      // during the call, such as another tab's sign-in.
-      if (keeps && Session.tempoId(latest) && latest.accessKey)
+      // during the call, such as another tab's sign-in, only for the account that the call names,
+      // or that the result holds.
+      const wanted = parameters.account ?? session.account?.address
+      const kept = latest.accessKey?.account ?? latest.account?.address
+      if (
+        keeps &&
+        Session.tempoId(latest) &&
+        latest.accessKey &&
+        (wanted === undefined || (!!kept && Address.isEqual(kept, wanted)))
+      )
         return { ...latest, upgradeAvailable: result.upgradeAvailable }
     }
   }
