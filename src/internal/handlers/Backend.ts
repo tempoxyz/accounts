@@ -1213,22 +1213,24 @@ export function create(options: create.Options): create.ReturnType {
    * signs the browser in again. Only a request from the app's own origin may sign out, since the
    * browser sends the cookie with a cross-site form post. In the
    * token mode, ends the session of the bearer token without a cookie, also for a request from the
-   * plugin's `origin`. If the revocation or the store fails, the route answers 503
+   * plugin's `origin`. A request with both the cookie and a bearer token ends the cookie's session,
+   * and needs the app's own origin. If the revocation or the store fails, the route answers 503
    * `temporarily_unavailable`, and deletes the cookie anyway.
    */
   async function logout(request: Request) {
-    const held = bearer(request)
+    const cookie = BackendCookie.get(request, {
+      name: BackendCookie.names.session,
+      scope,
+    })
     // The browser never adds a bearer token to a cross-site request, so the page's origin may send it.
+    // A request with the cookie ends the cookie's session, so it needs the app's own origin.
+    const held = cookie ? undefined : bearer(request)
     const refusal = foreign(request, {
       origins: held ? pageOrigins : undefined,
     })
     if (refusal) return refusal
 
-    const id =
-      BackendCookie.get(request, {
-        name: BackendCookie.names.session,
-        scope,
-      }) ?? held
+    const id = cookie ?? held
     const headers = new Headers({
       'set-cookie': BackendCookie.serialize({
         name: BackendCookie.names.session,

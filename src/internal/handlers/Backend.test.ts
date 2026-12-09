@@ -2538,6 +2538,53 @@ describe('fetch with siwe', () => {
       expect(ended).toBeUndefined()
     })
 
+    test("POST /logout refuses the plugin's origin for a request with the cookie and a bearer token, keeps the cookie's session, and ends it from the routes' own origin", async () => {
+      const accounts = tokenInstance()
+      const { id } = await accounts.backend.save({ session: session() })
+      const logout = (from: string) =>
+        accounts.handler.fetch(
+          new Request(`${api}/accounts/auth/logout`, {
+            headers: {
+              authorization: `Bearer ${'A'.repeat(43)}`,
+              cookie: `__Host-tempo-id.sid=${id}`,
+              origin: from,
+            },
+            method: 'POST',
+          }),
+        )
+
+      const page = await logout(origin)
+      const kept = Boolean(await accounts.backend.get({ id }))
+      const own = await logout(api)
+      const ended = await accounts.backend.get({ id })
+
+      expect({
+        kept,
+        page: page.status,
+        set: page.headers.getSetCookie(),
+      }).toMatchInlineSnapshot(`
+        {
+          "kept": true,
+          "page": 403,
+          "set": [],
+        }
+      `)
+      expect({
+        ended,
+        own: own.status,
+        set: own.headers.getSetCookie(),
+      }).toMatchInlineSnapshot(`
+        {
+          "ended": undefined,
+          "own": 204,
+          "set": [
+            "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+            "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+          ],
+        }
+      `)
+    })
+
     test("refuses another origin, a body without the challenge's id, a spent id, and a bearer token of a Tempo ID session", async () => {
       const accounts = tokenInstance()
       const account = privateKeyToAccount(generatePrivateKey())
