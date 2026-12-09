@@ -167,3 +167,31 @@ export function serialize(account: TempoAccount): Serialized {
   const { keys, owner, realm } = account
   return { ...Account.serialize(account), keys, owner, realm }
 }
+
+/**
+ * Returns the address of `account` that the app `clientId` reuses without a read, or `undefined` if
+ * another app linked the wallet that owns it. Only the linking app unlinks a wallet, and another
+ * app's session never learns of the unlink, so that app reads the account again.
+ *
+ * @example
+ * ```ts
+ * const address = TempoAccount.reusable(session.account, { clientId: 'tempo-cash' })
+ * ```
+ */
+export function reusable(
+  account: TempoAccount | undefined,
+  options: reusable.Options,
+): `0x${string}` | undefined {
+  if (!account) return undefined
+  const elsewhere = account.keys.some(
+    (key) => key.type === 'linked' && key.app?.clientId !== options.clientId,
+  )
+  return elsewhere ? undefined : account.address
+}
+
+export declare namespace reusable {
+  type Options = {
+    /** The client ID of the app that reads the account. */
+    clientId: string
+  }
+}

@@ -9,6 +9,7 @@ import * as Api from '../internal/Api.js'
 import * as ClientId from '../internal/ClientId.js'
 import * as Popup from '../internal/Popup.js'
 import * as Refresh from '../internal/Refresh.js'
+import * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 
@@ -89,17 +90,12 @@ export function funding(options: funding.Options = {}) {
        */
       const resolve = (chainId: number) => {
         const own = (session: Session.Any | undefined) => {
-          const account = session?.account
-          // Another app can unlink a wallet that it linked, and this session never learns of it, so
-          // such an account is read again. A wallet that this app linked leaves at its own unlink.
-          const linkedElsewhere = account?.keys.some(
-            (key) =>
-              key.type === 'linked' &&
-              key.app?.clientId !== context.config.clientId,
-          )
+          // A wallet that another app linked can leave at that app's unlink, so it is read again.
           const held =
-            (chainId === context.config.chainId && !linkedElsewhere
-              ? account?.address
+            (chainId === context.config.chainId
+              ? TempoAccount.reusable(session?.account, {
+                  clientId: context.config.clientId,
+                })
               : undefined) ??
             [session?.accessKey, ...(session?.accessKeys ?? [])].find(
               (entry) => entry && Number(entry.chainId) === chainId,
@@ -141,7 +137,12 @@ export function funding(options: funding.Options = {}) {
             chain: chainId,
           })
           if (!account) throw new SignedOutError()
-          read = { address: account.address, chainId, session }
+          // Only an account that the app reuses stays for the next call, so a wallet that another
+          // app linked is read at each call.
+          const address = TempoAccount.reusable(account, {
+            clientId: context.config.clientId,
+          })
+          read = address ? { address, chainId, session } : undefined
           return account.address
         }
       }
