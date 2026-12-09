@@ -19,14 +19,11 @@ describe('settled', () => {
       store: Store.memory(),
     })
 
-  /** Returns a promise with the function that resolves it. */
-  const deferred = () => {
-    let resolve = () => {}
-    const promise = new Promise<void>((resolve_) => {
-      resolve = resolve_
-    })
-    return { promise, resolve }
-  }
+  /**
+   * Resolves on the next task, as a store that answers after the page's first task does. The
+   * wait's own check of the idle main thread, queued before, runs first.
+   */
+  const store = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
   test('resolves without a read or an authorization', async () => {
     await expect(Mount.settled(session())).resolves.toMatchInlineSnapshot(
@@ -37,32 +34,24 @@ describe('settled', () => {
   test('waits for an authorization that the page starts after its first read ends', async () => {
     const instance = session()
     const events: string[] = []
-    const first = deferred()
-    const second = deferred()
-    // The page awaits a first `session.get`, then starts a `session.get` with `reauthorize`,
-    // whose authorization runs.
-    const page = (async () => {
-      await instance.read(() => first.promise)
-      events.push('first')
-      await instance.read(() => instance.authorize(() => second.promise))
-      events.push('second')
-    })()
-
+    // The wait starts at the page's mount, so its check of the idle main thread comes while the
+    // page's first read still waits for the store.
     const settled = Mount.settled(instance).then(() => {
       events.push('settled')
     })
-    // The idle main thread comes while the first read still waits for the store.
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    first.resolve()
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    events.push('authorizing')
-    second.resolve()
+    // The page awaits a first `session.get`, then starts a `session.get` with `reauthorize`,
+    // whose authorization runs.
+    const page = (async () => {
+      await instance.read(store)
+      events.push('first')
+      await instance.read(() => instance.authorize(store))
+      events.push('second')
+    })()
     await Promise.all([page, settled])
 
     expect(events).toMatchInlineSnapshot(`
       [
         "first",
-        "authorizing",
         "second",
         "settled",
       ]
