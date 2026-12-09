@@ -2195,6 +2195,208 @@ describe('mpp', () => {
     `)
   })
 
+  test("reads a stored channel's `authority` in `resolveAccount` only if the access key authorizes the channel", async () => {
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'channel',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        sessionProtocol: 'v2',
+        suggestedDeposit: '5',
+        unitType: 'request',
+      },
+    })
+    const fixed = session({ expiry: 3600 })
+    const accessKey = fixed.accessKey!.keyAuthorization.keyId as Address.Address
+    const other = Address.fromPublicKey(
+      Secp256k1.getPublicKey({ privateKey: Secp256k1.randomPrivateKey() }),
+    )
+    const payer = instance({
+      fetch: (() =>
+        Promise.resolve(
+          new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          }),
+        )) as typeof globalThis.fetch,
+    }).mpp({ session: fixed })
+    const authorities: unknown[] = []
+
+    // The store holds an opened channel of the Tempo Account, whose vouchers `signer` authorizes.
+    // The manager reads the hook again for its retry, so only the first read counts.
+    for (const signer of [other, accessKey]) {
+      const reads: unknown[] = []
+      await payer
+        .session({
+          channelStore: {
+            delete: () => undefined,
+            get: () => ({
+              chainId: 42431,
+              channelId: `0x${'11'.repeat(32)}`,
+              cumulativeAmount: 0n,
+              deposit: 5_000_000n,
+              descriptor: {
+                authorizedSigner: signer,
+                expiringNonceHash: `0x${'22'.repeat(32)}`,
+                operator: '0x0000000000000000000000000000000000000000',
+                payee: '0x00000000000000000000000000000000000000aa',
+                payer: fixed.accessKey!.account,
+                salt: `0x${'33'.repeat(32)}`,
+                token: '0x20c0000000000000000000000000000000000000',
+              },
+              escrow: '0x4D50500000000000000000000000000000000000',
+              opened: true,
+              origin: 'https://mpp.test',
+            }),
+            set: () => undefined,
+          },
+          resolveAccount: ({ operation }) => {
+            reads.push(
+              operation.kind === 'authorizePaymentChannel'
+                ? operation.authority
+                : operation.kind,
+            )
+            throw new Error('Refused.')
+          },
+        })
+        .fetch('https://mpp.test/paid')
+        .catch(() => undefined)
+      authorities.push(reads[0])
+    }
+
+    expect(
+      authorities.map((authority) => {
+        if (authority === undefined) return 'none'
+        return Address.isEqual(authority as Address.Address, accessKey)
+          ? 'accessKey'
+          : 'other'
+      }),
+    ).toMatchInlineSnapshot(`
+      [
+        "none",
+        "accessKey",
+      ]
+    `)
+  })
+
+  test('rejects with the reason of an abort while `resolveAccount` waits, aborts its `signal`, and sends no credential', async () => {
+    const endpoint = server()
+    const controller = new AbortController()
+    const signals: AbortSignal[] = []
+
+    const fetched = instance({ fetch: endpoint.fetch })
+      .mpp({
+        // The hook waits on the user, who never answers.
+        resolveAccount: (info) => {
+          if (info.signal) signals.push(info.signal)
+          controller.abort(new Error('Aborted.'))
+          return new Promise<void>(() => undefined)
+        },
+        session: session({ expiry: 3600 }),
+      })
+      .fetch('http://mpp.test/proof', { signal: controller.signal })
+    const error = await fetched.catch((error: unknown) => error)
+
+    expect({
+      aborted: signals.map((signal) => signal.aborted),
+      credentials: endpoint.credentials,
+      error,
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": [
+          true,
+        ],
+        "credentials": [
+          false,
+        ],
+        "error": [Error: Aborted.],
+      }
+    `)
+  })
+
+  test('refuses a proof with Accounts.SignedOutError once another instance on the store signs out while `resolveAccount` runs', async () => {
+    // Processes share the store, as they share `Store.redis`.
+    const store = Store.from({ ...Store.memory(), local: false })
+    const endpoint = server()
+    const second = instance({
+      store: Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await second.session.get()
+
+    const error = await instance({ fetch: endpoint.fetch, store })
+      .mpp({
+        resolveAccount: async () => {
+          await second.signOut().catch(() => undefined)
+        },
+      })
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({ credentials: endpoint.credentials, error }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test('refuses a proof whose challenge expires while `resolveAccount` runs, before the access key signs', async () => {
+    const endpoint = server()
+    let expires: string | undefined
+
+    // The endpoint's challenge expires shortly after its receipt.
+    const expiring = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await endpoint.fetch(input, init)
+      if (response.status !== 402) return response
+      expires = new Date(Date.now() + 200).toISOString()
+      const challenge = Challenge.from({
+        ...Challenge.fromResponse(response),
+        expires,
+      })
+      return new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })
+    }
+    const error = await instance({ fetch: expiring })
+      .mpp({
+        resolveAccount: async () => {
+          await expect
+            .poll(() => Date.now() > Date.parse(expires!), { timeout: 2_000 })
+            .toBe(true)
+        },
+        session: session({ expiry: 3600 }),
+      })
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error: (error as Error).name,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": "PaymentExpiredError",
+      }
+    `)
+  })
+
   test("signs a proof with the payer's account when `resolveAccount` returns another account", async () => {
     const endpoint = server()
     const fixed = session({ expiry: 3600 })
