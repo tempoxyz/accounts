@@ -113,7 +113,8 @@ describe('fromSession', () => {
 
     // Nine passkeys of weight 1 reach the threshold of 9 only with nine approvals, more than one
     // signature holds, so the message requires an access key. With one of weight 2, eight approvals
-    // reach it, and the passkeys sign.
+    // reach it, and the passkeys sign. Node has no WebAuthn, so that ceremony rejects with WebAuthn's
+    // `SignFailedError`.
     const errors = await Promise.all(
       accounts.map(async (account) =>
         Signer.fromSession(
@@ -126,12 +127,11 @@ describe('fromSession', () => {
       ),
     )
 
-    expect(
-      errors.map((error) => error instanceof Accounts.AccessKeyRequiredError),
-    ).toMatchInlineSnapshot(`
+    expect(errors.map((error) => (error as Error).constructor.name))
+      .toMatchInlineSnapshot(`
       [
-        true,
-        false,
+        "AccessKeyRequiredError",
+        "SignFailedError",
       ]
     `)
   })
