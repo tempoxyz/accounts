@@ -1,6 +1,6 @@
 /**
  * Tests the refusals of `redirect` that need no server: a callback's denial, a forged `state`, a
- * posted refusal, a body without a token response, a token response whose ID token is absent or
+ * posted token response for a request that asked for a code, a posted refusal, a body without a token response, a token response whose ID token is absent or
  * unreadable, a callback without the app's own access key, a pushed request without a response, and
  * the index read of `start` after its pushed request. Also the result of a redirect for another
  * party's access key, without the access key at the callback, and the lifetime of the app's own
@@ -16,6 +16,7 @@ import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import { type Config, create, from, RequestError } from '../Accounts.js'
 import * as Pending from '../internal/Pending.js'
+import * as Request from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Store from '../Store.js'
@@ -30,6 +31,7 @@ import {
 const pending = Pending.from({
   accessKey: false,
   redirectUri: 'https://app.example.com/',
+  responseMode: 'web_message',
   state: 'af0ifjsldkj',
   verifier: 'verifier',
 })
@@ -490,9 +492,169 @@ describe('handleCallback', () => {
       }
     `)
   })
+
+  test("refuses an ID token whose `aud` names another app than the redirect's `clientId`, or whose `exp` has passed, and revokes its refresh token", async () => {
+    const clientId = 'https://app.example.com'
+    const now = Math.floor(Date.now() / 1000)
+    const claims = [
+      { aud: clientId, exp: now + 600, sub: 'user_app' },
+      { aud: 'https://other.example.com', exp: now + 600, sub: 'user_other' },
+      {
+        aud: [clientId, 'https://other.example.com'],
+        exp: now + 600,
+        sub: 'user_both',
+      },
+      { aud: clientId, exp: now - 3600, sub: 'user_expired' },
+    ]
+    const requests: string[] = []
+    let next = 0
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (request.url === '/oauth2/revoke') {
+        response.writeHead(200)
+        response.end()
+        return
+      }
+      const payload = Base64.fromString(
+        JSON.stringify({ email: 'user@example.com', ...claims[next++] }),
+        { pad: false, url: true },
+      )
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token',
+          expires_in: 3600,
+          id_token: `e30.${payload}.signature`,
+          refresh_token: 'refresh-token',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({ clientId, url: `http://127.0.0.1:${port}` })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const results = await (async () => {
+      try {
+        const results = []
+        for (const _ of claims)
+          results.push(
+            await handleCallback(auth, {
+              pending: { ...pending, clientId },
+              url,
+            }).then(
+              (result) => ({ user: result.user.id }),
+              (error: RequestError) => ({
+                code: error.code,
+                message: error.message,
+                signedIn: error.signedIn,
+              }),
+            ),
+          )
+        return results
+      } finally {
+        await new Promise((resolve) => server.close(resolve))
+      }
+    })()
+
+    expect({ requests, results }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /oauth2/token",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+        ],
+        "results": [
+          {
+            "user": "user_app",
+          },
+          {
+            "code": "server_error",
+            "message": "Invalid ID token: the response holds an ID token for another app than the instance's \`clientId\`. Check the \`clientId\`, then sign in again.",
+            "signedIn": true,
+          },
+          {
+            "code": "server_error",
+            "message": "Invalid ID token: the response holds an ID token for another app than the instance's \`clientId\`. Check the \`clientId\`, then sign in again.",
+            "signedIn": true,
+          },
+          {
+            "code": "server_error",
+            "message": "Expired ID token: the response holds an ID token whose \`exp\` has passed. Check the device clock, then sign in again.",
+            "signedIn": true,
+          },
+        ],
+      }
+    `)
+  })
 })
 
 describe('handleResult', () => {
+  test('refuses a token response for a request that asked for a code, and completes one in the web message mode', async () => {
+    const auth = from({ clientId: 'app', url: 'https://id.example.com' })
+    const claims = Base64.fromString(JSON.stringify({ sub: 'user_1' }), {
+      pad: false,
+      url: true,
+    })
+    const authorization = {
+      access_token: 'access-token',
+      expires_in: 3600,
+      id_token: `e30.${claims}.signature`,
+      refresh_token: 'refresh-token',
+    }
+    const [code, posted] = await Promise.all([
+      Request.authorizeUrl(auth, {
+        display: 'popup',
+        redirectUri: 'https://app.example.com/',
+      }),
+      Request.authorizeUrl(auth, {
+        display: 'popup',
+        redirectUri: 'https://app.example.com/',
+        responseMode: 'web_message',
+      }),
+    ])
+
+    const refused = (() => {
+      try {
+        handleResult({
+          authorization,
+          pending: code.pending,
+          state: code.pending.state,
+        })
+        return undefined
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error
+        return {
+          code: error.code,
+          field: error.field,
+          signedIn: error.signedIn,
+        }
+      }
+    })()
+    const completed = handleResult({
+      authorization,
+      pending: posted.pending,
+      state: posted.pending.state,
+    })
+
+    expect(refused).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_request",
+        "field": "response_mode",
+        "signedIn": false,
+      }
+    `)
+    expect(completed.refreshToken).toMatchInlineSnapshot(`"refresh-token"`)
+  })
+
   test('refuses a forged state, before the user is signed in', () => {
     expect(refusal({ authorization: { access_token: 'a' }, state: 'forged' }))
       .toMatchInlineSnapshot(`
@@ -614,7 +776,7 @@ describe("handleResult with the app's own access key", () => {
               KeyAuthorization.from(authorization, { signature }),
             ),
           },
-          pending: started.pending,
+          pending: { ...started.pending, responseMode: 'web_message' },
           state: started.pending.state,
         })
       } catch (error) {
@@ -687,7 +849,7 @@ describe("handleResult with the app's own access key", () => {
               }),
             ),
           },
-          pending: started.pending,
+          pending: { ...started.pending, responseMode: 'web_message' },
           state: started.pending.state,
         })
       } catch (error) {
@@ -774,7 +936,7 @@ async function granted(options: granted.Options) {
         KeyAuthorization.from(authorization, { signature }),
       ),
     },
-    pending: started.pending,
+    pending: { ...started.pending, responseMode: 'web_message' },
     state: started.pending.state,
   })
 
@@ -835,7 +997,7 @@ describe('handleResult with an addressed access key', () => {
           KeyAuthorization.from(authorization, { signature }),
         ),
       },
-      pending: started.pending,
+      pending: { ...started.pending, responseMode: 'web_message' },
       state: started.pending.state,
     })
 
@@ -894,6 +1056,7 @@ describe('handleResult with an addressed access key', () => {
     const earlier = {
       ...rest,
       key: accessKey,
+      responseMode: 'web_message',
     } as never as typeof started.pending
 
     const result = handleResult({
@@ -976,14 +1139,14 @@ describe('handleResult with an addressed access key and a challenge', () => {
 
     const signed = handleResult({
       authorization: { ...body, challenge_signature: '0xabcd' },
-      pending: started.pending,
+      pending: { ...started.pending, responseMode: 'web_message' },
       state: started.pending.state,
     })
     const unsigned = (() => {
       try {
         handleResult({
           authorization: body,
-          pending: started.pending,
+          pending: { ...started.pending, responseMode: 'web_message' },
           state: started.pending.state,
         })
         return undefined

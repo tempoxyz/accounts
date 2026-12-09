@@ -143,7 +143,9 @@ describe('Store.redis', () => {
     client.disconnect()
     await container.stop()
 
-    // The refresh of the replacement takes the lock (`SET` with `NX`) and releases it (`EVAL`).
+    // The refresh of the replacement takes the lock (`SET` with `NX`), deletes the session only if
+    // it still holds the refresh token that the refresh read (`GET` and `EVAL`), and releases the
+    // lock (`EVAL`).
     expect(commands).toMatchInlineSnapshot(`
       [
         "GET",
@@ -152,7 +154,7 @@ describe('Store.redis', () => {
         "SET",
         "GET",
         "GET",
-        "DEL",
+        "EVAL",
         "EVAL",
       ]
     `)
