@@ -51,9 +51,10 @@ describe('machines.session', () => {
     /** The shortest paths of the machine's graph, which the graph tests share. */
     let shortest: ReturnType<typeof getShortestPaths<typeof machines.session>>
     const paths = () => shortest
+    // The traversal takes about 20 seconds alone, and longer beside the other test files in CI.
     beforeAll(() => {
       shortest = getShortestPaths(machines.session, traversal)
-    }, 30_000)
+    }, 120_000)
 
     test('reaches every status along its shortest paths', () => {
       const all = paths()

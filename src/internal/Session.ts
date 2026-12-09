@@ -576,6 +576,10 @@ export function create(options: create.Options): create.ReturnType {
   // The order of the latest clear of the mark, and of the latest mark write.
   let clearedAt = 0
   let markedAt = 0
+  // The IDs of the signed-out marks that this instance wrote, which its later marks replace.
+  const marks = new Set<string>()
+  // The write of the ID of the latest signed-out mark, which the caller of a sign-out waits for.
+  let identifying: Promise<unknown> | undefined
 
   /** Returns whether this instance holds the signed-out mark, in its machine or without one. */
   function holdsMark() {
@@ -1880,26 +1884,47 @@ export function create(options: create.Options): create.ReturnType {
       // `randomUUID`.
       const id = Bytes.toHex(Bytes.random(16))
       // An instance without a session ends none, so a stored mark with its ID stays as it is, and a
-      // second sign-out, such as a CLI's logout run again, writes nothing.
+      // second sign-out, such as a CLI's logout run again, writes nothing. A failed read tells
+      // nothing, so the mark is written.
       const sessionless = !actor || !context().session
-      // Each mark writes an ID of its own, so the undo of an earlier mark's late write never matches
-      // a later one. The mark and its ID start in the same tick as the sign-out, so no clear starts
-      // between them, and a sign-out that the store starts during either write finds no run to join,
-      // since the run waits for both writes.
+      const reads = sessionless
+        ? Promise.all(
+            [key, owner].map((entry) =>
+              (async () => store?.getItem(entry))().catch(() => undefined),
+            ),
+          )
+        : undefined
+      const kept = async () => {
+        if (!reads) return false
+        const [stored, held] = await reads
+        return stored === true && held !== undefined
+      }
+      // The mark starts in the same tick as the sign-out, so a sign-out that the store starts during
+      // the write finds no run to join, since the run waits for the write.
+      const flag = sessionless
+        ? (async () => {
+            if (await kept()) return
+            await store?.setItem(key, true)
+          })().catch(() => undefined)
+        : (async () => store?.setItem(key, true))().catch(() => undefined)
+      // The ID replaces only an ID of this instance, so the undo of a late mark deletes no mark of
+      // another context, such as another tab's sign-out during the write. The ID is read once the
+      // mark landed, so it holds any such sign-out's ID. Each mark writes an ID of its own, so the
+      // undo of an earlier mark never matches a later one. The run never waits for the ID, so a
+      // sign-out that the store starts meanwhile can join the run.
+      const identify = (async () => {
+        if (await kept()) return
+        await flag
+        const held = await (async () => store?.getItem(owner))().catch(
+          () => undefined,
+        )
+        if (typeof held === 'string' && !marks.has(held)) return
+        marks.add(id)
+        await store?.setItem(owner, id)
+      })().catch(() => undefined)
+      identifying = identify
       return trackMark(
-        (async () => {
-          if (sessionless) {
-            const [stored, held] = await Promise.all([
-              store?.getItem(key),
-              store?.getItem(owner),
-            ])
-            if (stored === true && held !== undefined) return
-          }
-          await Promise.all([
-            store?.setItem(key, true),
-            store?.setItem(owner, id),
-          ])
-        })().catch(() => undefined),
+        flag,
         (later) =>
           (async () => {
             // A store can land the ID before the mark, so a clear during the write can delete the ID
@@ -1922,6 +1947,7 @@ export function create(options: create.Options): create.ReturnType {
             if (later()) return
             await remove()
           })().catch(() => undefined),
+        identify,
       )
     }
     clearedAt = ++markOrder
@@ -1943,19 +1969,24 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Waits for the write of a mark. A clear that started during the write, such as a sign-in's, ran
    * before the write ended, so `undo` then deletes the mark again, unless a later mark started
-   * since, such as a later sign-out's. A failed undo fails nothing.
+   * since, such as a later sign-out's, once `rest` ends too. A failed undo fails nothing.
    */
   async function trackMark(
     write: Promise<unknown>,
     undo: (later: () => boolean) => Promise<unknown>,
+    rest: Promise<unknown> = Promise.resolve(),
   ) {
     const order = ++markOrder
     markedAt = order
     await write
-    // The undo runs beside the sign-out, which never waits for it. The undo waits for a sign-in's
-    // session write, and a store can hold that write until the sign-out ends.
-    if (clearedAt > order && markedAt < clearedAt)
-      void undo(() => markedAt > clearedAt)
+    // The undo runs beside the sign-out, which never waits for it or for `rest`, the writes that
+    // follow the mark. The undo waits for a sign-in's session write, and a store can hold that write
+    // until the sign-out ends.
+    void (async () => {
+      await rest
+      if (clearedAt > order && markedAt < clearedAt)
+        await undo(() => markedAt > clearedAt)
+    })()
   }
 
   /**
@@ -3201,6 +3232,9 @@ export function create(options: create.Options): create.ReturnType {
       if (actor) actor.send({ everywhere, type: 'signOut.start' })
       else markedLocal = !everywhere
       const marked = logout ? markLogout(logout) : mark(true)
+      // The caller waits for the ID of the mark too, such as a CLI before it exits. A call that joins
+      // the run waits for no ID, since the store can wait for that call during the write of the ID.
+      let identified = logout ? undefined : identifying
       // A sign-out that the start or mark started, such as from the store, follows the run before
       // this one, and this run follows it too. Neither waits for the other's mark. That sign-out
       // stays the one that a later call joins.
@@ -3241,7 +3275,11 @@ export function create(options: create.Options): create.ReturnType {
           if (everywhere) {
             if (actor) actor.send({ type: 'signOut.reject' })
             else markedLocal = true
-            if (!actor || context().marked) await mark(true)
+            if (!actor || context().marked) {
+              const marked = mark(true)
+              identified = identifying
+              await marked
+            }
           }
           throw error
         })
@@ -3273,7 +3311,16 @@ export function create(options: create.Options): create.ReturnType {
       }
       tail = run
       tailEnding = ending
-      return run
+      return run.then(
+        async (url) => {
+          await identified
+          return url
+        },
+        async (error: unknown) => {
+          await identified
+          throw error
+        },
+      )
     },
     status: { get: getStatus, subscribe: subscribeStatus },
     subscribe(listener) {
