@@ -4,6 +4,7 @@
  */
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
+import * as LinkedWallet from './LinkedWallet.js'
 import * as TempoAccount from './TempoAccount.js'
 
 const owner = '0x1111111111111111111111111111111111111111'
@@ -18,7 +19,7 @@ function account(key: TempoAccount.TempoAccount.Key) {
   })
 }
 
-describe('TempoAccount.reusable', () => {
+describe('LinkedWallet.reusable', () => {
   test('reuses a passkey account and a wallet that the app linked, and no other linked wallet', () => {
     const rows = {
       none: undefined,
@@ -39,7 +40,7 @@ describe('TempoAccount.reusable', () => {
     const reused = Object.fromEntries(
       Object.entries(rows).map(([name, entry]) => [
         name,
-        TempoAccount.reusable(entry, { clientId: 'tempo-cash' }),
+        LinkedWallet.reusable(entry, { clientId: 'tempo-cash' }),
       ]),
     )
 
