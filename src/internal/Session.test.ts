@@ -3585,12 +3585,12 @@ describe('create', () => {
     const expiresAt = Date.now() + 3_600_000
     // Both sessions expire at once, so only the later `receivedAt` of the second sign-in makes it
     // newer, also where both are created in the same millisecond.
-    const session = (address: `0x${string}`, receivedAt: number) =>
+    const session = (address: `0x${string}`, options: { receivedAt: number }) =>
       Session.from({
         accessToken: `access-${address}`,
         address,
         expiresAt,
-        receivedAt,
+        receivedAt: options.receivedAt,
         refreshToken: `refresh-${address}`,
         user,
       })
@@ -3604,11 +3604,11 @@ describe('create', () => {
       })
     const a = instance()
     const b = instance()
-    await a.change().commit(session('0xa', 1))
+    await a.change().commit(session('0xa', { receivedAt: 1 }))
     await b.load()
 
     const restore = a.change({ restore: true })
-    await b.change().commit(session('0xb', 2))
+    await b.change().commit(session('0xb', { receivedAt: 2 }))
     await expect.poll(() => a.get()?.address).toBe('0xb')
 
     expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
