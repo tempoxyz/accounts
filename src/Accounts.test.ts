@@ -16142,6 +16142,190 @@ describe('signOut', () => {
       }
     `)
   }, 20_000)
+  test("ends another tab's session at the end of a logout with `everywhere` that started before a change of that tab", async () => {
+    // The other tab begins a change, such as a refresh, while the logout runs. The end of the logout
+    // still empties its session, and a sign-in that the change then commits stays.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'let b',
+          'let pending',
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') {",
+          // The change starts in a later millisecond than the logout.
+          '    const at = Date.now()',
+          '    while (Date.now() === at) {}',
+          '    pending = b.tab.change()',
+          '    return Response.json({})',
+          '  }',
+          '  return new Response(null, { status: 200 })',
+          '}',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          'const create = async (refreshToken) => {',
+          '  const store = Store.memory()',
+          '  await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\', { state: { session: from(refreshToken) }, version: 0 })',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'tempo-wallet',",
+          '    fetch,',
+          "    plugins: [Plugin.from({ actions: (context) => ({ change: () => context.session.change() }), id: 'tab' })],",
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await accounts.session.get()',
+          '  return accounts',
+          '}',
+          "const a = await create('refresh-a')",
+          "b = await create('refresh-b')",
+          "const signedOut = until(b, (snapshot) => snapshot.matches('signedOut'))",
+          'await a.signOut({ everywhere: true })',
+          'await signedOut',
+          'const overtaken = pending.overtaken()',
+          "await pending.commit(from('refresh-c'))",
+          'const kept = (await b.session.get())?.refreshToken',
+          'await b.signOut()',
+          'console.log(JSON.stringify({ kept, overtaken, revoked }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "kept": "refresh-c",
+        "overtaken": false,
+        "revoked": [
+          "refresh-a",
+          "refresh-b",
+          "refresh-c",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('counts a refused logout with `everywhere` of another tab once when its sign-out empties the store again', async () => {
+    // Another context of the tab saves the session's tokens again right after the sign-out emptied
+    // the store, so the sign-out empties it a second time. The other tab still counts one logout,
+    // which Tempo ID refused, so its own sign-out revokes its tokens.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') return Response.json({}, { status: 403 })",
+          '  return new Response(null, { status: 200 })',
+          '}',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const saved = (refreshToken) => ({ state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } }) }, version: 0 })",
+          'const create = async (store, refreshToken) => {',
+          '  await store.setItem(key, saved(refreshToken))',
+          "  const accounts = Accounts.create({ chain: 1337, clientId: 'tempo-wallet', fetch, store, url: 'http://127.0.0.1:9' })",
+          '  await accounts.session.get()',
+          '  return accounts',
+          '}',
+          'const inner = Store.memory()',
+          'let again = true',
+          'const store = {',
+          '  ...inner,',
+          '  async setItem(name, value, options) {',
+          '    await inner.setItem(name, value, options)',
+          '    if (!again || name !== key || value.state.session) return',
+          '    again = false',
+          "    await inner.setItem(key, saved('refresh-a'))",
+          '  },',
+          '}',
+          "const a = await create(store, 'refresh-a')",
+          "const b = await create(Store.memory(), 'refresh-b')",
+          'const refused = until(b, (snapshot) => snapshot.context.logouts.refused > 0)',
+          'await a.signOut({ everywhere: true }).catch(() => undefined)',
+          'await refused',
+          'const { logouts } = b.session.actor.getSnapshot().context',
+          'const kept = (await b.session.get())?.refreshToken',
+          'await b.signOut()',
+          'console.log(JSON.stringify({ again, kept, logouts, revoked }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "again": false,
+        "kept": "refresh-b",
+        "logouts": {
+          "ended": 0,
+          "refused": 1,
+          "remote": 1,
+          "running": 0,
+          "started": 1,
+          "succeeded": 0,
+          "unknown": 0,
+        },
+        "revoked": [
+          "refresh-a",
+          "refresh-b",
+        ],
+      }
+    `)
+  }, 20_000)
 })
 
 describe('switchChain', () => {

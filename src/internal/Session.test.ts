@@ -1746,6 +1746,24 @@ describe('machines.session', () => {
         false,
       ],
       ['a sign-in, after a sign-out', {}, { signOuts: 1 }, true],
+      [
+        "a sign-in, after the end of another tab's logout that started before it",
+        { excused: 1 },
+        { signOuts: 1 },
+        false,
+      ],
+      [
+        "a sign-in, after a sign-out and the end of another tab's logout that started before it",
+        { excused: 1 },
+        { signOuts: 2 },
+        true,
+      ],
+      [
+        "a restore, after the end of another tab's logout that started before it",
+        { excused: 1, restore: true },
+        { signOuts: 1 },
+        true,
+      ],
     ] as const
 
     for (const [name, change, current, expected] of cases)
@@ -1756,6 +1774,7 @@ describe('machines.session', () => {
 
         const result = machines.overtaken({
           current: context(current),
+          excused: 'excused' in change ? change.excused : 0,
           restore: 'restore' in change ? change.restore : undefined,
           started,
           update: 'update' in change ? change.update : undefined,
@@ -2435,6 +2454,46 @@ describe('machines.session', () => {
           current: context({ logouts: { ended: 0, refused: 0, ...current } }),
           started: context({ logouts: { ended: 0, refused: 0, ...started } }),
         })
+
+        expect(result).toBe(expected)
+      })
+  })
+
+  describe('tallies', () => {
+    const cases = [
+      ['a start without an ID', { id: undefined, refused: false }, true],
+      ['a start of a new logout', { id: 'a', refused: false }, true],
+      [
+        'a start of a logout that counted',
+        { id: 'a', refused: false, seen: false },
+        false,
+      ],
+      [
+        'a start of a logout whose refusal counted',
+        { id: 'a', refused: false, seen: true },
+        false,
+      ],
+      [
+        'a refusal of a logout that counted',
+        { id: 'a', refused: true, seen: false },
+        true,
+      ],
+      [
+        'a refusal that counted already',
+        { id: 'a', refused: true, seen: true },
+        false,
+      ],
+      [
+        'a refusal of a logout that did not count',
+        { id: 'a', refused: true },
+        false,
+      ],
+      ['a refusal without an ID', { id: undefined, refused: true }, false],
+    ] as const
+
+    for (const [name, options, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.tallies({ seen: undefined, ...options })
 
         expect(result).toBe(expected)
       })
@@ -3242,32 +3301,6 @@ describe('machines.session', () => {
         false,
       ],
       [
-        "the end of another tab's logout on a local store, during a sign-in that started after it",
-        {
-          at: 2,
-          local: true,
-          logout: true,
-          signedIn: 1,
-          signingIn: 3,
-          signOut: false,
-          stored: renewed,
-        },
-        false,
-      ],
-      [
-        "the end of another tab's logout on a local store, after a sign-in that started before it",
-        {
-          at: 2,
-          local: true,
-          logout: true,
-          signedIn: 1,
-          signingIn: 1,
-          signOut: false,
-          stored: renewed,
-        },
-        true,
-      ],
-      [
         "the end of another tab's logout on a local store, from a message without a time",
         {
           local: true,
@@ -3306,7 +3339,6 @@ describe('machines.session', () => {
           local: undefined,
           logout: undefined,
           signedIn: 0,
-          signingIn: 0,
           stored: undefined,
           ...options,
         })
