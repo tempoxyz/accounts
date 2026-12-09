@@ -101,3 +101,9 @@ pnpm waterfall:report --base base.json --json head.json   # each action's change
 - A fetch through a `Request` with a body records no body values.
 - A server that runs in the test's process, such as an MPP endpoint's `fetch`, runs inside the action's async context, so its calls record on the action's trace.
 - A dependency through a decision, such as a read whose result selects the next request's fields, links no value, so its pair lists as one without a dependency.
+
+## Authentication recovery checks
+
+Run `pnpm test src/internal/Api.test.ts` for the challenge parser's whitespace cases. Run the session and wagmi integration tests against Tempo ID for the recovery calls.
+
+Compare each recovery with the equivalent challenge without whitespace. A nonce challenge requires two API calls. An access token refusal requires two API calls and one token request. A cached nonce requires one API call.

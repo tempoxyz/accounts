@@ -24,6 +24,24 @@ import * as Dpop from './Dpop.js'
 
 const base64url = { pad: false, url: true } as const
 
+describe('dpopNonce', () => {
+  for (const space of [' ', '\t']) {
+    test(`reads use_dpop_nonce with ${JSON.stringify(space)} around the challenge separator`, () => {
+      const response = new Response(null, {
+        headers: {
+          'dpop-nonce': 'nonce-1',
+          'www-authenticate': `DPoP error${space}=${space}"use_dpop_nonce"`,
+        },
+        status: 401,
+      })
+
+      const nonce = Api.dpopNonce(response)
+
+      expect(nonce).toMatchInlineSnapshot(`"nonce-1"`)
+    })
+  }
+})
+
 describe('requestHeaders', () => {
   test('drops a DPoP header of init beside a Bearer token', () => {
     const headers = Api.requestHeaders(
@@ -580,6 +598,37 @@ describe('audience', () => {
 })
 
 describe('refusesToken', () => {
+  for (const space of [' ', '\t']) {
+    test(`reads invalid_token with ${JSON.stringify(space)} around the challenge separator`, async () => {
+      const response = new Response(null, {
+        headers: {
+          'www-authenticate': `DPoP error${space}=${space}"invalid_token"`,
+        },
+        status: 401,
+      })
+
+      const refused = await Api.refusesToken(response)
+
+      expect(refused).toMatchInlineSnapshot(`true`)
+    })
+
+    test(`keeps another challenge error with ${JSON.stringify(space)} around the separator over the body`, async () => {
+      const response = Response.json(
+        { error: 'invalid_token' },
+        {
+          headers: {
+            'www-authenticate': `DPoP error${space}=${space}"insufficient_scope"`,
+          },
+          status: 401,
+        },
+      )
+
+      const refused = await Api.refusesToken(response)
+
+      expect(refused).toMatchInlineSnapshot(`false`)
+    })
+  }
+
   test('refuses for a 401 whose challenge names invalid_token', async () => {
     const response = Response.json(
       { error: 'invalid_token' },
