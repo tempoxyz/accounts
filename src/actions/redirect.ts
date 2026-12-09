@@ -432,10 +432,10 @@ export async function handleCallback<
 
 /**
  * Completes a sign-in in the web message mode with `authorization`, the token response of the code
- * that Tempo ID redeemed, which its page posted in place of the callback URL. Throws on a `state`
- * that is not the pending sign-in's, and on a posted object that holds no token response. Each
- * failure of the posted object after the `state` check has `signedIn`, since the user signed in on
- * Tempo ID's pages.
+ * that Tempo ID redeemed, which its page posted in place of the callback URL. Throws for a pending
+ * sign-in whose request asked for a code, on a `state` that is not the pending sign-in's, and on a
+ * posted object that holds no token response. Each failure of the posted object after the `state`
+ * check has `signedIn`, since the user signed in on Tempo ID's pages.
  *
  * @example
  * ```ts
@@ -457,6 +457,16 @@ export function handleResult<
 >(
   options: handleResult.Options<pending, accessKey>,
 ): handleCallback.ReturnType<pending, accessKey> {
+  // The code of any other request redeems only on the page, with the PKCE verifier and the DPoP
+  // proof, so a posted token response completes only a request in the web message mode.
+  if (options.pending.responseMode !== 'web_message')
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'response_mode',
+      message:
+        'Invalid posted authorization: the request asked for a code. Start sign-in again from this app.',
+      status: 400,
+    })
   if (options.state !== options.pending.state)
     throw new RequestError({
       code: 'invalid_request',
@@ -507,7 +517,7 @@ export declare namespace handleResult {
     accessKey?: accessKey | undefined
     /** The token response that Tempo ID's page posted. */
     authorization: Record<string, unknown>
-    /** What `createUrl` returned to keep. */
+    /** What the request in the web message mode returned to keep, with its `responseMode`. */
     pending: pending
     /** The `state` that Tempo ID's page posted. */
     state: string | undefined
@@ -804,6 +814,7 @@ function finish(
       lifetime,
       redirectUri: _redirectUri,
       resources: _resources,
+      responseMode: _responseMode,
       silent: _silent,
       state: _state,
       verifier: _verifier,
