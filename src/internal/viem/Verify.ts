@@ -46,8 +46,8 @@ import type * as AccessToken from '../../AccessToken.js'
  * - A pre-authorized signature (TIP-1165), whose access key the token does not bind.
  *
  * On a Tempo chain, a signature of a keychain type that does not parse counts only for a contract,
- * whose code decides its own signatures. The call reads the account's code and returns `false` for
- * an account without code or with Tempo's default delegation.
+ * whose code decides its own signatures. The call returns `false` for an account without code or
+ * with Tempo's default delegation, after the code that an ERC-6492 or ERC-8010 wrapper gives it.
  *
  * @throws {AccessToken.InvalidError} For a token that does not verify.
  */
@@ -75,7 +75,11 @@ export async function hash(
       ? undefined
       : inspect(signature, { chain: client.chain })
   if (inspected === null) return false
-  if (inspected?.unparsed && !(await contract(client, parameters))) return false
+  if (
+    inspected?.unparsed &&
+    !(await contract(client, { ...parameters, ...inspected }))
+  )
+    return false
   const envelope = inspected?.envelope
   if (
     envelope?.type === 'keychain' &&
@@ -141,8 +145,9 @@ const wrapperLimit = 2
 function inspect(signature: `0x${string}`, options: inspect.Options) {
   const { chain } = options
   if (!Hex.validate(signature, { even: true, strict: true })) return null
-  const unwrapped = unwrap(signature)
-  if (unwrapped === null || preAuthorized(unwrapped)) return null
+  const inner = unwrap(signature)
+  if (inner === null || preAuthorized(inner.signature)) return null
+  const { delegates, deploys, signature: unwrapped } = inner
   const envelope = (() => {
     try {
       return SignatureEnvelope.deserialize(unwrapped)
@@ -155,7 +160,13 @@ function inspect(signature: `0x${string}`, options: inspect.Options) {
     chain.verifyHash !== undefined &&
     !envelope &&
     keychainTypes.includes(Hex.slice(unwrapped, 0, 1))
-  return { envelope, unparsed, wrapped: unwrapped !== signature }
+  return {
+    delegates,
+    deploys,
+    envelope,
+    unparsed,
+    wrapped: unwrapped !== signature,
+  }
 }
 
 declare namespace inspect {
@@ -165,20 +176,40 @@ declare namespace inspect {
   }
 }
 
-/** The code of a Tempo account with the default delegation, which the chain verifies natively. */
-const defaultDelegation = '0xef01007702c00000000000000000000000000000000000'
+/** The delegate of Tempo's default delegation, which the chain verifies natively. */
+const defaultDelegate = '0x7702c00000000000000000000000000000000000'
+
+/** The code of a Tempo account with the default delegation. */
+const defaultDelegation = `0xef0100${defaultDelegate.slice(2)}`
 
 /**
- * Returns whether `address` holds a contract's code at the block, as the Tempo chain decides before
- * it sends a signature to the account's `isValidSignature`: code other than Tempo's default
- * delegation.
+ * Returns whether a contract's code verifies the signature, as the Tempo chain decides before it
+ * sends a signature to the account's `isValidSignature`: code other than Tempo's default
+ * delegation. The code is the one that the signature's wrappers give the account during
+ * verification:
+ *
+ * - With an ERC-8010 wrapper, the delegate of its authorization, which replaces the account's code.
+ * - Otherwise the account's code at the block. An account without code counts as a contract with an
+ *   ERC-6492 wrapper or a `factory`, which deploys it.
  */
 async function contract(
   client: Client<Transport, Chain>,
   options: contract.Options,
 ) {
-  const { address, blockHash, blockNumber, blockTag, requireCanonical } =
-    options
+  const {
+    address,
+    blockHash,
+    blockNumber,
+    blockTag,
+    delegates,
+    deploys,
+    factory,
+    requireCanonical,
+  } = options
+  if (delegates.length > 0)
+    return !delegates.some((delegate) =>
+      Address.isEqual(delegate, defaultDelegate),
+    )
   const code = await getCode(client, {
     address,
     blockHash,
@@ -186,24 +217,25 @@ async function contract(
     blockTag,
     requireCanonical,
   } as GetCodeParameters)
-  return (
-    code !== undefined &&
-    code !== '0x' &&
-    code.toLowerCase() !== defaultDelegation
-  )
+  if (code === undefined || code === '0x')
+    return deploys || factory !== undefined
+  return code.toLowerCase() !== defaultDelegation
 }
 
 declare namespace contract {
-  type Options = Pick<GetCodeParameters, 'address'> & {
-    /** The hash of the block of the verification. */
-    blockHash?: `0x${string}` | undefined
-    /** The number of the block of the verification. */
-    blockNumber?: bigint | undefined
-    /** The tag of the block of the verification. */
-    blockTag?: BlockTag | undefined
-    /** Whether the block of `blockHash` must be canonical. */
-    requireCanonical?: boolean | undefined
-  }
+  type Options = Pick<GetCodeParameters, 'address'> &
+    Pick<unwrap.ReturnType, 'delegates' | 'deploys'> & {
+      /** The hash of the block of the verification. */
+      blockHash?: `0x${string}` | undefined
+      /** The number of the block of the verification. */
+      blockNumber?: bigint | undefined
+      /** The tag of the block of the verification. */
+      blockTag?: BlockTag | undefined
+      /** The factory that deploys the account, as ERC-6492 names it. */
+      factory?: `0x${string}` | undefined
+      /** Whether the block of `blockHash` must be canonical. */
+      requireCanonical?: boolean | undefined
+    }
 }
 
 /**
@@ -218,24 +250,53 @@ function preAuthorized(signature: `0x${string}`) {
 
 /**
  * Returns the signature inside the ERC-6492 and ERC-8010 wrappers of `signature`, or the signature
- * itself without one. Returns `null` for a wrapper that does not parse, and for more wrappers than
- * `wrapperLimit`, since each wrapper costs a decode of the whole signature.
+ * itself without one, with the delegates of its ERC-8010 authorizations and whether an ERC-6492
+ * wrapper deploys the account. Returns `null` for a wrapper that does not parse, and for more
+ * wrappers than `wrapperLimit`, since each wrapper costs a decode of the whole signature.
  */
 function unwrap(
   signature: `0x${string}`,
   options: { depth?: number | undefined } = {},
-): `0x${string}` | null {
+): unwrap.ReturnType | null {
   const { depth = 0 } = options
-  const wrapper = [SignatureErc6492, SignatureErc8010].find((wrapper) =>
-    wrapper.validate(signature),
-  )
-  if (!wrapper) return signature
-  if (depth === wrapperLimit) return null
+  if (SignatureErc6492.validate(signature)) {
+    if (depth === wrapperLimit) return null
+    try {
+      const inner = unwrap(SignatureErc6492.unwrap(signature).signature, {
+        depth: depth + 1,
+      })
+      return inner && { ...inner, deploys: true }
+    } catch {
+      return null
+    }
+  }
+  if (SignatureErc8010.validate(signature)) {
+    if (depth === wrapperLimit) return null
+    try {
+      const { authorization, signature: next } =
+        SignatureErc8010.unwrap(signature)
+      const inner = unwrap(next, { depth: depth + 1 })
+      return (
+        inner && {
+          ...inner,
+          delegates: [...inner.delegates, authorization.address],
+        }
+      )
+    } catch {
+      return null
+    }
+  }
+  return { delegates: [], deploys: false, signature }
+}
 
-  try {
-    return unwrap(wrapper.unwrap(signature).signature, { depth: depth + 1 })
-  } catch {
-    return null
+declare namespace unwrap {
+  type ReturnType = {
+    /** The delegates of the ERC-8010 authorizations around the signature. */
+    delegates: readonly `0x${string}`[]
+    /** Whether an ERC-6492 wrapper deploys the account before verification. */
+    deploys: boolean
+    /** The signature inside the wrappers. */
+    signature: `0x${string}`
   }
 }
 
@@ -284,6 +345,7 @@ export async function siweMessage(
     (!address ||
       !(await contract(client, {
         ...options,
+        ...inspected,
         address,
       })))
   )

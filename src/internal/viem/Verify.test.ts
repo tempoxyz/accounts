@@ -90,11 +90,14 @@ function erc6492(signature: `0x${string}`) {
   })
 }
 
-/** Returns `signature` in an ERC-8010 wrapper. */
-function erc8010(signature: `0x${string}`) {
+/** Returns `signature` in an ERC-8010 wrapper whose authorization delegates to `delegate`. */
+function erc8010(
+  signature: `0x${string}`,
+  delegate: `0x${string}` = '0x0000000000000000000000000000000000000003',
+) {
   return SignatureErc8010.wrap({
     authorization: {
-      address: '0x0000000000000000000000000000000000000003',
+      address: delegate,
       chainId: 4217,
       nonce: 0n,
       r: 1n,
@@ -290,6 +293,48 @@ describe('hash', () => {
     `)
   })
 
+  test('judges a wrapped keychain type that does not parse by the code its wrapper gives the account', async () => {
+    const attempt = async (signature: `0x${string}`) => {
+      const { accounts, sent } = instance({ code: '0x' })
+      const result = await accounts.viem.verifyHash({
+        address: '0x0000000000000000000000000000000000000001',
+        hash,
+        signature,
+      })
+      return { result, sent }
+    }
+
+    const results = {
+      'ERC-6492 of an account without code': await attempt(erc6492('0x0300')),
+      'ERC-8010 to the default delegation': await attempt(
+        erc8010('0x0300', '0x7702c00000000000000000000000000000000000'),
+      ),
+      'ERC-8010 to another delegate': await attempt(erc8010('0x0300')),
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "ERC-6492 of an account without code": {
+          "result": false,
+          "sent": [
+            "eth_getCode",
+            "eth_call",
+          ],
+        },
+        "ERC-8010 to another delegate": {
+          "result": false,
+          "sent": [
+            "eth_getCode",
+          ],
+        },
+        "ERC-8010 to the default delegation": {
+          "result": false,
+          "sent": [],
+        },
+      }
+    `)
+  })
+
   test('asks the contract for a keychain type that does not parse, since its code decides its signatures', async () => {
     const { accounts, sent } = instance({ code: '0x6080' })
 
@@ -429,10 +474,27 @@ describe('siweMessage', () => {
         }),
         sent,
       }
+      if (code === '0x') {
+        const wrapped = instance({ code })
+        results['ERC-6492 of an account without code'] = {
+          result: await wrapped.accounts.viem.verifySiweMessage({
+            message,
+            signature: erc6492('0x0400'),
+          }),
+          sent: wrapped.sent,
+        }
+      }
     }
 
     expect(results).toMatchInlineSnapshot(`
       {
+        "ERC-6492 of an account without code": {
+          "result": false,
+          "sent": [
+            "eth_getCode",
+            "eth_call",
+          ],
+        },
         "contract": {
           "result": false,
           "sent": [
