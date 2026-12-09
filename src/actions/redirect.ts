@@ -261,11 +261,15 @@ export function complete(
     })
     const body = await exchange
     // `start` takes only the app's own access key, so the result holds `accessKey`.
-    return (await finish_revoke(auth, {
+    const authorization = (await finish_revoke(auth, {
       accessKey: options.accessKey,
       body,
       pending: stored,
     })) as handleCallback.WithoutAccessKey | Authorization
+    // The mark of a silent redirect lets the `redirect` plugin restore no session after a sign-out.
+    // A redirect of an earlier version, without `silent`, counts as interactive.
+    if (stored.silent === true) SignIn.markSilentResult(authorization)
+    return authorization
   })()
   results.set(owner, result)
   return result
@@ -432,10 +436,10 @@ export async function handleCallback<
 
 /**
  * Completes a sign-in in the web message mode with `authorization`, the token response of the code
- * that Tempo ID redeemed, which its page posted in place of the callback URL. Throws on a `state`
- * that is not the pending sign-in's, and on a posted object that holds no token response. Each
- * failure of the posted object after the `state` check has `signedIn`, since the user signed in on
- * Tempo ID's pages.
+ * that Tempo ID redeemed, which its page posted in place of the callback URL. Throws for a pending
+ * sign-in whose request asked for a code, on a `state` that is not the pending sign-in's, and on a
+ * posted object that holds no token response. Each failure of the posted object after the `state`
+ * check has `signedIn`, since the user signed in on Tempo ID's pages.
  *
  * @example
  * ```ts
@@ -457,6 +461,16 @@ export function handleResult<
 >(
   options: handleResult.Options<pending, accessKey>,
 ): handleCallback.ReturnType<pending, accessKey> {
+  // The code of any other request redeems only on the page, with the PKCE verifier and the DPoP
+  // proof, so a posted token response completes only a request in the web message mode.
+  if (options.pending.responseMode !== 'web_message')
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'response_mode',
+      message:
+        'Invalid posted authorization: the request asked for a code. Start sign-in again from this app.',
+      status: 400,
+    })
   if (options.state !== options.pending.state)
     throw new RequestError({
       code: 'invalid_request',
@@ -507,7 +521,7 @@ export declare namespace handleResult {
     accessKey?: accessKey | undefined
     /** The token response that Tempo ID's page posted. */
     authorization: Record<string, unknown>
-    /** What `createUrl` returned to keep. */
+    /** What the request in the web message mode returned to keep, with its `responseMode`. */
     pending: pending
     /** The `state` that Tempo ID's page posted. */
     state: string | undefined
@@ -779,9 +793,10 @@ async function finish_revoke(auth: Config, options: finish.Options) {
  * Returns the authorization of a redeemed code, with the access key of `pending`, or the tokens and
  * the user for a `Pending.WithoutAccessKey`. Throws a `RequestError` when a redirect with an access
  * key receives no key authorization, or when the token response does not parse, such as one without
- * an ID token. Each such failure has `signedIn`. A fault of the app's own access key throws as it
- * is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback without `accessKey`, and
- * `AccessKey.KeyTypeError` for an authorization of a configurable account.
+ * an ID token. An ID token whose `exp` has passed, or whose `aud` names another app than the
+ * redirect's `clientId`, throws too. Each such failure has `signedIn`. A fault of the app's own
+ * access key throws as it is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback
+ * without `accessKey`, and `AccessKey.KeyTypeError` for an authorization of a configurable account.
  */
 function finish(
   options: finish.Options,
@@ -797,13 +812,14 @@ function finish(
       accessKey: latest,
       chainId: _chainId,
       challenge: challenged,
-      clientId: _clientId,
+      clientId,
       configured: _configured,
       issuer: _issuer,
       key: earlier,
       lifetime,
       redirectUri: _redirectUri,
       resources: _resources,
+      responseMode: _responseMode,
       silent: _silent,
       state: _state,
       verifier: _verifier,
@@ -820,7 +836,7 @@ function finish(
       return {
         ...tokens,
         ...Api.challengeSignature(body, { challenged }),
-        user: Api.user(tokens),
+        user: Api.user(tokens, { clientId }),
       }
     }
     if (!body.account || !body.key_authorization)
@@ -845,7 +861,7 @@ function finish(
           account: body.account,
           keyAuthorization: body.key_authorization,
         }),
-        user: Api.user(tokens),
+        user: Api.user(tokens, { clientId }),
       }
     }
     const authorization = ApiAccount.authorization(
@@ -857,7 +873,12 @@ function finish(
         key_authorization: body.key_authorization,
         tokens: body,
       },
-      { challenged, material, signer: AccessKey.own(options.accessKey) },
+      {
+        challenged,
+        clientId,
+        material,
+        signer: AccessKey.own(options.accessKey),
+      },
     )
     // An earlier expiry means that Tempo ID shortened the request, so the lifetime counts from the
     // granted expiry, as for a sign-in that recorded none.

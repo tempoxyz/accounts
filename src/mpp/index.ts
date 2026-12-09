@@ -332,10 +332,21 @@ const resent = Symbol('resent')
 /** The symbol of mppx's fetch wrapper, which names the fetch it wraps. */
 const wrapper = Symbol.for('mppx.fetch.wrapper')
 
+/** A challenge of one request of a payer, which its `onChallenge` reads. */
+type Challenged = {
+  /** The credential of the challenge's charge, once the access key creates one. */
+  credential?: Promise<string> | undefined
+  /** The signal of the request. */
+  signal: AbortSignal
+}
+
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
-  /** The IDs of the challenges whose signals the request recorded in the payer's `requests`. */
-  challenges?: string[] | undefined
+  /**
+   * The challenges of the request, by ID. A retry of the same challenge reuses its credential, as
+   * mppx's own credential does.
+   */
+  challenges?: Map<string, Challenged> | undefined
   /** The amount and token of the latest charge that the access key pays. Absent before one. */
   charge?: { amount: bigint; token: Address.Address } | undefined
   /** The latest credential that the request sent. Absent before its signature. */
@@ -2601,12 +2612,12 @@ function create(options: {
     return undefined
   }
 
-  // The request of each challenge in progress, by the challenge's ID, which `onChallenge` reads:
-  // its signal, and the credential of its charge once the access key creates one.
-  const requests = new Map<
-    string,
-    { credential?: Promise<string> | undefined; signal: AbortSignal }
-  >()
+  // The request of each challenge in progress, which `onChallenge` reads, by the challenge's
+  // `createCredential`, which mppx creates for each challenge of each request and passes to both
+  // `onChallengeReceived` and `onChallenge`. The endpoint names the challenge's ID, so
+  // concurrent requests can receive challenges of the same ID, and each reads only its own.
+  // The challenge's entry is removed with `createCredential` once the request settles.
+  const requests = new WeakMap<object, Challenged>()
   const http = MppxTransport.http()
   const mppx = Mppx.create({
     ...(fetch ? { fetch } : {}),
@@ -2660,7 +2671,7 @@ function create(options: {
     ],
     // mppx passes no signal to `onChallenge`, so each request's signal comes from its event.
     onChallenge: async (challenge, { createCredential }) => {
-      const request = requests.get(challenge.id)
+      const request = requests.get(createCredential)
       const paid = await check(challenge, { signal: request?.signal })
       // A subscription's credential is the Tempo Account's own signature, which no access key signs.
       if (
@@ -2713,8 +2724,10 @@ function create(options: {
     // A selected offer's failure keeps its own error, so the request reads no other chain.
     if (call) call.offers = undefined
     if (call && signal) {
-      requests.set(payload.challenge.id, { signal })
-      ;(call.challenges ??= []).push(payload.challenge.id)
+      const challenges = (call.challenges ??= new Map())
+      const request = challenges.get(payload.challenge.id) ?? { signal }
+      challenges.set(payload.challenge.id, request)
+      requests.set(payload.createCredential, request)
     }
     if (!keyed || !call) return undefined
     const { intent, request } = payload.challenge
@@ -3037,11 +3050,6 @@ function create(options: {
             (await spent(error, { charge: call.charge, mark: marks })) ??
             refusal(error)
           )
-        })
-        .finally(() => {
-          // The request of each challenge stays until the request settles, since a retry of the
-          // same challenge reuses its credential.
-          for (const id of call.challenges ?? []) requests.delete(id)
         })
       if (response.ok || !call.sent) {
         call.end?.()

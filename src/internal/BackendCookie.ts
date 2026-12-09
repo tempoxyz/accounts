@@ -105,31 +105,13 @@ const loginName = new RegExp(`^${login}\\.[0-${loginSlots - 1}]$`)
 
 /**
  * Returns the state cookies of {@link login} in a cookie string, such as `document.cookie`, with a
- * well-formed state. Only the ASCII whitespace of the cookie syntax separates entries, so a name with
- * other leading characters, such as U+00A0, never reads as a host-only cookie's.
+ * well-formed state. A name with leading characters other than SP and HTAB, such as U+00A0, never
+ * reads as a host-only cookie's.
  */
 export function logins(cookie: string) {
-  return cookie
-    .split(';')
-    .map((part) => {
-      // A linear scan, since a regular expression that trims both ends runs in quadratic time on a
-      // long run of whitespace inside the entry.
-      let start = 0
-      let end = part.length
-      while (start < end && (part[start] === ' ' || part[start] === '\t'))
-        start++
-      while (end > start && (part[end - 1] === ' ' || part[end - 1] === '\t'))
-        end--
-      const entry = part.slice(start, end)
-      const index = entry.indexOf('=')
-      return {
-        name: index === -1 ? entry : entry.slice(0, index),
-        value: index === -1 ? '' : entry.slice(index + 1),
-      }
-    })
-    .filter(
-      (entry) => loginName.test(entry.name) && /^[\w-]{43}$/.test(entry.value),
-    )
+  return entries(cookie).filter(
+    (entry) => loginName.test(entry.name) && /^[\w-]{43}$/.test(entry.value),
+  )
 }
 
 /**
@@ -185,13 +167,10 @@ export function get(
 ): string | undefined {
   const header = request.headers.get('cookie')
   if (!header) return undefined
-  for (const part of header.split(';')) {
-    const index = part.indexOf('=')
-    if (index < 0) continue
-    if (part.slice(0, index).trim() !== rename(options.name, options.scope))
-      continue
-    const value = part.slice(index + 1).trim()
-    return value || undefined
+  const name = rename(options.name, options.scope)
+  for (const entry of entries(header)) {
+    if (entry.name !== name) continue
+    return entry.value || undefined
   }
   return undefined
 }
@@ -241,14 +220,13 @@ export function list(
   const header = request.headers.get('cookie')
   if (!header) return []
   const prefix = rename(options.prefix, options.scope)
-  return header.split(';').flatMap((part) => {
-    const index = part.indexOf('=')
-    if (index < 0) return []
-    const name = part.slice(0, index).trim()
-    const value = part.slice(index + 1).trim()
-    if (!name.startsWith(prefix) || !value) return []
+  return entries(header).flatMap((entry) => {
+    if (!entry.name.startsWith(prefix) || !entry.value) return []
     return [
-      [`${options.prefix}${name.slice(prefix.length)}` as Name, value] as const,
+      [
+        `${options.prefix}${entry.name.slice(prefix.length)}` as Name,
+        entry.value,
+      ] as const,
     ]
   })
 }
@@ -290,6 +268,28 @@ export declare namespace serialize {
     /** The cookie's value. Absent, the cookie is deleted. */
     value?: string | undefined
   }
+}
+
+/**
+ * Returns the name and value of each entry with `=` in a cookie string, such as a `Cookie` header,
+ * in its order. As RFC 6265 parses the string, only SP and HTAB at the ends of an entry are whitespace.
+ * So a name that starts with another character, such as U+00A0, never reads as a `__Host-` cookie's,
+ * which only the app's own host sets.
+ */
+function entries(cookie: string) {
+  return cookie.split(';').flatMap((part) => {
+    // A linear scan, since a regular expression that trims both ends runs in quadratic time on a
+    // long run of whitespace inside the entry.
+    let start = 0
+    let end = part.length
+    while (start < end && (part[start] === ' ' || part[start] === '\t')) start++
+    while (end > start && (part[end - 1] === ' ' || part[end - 1] === '\t'))
+      end--
+    const entry = part.slice(start, end)
+    const index = entry.indexOf('=')
+    if (index < 0) return []
+    return [{ name: entry.slice(0, index), value: entry.slice(index + 1) }]
+  })
 }
 
 /**
