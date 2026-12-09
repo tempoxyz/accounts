@@ -46,6 +46,12 @@ export type ChangeOptions = {
    */
   loading?: Promise<unknown> | undefined
   /**
+   * Whether only the instance holds the session's account, such as an account of another chain than
+   * the store's selection. No write of the session holds that account, also a later write, such as
+   * a refresh's. Defaults to `false`.
+   */
+  localAccount?: boolean | undefined
+  /**
    * Whether the caller holds `exclusive`, so an expired update's bookkeeping runs without taking the
    * lock again. Defaults to `false`.
    */
@@ -307,8 +313,15 @@ export function create(options: create.Options): create.ReturnType {
     store,
   } = options
 
+  // The accounts that a change with `localAccount` committed, which no write holds. A later change
+  // that keeps the same account, such as a refresh, keeps it out of the store too.
+  const localAccounts = new WeakSet<object>()
   const writes = store
-    ? queue(store, { getFn: options.getFn, guest: options.guest === true })
+    ? queue(store, {
+        getFn: options.getFn,
+        guest: options.guest === true,
+        local: localAccounts,
+      })
     : undefined
   // The lock of `exclusive` without Web Locks, for a store without a `lock` of its own.
   // The store's `lock` runs with the store as its receiver, as its other members do.
@@ -2628,6 +2641,8 @@ export function create(options: create.Options): create.ReturnType {
               return undefined
             }
           })()
+          if (options.localAccount && kept?.account)
+            localAccounts.add(kept.account)
           set(kept, {
             saved: !!options.update && !!options.stored && !writes?.failed(),
             signIn,
@@ -4328,14 +4343,16 @@ function queue(store: Store, options: queue.Options = {}) {
     },
     /** Writes `session` after every earlier write. */
     save: (name: string, session: Session.Any | undefined) =>
-      enqueue(
-        async () =>
-          store.setItem(name, {
-            state: { session: await toSaved(session) },
-            version: 0,
-          }),
-        session,
-      ),
+      enqueue(async () => {
+        // The write leaves out an account that only the instance holds, and keeps the rest.
+        const local =
+          !!session?.account && !!options.local?.has(session.account)
+        const saved = local ? { ...session, account: undefined } : session
+        await store.setItem(name, {
+          state: { session: await toSaved(saved) },
+          version: 0,
+        })
+      }, session),
     storage,
   }
 }
@@ -4344,6 +4361,8 @@ declare namespace queue {
   type Options = TempoAccount.deserialize.Options & {
     /** Whether the instance holds guest sessions. Without it, a stored guest session reads as signed out. */
     guest?: boolean | undefined
+    /** The accounts that only the instance holds, which no write saves. Defaults to none. */
+    local?: Pick<WeakSet<object>, 'has'> | undefined
   }
 }
 

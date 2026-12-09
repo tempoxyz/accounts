@@ -403,6 +403,17 @@ describe('tempoId', () => {
     const requests: string[] = []
     const fetch = ((input: RequestInfo | URL) => {
       const { pathname, searchParams } = new URL(String(input))
+      if (pathname === '/oauth2/token') {
+        requests.push('POST /oauth2/token')
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      }
       if (pathname !== '/v1/account') return Promise.resolve(Response.json({}))
       const chain = searchParams.get('chain')!
       requests.push(`GET /v1/account?chain=${chain}`)
@@ -475,6 +486,12 @@ describe('tempoId', () => {
     const stored = (await store.getItem(name)) as {
       state: { session?: { account?: { address: string } } }
     }
+    // A refresh writes the session with its new tokens, without the account.
+    await context!.session.refresh({ refreshToken: 'refresh-token' })
+    const refreshed = (await store.getItem(name)) as {
+      state: { session?: { account?: unknown; refreshToken: string } }
+    }
+    const refreshedAccounts = await connector.getAccounts()
     // A later load, such as a reload of the page, selects Tempo testnet and reads its own account.
     const reloaded = create().connectors[0]!
     const reloadedChainId = await reloaded.getChainId()
@@ -485,6 +502,11 @@ describe('tempoId', () => {
       chainId,
       connected,
       reconnected,
+      refreshed: {
+        account: refreshed.state.session?.account,
+        accounts: refreshedAccounts,
+        refreshToken: refreshed.state.session?.refreshToken,
+      },
       reloadedChainId,
       requests,
       selection: await store.getItem(`${name}:chain`),
@@ -507,9 +529,17 @@ describe('tempoId', () => {
           ],
           "chainId": 42431,
         },
+        "refreshed": {
+          "account": undefined,
+          "accounts": [
+            "0x1111111111111111111111111111111111111111",
+          ],
+          "refreshToken": "refresh-token-1",
+        },
         "reloadedChainId": 42431,
         "requests": [
           "GET /v1/account?chain=4217",
+          "POST /oauth2/token",
           "GET /v1/account?chain=42431",
         ],
         "selection": 42431,

@@ -2017,9 +2017,16 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         const next = Session.from({ ...latest, account })
         // Another context, such as a tab, can select another chain in the store, which a later load
         // selects, so the account saves only beside a stored selection of the read's chain, as
-        // `account.get` saves it. Otherwise the instance holds the account in memory only.
+        // `account.get` saves it. Otherwise only the instance holds the account, and no later write of
+        // the session saves it, such as a refresh's.
+        const local = stored !== chainId
         await context!.session
-          .change({ locked: true, stored: stored !== chainId, update: true })
+          .change({
+            localAccount: local,
+            locked: true,
+            stored: local,
+            update: true,
+          })
           .commit(next)
         return { session: next }
       })
