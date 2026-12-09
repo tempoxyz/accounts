@@ -9,8 +9,10 @@ import { SignatureErc6492 } from 'ox/erc6492'
 import { SignatureErc8010 } from 'ox/erc8010'
 import { SignatureEnvelope, SignaturePreAuthorized } from 'ox/tempo'
 import {
+  type BlockTag,
   type Chain,
   type Client,
+  type GetCodeParameters,
   hashMessage,
   hashTypedData,
   isAddressEqual,
@@ -21,7 +23,7 @@ import {
   type VerifyTypedDataParameters,
   zeroAddress,
 } from 'viem'
-import { verifyHash } from 'viem/actions'
+import { getCode, verifyHash } from 'viem/actions'
 import {
   parseSiweMessage,
   verifySiweMessage,
@@ -42,7 +44,10 @@ import type * as AccessToken from '../../AccessToken.js'
  * - A signature in an ERC-6492 or ERC-8010 wrapper that does not parse, or in more than two wrappers.
  * - An access key's keychain envelope without `accessToken`, or in a wrapper.
  * - A pre-authorized signature (TIP-1165), whose access key the token does not bind.
- * - On a Tempo chain, a signature of a keychain type that does not parse.
+ *
+ * On a Tempo chain, a signature of a keychain type that does not parse counts only for a contract,
+ * whose code decides its own signatures. The call reads the account's code and returns `false` for
+ * an account without code or with Tempo's default delegation.
  *
  * @throws {AccessToken.InvalidError} For a token that does not verify.
  */
@@ -70,6 +75,7 @@ export async function hash(
       ? undefined
       : inspect(signature, { chain: client.chain })
   if (inspected === null) return false
+  if (inspected?.unparsed && !(await contract(client, parameters))) return false
   const envelope = inspected?.envelope
   if (
     envelope?.type === 'keychain' &&
@@ -120,16 +126,17 @@ const keychainTypes: readonly string[] = ['0x03', '0x04']
 const wrapperLimit = 2
 
 /**
- * Returns the signature envelope inside the ERC-6492 and ERC-8010 wrappers of `signature`, and
- * whether a wrapper holds it. The envelope is absent for a signature that is none. Returns `null`
- * for a signature that no call verifies, before any request:
+ * Returns the signature envelope inside the ERC-6492 and ERC-8010 wrappers of `signature`, whether a
+ * wrapper holds it, and whether it is, on a Tempo chain, of a keychain type that does not parse. The
+ * chain parses some keychain envelopes that ox does not, such as one whose WebAuthn client data ends
+ * with JSON whitespace, so such a signature counts only for a contract (see {@link contract}). The
+ * envelope is absent for a signature that is none. Returns `null` for a signature that no call
+ * verifies, before any request:
  *
  * - A string that is no hex of whole bytes. Viem pads an odd number of digits, which these checks do
  *   not read.
  * - A wrapper that does not parse, or more wrappers than `wrapperLimit`.
  * - A pre-authorized signature (TIP-1165), whose access key no token binds.
- * - On a Tempo chain, a keychain type that does not parse. The chain parses some keychain envelopes
- *   that ox does not, such as one whose WebAuthn client data ends with JSON whitespace.
  */
 function inspect(signature: `0x${string}`, options: inspect.Options) {
   const { chain } = options
@@ -144,19 +151,58 @@ function inspect(signature: `0x${string}`, options: inspect.Options) {
     }
   })()
   // Another chain sends the signature to the account's code, whatever its first byte.
-  if (
-    chain.verifyHash &&
+  const unparsed =
+    chain.verifyHash !== undefined &&
     !envelope &&
     keychainTypes.includes(Hex.slice(unwrapped, 0, 1))
-  )
-    return null
-  return { envelope, wrapped: unwrapped !== signature }
+  return { envelope, unparsed, wrapped: unwrapped !== signature }
 }
 
 declare namespace inspect {
   type Options = {
     /** The client's chain. A Tempo chain has its own `verifyHash`. */
     chain: Chain
+  }
+}
+
+/** The code of a Tempo account with the default delegation, which the chain verifies natively. */
+const defaultDelegation = '0xef01007702c00000000000000000000000000000000000'
+
+/**
+ * Returns whether `address` holds a contract's code at the block, as the Tempo chain decides before
+ * it sends a signature to the account's `isValidSignature`: code other than Tempo's default
+ * delegation.
+ */
+async function contract(
+  client: Client<Transport, Chain>,
+  options: contract.Options,
+) {
+  const { address, blockHash, blockNumber, blockTag, requireCanonical } =
+    options
+  const code = await getCode(client, {
+    address,
+    blockHash,
+    blockNumber,
+    blockTag,
+    requireCanonical,
+  } as GetCodeParameters)
+  return (
+    code !== undefined &&
+    code !== '0x' &&
+    code.toLowerCase() !== defaultDelegation
+  )
+}
+
+declare namespace contract {
+  type Options = Pick<GetCodeParameters, 'address'> & {
+    /** The hash of the block of the verification. */
+    blockHash?: `0x${string}` | undefined
+    /** The number of the block of the verification. */
+    blockNumber?: bigint | undefined
+    /** The tag of the block of the verification. */
+    blockTag?: BlockTag | undefined
+    /** Whether the block of `blockHash` must be canonical. */
+    requireCanonical?: boolean | undefined
   }
 }
 
@@ -217,6 +263,10 @@ export declare namespace message {
  * - An access key's keychain envelope, also in a wrapper, since no token binds it.
  * - Each other signature that {@link hash} refuses before any request, such as one in more than two
  *   wrappers.
+ *
+ * On a Tempo chain, a signature of a keychain type that does not parse counts only for a contract,
+ * as for {@link hash}. The call reads the code of the address that the message names, and returns
+ * `false` for a message that names none.
  */
 export async function siweMessage(
   client: Client<Transport, Chain>,
@@ -228,6 +278,15 @@ export async function siweMessage(
   // account's code, so the refusal is local.
   const inspected = inspect(options.signature, { chain: client.chain })
   if (inspected === null || inspected.envelope?.type === 'keychain')
+    return false
+  if (
+    inspected.unparsed &&
+    (!address ||
+      !(await contract(client, {
+        ...options,
+        address,
+      })))
+  )
     return false
 
   return await verifySiweMessage(client, options)

@@ -31,9 +31,10 @@ const modes = [
 
 /**
  * Returns an instance whose client verifies on a chain and at a Tempo ID that answer nothing, and
- * the requests that reach either.
+ * the requests that reach either. With `code`, the chain answers `eth_getCode` with it.
  */
-function instance() {
+function instance(options: { code?: `0x${string}` | undefined } = {}) {
+  const { code } = options
   const sent: string[] = []
   const accounts = Accounts.create({
     chain: 4217,
@@ -48,6 +49,8 @@ function instance() {
           {
             request(args) {
               sent.push(args.method)
+              if (args.method === 'eth_getCode' && code !== undefined)
+                return Promise.resolve(code)
               return Promise.reject(new Error('No node listens.'))
             },
           },
@@ -174,12 +177,6 @@ describe('hash', () => {
       'keychain envelope of an odd number of digits without a token':
         await attempt(odd),
       'keychain envelope without a token': await attempt(envelope),
-      'keychain type that does not parse': await attempt('0x0400', {
-        accessToken,
-      }),
-      'keychain type that does not parse in ERC-8010': await attempt(
-        erc8010('0x0300'),
-      ),
       'keychain envelope in ERC-6492': await attempt(erc6492(envelope), {
         accessToken,
       }),
@@ -213,8 +210,6 @@ describe('hash', () => {
           "keychain envelope of an odd number of digits": false,
           "keychain envelope of an odd number of digits without a token": false,
           "keychain envelope without a token": false,
-          "keychain type that does not parse": false,
-          "keychain type that does not parse in ERC-8010": false,
           "pre-authorized signature": false,
           "three wrappers": false,
           "wrapper that does not parse": false,
@@ -241,6 +236,74 @@ describe('hash', () => {
       {
         "result": false,
         "sent": [
+          "eth_call",
+        ],
+      }
+    `)
+  })
+  test("refuses a keychain type that does not parse for an account without a contract's code", async () => {
+    const results = {} as Record<string, unknown>
+    for (const [name, code] of [
+      ['no code', '0x'],
+      [
+        'default delegation',
+        '0xef01007702c00000000000000000000000000000000000',
+      ],
+    ] as const) {
+      const { accounts, sent } = instance({ code })
+      const attempt = (
+        signature: `0x${string}`,
+        options: { accessToken?: string } = {},
+      ) =>
+        accounts.viem.verifyHash({
+          address: '0x0000000000000000000000000000000000000001',
+          hash,
+          signature,
+          ...options,
+        })
+      results[name] = {
+        bare: await attempt('0x0400', { accessToken: 'access-token' }),
+        'in ERC-8010': await attempt(erc8010('0x0300')),
+        sent,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "default delegation": {
+          "bare": false,
+          "in ERC-8010": false,
+          "sent": [
+            "eth_getCode",
+            "eth_getCode",
+          ],
+        },
+        "no code": {
+          "bare": false,
+          "in ERC-8010": false,
+          "sent": [
+            "eth_getCode",
+            "eth_getCode",
+          ],
+        },
+      }
+    `)
+  })
+
+  test('asks the contract for a keychain type that does not parse, since its code decides its signatures', async () => {
+    const { accounts, sent } = instance({ code: '0x6080' })
+
+    const result = await accounts.viem.verifyHash({
+      address: '0x0000000000000000000000000000000000000001',
+      hash,
+      signature: '0x0400',
+    })
+
+    expect({ result, sent }).toMatchInlineSnapshot(`
+      {
+        "result": false,
+        "sent": [
+          "eth_getCode",
           "eth_call",
         ],
       }
@@ -323,7 +386,6 @@ describe('siweMessage', () => {
       'keychain envelope of an odd number of digits': await attempt(
         `0x${envelope.slice(3)}`,
       ),
-      'keychain type that does not parse': await attempt('0x0400'),
       'pre-authorized signature': await attempt(
         concat([envelope, SignaturePreAuthorized.magicBytes]),
       ),
@@ -337,11 +399,53 @@ describe('siweMessage', () => {
           "keychain envelope in ERC-6492": false,
           "keychain envelope in ERC-8010 in ERC-6492": false,
           "keychain envelope of an odd number of digits": false,
-          "keychain type that does not parse": false,
           "pre-authorized signature": false,
           "three wrappers": false,
         },
         "sent": [],
+      }
+    `)
+  })
+
+  test("reads the code of the message's address for a keychain type that does not parse", async () => {
+    const results = {} as Record<string, unknown>
+    for (const [name, code] of [
+      ['no code', '0x'],
+      ['contract', '0x6080'],
+    ] as const) {
+      const { accounts, sent } = instance({ code })
+      const message = createSiweMessage({
+        address: '0x0000000000000000000000000000000000000001',
+        chainId: 4217,
+        domain: 'app.example.com',
+        nonce: 'abcdefgh12345678',
+        uri: 'https://app.example.com',
+        version: '1',
+      })
+      results[name] = {
+        result: await accounts.viem.verifySiweMessage({
+          message,
+          signature: '0x0400',
+        }),
+        sent,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "contract": {
+          "result": false,
+          "sent": [
+            "eth_getCode",
+            "eth_call",
+          ],
+        },
+        "no code": {
+          "result": false,
+          "sent": [
+            "eth_getCode",
+          ],
+        },
       }
     `)
   })
