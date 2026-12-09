@@ -6,6 +6,7 @@ import * as Accounts from '../Accounts.js'
 import type * as PasskeyActions from '../actions/passkey.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 
@@ -623,6 +624,12 @@ export function passkey(options: passkey.Options = {}) {
          *   the passkey prompt, the call shows no prompt. If it completes during the prompt, the
          *   call sends no assertion. A sign-in that starts before a sign-out empties the
          *   session sends no request, and throws it once the session empties.
+         * @throws {Store.InvalidFileError} Before any request, when the `Store.file` file holds no
+         *   valid JSON object. Remove the file, and sign in again.
+         * @throws {Error} Before any request, with the store's error, when the read of the store
+         *   fails, such as for a database that does not respond. The store also holds the session,
+         *   so its save would fail after the passkey prompt. A stored chain selection that throws
+         *   `Store.InvalidValueError` keeps the configured chain instead.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -649,14 +656,20 @@ export function passkey(options: passkey.Options = {}) {
                   name: 'AbortError',
                 })
           if (signal?.aborted) throw reason()
-          // The request names the instance's chain, so the stored selection loads first. A failed
-          // read keeps the chain. The change starts first, so a sign-out that starts during a read
-          // supersedes the sign-in.
+          // The request names the instance's chain, so the stored selection loads first. The store
+          // also holds the session, so after a failed read its save fails too, and the sign-in
+          // rejects before the passkey prompt. An entry that holds no valid value fails its own read
+          // only, and keeps the chain. The change starts first, so a sign-out that starts during a
+          // read supersedes the sign-in.
           //
           // The action module loads beside the chain read, while the sign-out mark read runs beside
           // access-key creation. An abort before the options request throws its reason and sends no
           // request.
-          const loading = context.chain.load().catch(() => undefined)
+          const reading = context.chain.load().then(
+            () => undefined,
+            (error: unknown) => ({ error }),
+          )
+          const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
           // A sign-out that has not emptied the session yet overtakes the sign-in once it does, so the
           // sign-in waits for that beside the read of the chain, and sends no options request in vain.
@@ -669,9 +682,11 @@ export function passkey(options: passkey.Options = {}) {
           const importing = import('../actions/passkey.js')
           // An abort during the chain read leaves `importing` unawaited, so swallow its rejection.
           void importing.catch(() => undefined)
-          await loading
+          const read = await reading
           // An abort during the chain read rejects once the read settles, before the module loads.
           if (signal?.aborted) throw reason()
+          if (read && !(read.error instanceof StoreValue.InvalidValueError))
+            return change.fail(read.error)
           // An abort during the wait rejects at once with its reason. The wait removes its listener
           // once it settles, so a long-lived signal keeps none.
           const emptied = await (signal

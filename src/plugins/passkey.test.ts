@@ -1238,6 +1238,44 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn throws Store.InvalidFileError, and sends no request, for a file that holds no valid JSON', async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      // Nothing listens at the URL, so an options request would reject with `Accounts.RequestError`.
+      const error = await accounts.passkey
+        .signIn({ accessKey: false })
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('register throws session_required, and sends no request, after a sign-out when the store refuses each read', async () => {
     const paths: string[] = []
     const path = Path.join(
