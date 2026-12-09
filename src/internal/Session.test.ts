@@ -2164,22 +2164,36 @@ describe('machines.session', () => {
       ['m2', { ended: 1, remote: 1 }],
     ])
     const cases = [
-      ['no logout since the tokens entered', { ended: 1, remote: 1 }, ['m1']],
       [
-        "another tab's logout that started since",
-        { ended: 1, remote: 2 },
+        'no logout since the tokens entered',
+        { current: { ended: 1 }, starts: [] },
+        ['m1'],
+      ],
+      [
+        "another tab's logout with an ID that started since",
+        { current: { ended: 1 }, starts: [{ refused: false, remote: 2 }] },
         ['m1', 'm2'],
       ],
       [
+        "another tab's logout with an ID that Tempo ID refused",
+        { current: { ended: 1 }, starts: [{ refused: true, remote: 2 }] },
+        ['m1'],
+      ],
+      [
+        "another tab's logout with an ID that started before the tokens entered",
+        { current: { ended: 1 }, starts: [{ refused: false, remote: 1 }] },
+        ['m1'],
+      ],
+      [
         "another tab's logout that ended since",
-        { ended: 2, remote: 1 },
+        { current: { ended: 2 }, starts: [] },
         ['m1', 'm2'],
       ],
     ] as const
 
-    for (const [name, current, expected] of cases)
+    for (const [name, options, expected] of cases)
       test(`returns ${JSON.stringify(expected)} for ${name}`, () => {
-        expect(machines.outlived({ current, marked })).toEqual(expected)
+        expect(machines.outlived({ ...options, marked })).toEqual(expected)
       })
   })
 
