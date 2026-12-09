@@ -2004,14 +2004,16 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           return { session: latest }
         // A switch during the read reads the account on its own chain.
         if (getInstance().chain.get() !== chainId) return { session: latest }
-        if (InternalSession.machines.unlinked(latest, { unlinks }))
-          return { session: latest }
         if (
           Session.subject(latest) !== Session.subject(held) ||
           latest.accessKey?.keyAuthorization.keyId !==
             held.accessKey?.keyAuthorization.keyId
         )
           return { other: latest }
+        // The same session's unlink during the read keeps the unlinked wallet out. Another user's
+        // session reads its own account above, whatever its count.
+        if (InternalSession.machines.unlinked(latest, { unlinks }))
+          return { session: latest }
         const next = Session.from({ ...latest, account })
         await context!.session
           .change({ locked: true, update: true })

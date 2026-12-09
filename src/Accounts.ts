@@ -3235,9 +3235,14 @@ export function create<
           const latest = await session.reload()
           if (!latest || !Session.tempoId(latest)) return
           if (Session.subject(latest) !== subject) return
+          // The account at the wallet's address, or one whose `linked` key is the wallet.
+          const address = parameters.address.toLowerCase()
           const held =
-            latest.account?.address.toLowerCase() ===
-            parameters.address.toLowerCase()
+            latest.account?.address.toLowerCase() === address ||
+            latest.account?.keys.some(
+              (key) =>
+                key.type === 'linked' && key.address.toLowerCase() === address,
+            ) === true
           await session.change({ hold, locked: true, update: true }).commit({
             ...latest,
             ...(held ? { account: undefined } : {}),
