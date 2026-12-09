@@ -109,6 +109,81 @@ describe('BackendSessions.create', () => {
     `)
   }, 60_000)
 
+  test('returns the session that another replica saved during a refresh, from a store whose `update` runs its function before it returns a promise', async () => {
+    const entries = new Map<string, unknown>()
+    // A custom store whose `update` runs `fn` at once, so a throw of `fn` throws from the call.
+    const store = Store.from({
+      getItem: (key) => Promise.resolve(entries.get(key)),
+      removeItem: (key) => {
+        entries.delete(key)
+        return Promise.resolve()
+      },
+      setItem: (key, value) => {
+        entries.set(key, value)
+        return Promise.resolve()
+      },
+      update(key, fn) {
+        const { result, value } = fn(entries.get(key))
+        if (value === undefined) entries.delete(key)
+        else entries.set(key, value)
+        return Promise.resolve(result)
+      },
+    })
+    const id = 'session_1'
+    const session = (refreshToken: string) =>
+      Session.from({
+        accessToken: `access-${refreshToken}`,
+        expiresAt: Date.now(),
+        refreshToken,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+    // Another replica saves a session under the ID while Tempo ID answers the refresh.
+    let b: ReturnType<typeof BackendSessions.create> | undefined
+    const server = Http.createServer((_, response) => {
+      void b!.save({ id, session: session('refresh-token-3') }).then(() => {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token-2',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const auth = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: `http://127.0.0.1:${port}`,
+    }).config
+    const a = BackendSessions.create(auth, { store })
+    b = BackendSessions.create(auth, { store })
+    await a.save({ id, session: session('refresh-token') })
+
+    const refreshed = await a.get({ id })
+
+    expect(refreshed).toMatchInlineSnapshot(
+      { expiresAt: expect.any(Number) },
+      `
+      {
+        "accessToken": "access-refresh-token-3",
+        "expiresAt": Any<Number>,
+        "id": "session_1",
+        "method": "tempo-id",
+        "user": {
+          "email": "user@example.com",
+          "id": "user_1",
+        },
+      }
+    `,
+    )
+  })
+
   test('ends a session that one replica links while another replica closes its `sid` at a logout token', async () => {
     const store = Store.memory()
     const [a, b] = [replica(remote(store)), replica(remote(store))]
