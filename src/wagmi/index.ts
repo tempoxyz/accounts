@@ -1995,8 +1995,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         // another context's session over that sign-out.
         if (!context!.session.get()) throw new Accounts.SupersededError()
         // The stored session can hold another context's later tokens, so the account applies to
-        // those, never to this instance's earlier copy.
-        const latest = await context!.session.reload()
+        // those, never to this instance's earlier copy. The read of the stored chain runs beside it.
+        const [, stored] = await Promise.all([
+          context!.session.reload(),
+          context!.chain.stored().catch(() => undefined),
+        ])
+        // A sign-out can end the session after the reload, while the stored chain reads, so the
+        // checks read the session that the instance holds now, with no await before the change.
+        const latest = context!.session.get()
         if (!latest) throw new Accounts.SupersededError()
         if (addressOf(latest) || !Session.tempoId(latest))
           return { session: latest }
@@ -2009,8 +2015,18 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         )
           return { other: latest }
         const next = Session.from({ ...latest, account })
+        // Another context, such as a tab, can select another chain in the store, which a later load
+        // selects, so the account saves only beside a stored selection of the read's chain, as
+        // `account.get` saves it. Otherwise only the instance holds the account, and no later write of
+        // the session saves it, such as a refresh's.
+        const local = stored !== chainId
         await context!.session
-          .change({ locked: true, update: true })
+          .change({
+            localAccount: local,
+            locked: true,
+            stored: local,
+            update: true,
+          })
           .commit(next)
         return { session: next }
       })
