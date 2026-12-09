@@ -2263,9 +2263,23 @@ function answered(
       return false
     }
   }
+  // A socket identifies each registration of a listener by the listener and its `capture` flag.
+  const phase = (options: EventListenerOptions | boolean | undefined) =>
+    (typeof options === 'boolean' ? options : options?.capture)
+      ? 'capture'
+      : 'bubble'
   return {
     ...parameters,
+    // mppx's `webSocket` option takes a constructor, which it calls with `new`, so a subclass wraps
+    // the listeners of each socket.
     webSocket: class extends WebSocket {
+      // The wrapper of each function listener of `message`, by its phase. A second addition reuses
+      // it, so the socket runs the listener once, and a removal removes it.
+      readonly #wrappers = {
+        bubble: new WeakMap<EventListener, EventListener>(),
+        capture: new WeakMap<EventListener, EventListener>(),
+      }
+
       override addEventListener(
         type: string,
         listener: EventListenerOrEventListenerObject,
@@ -2273,13 +2287,14 @@ function answered(
       ) {
         if (type !== 'message' || typeof listener !== 'function')
           return super.addEventListener(type, listener, options)
+        const wrappers = this.#wrappers[phase(options)]
         const answer = listener as (this: WebSocket, event: Event) => unknown
         const done = () => {
           answering.count -= 1
         }
-        return super.addEventListener(
-          type,
-          (event) => {
+        const wrapper =
+          wrappers.get(listener) ??
+          ((event: Event) => {
             if (!requests(event)) return answer.call(this, event)
             answering.count += 1
             // mppx answers a voucher request in an async listener, which signs before it settles.
@@ -2289,9 +2304,22 @@ function answered(
               done()
               throw error
             }
-          },
-          options,
-        )
+          })
+        wrappers.set(listener, wrapper)
+
+        return super.addEventListener(type, wrapper, options)
+      }
+
+      override removeEventListener(
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: EventListenerOptions | boolean,
+      ) {
+        const wrapper =
+          type === 'message' && typeof listener === 'function'
+            ? this.#wrappers[phase(options)].get(listener)
+            : undefined
+        return super.removeEventListener(type, wrapper ?? listener, options)
       }
     },
   }

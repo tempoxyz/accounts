@@ -819,6 +819,53 @@ describe('mpp', () => {
     10_000,
   )
 
+  test('registers a `message` listener of a stream once per phase, and removes it, on the WebSocket of a session manager', async () => {
+    const held = session({ expiry: 3600 })
+    const peer = await stream(held.accessKey!)
+    const sockets: WebSocket[] = []
+    const manager = instance()
+      .mpp({ session: held })
+      .session({
+        channelStore: peer.channelStore,
+        // Records each socket of the manager.
+        webSocket: class extends WebSocket {
+          constructor(url: string | URL, protocols?: string | string[]) {
+            super(url, protocols)
+            sockets.push(this)
+          }
+        },
+      })
+    const opened = manager.ws(`${peer.url.replace('http', 'ws')}/stream`)
+    await expect.poll(() => peer.frames.length).toBe(1)
+    peer.receipt('1000000')
+    await opened
+    const socket = sockets[0]!
+    const delivered: number[] = []
+    const received: string[] = []
+    const listener = () => received.push(`frame ${delivered.length}`)
+    socket.addEventListener('message', () => delivered.push(delivered.length))
+
+    socket.addEventListener('message', listener)
+    socket.addEventListener('message', listener)
+    socket.addEventListener('message', listener, { capture: true })
+    peer.receipt('1000000')
+    await expect.poll(() => delivered.length).toBe(1)
+    socket.removeEventListener('message', listener)
+    peer.receipt('1000000')
+    await expect.poll(() => delivered.length).toBe(2)
+    socket.removeEventListener('message', listener, { capture: true })
+    peer.receipt('1000000')
+    await expect.poll(() => delivered.length).toBe(3)
+
+    expect(received).toMatchInlineSnapshot(`
+      [
+        "frame 1",
+        "frame 1",
+        "frame 2",
+      ]
+    `)
+  })
+
   test('keeps a session manager paying with its access key once the same user signs in with another access key', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
