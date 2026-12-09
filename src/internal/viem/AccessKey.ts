@@ -16,7 +16,12 @@ import type {
 } from 'viem'
 import { Actions as ViemActions } from 'viem/tempo'
 import * as AccountActions from '../../actions/account.js'
-import { type Config, RevokedError, SignedOutError } from '../../Accounts.js'
+import {
+  type Config,
+  RequestError,
+  RevokedError,
+  SignedOutError,
+} from '../../Accounts.js'
 
 /** A revocation of an access key that the chain holds revoked already, which sends no transaction. */
 /**
@@ -162,7 +167,9 @@ type Options<parameters> = {
 
 /**
  * Revokes the access key through Tempo ID, and returns the receipt that its response holds. Throws
- * {@link RevokedError} for an access key that the chain holds revoked already. With
+ * {@link RevokedError} for an access key that the chain holds revoked already, also when Tempo ID
+ * refuses it with `unknown_key` since it revoked the access key itself, such as at an earlier
+ * revocation whose response the app never read. With
  * `options.accessToken`, it sends `POST /v1/access-keys/revoke` with the token, and otherwise
  * `POST /v1/account/access-keys/revoke` with the session cookie.
  */
@@ -172,11 +179,29 @@ async function revoke_remote(
 ): Promise<TransactionReceipt> {
   const { config, parameters } = options
   const accessKey = address(parameters.accessKey)
+  const chainId = parameters.chain?.id ?? client.chain.id
+  // The lookup after a refusal reads the account that the request named, also when the session
+  // signs out or switches accounts while the request runs.
+  const owner = account(client)
   const receipt = await AccountActions.revokeAccessKey(config, {
     accessKey,
     accessToken: await options.accessToken?.(),
-    account: account(client),
-    chainId: parameters.chain?.id ?? client.chain.id,
+    account: owner,
+    chainId,
+  }).catch(async (error: unknown) => {
+    // Tempo ID lists no access key that it revoked, so it refuses a second revocation as an unknown
+    // access key. Only the chain tells that apart from an access key that Tempo ID never held.
+    if (
+      !(error instanceof RequestError) ||
+      error.reason !== 'unknown_key' ||
+      chainId !== client.chain.id
+    )
+      throw error
+    const metadata = await ViemActions.accessKey
+      .getMetadata(client, { accessKey, account: owner })
+      .catch(() => undefined)
+    if (metadata?.isRevoked) throw new RevokedError({ accessKey })
+    throw error
   })
   if (!receipt) throw new RevokedError({ accessKey })
   return receipt

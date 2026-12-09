@@ -3549,7 +3549,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            * the account's root key, each is Viem's own action.
            *
            * @throws {Accounts.RevokedError} For `revoke` and `revokeSync` without `account`, when
-           *   the chain holds the access key revoked already.
+           *   the chain holds the access key revoked already, also after Tempo ID revoked it, such
+           *   as at an earlier revocation whose response the page never read.
            * @throws {Accounts.RequestError} When Tempo ID refuses the change, with one of these
            *   `reason` values, which
            *   [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:

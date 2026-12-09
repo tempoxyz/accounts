@@ -962,6 +962,90 @@ test.describe('access keys', () => {
       // The browser logs the refused update.
       expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
     })
+
+    test('throws RevokedError at a revocation with no page of an access key that Tempo ID revoked already, and a later transfer opens the payment page with no request to the node', async ({
+      capture,
+      code,
+      email,
+      errors,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const key = await Web.enter(page, { capture, code, email })
+      const name = 'Revoke the access key without a dialog'
+
+      await test.step('loses the response of a revocation that Tempo ID sent, and keeps the session', async () => {
+        // Tempo ID revokes the access key, and the connection drops before the page reads the answer.
+        await page.route(
+          '**/v1/access-keys/revoke',
+          async (route) => {
+            await route.fetch()
+            await route.abort('failed')
+          },
+          { times: 1 },
+        )
+        const revocation = await Playwright.run(page, { name })
+
+        expect(revocation).toMatchObject({
+          state: 'rejected',
+          value: { name: 'TypeError' },
+        })
+        expect(
+          await Chain.accessKey({ accessKey: key.id, address: key.account }),
+        ).toMatchObject({ isRevoked: true })
+        await capture('response lost')
+      })
+
+      await test.step('throws RevokedError at the retry, which Tempo ID refuses for the revoked access key', async () => {
+        const revocation = await Playwright.run(page, { name })
+
+        expect(revocation).toMatchObject({
+          state: 'rejected',
+          value: { name: 'Accounts.RevokedError' },
+        })
+        await capture('revoked already')
+      })
+
+      await test.step('opens the payment page before any request to the node, and rejects the transfer on Reject', async () => {
+        // The requests that the node fills or takes as a transaction.
+        const sent: string[] = []
+        page.on('request', (request) => {
+          const method = (() => {
+            try {
+              return (request.postDataJSON() as { method?: unknown } | null)
+                ?.method
+            } catch {
+              return undefined
+            }
+          })()
+          if (
+            method === 'eth_fillTransaction' ||
+            method === 'eth_sendRawTransaction' ||
+            method === 'eth_sendRawTransactionSync'
+          )
+            sent.push(method)
+        })
+
+        await Playwright.submit(page, { amount: '1', to: recipient })
+        const payment = await Playwright.payment(await Playwright.dialog(page))
+
+        // The session holds the revoked access key without its private key, so the transfer signs
+        // nothing that the node refuses.
+        expect(sent).toEqual([])
+        await capture('payment page')
+        await payment.reject.click()
+        expect(
+          await Playwright.outcome(page, { name: 'Send OUSD' }),
+        ).toMatchObject({ state: 'rejected' })
+        await capture('rejected')
+      })
+
+      // The browser logs the lost response and the refused retry.
+      expect(errors.splice(0)).toEqual([
+        'Failed to load resource: net::ERR_FAILED',
+        Web.consoleErrors[404],
+      ])
+    })
   })
 
   test.describe('limits and expiry', () => {
