@@ -452,6 +452,42 @@ describe('accounts.handler', () => {
     `)
   })
 
+  test('refuses a basePath that URL parsing resolves to another path, at creation', () => {
+    const connections = {
+      metadata: {
+        accessKey: { limits: [{ limit: '25', token: 'ousd' }] },
+        privateKey: { crv: 'P-256', kid: 'api', kty: 'EC', x: 'x', y: 'y' },
+      } as const,
+      resource: 'https://api.example/client.json',
+      store: Memory.create(),
+    }
+
+    const refused = [
+      '/api/../.well-known/oauth-protected-resource',
+      '/api/%2e%2e/.well-known/oauth-protected-resource',
+      '/./.well-known/oauth-protected-resource',
+      '/x\\..\\.well-known/oauth-protected-resource',
+      '/api/../accounts',
+    ].map((basePath) => {
+      try {
+        Accounts.create({ connections, handler: { basePath } })
+        return 'created'
+      } catch (error) {
+        return (error as Error).message
+      }
+    })
+
+    expect(refused).toMatchInlineSnapshot(`
+      [
+        "Invalid \`handler.basePath\`: /api/../.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api/%2e%2e/.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /./.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /x\\..\\.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api/../accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+      ]
+    `)
+  })
+
   test("keeps the client ID and the access key endpoint on the resource's origin for a basePath that starts with //", async () => {
     const accounts = Accounts.create({
       chain: 'testnet',
