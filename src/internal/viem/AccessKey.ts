@@ -180,10 +180,13 @@ async function revoke_remote(
   const { config, parameters } = options
   const accessKey = address(parameters.accessKey)
   const chainId = parameters.chain?.id ?? client.chain.id
+  // The lookup after a refusal reads the account that the request named, also when the session
+  // signs out or switches accounts while the request runs.
+  const owner = account(client)
   const receipt = await AccountActions.revokeAccessKey(config, {
     accessKey,
     accessToken: await options.accessToken?.(),
-    account: account(client),
+    account: owner,
     chainId,
   }).catch(async (error: unknown) => {
     // Tempo ID lists no access key that it revoked, so it refuses a second revocation as an unknown
@@ -195,7 +198,7 @@ async function revoke_remote(
     )
       throw error
     const metadata = await ViemActions.accessKey
-      .getMetadata(client, { accessKey, account: account(client) })
+      .getMetadata(client, { accessKey, account: owner })
       .catch(() => undefined)
     if (metadata?.isRevoked) throw new RevokedError({ accessKey })
     throw error
