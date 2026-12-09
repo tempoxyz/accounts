@@ -8,7 +8,7 @@ import { KeyAuthorization } from 'ox/tempo'
 import { Authentication, Registration } from 'ox/webauthn'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import type { Config } from '../Accounts.js'
+import type { Config, RequestError } from '../Accounts.js'
 import * as Passkey from './passkey.js'
 
 const base64url = { pad: false, url: true } as const
@@ -163,6 +163,56 @@ describe('register', () => {
         "delayed": true,
         "expiresAtOrBeforeExpiry": true,
       }
+    `)
+  })
+})
+
+describe('prepare', () => {
+  test('throws a refusal of its options at each sign-in within 4 minutes, and requests them once', async () => {
+    const requests: string[] = []
+    const auth = {
+      chainId: 42431,
+      clientId: 'example',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return Promise.resolve(
+          Response.json(
+            {
+              error: 'access_denied',
+              error_description:
+                "Passkey not permitted: the app's realms do not cover this page.",
+              reason: 'passkey_not_permitted',
+            },
+            { status: 403 },
+          ),
+        )
+      }) as typeof globalThis.fetch,
+      redirectUri: 'https://app.example.com/',
+      scope: 'openid email offline_access',
+      url: 'https://id.example.com',
+    } as Config
+
+    const prepared = Passkey.prepare(auth, { available: true })
+    await prepared.available
+    await expect.poll(() => requests.length).toBe(1)
+    const errors = [
+      await prepared.signIn().catch((error: unknown) => error),
+      await prepared.signIn().catch((error: unknown) => error),
+    ]
+
+    expect(errors.map((error) => (error as RequestError).reason))
+      .toMatchInlineSnapshot(`
+        [
+          "passkey_not_permitted",
+          "passkey_not_permitted",
+        ]
+      `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /v1/auth/passkey/options",
+      ]
     `)
   })
 })

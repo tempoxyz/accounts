@@ -388,8 +388,8 @@ export function passkey(options: passkey.Options = {}) {
          * `switchChain` selected, also in another instance on the same store, once that selection
          * loads. The handle's `signIn` starts the
          * ceremony without a request, except as below, and sets the instance's session as
-         * `passkey.signIn` does. Never throws. If Tempo ID refuses the options request, the handle's
-         * next `signIn` within 4 minutes, on the same chain, throws that refusal without a request.
+         * `passkey.signIn` does. Never throws. If Tempo ID refuses the options request, each `signIn`
+         * of the handle within 4 minutes, on the same chain, throws that refusal without a request.
          * Create a new handle when `accessKey` changes. If the signed-in user changes, or a
          * `signOut` completes here or in another tab, after the options request, the handle's next
          * `signIn` requests options of its own before the ceremony. Their `select` defaults as
