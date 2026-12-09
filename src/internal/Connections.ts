@@ -225,17 +225,31 @@ export function attach(auth: Config, options: Options): attach.ReturnType {
       // A prepared access key belongs to the app until a token of the connection names it. The
       // prepared access keys are read only for the addresses that the connection does not hold.
       const result = await connections.connect({ accessToken, token })
-      const { claimed, connection } =
-        'connection' in result
-          ? result
-          : await connections.connect({
-              accessToken,
-              pending: await prepared.read({
-                addresses: result.unclaimed,
-                clientId: token.clientId,
-              }),
-              token,
+      if ('connection' in result)
+        return { connection: result.connection, token }
+
+      const pending = await prepared.read({
+        addresses: result.unclaimed,
+        clientId: token.clientId,
+      })
+      const { claimed, connection } = await connections
+        .connect({ accessToken, pending, token })
+        .catch(async (error: unknown) => {
+          // The connection throws `unknown_allowance` with status 0 only after it claims each of
+          // `pending`, such as after Tempo ID refuses each with `connection_mismatch`. Tempo ID's own
+          // refusals have an HTTP status.
+          if (
+            error instanceof RequestError &&
+            error.reason === 'unknown_allowance' &&
+            error.status === 0 &&
+            pending.length
+          )
+            await prepared.remove({
+              addresses: pending.map((entry) => entry.address),
+              clientId: token.clientId,
             })
+          throw error
+        })
       if (claimed.length)
         await prepared.remove({ addresses: claimed, clientId: token.clientId })
       return { connection, token }
