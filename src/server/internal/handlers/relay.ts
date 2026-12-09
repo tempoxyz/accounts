@@ -999,9 +999,63 @@ async function fill(client: Client, options: fill.Options) {
     const [available, required, token] = revert.args
     if (typeof available === 'undefined' || typeof required === 'undefined' || !token) throw error
 
-    const swapResult = await fillWithSwap(token as Address, required - available)
+    // Any call can revert with `InsufficientBalance` and arbitrary arguments, so the
+    // revert only says a swap may help. Swap only for a single TIP-20 transfer whose
+    // token and amount match it, from the sender's balance on the configured chain.
+    const shortfall = await getTransferShortfall(client, {
+      calls: request.calls as readonly Call[] | undefined,
+      from: request.from as Address | undefined,
+      token: token as Address,
+    })
+    if (!shortfall) throw error
+    if (shortfall.amount !== required || shortfall.balance !== available) throw error
+
+    const swapResult = await fillWithSwap(token as Address, shortfall.amount - shortfall.balance)
     if (!swapResult) throw error
     return swapResult
+  }
+}
+
+/**
+ * The amount and the sender's balance of a fill that is a single TIP-20 `transfer` or
+ * `transferWithMemo` of `token` it can't cover, or `undefined` for any other fill.
+ */
+async function getTransferShortfall(client: Client, options: getTransferShortfall.Options) {
+  const { calls, from, token } = options
+  if (!from || calls?.length !== 1) return undefined
+
+  const [call] = calls
+  if (!call?.to || !call.data || call.to.toLowerCase() !== token.toLowerCase()) return undefined
+  if (call.value && BigInt(call.value) !== 0n) return undefined
+
+  const amount = (() => {
+    const selector = Hex.slice(call.data, 0, 4).toLowerCase()
+    try {
+      if (selector === AbiFunction.getSelector(transfer))
+        return AbiFunction.decodeData(transfer, call.data)[1]
+      if (selector === AbiFunction.getSelector(transferWithMemo))
+        return AbiFunction.decodeData(transferWithMemo, call.data)[1]
+    } catch {}
+    return undefined
+  })()
+  if (typeof amount !== 'bigint') return undefined
+
+  const balance = await readContract(client, {
+    abi: [balanceOf],
+    address: token,
+    args: [from],
+    functionName: 'balanceOf',
+  }).catch(() => undefined)
+  if (typeof balance !== 'bigint' || balance >= amount) return undefined
+
+  return { amount, balance }
+}
+
+declare namespace getTransferShortfall {
+  type Options = {
+    calls?: readonly Call[] | undefined
+    from?: Address | undefined
+    token: Address
   }
 }
 
@@ -1038,6 +1092,10 @@ function readBalance(client: Client, options: { account: Address; token: Address
 
 /** TIP-20 `balanceOf`, resolved once rather than looked up in the TIP-20 ABI on every read. */
 const balanceOf = AbiFunction.fromAbi(Abis.tip20, 'balanceOf')
+
+/** TIP-20 `transfer` and `transferWithMemo`, the only calls whose shortfall the relay swaps for. */
+const transfer = AbiFunction.fromAbi(Abis.tip20, 'transfer')
+const transferWithMemo = AbiFunction.fromAbi(Abis.tip20, 'transferWithMemo')
 
 async function resolveFeeToken(
   client: Client,
