@@ -16,6 +16,7 @@ import {
   type BaseError,
   custom,
   encodeErrorResult,
+  encodeEventTopics,
   encodeFunctionResult,
   http,
   multicall3Abi,
@@ -3410,6 +3411,172 @@ describe('viem', () => {
     `)
   })
 
+  test("drops the material of a revoked access key after `accessKey.revokeSync` returns, also for a caller that holds the session's lock, such as a refresh's `before`", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const root = TempoViem.Account.fromSecp256k1(owner)
+    let held: Plugin.Context | undefined
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        dialog({ privateKey: owner }),
+        viem({
+          retry: false,
+          transport: revokeTransport({ account: root.address }),
+        }),
+        Plugin.from({ id: 'probe', setup: (context) => void (held = context) }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = await accounts.dialog.signIn()
+    const accessKey = session.accessKey!.keyAuthorization
+      .keyId as Address.Address
+    const material = async () => {
+      const entry = (await accounts.session.get())?.accessKey
+      return !!entry && ('keyPair' in entry || 'privateKey' in entry)
+    }
+
+    const before = await material()
+    const status = await held!.session.exclusive(async () => {
+      const result = await accounts.viem.accessKey.revokeSync({
+        accessKey,
+        account: root,
+        feeToken: '0x20c0000000000000000000000000000000000001',
+      })
+      return result.receipt.status
+    })
+
+    expect({ before, status }).toMatchInlineSnapshot(`
+      {
+        "before": true,
+        "status": "success",
+      }
+    `)
+    await expect.poll(material).toBe(false)
+  })
+
+  test("drops the material of a revoked access key on the chain of the send of `accessKey.revokeSync`, also if the caller's chain object changes during the wait", async () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const root = TempoViem.Account.fromSecp256k1(owner)
+    // What the node runs while it holds the receipt.
+    let during: (() => void) | undefined
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        dialog({ privateKey: owner }),
+        viem({
+          retry: false,
+          transport: revokeTransport({
+            account: root.address,
+            during: () => during?.(),
+          }),
+        }),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = await accounts.dialog.signIn()
+    const accessKey = session.accessKey!.keyAuthorization
+      .keyId as Address.Address
+    const chain = { ...accounts.viem.chain }
+    // The app moves its chain object to another chain after the send.
+    during = () => {
+      chain.id = 4217
+    }
+
+    const result = await accounts.viem.accessKey.revokeSync({
+      accessKey,
+      account: root,
+      chain,
+      feeToken: '0x20c0000000000000000000000000000000000001',
+    })
+
+    expect(result.receipt.status).toMatchInlineSnapshot(`"success"`)
+    await expect
+      .poll(async () => {
+        const entry = (await accounts.session.get())?.accessKey
+        return !!entry && ('keyPair' in entry || 'privateKey' in entry)
+      })
+      .toBe(false)
+  })
+
+  test("runs the plugins' `afterSignIn` hooks when the cleanup of `accessKey.revokeSync` reads another user's session from a store that tells the instance of no change", async () => {
+    const owners = {
+      x: Secp256k1.randomPrivateKey(),
+      y: Secp256k1.randomPrivateKey(),
+    }
+    const root = TempoViem.Account.fromSecp256k1(owners.x)
+    const names = new Map(
+      Object.entries(owners).map(([name, owner]) => [
+        TempoViem.Account.fromSecp256k1(owner).address.toLowerCase(),
+        name,
+      ]),
+    )
+    // A store of other processes, such as `Store.redis`, tells an instance of no saved change.
+    const { connect: _connect, ...store } = Store.memory()
+    const signIns: string[] = []
+    // What the node runs while it holds the receipt.
+    let during: (() => Promise<void>) | undefined
+    const transport = revokeTransport({
+      account: root.address,
+      during: () => during?.(),
+    })
+    const create = (owner: `0x${string}`) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [
+          dialog({ privateKey: owner }),
+          viem({ retry: false, transport }),
+          Plugin.from({
+            hooks: {
+              afterSignIn: (_context, session) =>
+                void signIns.push(
+                  names.get(session.account!.address.toLowerCase()) ?? '',
+                ),
+            },
+            id: 'probe',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create(owners.x)
+    const other = create(owners.y)
+    const session = await accounts.dialog.signIn()
+    const accessKey = session.accessKey!.keyAuthorization
+      .keyId as Address.Address
+    // Another process signs in another user while the node holds the receipt.
+    during = async () => {
+      during = undefined
+      await other.dialog.signIn()
+    }
+
+    await accounts.viem.accessKey.revokeSync({
+      accessKey,
+      account: root,
+      feeToken: '0x20c0000000000000000000000000000000000001',
+    })
+
+    await expect.poll(() => signIns).toHaveLength(3)
+    const current = await accounts.session.get()
+    expect({
+      account: names.get(current!.account!.address.toLowerCase()),
+      signIns,
+    }).toMatchInlineSnapshot(`
+      {
+        "account": "y",
+        "signIns": [
+          "x",
+          "y",
+          "y",
+        ],
+      }
+    `)
+  })
+
   /**
    * Returns an instance on Tempo signed in to a Tempo Account whose one owner is a passkey that
    * counts its ceremonies, over a transport that records each method and returns `null`.
@@ -4339,5 +4506,86 @@ function payTransport(options: {
   return custom({
     request: (args: { method: string; params?: unknown }) =>
       Promise.resolve().then(() => respond(args)),
+  })
+}
+
+/**
+ * Returns a transport of chain 42431 whose node answers each transaction with a successful receipt
+ * of a `KeyRevoked` event of `account`, for the access key of the call's `revokeKey`. It runs
+ * `during` while it holds the receipt.
+ */
+function revokeTransport(options: {
+  /** The account whose access key the receipt revokes. */
+  account: Address.Address
+  /** Runs while the node holds the receipt. */
+  during?: (() => Promise<void> | void) | undefined
+}) {
+  const { account, during } = options
+  const pad = (address: string) => `0x${'00'.repeat(12)}${address.slice(2)}`
+  return custom({
+    async request(args: { method: string; params?: unknown }) {
+      const [first] = (args.params ?? []) as readonly unknown[]
+      if (args.method === 'eth_chainId') return '0xa5bf'
+      if (args.method === 'eth_fillTransaction') {
+        const request = first as Record<string, unknown>
+        return {
+          raw: '0x',
+          tx: {
+            ...request,
+            chainId: '0xa5bf',
+            gas: '0x186a0',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x1',
+            nonce: '0x7',
+            nonceKey: '0x0',
+            type: '0x76',
+          },
+        }
+      }
+      if (args.method === 'eth_sendRawTransactionSync') {
+        const envelope = TxEnvelopeTempo.deserialize(
+          first as TxEnvelopeTempo.Serialized,
+        )
+        // The argument of `revokeKey(address)` is the last word of its calldata.
+        const accessKey = `0x${envelope.calls[0]!.data!.slice(-40)}`
+        await during?.()
+        return {
+          blockHash: `0x${'22'.repeat(32)}`,
+          blockNumber: '0x1',
+          contractAddress: null,
+          cumulativeGasUsed: '0x5208',
+          effectiveGasPrice: '0x1',
+          from: account,
+          gasUsed: '0x5208',
+          logs: [
+            {
+              address: Addresses.accountKeychain,
+              blockHash: `0x${'22'.repeat(32)}`,
+              blockNumber: '0x1',
+              data: '0x',
+              logIndex: '0x0',
+              removed: false,
+              topics: [
+                encodeEventTopics({
+                  abi: Abis.accountKeychain,
+                  eventName: 'KeyRevoked',
+                })[0],
+                pad(account),
+                pad(accessKey),
+              ],
+              transactionHash: `0x${'11'.repeat(32)}`,
+              transactionIndex: '0x0',
+            },
+          ],
+          logsBloom: `0x${'00'.repeat(256)}`,
+          status: '0x1',
+          to: Addresses.accountKeychain,
+          transactionHash: `0x${'11'.repeat(32)}`,
+          transactionIndex: '0x0',
+          type: '0x76',
+        }
+      }
+      throw new Error(`Unexpected request: ${args.method}`)
+    },
   })
 }

@@ -1577,14 +1577,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * private key that signs nothing.
        */
       async function drop(options: {
-        accessKey: Address.Address | { accessKeyAddress: Address.Address }
+        accessKey: Address.Address
         account: Address.Address
         chainId: number
       }) {
         const { accessKey, account, chainId } = options
-        const address = (
-          typeof accessKey === 'string' ? accessKey : accessKey.accessKeyAddress
-        ).toLowerCase()
+        const address = accessKey.toLowerCase()
         // One public access key can act on several chains and accounts, and a revocation covers only
         // its own.
         const strip = <entry extends Session.Any['accessKey']>(
@@ -1601,9 +1599,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           return data as entry
         }
         // A refresh can rotate the tokens meanwhile, so the write takes the latest saved session
-        // under the lock that a refresh holds.
+        // under the lock that a refresh holds. The reload can adopt another user's session, and
+        // then commits nothing, so the reload runs the plugins' `afterSignIn` hooks for it.
         await context.session.exclusive(async (hold) => {
-          const session = await context.session.reload()
+          const session = await context.session.reload({ hooks: true })
           // A guest session holds no access key.
           if (!session || Session.guest(session)) return
           const accessKeys = session.accessKeys?.map(strip)
@@ -3378,7 +3377,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 /**
                  * Viem's `accessKey.revokeSync`. Once a successful receipt shows that the owner
                  * revoked an access key that the instance's session holds, the session keeps it
-                 * without its private key, so the store holds no material that signs nothing.
+                 * without its private key, so the store holds no material that signs nothing. That
+                 * write waits for the session's lock, and the call returns without waiting for it.
                  * `accessKey.revoke` returns only a transaction hash, which proves no revocation,
                  * so it keeps the session as it is.
                  */
@@ -3412,25 +3412,40 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                       // The request is read before the send, so a change to it during the wait drops
                       // no other access key.
                       const { accessKey } = parameters
+                      const accessKeyAddress =
+                        typeof accessKey === 'string'
+                          ? accessKey
+                          : accessKey.accessKeyAddress
+                      // The send takes a copy of the caller's chain, so a change to the caller's
+                      // object during the wait moves neither the send nor the cleanup to another
+                      // chain.
                       const chain =
                         parameters.chain === null
                           ? null
-                          : (parameters.chain ?? client.chain)
-                      const result =
-                        await client.accessKey.revokeSync(parameters)
+                          : parameters.chain
+                            ? { ...parameters.chain }
+                            : client.chain
+                      const chainId = chain === null ? undefined : chain.id
+                      const result = await client.accessKey.revokeSync(
+                        parameters.chain
+                          ? ({ ...parameters, chain } as typeof parameters)
+                          : parameters,
+                      )
                       // With `chain: null`, `account: null`, or a JSON-RPC account, the wallet picks
                       // the chain or the account at the send, so the session stays as it is.
                       if (
-                        chain !== null &&
+                        chainId !== undefined &&
                         address !== undefined &&
                         result.receipt.status === 'success'
                       )
-                        await drop({
-                          accessKey,
+                        // The write waits for the session's lock, so the call returns first. A
+                        // caller that holds the lock, such as a refresh's `before`, then never waits
+                        // for itself. The revocation landed, so a failed write of the session returns
+                        // the receipt still. The material that stays signs nothing on the chain.
+                        void drop({
+                          accessKey: accessKeyAddress,
                           account: address,
-                          chainId: chain.id,
-                          // The revocation landed, so a failed write of the session returns the
-                          // receipt still. The material that stays signs nothing on the chain.
+                          chainId,
                         }).catch(() => undefined)
                       return result
                     },
