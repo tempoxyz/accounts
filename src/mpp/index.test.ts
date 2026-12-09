@@ -5,24 +5,31 @@
  */
 import { PGlite } from '@electric-sql/pglite'
 import Esbuild from 'esbuild'
-import { Challenge } from 'mppx'
+import { Challenge, Credential } from 'mppx'
 import { Mppx, Store as MppxStore, tempo } from 'mppx/server'
-import { Methods } from 'mppx/tempo'
+import { Methods, Session as Tip1034 } from 'mppx/tempo'
 import * as ChildProcess from 'node:child_process'
+import * as Crypto from 'node:crypto'
 import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
+import type * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import type * as Stream from 'node:stream'
 import { Address, Base64, Bytes, Hash, type Hex, Secp256k1 } from 'ox'
-import { KeyAuthorization, TempoAddress } from 'ox/tempo'
+import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
 import {
   createClient,
   custom,
+  encodeAbiParameters,
   encodeErrorResult,
+  encodeEventTopics,
+  encodeFunctionResult,
   http,
   type Transport,
+  zeroAddress,
 } from 'viem'
-import { Abis } from 'viem/tempo'
+import { Abis, Addresses } from 'viem/tempo'
 import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Guest from '../actions/guest.js'
@@ -100,6 +107,43 @@ describe('mpp', () => {
       expect(fetch).not.toHaveBeenCalled()
     },
   )
+
+  test('refuses an inherited allowlist excluding the payer before requests, as an own one', () => {
+    const accounts = instance({})
+    // An options object that inherits `allowedChainIds`, as one that a class or `Object.create` makes.
+    const parameters = Object.create({ allowedChainIds: [4217] }) as {
+      allowedChainIds?: readonly number[] | undefined
+    }
+
+    expect(() =>
+      accounts.mpp({ session: session({ expiry: 3600 }) }).session(parameters),
+    ).toThrowErrorMatchingInlineSnapshot(
+      `[RangeError: The session excludes payer chain 42431. Include chain 42431 in allowedChainIds.]`,
+    )
+  })
+
+  test("reads each option of a session manager from the caller's options, with them as a getter's receiver", () => {
+    const accounts = instance({})
+    // Whether each read of `maxDeposit` ran with the caller's options as the getter's receiver.
+    const receivers: boolean[] = []
+    // Frozen, as an app's constant options can be.
+    const parameters: { readonly maxDeposit: string } = Object.freeze({
+      get maxDeposit(): string {
+        receivers.push(this === parameters)
+        return this === parameters ? '1' : 'another'
+      },
+    })
+
+    accounts.mpp({ session: session({ expiry: 3600 }) }).session(parameters)
+
+    expect(receivers).toMatchInlineSnapshot(`
+      [
+        true,
+        true,
+        true,
+      ]
+    `)
+  })
 
   test.each([
     { chainless: false, skip: false },
@@ -289,6 +333,47 @@ describe('mpp', () => {
     expect(resolveAccount).not.toHaveBeenCalled()
     expect(fetch).toHaveBeenCalledOnce()
   })
+
+  test.each([
+    { headers: 'inherited', payer: 'fixed' },
+    { headers: 'inherited', payer: 'stored' },
+    { headers: 'non-enumerable', payer: 'fixed' },
+    { headers: 'non-enumerable', payer: 'stored' },
+  ] as const)(
+    'sends no charge credential for a charge opt-out in $headers headers of a payer of a $payer session',
+    async ({ headers, payer }) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      const optOut = { 'Accept-Payment': 'tempo/charge;q=0' }
+      const init: RequestInit =
+        headers === 'inherited'
+          ? Object.create({ headers: optOut })
+          : Object.defineProperty({}, 'headers', { value: optOut })
+
+      const error = await fetch('http://mpp.test/proof', init).catch(
+        (error: Error) => error.message,
+      )
+
+      expect({ credentials: endpoint.credentials, error })
+        .toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            false,
+          ],
+          "error": "No method found for challenges: tempo.charge. Available: tempo.charge",
+        }
+      `)
+    },
+  )
 
   test('preserves the receiver of inherited SSE signal getters', async () => {
     class Options {
@@ -762,6 +847,107 @@ describe('mpp', () => {
     )
   })
 
+  test.each(['expiry', 'signOut'] as const)(
+    'signs no voucher that the endpoint of a stream requests during `close`, and closes the stream with code 3008, once the session ends by %s',
+    async (kind) => {
+      const held = session({ expiry: kind === 'expiry' ? 2 : 3600 })
+      const peer = await stream(held.accessKey!)
+      const store = Store.memory()
+      const accounts = instance({ store })
+      const parameters = { channelStore: peer.channelStore }
+      const manager = await (async () => {
+        if (kind === 'expiry')
+          return accounts.mpp({ session: held }).session(parameters)
+        await store.setItem(name, { state: { session: held }, version: 0 })
+        await accounts.session.get()
+        return accounts.mpp.session(parameters)
+      })()
+      const socket = manager.ws(`${peer.url.replace('http', 'ws')}/stream`)
+      await expect.poll(() => peer.frames.length).toBe(1)
+      peer.receipt('1000000')
+      await socket
+
+      if (kind === 'signOut') await accounts.signOut()
+      const closed = manager.close().catch((error: unknown) => error)
+      await expect
+        .poll(() => peer.frames.at(-1))
+        .toBe('{"mpp":"payment-close-request"}')
+      if (kind === 'expiry')
+        await expect
+          .poll(() => AccessKey.expired(held.accessKey!), { timeout: 4_000 })
+          .toBe(true)
+      // The endpoint holds its close-ready frame, so the `close` waits, and requests a larger voucher.
+      peer.needVoucher({ accepted: '1000000', required: '2000000' })
+      await expect.poll(() => peer.closes.length).toBe(1)
+
+      expect({
+        closes: peer.closes,
+        frames: peer.frames.map((frame) => JSON.parse(frame).mpp),
+      }).toMatchInlineSnapshot(`
+        {
+          "closes": [
+            3008,
+          ],
+          "frames": [
+            "authorization",
+            "payment-close-request",
+          ],
+        }
+      `)
+      expect(await closed).toMatchInlineSnapshot(
+        `[Error: The client's account is signed out. Sign in before sending.]`,
+      )
+    },
+    10_000,
+  )
+
+  test('registers a `message` listener of a stream once per phase, and removes it, on the WebSocket of a session manager', async () => {
+    const held = session({ expiry: 3600 })
+    const peer = await stream(held.accessKey!)
+    const sockets: WebSocket[] = []
+    const manager = instance()
+      .mpp({ session: held })
+      .session({
+        channelStore: peer.channelStore,
+        // Records each socket of the manager.
+        webSocket: class extends WebSocket {
+          constructor(url: string | URL, protocols?: string | string[]) {
+            super(url, protocols)
+            sockets.push(this)
+          }
+        },
+      })
+    const opened = manager.ws(`${peer.url.replace('http', 'ws')}/stream`)
+    await expect.poll(() => peer.frames.length).toBe(1)
+    peer.receipt('1000000')
+    await opened
+    const socket = sockets[0]!
+    const delivered: number[] = []
+    const received: string[] = []
+    const listener = () => received.push(`frame ${delivered.length}`)
+    socket.addEventListener('message', () => delivered.push(delivered.length))
+
+    socket.addEventListener('message', listener)
+    socket.addEventListener('message', listener)
+    socket.addEventListener('message', listener, { capture: true })
+    peer.receipt('1000000')
+    await expect.poll(() => delivered.length).toBe(1)
+    socket.removeEventListener('message', listener)
+    peer.receipt('1000000')
+    await expect.poll(() => delivered.length).toBe(2)
+    socket.removeEventListener('message', listener, { capture: true })
+    peer.receipt('1000000')
+    await expect.poll(() => delivered.length).toBe(3)
+
+    expect(received).toMatchInlineSnapshot(`
+      [
+        "frame 1",
+        "frame 1",
+        "frame 2",
+      ]
+    `)
+  })
+
   test('keeps a session manager paying with its access key once the same user signs in with another access key', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -1162,6 +1348,154 @@ describe('mpp', () => {
         "events": [
           "abort at eth_fillTransaction",
         ],
+      }
+    `)
+  })
+
+  test('signs and sends no charge of a request in `push` mode once its signal aborts, when another request of the payer receives a challenge of the same ID', async () => {
+    const first = new AbortController()
+    const events: string[] = []
+    // The node aborts the first request at the first read of a charge's preparation.
+    const transport = custom({
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string; params?: unknown }) {
+        if (request.method === 'eth_sendRawTransactionSync') {
+          events.push('broadcast')
+          throw new Error('The node refused the transaction.')
+        }
+        if (!first.signal.aborted) {
+          events.push(`abort first at ${request.method}`)
+          first.abort(new Error('The first request was cancelled.'))
+        }
+        if (request.method === 'eth_chainId') return '0xa5bf'
+        if (request.method !== 'eth_fillTransaction')
+          throw new Error(`The node does not answer ${request.method}.`)
+        const [tx] = request.params as [Record<string, unknown>]
+        return {
+          tx: {
+            ...tx,
+            gas: '0x30d40',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x3b9aca00',
+            nonce: '0x0',
+          },
+        }
+      },
+    })
+    // The endpoint answers both requests, once both arrived, with the same challenge.
+    const endpoint = server({ amount: '0.01' })
+    let arrive: () => void = () => {}
+    const arrived = new Promise<void>((resolve) => {
+      let count = 0
+      arrive = () => {
+        if (++count === 2) resolve()
+      }
+    })
+    let challenge: Promise<Response> | undefined
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      arrive()
+      await arrived
+      challenge ??= endpoint.fetch(input, init)
+      return (await challenge).clone()
+    }) as typeof globalThis.fetch
+    const store = Store.memory()
+    const accounts = instance({ fetch, store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+    const payer = accounts.mpp({ mode: 'push' })
+
+    const second = new AbortController()
+    const results = await Promise.all([
+      payer
+        .fetch('http://mpp.test/fortune', { signal: first.signal })
+        .catch((error: unknown) => {
+          events.push('first settled')
+          second.abort(new Error('The second request was cancelled.'))
+          return error
+        }),
+      payer
+        .fetch('http://mpp.test/fortune', { signal: second.signal })
+        .catch((error: unknown) => {
+          events.push('second settled')
+          return error
+        }),
+    ])
+
+    expect({ errors: results, events }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          [Error: The first request was cancelled.],
+          [Error: The second request was cancelled.],
+        ],
+        "events": [
+          "abort first at eth_fillTransaction",
+          "first settled",
+          "second settled",
+        ],
+      }
+    `)
+  })
+
+  test('signs a new charge for a challenge of the same ID with another amount, which the endpoint answers to the paid request', async () => {
+    const transport = fill()
+    const endpoint = repriced({ amounts: ['10000', '20000'] })
+    const store = Store.memory()
+    const accounts = instance({ fetch: endpoint.fetch, store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    // The payer reuses the credential of a challenge only for a request with a signal.
+    const response = await accounts.mpp().fetch('http://mpp.test/fortune', {
+      signal: new AbortController().signal,
+    })
+
+    expect({
+      amounts: endpoint.amounts,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "amounts": [
+          "10000000000",
+          "20000000000",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test("sends no credential again for the same challenge once the request's signal aborts", async () => {
+    const controller = new AbortController()
+    const transport = fill()
+    // The endpoint answers the paid request with the same challenge, and the request aborts then.
+    const endpoint = repriced({
+      amounts: ['10000', '10000'],
+      paid: () => controller.abort(new Error('The request was cancelled.')),
+    })
+    const store = Store.memory()
+    const accounts = instance({ fetch: endpoint.fetch, store, transport })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .mpp()
+      .fetch('http://mpp.test/fortune', { signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({ amounts: endpoint.amounts, error }).toMatchInlineSnapshot(`
+      {
+        "amounts": [
+          "10000000000",
+        ],
+        "error": [Error: The request was cancelled.],
       }
     `)
   })
@@ -2920,6 +3254,84 @@ describe('mpp', () => {
       }
     `)
   })
+
+  test("returns the endpoint's failure after one charge whose own transaction registered its access key, also once the node misses its receipt", async () => {
+    const result = await registration({ other: false })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+        ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c7d",
+            "toBlock": undefined,
+          },
+        ],
+        "status": 500,
+      }
+    `)
+  })
+
+  test('sends a charge once more without the key authorization once another transaction registered its access key', async () => {
+    const result = await registration({ other: true })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+          false,
+        ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c7d",
+            "toBlock": undefined,
+          },
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('sends a charge once more without the key authorization once another transaction registered its access key in a block above the height that the payer read, also from a node that caps a log read at 1,000 blocks', async () => {
+    const result = await registration({ lag: true, other: true })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+          false,
+        ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c7b",
+            "toBlock": undefined,
+          },
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test("returns the endpoint's failure once the node answers a registration log whose transaction hash is no string", async () => {
+    const result = await registration({ malformed: true, other: true })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+        ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c7d",
+            "toBlock": undefined,
+          },
+        ],
+        "status": 500,
+      }
+    `)
+  })
 })
 
 /** Returns an instance with the `mpp` plugin, whose chain and Tempo ID are at a URL where nothing listens. */
@@ -3128,6 +3540,214 @@ function server(
   }
 }
 
+/**
+ * Returns a WebSocket endpoint of a paid stream on an open channel of `accessKey`, with a deposit
+ * of 10000000 and no voucher, and a `channelStore` that holds the channel. It challenges each HTTP
+ * request, records each text frame and each close code of the client, and sends frames on demand.
+ */
+async function stream(accessKey: NonNullable<Session.Session['accessKey']>) {
+  const chainId = 42431
+  const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+  const token = '0x20c0000000000000000000000000000000000000'
+  const descriptor = {
+    authorizedSigner: Address.fromPublicKey(
+      Secp256k1.getPublicKey({ privateKey: accessKey.privateKey! }),
+    ),
+    expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+    operator: '0x0000000000000000000000000000000000000000',
+    payee: '0x00000000000000000000000000000000000000aa',
+    payer: accessKey.account,
+    salt: Bytes.toHex(Bytes.random(32)),
+    token,
+  } as const
+  const channelId = Tip1034.Precompile.Channel.computeId({
+    ...descriptor,
+    chainId,
+    escrow,
+  })
+  const challenge = Challenge.fromMethod(Methods.session, {
+    id: 'stream',
+    realm: 'mpp.test',
+    request: {
+      amount: '1',
+      chainId,
+      currency: token,
+      decimals: 6,
+      recipient: descriptor.payee,
+      sessionProtocol: 'v2',
+      unitType: 'chunk',
+    },
+  })
+  const closes: number[] = []
+  const frames: string[] = []
+  const sockets: Stream.Duplex[] = []
+  // A server sends each frame unmasked.
+  const send = (text: string) => {
+    const payload = Buffer.from(text)
+    const header =
+      payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 0xff])
+    for (const socket of sockets) socket.write(Buffer.concat([header, payload]))
+  }
+
+  const api = Http.createServer((_, response) => {
+    response
+      .writeHead(402, { 'WWW-Authenticate': Challenge.serialize(challenge) })
+      .end()
+  })
+  api.on('upgrade', (request, socket) => {
+    sockets.push(socket)
+    const accept = Crypto.createHash('sha1')
+      .update(
+        `${request.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`,
+      )
+      .digest('base64')
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nUpgrade: websocket\r\n\r\n`,
+    )
+    let buffer = Buffer.alloc(0)
+    socket.on('data', (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk])
+      // A client masks each frame. Its frames here hold less than 64 KiB.
+      while (buffer.length >= 2) {
+        const short = buffer[1]! & 0x7f
+        // A frame of 126 bytes or more holds its length in the 2 bytes after the first 2.
+        if (short === 126 && buffer.length < 4) return
+        const offset = short === 126 ? 4 : 2
+        const length = short === 126 ? buffer.readUInt16BE(2) : short
+        if (buffer.length < offset + 4 + length) return
+        const mask = buffer.subarray(offset, offset + 4)
+        const payload = Buffer.from(
+          buffer
+            .subarray(offset + 4, offset + 4 + length)
+            .map((byte, index) => byte ^ mask[index % 4]!),
+        )
+        const opcode = buffer[0]! & 0x0f
+        buffer = buffer.subarray(offset + 4 + length)
+        if (opcode === 1) frames.push(payload.toString())
+        if (opcode === 8) {
+          closes.push(payload.readUInt16BE(0))
+          socket.end(Buffer.from([0x88, 0]))
+        }
+      }
+    })
+  })
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve))
+  onTestFinished(() => {
+    for (const socket of sockets) socket.destroy()
+    return new Promise<void>((resolve) => api.close(() => resolve()))
+  })
+  const { port } = api.address() as Net.AddressInfo
+  const url = `http://127.0.0.1:${port}`
+
+  const channelStore = Tip1034.Client.createChannelStore()
+  await channelStore.set({
+    chainId,
+    channelId,
+    cumulativeAmount: 0n,
+    deposit: 10_000_000n,
+    descriptor,
+    escrow,
+    opened: true,
+    origin: url,
+  })
+  const { Protocol } = Tip1034.Precompile
+  return {
+    channelStore,
+    closes,
+    frames,
+    needVoucher: (amounts: { accepted: string; required: string }) =>
+      send(
+        Protocol.formatNeedVoucherMessage({
+          acceptedCumulative: amounts.accepted,
+          channelId,
+          deposit: '10000000',
+          requiredCumulative: amounts.required,
+        }),
+      ),
+    receipt: (acceptedCumulative: string) =>
+      send(
+        Protocol.formatReceiptMessage(
+          Protocol.createSessionReceipt({
+            acceptedCumulative: BigInt(acceptedCumulative),
+            challengeId: challenge.id,
+            channelId,
+            spent: 0n,
+          }),
+        ),
+      ),
+    url,
+  }
+}
+
+/** Returns a transport of a node that answers only the fill of each charge's transaction. */
+function fill() {
+  return custom(
+    {
+      // oxlint-disable-next-line typescript/require-await
+      async request(request: { method: string; params?: unknown }) {
+        if (request.method === 'eth_chainId') return '0xa5bf'
+        if (request.method !== 'eth_fillTransaction')
+          throw new Error(`The node does not answer ${request.method}.`)
+        const [tx] = request.params as [Record<string, unknown>]
+        return {
+          tx: {
+            ...tx,
+            gas: '0x30d40',
+            maxFeePerGas: '0x3b9aca00',
+            maxPriorityFeePerGas: '0x3b9aca00',
+            nonce: '0x0',
+          },
+        }
+      },
+    },
+    { retryCount: 0 },
+  )
+}
+
+/**
+ * Returns an endpoint that challenges each request with a charge of ID `same`, at the amount of
+ * `options.amounts` for the number of credentials so far. It answers the credential of the last
+ * amount with success. `amounts` records the amount of each credential's challenge, and
+ * `options.paid` runs at each credential.
+ */
+function repriced(options: {
+  /** The amount of each challenge, in units of its token. */
+  amounts: readonly string[]
+  paid?: (() => void) | undefined
+}) {
+  const amounts: string[] = []
+  const challenge = (amount: string) =>
+    Challenge.fromMethod(Methods.charge, {
+      id: 'same',
+      realm: 'mpp.test',
+      request: {
+        amount,
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+      },
+    })
+  // oxlint-disable-next-line typescript/require-await
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const header = new Request(input, init).headers.get('authorization')
+    if (header) {
+      const credential = Credential.deserialize(header)
+      amounts.push(String(credential.challenge.request.amount))
+      options.paid?.()
+    }
+    const amount = options.amounts[amounts.length]
+    if (amount === undefined) return new Response('paid')
+    return new Response(null, {
+      headers: { 'WWW-Authenticate': Challenge.serialize(challenge(amount)) },
+      status: 402,
+    })
+  }) as typeof globalThis.fetch
+  return { amounts, fetch }
+}
+
 /** Returns a plugin whose `commit` commits a session, as the `viem` plugin's limit renewal does. */
 function renew() {
   return Plugin.from({
@@ -3183,4 +3803,160 @@ function session(options: {
     expiresAt: Date.now() + 60 * 60 * 1000,
     user: { email: 'user@example.com', id: 'user_1' },
   })
+}
+
+/**
+ * Runs one `fetch` of an access key that the chain does not hold, against an endpoint that answers
+ * 500 to its first credential. The chain registers the access key through the first credential's
+ * transaction, or with `options.other` through another transaction before it, which refuses the
+ * first credential's. The node finds no receipt of any transaction. Its log read takes the range
+ * that the request names, up to its latest block where the request names none.
+ */
+async function registration(options: {
+  /** Whether the height read reaches a node behind the block of the registration. */
+  lag?: boolean | undefined
+  /** Whether each registration log names a number as its transaction hash. */
+  malformed?: boolean | undefined
+  other: boolean
+}) {
+  const token = '0x20c0000000000000000000000000000000000000'
+  const owner = Secp256k1.randomPrivateKey()
+  const fixed = session({
+    expiry: 3600,
+    limits: [{ limit: 5_000_000n, token }],
+    owner,
+  })
+  const account = fixed.accessKey!.account
+  const accessKey = fixed.accessKey!.keyAuthorization.keyId as Address.Address
+  // The hashes of the transactions that registered the access key.
+  const registrations: Hex.Hex[] = options.other ? [`0x${'22'.repeat(32)}`] : []
+  // The latest block of the log read's node, and the block of each registration, which lands just
+  // below it.
+  const head = 0x2000n
+  // The range of each log read.
+  const ranges: {
+    fromBlock?: string | undefined
+    toBlock?: string | undefined
+  }[] = []
+  const transport = custom(
+    {
+      // oxlint-disable-next-line typescript/require-await
+      async request(args: { method: string; params?: unknown }) {
+        const [first] = (args.params ?? []) as [Record<string, unknown>]
+        if (args.method === 'eth_chainId') return '0xa5bf'
+        if (args.method === 'eth_blockNumber')
+          return `0x${(options.lag ? head - 2n : head).toString(16)}`
+        if (args.method === 'eth_fillTransaction')
+          return {
+            tx: {
+              ...first,
+              chainId: '0xa5bf',
+              gas: '0x30d40',
+              maxFeePerGas: '0x4a817c800',
+              maxPriorityFeePerGas: '0x1',
+              type: '0x76',
+            },
+          }
+        if (args.method === 'eth_call') {
+          const held = registrations.length > 0
+          return encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName: 'getKey',
+            result: {
+              enforceLimits: held,
+              expiry: held ? BigInt(Math.floor(Date.now() / 1000) + 3600) : 0n,
+              isRevoked: false,
+              keyId: held ? accessKey : zeroAddress,
+              signatureType: 0,
+            },
+          })
+        }
+        // The node is behind the one of the registration read, so it holds no receipt.
+        if (args.method === 'eth_getTransactionReceipt') return null
+        if (args.method === 'eth_getLogs') {
+          const { fromBlock, toBlock } = first as {
+            fromBlock?: Hex.Hex | undefined
+            toBlock?: Hex.Hex | undefined
+          }
+          ranges.push({ fromBlock, toBlock })
+          // The node caps a log read at 1,000 blocks, as many providers do.
+          if (BigInt(toBlock ?? head) - BigInt(fromBlock ?? 0) + 1n > 1_000n)
+            throw new Error('The range exceeds 1,000 blocks.')
+          const block = head - 1n
+          if (block < BigInt(fromBlock ?? 0) || block > BigInt(toBlock ?? head))
+            return []
+          return registrations.map((transactionHash, index) => ({
+            address: Addresses.accountKeychain,
+            blockHash: `0x${'11'.repeat(32)}`,
+            blockNumber: `0x${block.toString(16)}`,
+            data: encodeAbiParameters(
+              [{ type: 'uint8' }, { type: 'uint64' }],
+              [0, BigInt(Math.floor(Date.now() / 1000) + 3600)],
+            ),
+            logIndex: `0x${index.toString(16)}`,
+            removed: false,
+            topics: encodeEventTopics({
+              abi: Abis.accountKeychain,
+              args: { account, publicKey: accessKey },
+              eventName: 'KeyAuthorized',
+            }),
+            transactionHash: options.malformed ? 1 : transactionHash,
+            transactionIndex: '0x0',
+          }))
+        }
+        throw new Error(`The node does not answer ${args.method}.`)
+      },
+    },
+    { retryCount: 0 },
+  )
+  const payment = Mppx.create({
+    methods: [
+      tempo.charge({
+        chainId: 42431,
+        currency: token,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        store: MppxStore.memory(),
+      }),
+    ],
+    realm: 'mpp.test',
+    secretKey: crypto.randomUUID(),
+  })
+  // Whether the transaction of each credential that the endpoint received attaches the key authorization.
+  const credentials: boolean[] = []
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init)
+    const header = request.headers.get('authorization')
+    if (!header) {
+      const result = await payment.tempo.charge({ amount: '1' })(request)
+      if (result.status !== 402) throw new Error('Expected a challenge.')
+      return result.challenge
+    }
+    const signed = Credential.deserialize<{ signature: Hex.Hex }>(header)
+      .payload.signature as TxEnvelopeTempo.Serialized
+    const authorizes = !!TxEnvelopeTempo.deserialize(signed).keyAuthorization
+    credentials.push(authorizes)
+    // The chain refuses a key authorization of an access key that it holds.
+    if (authorizes && registrations.length === 0)
+      registrations.push(Hash.keccak256(signed))
+    if (credentials.length === 1)
+      return new Response('The handler failed.', { status: 500 })
+    return new Response('paid')
+  }) as typeof globalThis.fetch
+  const accounts = Accounts.create({
+    chain: 42431,
+    clientId: 'https://app.example.com',
+    plugins: [viem({ transport }), mpp({ fetch })],
+    url: 'http://127.0.0.1:9',
+  })
+
+  const response = await accounts
+    .mpp({ session: fixed })
+    .fetch('http://mpp.test/paid')
+    .catch((error: unknown) => error)
+
+  return {
+    credentials,
+    ranges,
+    status: response instanceof Response ? response.status : response,
+  }
 }

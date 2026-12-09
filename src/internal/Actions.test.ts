@@ -3,10 +3,12 @@
  * page names, the DPoP token that no key of the instance binds, and the refusal of an access key.
  * @module
  */
+import * as Esbuild from 'esbuild'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Base64 } from 'ox'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Actions from './Actions.js'
 import * as Dpop from './Dpop.js'
@@ -64,6 +66,400 @@ describe('fetch', () => {
         "{"message":"Invalid URL: the URL is relative, and no page resolves it. Pass an absolute URL.","name":"TypeError"}",
         "{"message":"Invalid URL: the URL is malformed. Pass a valid absolute URL.","name":"TypeError"}",
       }
+    `)
+  })
+
+  test('drops the access token at a redirect to another origin in a runtime whose fetch keeps it', async () => {
+    const requests: string[] = []
+    const record = (request: Http.IncomingMessage) =>
+      requests.push(
+        `${request.method} ${new URL(request.url ?? '/', 'http://x').pathname} authorization=${request.headers.authorization ?? '-'}`,
+      )
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      record(request)
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      record(request)
+      const url = new URL(request.url ?? '/', 'http://x')
+      const status = Number(url.searchParams.get('status'))
+      if (url.pathname === '/me') return response.end('api')
+      response.writeHead(status, {
+        location:
+          url.pathname === '/same' ? '/me' : `${other}/other?status=${status}`,
+      })
+      response.end()
+    })
+    // Workers before the compatibility date 2025-09-01 keep `Authorization` at another origin.
+    const miniflare = await worker([
+      "import * as Accounts from '../Accounts.ts'",
+      "import * as Actions from './Actions.ts'",
+      'export default {',
+      '  async fetch(request) {',
+      "    const auth = Accounts.from({ clientId: 'https://app.example.com' })",
+      '    const { method, url } = await request.json()',
+      '    const response = await Actions.fetch(auth, {',
+      "      accessToken: 'access-token',",
+      "      init: { method, ...(method === 'POST' ? { body: 'body' } : {}) },",
+      '      url,',
+      '    })',
+      '    return new Response(`${response.status} ${await response.text()}`)',
+      '  },',
+      '}',
+    ])
+
+    const responses: string[] = []
+    for (const [method, url] of [
+      ['GET', `${api}/same?status=302`],
+      ...[301, 302, 303, 307, 308].map((status) => [
+        'POST',
+        `${api}/cross?status=${status}`,
+      ]),
+    ]) {
+      const response = await miniflare.dispatchFetch('http://localhost/', {
+        body: JSON.stringify({ method, url }),
+        method: 'POST',
+      })
+      responses.push(await response.text())
+    }
+
+    expect({ requests, responses }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /same authorization=Bearer access-token",
+          "GET /me authorization=Bearer access-token",
+          "POST /cross authorization=Bearer access-token",
+          "GET /other authorization=-",
+          "POST /cross authorization=Bearer access-token",
+          "GET /other authorization=-",
+          "POST /cross authorization=Bearer access-token",
+          "GET /other authorization=-",
+          "POST /cross authorization=Bearer access-token",
+          "POST /other authorization=-",
+          "POST /cross authorization=Bearer access-token",
+          "POST /other authorization=-",
+        ],
+        "responses": [
+          "200 api",
+          "200 other",
+          "200 other",
+          "200 other",
+          "200 other",
+          "200 other",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('drops cookies and proxy credentials at a redirect to another origin, and keeps them at the same origin', async () => {
+    const requests: string[] = []
+    const record = (request: Http.IncomingMessage) =>
+      requests.push(
+        `${request.url} authorization=${request.headers.authorization ?? '-'} cookie=${request.headers.cookie ?? '-'} proxy-authorization=${request.headers['proxy-authorization'] ?? '-'}`,
+      )
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      record(request)
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      record(request)
+      response.writeHead(302, {
+        location: request.url === '/same' ? '/cross' : `${other}/other`,
+      })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    const response = await Actions.fetch(auth, {
+      accessToken: 'access-token',
+      init: {
+        headers: {
+          cookie: 'session=secret',
+          'proxy-authorization': 'Basic secret',
+        },
+      },
+      url: `${api}/same`,
+    })
+
+    expect({
+      requests,
+      response: `${response.status} ${await response.text()}`,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/same authorization=Bearer access-token cookie=session=secret proxy-authorization=Basic secret",
+          "/cross authorization=Bearer access-token cookie=session=secret proxy-authorization=Basic secret",
+          "/other authorization=- cookie=- proxy-authorization=-",
+        ],
+        "response": "200 other",
+      }
+    `)
+  })
+
+  test('throws without the URL, and sends no request to the location, for a redirect to a URL with a username or password, or to another origin in same-origin mode', async () => {
+    const requests: string[] = []
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      requests.push(`other ${request.url}`)
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      requests.push(`api ${request.url}`)
+      if (request.url === '/me') return response.end('api')
+      const location = {
+        '/cross': `${other}/other`,
+        '/same': '/me',
+        '/userinfo': `http://user:secret@${new URL(other).host}/other`,
+      }[request.url ?? '']
+      response.writeHead(302, location ? { location } : {})
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    const results = []
+    for (const [path, init] of [
+      ['/userinfo', {}],
+      ['/cross', { mode: 'same-origin' }],
+      ['/same', { mode: 'same-origin' }],
+    ] as const)
+      results.push(
+        await Actions.fetch(auth, {
+          accessToken: 'access-token',
+          init,
+          url: `${api}${path}`,
+        }).then(
+          async (response) => `${response.status} ${await response.text()}`,
+          (error: Error) =>
+            JSON.stringify({
+              ...error,
+              message: error.message,
+              name: error.name,
+            }),
+        ),
+      )
+
+    expect({ requests, results }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "api /userinfo",
+          "api /cross",
+          "api /same",
+          "api /me",
+        ],
+        "results": [
+          "{"message":"Invalid redirect: the location holds a username or password. Send the request to the final URL without them.","name":"TypeError"}",
+          "{"message":"Invalid redirect: the location is at another origin, and the mode is same-origin. Send the request to the final URL, or set \`mode\` to \`cors\`.","name":"TypeError"}",
+          "200 api",
+        ],
+      }
+    `)
+  })
+
+  test('applies the referrer policy of a redirect to the requests after it', async () => {
+    const referrers: string[] = []
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      referrers.push(request.headers.referer ?? '-')
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      const policy = new URL(request.url ?? '/', 'http://x').searchParams.get(
+        'policy',
+      )
+      response.writeHead(302, {
+        location: `${other}/other`,
+        ...(policy ? { 'referrer-policy': policy } : {}),
+      })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    for (const policy of ['', 'no-referrer', 'origin', 'no-referrer, unknown'])
+      await Actions.fetch(auth, {
+        accessToken: 'access-token',
+        init: {
+          referrer: `${api}/page?token=secret`,
+          referrerPolicy: 'unsafe-url',
+        },
+        url: `${api}/redirect?policy=${encodeURIComponent(policy)}`,
+      })
+
+    expect(referrers.map((referrer) => referrer.replace(api, '<api>')))
+      .toMatchInlineSnapshot(`
+        [
+          "<api>/page?token=secret",
+          "-",
+          "<api>/",
+          "-",
+        ]
+      `)
+  })
+
+  test('keeps the referrer that a redirect reduced or removed, also after a later redirect with unsafe-url', async () => {
+    const referrers: string[] = []
+    // Two ports of one host are two origins.
+    const other = await listen((_, response) => {
+      response.writeHead(302, {
+        location: `${api}/end`,
+        'referrer-policy': 'unsafe-url',
+      })
+      response.end()
+    })
+    const api: string = await listen((request, response) => {
+      const url = new URL(request.url ?? '/', 'http://x')
+      if (url.pathname === '/end') {
+        referrers.push(request.headers.referer ?? '-')
+        return response.end('api')
+      }
+      response.writeHead(302, {
+        location: `${other}/other`,
+        'referrer-policy': url.searchParams.get('policy') ?? '',
+      })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    for (const policy of ['no-referrer', 'origin', 'unsafe-url'])
+      await Actions.fetch(auth, {
+        accessToken: 'access-token',
+        init: {
+          referrer: `${api}/page?token=secret`,
+          referrerPolicy: 'unsafe-url',
+        },
+        url: `${api}/start?policy=${policy}`,
+      })
+
+    expect(referrers.map((referrer) => referrer.replace(api, '<api>')))
+      .toMatchInlineSnapshot(`
+        [
+          "-",
+          "<api>/",
+          "<api>/page?token=secret",
+        ]
+      `)
+  })
+
+  test('sends no referrer policy after a redirect with one, if the caller set no referrer or referrer policy', async () => {
+    const policies: string[] = []
+    const fetch: typeof globalThis.fetch = (input, init) => {
+      policies.push(init?.referrerPolicy ?? '-')
+      return globalThis.fetch(input, init)
+    }
+    const api = await listen((request, response) => {
+      if (request.url === '/me') return response.end('api')
+      response.writeHead(302, { location: '/me', 'referrer-policy': 'origin' })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com', fetch })
+
+    const response = await Actions.fetch(auth, {
+      accessToken: 'access-token',
+      url: `${api}/redirect`,
+    })
+
+    expect({
+      policies,
+      response: `${response.status} ${await response.text()}`,
+    }).toMatchInlineSnapshot(`
+      {
+        "policies": [
+          "-",
+          "-",
+        ],
+        "response": "200 api",
+      }
+    `)
+  })
+
+  test('keeps the method and content headers of a GET at a 303, and makes a POST a GET without them', async () => {
+    const requests: string[] = []
+    const api = await listen((request, response) => {
+      requests.push(
+        `${request.method} ${request.url} content-type=${request.headers['content-type'] ?? '-'} content-language=${request.headers['content-language'] ?? '-'}`,
+      )
+      if (request.url === '/me') return response.end('api')
+      response.writeHead(303, { location: '/me' })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    for (const method of ['GET', 'POST'])
+      await Actions.fetch(auth, {
+        accessToken: 'access-token',
+        init: {
+          ...(method === 'POST' ? { body: '{}' } : {}),
+          headers: {
+            'content-language': 'en',
+            'content-type': 'application/json',
+          },
+          method,
+        },
+        url: `${api}/redirect`,
+      })
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "GET /redirect content-type=application/json content-language=en",
+        "GET /me content-type=application/json content-language=en",
+        "POST /redirect content-type=application/json content-language=en",
+        "GET /me content-type=- content-language=-",
+      ]
+    `)
+  })
+
+  test('checks `integrity` against the final response only, and sets `redirected` and the final URL after a redirect', async () => {
+    // Two ports of one host are two origins.
+    const other = await listen((_, response) => response.end('other'))
+    const api = await listen((request, response) => {
+      if (request.url === '/me') return response.end('api')
+      response.writeHead(302, { location: `${other}/other` })
+      response.end('redirect')
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+    const integrity = async (text: string) =>
+      `sha256-${Base64.fromBytes(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))))}`
+
+    const results = []
+    for (const [path, init] of [
+      ['/redirect', { integrity: await integrity('other') }],
+      [
+        '/redirect',
+        { integrity: `sha256-unknown ${await integrity('other')}` },
+      ],
+      ['/redirect', { integrity: await integrity('redirect') }],
+      ['/me', { integrity: await integrity('api') }],
+      ['/redirect', {}],
+    ] as const)
+      results.push(
+        await Actions.fetch(auth, {
+          accessToken: 'access-token',
+          init,
+          url: `${api}${path}`,
+        }).then(
+          async (response) => {
+            const clone = response.clone()
+            const describe = async (response: Response) =>
+              `${response.status} ${await response.text()} redirected=${response.redirected} type=${response.type} url=${response.url.replace(other, '<other>').replace(api, '<api>')}`
+            const [first, second] = await Promise.all([
+              describe(response),
+              describe(clone),
+            ])
+            return first === second ? first : `${first} clone: ${second}`
+          },
+          (error: Error) => `${error.name}: ${error.message}`,
+        ),
+      )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "200 other redirected=true type=basic url=<other>/other",
+        "200 other redirected=true type=basic url=<other>/other",
+        "TypeError: Integrity mismatch: the response body matches no hash of \`integrity\`. Set \`integrity\` to a hash of the final response body.",
+        "200 api redirected=false type=basic url=<api>/me",
+        "200 other redirected=true type=basic url=<other>/other",
+      ]
     `)
   })
 
@@ -416,3 +812,44 @@ describe('authorize', () => {
     `)
   })
 })
+
+/** Starts a server on a free port of `127.0.0.1` until the test ends, and returns its origin. */
+async function listen(handler: Http.RequestListener) {
+  const server = Http.createServer(handler)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+/**
+ * Runs the module of `lines` in Workers at the compatibility date 2025-01-01 until the test ends.
+ * Imports resolve from this folder.
+ */
+async function worker(lines: readonly string[]) {
+  const output = await Esbuild.build({
+    bundle: true,
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:workers'],
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'browser',
+    stdin: {
+      contents: lines.join('\n'),
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+  const miniflare = new Miniflare(
+    convertV4MiniflareOptions({
+      compatibilityDate: '2025-01-01',
+      compatibilityFlags: ['nodejs_compat'],
+      modules: true,
+      script: output.outputFiles[0]!.text,
+    }),
+  )
+  onTestFinished(() => miniflare.dispose())
+  return miniflare
+}

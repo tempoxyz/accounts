@@ -449,6 +449,334 @@ export declare namespace requestHeaders {
   }
 }
 
+/** The statuses of a redirect that `fetch` follows (Fetch standard, "redirect status"). */
+const redirectStatuses = new Set([301, 302, 303, 307, 308])
+
+/** The redirects that {@link tokenFetch} follows before it throws, as `fetch` does. */
+const redirectsLimit = 20
+
+/** The values of `Referrer-Policy` (Referrer Policy, "referrer policy"). */
+const referrerPolicies = new Set<string>([
+  'no-referrer',
+  'no-referrer-when-downgrade',
+  'origin',
+  'origin-when-cross-origin',
+  'same-origin',
+  'strict-origin',
+  'strict-origin-when-cross-origin',
+  'unsafe-url',
+])
+
+/**
+ * The hash algorithms of integrity metadata, from the weakest to the strongest, with their names in
+ * Web Crypto (Subresource Integrity, "get the strongest metadata from set").
+ */
+const integrityAlgorithms = [
+  ['sha256', 'SHA-256'],
+  ['sha384', 'SHA-384'],
+  ['sha512', 'SHA-512'],
+] as const
+
+/**
+ * Sends a request that holds the headers of an access token, which {@link requestHeaders} returns,
+ * and follows its redirects as `fetch` does (Fetch standard, "HTTP-redirect fetch"). A redirect to
+ * another origin drops the `Authorization`, `Cookie`, `DPoP`, and `Proxy-Authorization` headers.
+ * Some runtimes keep them, such as Workers before the compatibility date 2025-09-01.
+ *
+ * If the caller sets `init.referrer` or `init.referrerPolicy`, the `Referrer-Policy` of a redirect
+ * applies to the requests after it. Each request keeps the referrer that the request before it sent.
+ * The `init.integrity` metadata applies only to the final response. After a redirect, the final
+ * response has `redirected` set.
+ *
+ * In a page, the browser follows the redirects, since `manual` hides `Location`. An
+ * `init.redirect` other than `follow` goes to `fn` as it is.
+ *
+ * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, to a URL with a
+ * username or password, to another origin with `init.mode` `same-origin`, or after 20 redirects.
+ * Also for a final response whose body matches no hash of `init.integrity`.
+ */
+export async function tokenFetch(
+  fn: typeof globalThis.fetch,
+  options: tokenFetch.Options,
+): Promise<Response> {
+  const { init, url } = options
+  if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
+    return fn(url, init)
+
+  // A redirect response never matches the metadata of the final response.
+  const { integrity, ...rest } = init
+  // Workers refuse a `referrerPolicy`, so a request sends one only if the caller did.
+  const referring =
+    init.referrer !== undefined || init.referrerPolicy !== undefined
+  const headers = new Headers(init.headers)
+  let body = init.body ?? null
+  let method = init.method
+  let referrer = init.referrer
+  let referrerPolicy = init.referrerPolicy
+  let current = url
+  for (let redirects = 0; ; redirects++) {
+    const response = await fn(current, {
+      ...rest,
+      body,
+      headers,
+      method,
+      redirect: 'manual',
+      ...(referrer !== undefined ? { referrer } : {}),
+      ...(referrerPolicy !== undefined ? { referrerPolicy } : {}),
+    })
+    const location = response.headers.get('location')
+    const changes =
+      (response.status === 303 && method !== 'GET' && method !== 'HEAD') ||
+      ((response.status === 301 || response.status === 302) &&
+        method === 'POST')
+    // A stream body reads once, so the call returns the redirect that would send it again.
+    if (
+      !redirectStatuses.has(response.status) ||
+      location === null ||
+      (!changes && !resendable(body))
+    )
+      return final(response, { integrity, redirected: redirects > 0 })
+    await response.body?.cancel()
+    // The message never names the URL: its userinfo, query, or fragment can hold a token.
+    const next = (() => {
+      try {
+        return new URL(location, current)
+      } catch {
+        throw new TypeError(
+          'Invalid redirect: the location is malformed. Send the request to the final URL.',
+        )
+      }
+    })()
+    if (next.protocol !== 'http:' && next.protocol !== 'https:')
+      throw new TypeError(
+        'Invalid redirect: the location is not an http or https URL. Send the request to the final URL.',
+      )
+    if (redirects === redirectsLimit)
+      throw new TypeError(
+        'Too many redirects: the request stopped after 20. Send the request to the final URL.',
+      )
+    // A URL with a username or password fails to construct a request.
+    if (next.username !== '' || next.password !== '')
+      throw new TypeError(
+        'Invalid redirect: the location holds a username or password. Send the request to the final URL without them.',
+      )
+    if (init.mode === 'same-origin' && next.origin !== url.origin)
+      throw new TypeError(
+        'Invalid redirect: the location is at another origin, and the mode is same-origin. Send the request to the final URL, or set `mode` to `cors`.',
+      )
+
+    if (changes) {
+      body = null
+      method = 'GET'
+      for (const name of [
+        'content-encoding',
+        'content-language',
+        'content-location',
+        'content-type',
+      ])
+        headers.delete(name)
+    }
+    if (next.origin !== current.origin)
+      for (const name of [
+        'authorization',
+        'cookie',
+        'dpop',
+        'proxy-authorization',
+      ])
+        headers.delete(name)
+    if (referring) {
+      // The referrer that a request sends is the referrer of the next (Fetch standard, "main
+      // fetch"), so a later policy never restores what an earlier policy removed.
+      if (referrer !== undefined)
+        referrer = sentReferrer(referrer, {
+          policy: referrerPolicy ?? '',
+          url: current,
+        })
+      // The last known value of the header applies (Referrer Policy, "parse a referrer policy").
+      referrerPolicy =
+        response.headers
+          .get('referrer-policy')
+          ?.split(',')
+          .map((token) => token.trim())
+          .reverse()
+          .find((token): token is ReferrerPolicy =>
+            referrerPolicies.has(token),
+          ) ?? referrerPolicy
+    }
+    current = next
+  }
+}
+
+export declare namespace tokenFetch {
+  type Init = RequestInit & {
+    /** The request's headers, with the access token, as {@link requestHeaders} returns them. */
+    headers: Headers
+    /** The request's method, in upper case. */
+    method: string
+  }
+
+  type Options = {
+    /** The request's options, with the headers of the access token. */
+    init: Init
+    /** The URL of the request. */
+    url: URL
+  }
+}
+
+/**
+ * Returns the final response of {@link tokenFetch}, with `redirected` set after a redirect. With
+ * `integrity`, reads the body, and returns a copy with the same body, URL, and status
+ * (Subresource Integrity, "do bytes match metadataList").
+ *
+ * @throws {TypeError} If the body matches no hash of the strongest algorithm in `integrity`.
+ */
+async function final(
+  response: Response,
+  options: final.Options,
+): Promise<Response> {
+  const { integrity, redirected } = options
+
+  const hashes = (integrity ?? '').split(/\s+/).flatMap((token) => {
+    // An option follows `?`, and the algorithm ends at the first `-`.
+    const [value = ''] = token.split('?')
+    const index = value.indexOf('-')
+    const strength = integrityAlgorithms.findIndex(
+      ([name]) => name === value.slice(0, index).toLowerCase(),
+    )
+    if (index < 0 || strength < 0) return []
+    // The digest can be in Base64 or URL-safe Base64.
+    const digest = value
+      .slice(index + 1)
+      .replace(/-/g, '+')
+      .replace(/_/g, '/')
+      .replace(/=+$/, '')
+    return [{ digest, strength }]
+  })
+  // Metadata without a known algorithm matches any body.
+  const strength = Math.max(-1, ...hashes.map((hash) => hash.strength))
+  const algorithm = integrityAlgorithms[strength]
+  if (algorithm === undefined) {
+    if (!redirected) return response
+    return keep(response, { redirected: true })
+  }
+
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  const digest = Base64.fromBytes(
+    new Uint8Array(await crypto.subtle.digest(algorithm[1], bytes)),
+    { pad: false },
+  )
+  if (
+    !hashes.some((hash) => hash.strength === strength && hash.digest === digest)
+  )
+    throw new TypeError(
+      'Integrity mismatch: the response body matches no hash of `integrity`. Set `integrity` to a hash of the final response body.',
+    )
+
+  const copy = new Response(response.body === null ? null : bytes, response)
+  return keep(copy, {
+    redirected: redirected || response.redirected,
+    type: response.type,
+    url: response.url,
+  })
+}
+
+/**
+ * Sets `properties` on `response`, and on every response its `clone()` returns, since a clone
+ * copies only the response's internal state.
+ */
+function keep(
+  response: Response,
+  properties: Partial<Pick<Response, 'redirected' | 'type' | 'url'>>,
+): Response {
+  const clone = response.clone.bind(response)
+  for (const [name, value] of Object.entries(properties))
+    Object.defineProperty(response, name, { configurable: true, value })
+  Object.defineProperty(response, 'clone', {
+    configurable: true,
+    value: () => keep(clone(), properties),
+  })
+  return response
+}
+
+declare namespace final {
+  type Options = {
+    /** The integrity metadata of the request, such as `sha256-…`. Absent, no hash applies. */
+    integrity: string | undefined
+    /** Whether the request followed a redirect. */
+    redirected: boolean
+  }
+}
+
+/**
+ * Returns the referrer that a request to `options.url` sends under `options.policy`, or `''` for
+ * none (Referrer Policy, "determine request's referrer"). An empty policy is
+ * `strict-origin-when-cross-origin`. A `referrer` that is not an `http:` or `https:` URL returns
+ * as it is.
+ */
+function sentReferrer(referrer: string, options: sentReferrer.Options): string {
+  const { policy, url } = options
+
+  const source = (() => {
+    try {
+      return new URL(referrer)
+    } catch {
+      return undefined
+    }
+  })()
+  if (source?.protocol !== 'http:' && source?.protocol !== 'https:')
+    return referrer
+  source.username = ''
+  source.password = ''
+  source.hash = ''
+  const origin = `${source.origin}/`
+  const full = source.href.length > 4096 ? origin : source.href
+  const same = source.origin === url.origin
+  const downgrade = trustworthy(source) && !trustworthy(url)
+
+  switch (policy) {
+    case 'no-referrer':
+      return ''
+    case 'no-referrer-when-downgrade':
+      return downgrade ? '' : full
+    case 'origin':
+      return origin
+    case 'origin-when-cross-origin':
+      return same ? full : origin
+    case 'same-origin':
+      return same ? full : ''
+    case 'strict-origin':
+      return downgrade ? '' : origin
+    case 'unsafe-url':
+      return full
+    default:
+      if (same) return full
+      return downgrade ? '' : origin
+  }
+}
+
+declare namespace sentReferrer {
+  type Options = {
+    /** The referrer policy of the request. */
+    policy: ReferrerPolicy
+    /** The URL of the request. */
+    url: URL
+  }
+}
+
+/**
+ * Returns whether `url` is potentially trustworthy (Secure Contexts): an `https:` URL, or a URL of
+ * a loopback host.
+ */
+function trustworthy(url: URL) {
+  if (url.protocol === 'https:') return true
+  return (
+    url.hostname === 'localhost' ||
+    url.hostname.endsWith('.localhost') ||
+    url.hostname === '[::1]' ||
+    /^127\.\d+\.\d+\.\d+$/.test(url.hostname)
+  )
+}
+
 /**
  * Returns the URL of the page or the worker that runs the instance, or `undefined` outside a
  * browser, such as in Node or React Native. A `location` getter that throws, as in Deno without
@@ -1066,10 +1394,12 @@ export type TokenResponse = {
 }
 
 /**
- * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse
- * throws `server_error` with status 200, since the response arrived.
+ * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
+ * `exp` passed more than `expirySkew` ago, or whose `aud` names an app other than
+ * `options.clientId` throws `server_error` with status 200, since the response arrived.
  */
-export function user(tokens: Tokens): User {
+export function user(tokens: Tokens, options: user.Options = {}): User {
+  const { clientId } = options
   // The parser's error quotes the claims, which are part of the token, so the refusal quotes none
   // of them and has no `cause`.
   const claims = (() => {
@@ -1096,9 +1426,52 @@ export function user(tokens: Tokens): User {
       typeof (parsed as { sub?: unknown }).sub !== 'string'
     )
       throw refusal()
-    return parsed as { email: string; sub: string }
+    return parsed as {
+      aud?: unknown
+      email: string
+      exp?: unknown
+      sub: string
+    }
   })()
+
+  // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
+  // expired, names no user of this sign-in. A device clock that runs fast keeps a fresh token
+  // for `expirySkew`, as in `expired`.
+  if (
+    claims.exp !== undefined &&
+    (typeof claims.exp !== 'number' ||
+      claims.exp * 1_000 + expirySkew <= Date.now())
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        'Expired ID token: the response holds an ID token whose `exp` has passed. Check the device clock, then sign in again.',
+      status: 200,
+    })
+  const audiences = [claims.aud].flat()
+  if (
+    clientId !== undefined &&
+    claims.aud !== undefined &&
+    (audiences.length === 0 || audiences.some((entry) => entry !== clientId))
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        "Invalid ID token: the response holds an ID token for another app than the instance's `clientId`. Check the `clientId`, then sign in again.",
+      status: 200,
+    })
+
   return { email: claims.email, id: claims.sub }
+}
+
+export declare namespace user {
+  type Options = {
+    /**
+     * The app that the ID token names in `aud`, such as the `clientId` of the redirect that issued it.
+     * Absent, `user` reads an ID token of any `aud`.
+     */
+    clientId?: string | undefined
+  }
 }
 
 /**

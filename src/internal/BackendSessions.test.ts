@@ -3,12 +3,187 @@
  * server.
  * @module
  */
-import { describe, expect, test } from 'vite-plus/test'
+import { PGlite } from '@electric-sql/pglite'
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { Base64 } from 'ox'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import * as BackendSessions from './BackendSessions.js'
 
 describe('BackendSessions.create', () => {
+  test('keeps a session ended that another replica ends at a logout token while a refresh of it reads the store', async () => {
+    const requests: string[] = []
+    // Tempo ID answers each refresh with new tokens.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token-2',
+          expires_in: 3600,
+          refresh_token: 'refresh-token-2',
+          token_type: 'Bearer',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const query = (text: string, values: readonly unknown[]) =>
+      database.query(text, [...values])
+    const auth = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: `http://127.0.0.1:${port}`,
+    }).config
+    const b = BackendSessions.create(auth, {
+      shared: true,
+      store: Store.postgres({ query }),
+    })
+    const id = 'session_1'
+    // The first read of the session after the refresh's request returns its row once the other
+    // replica's end landed, as a reply that the database sent before the end's deletion.
+    let ending: Promise<unknown> | undefined
+    const a = BackendSessions.create(auth, {
+      shared: true,
+      store: Store.postgres({
+        async query(text, values) {
+          const result = await query(text, values)
+          if (
+            requests.length > 0 &&
+            !ending &&
+            text.startsWith('select value') &&
+            values[0] === `tempo-id:session:${id}`
+          ) {
+            ending = b.end({
+              id,
+              issuedAt: Date.now(),
+              revoke: false,
+              sid: 'sid_1',
+            })
+            await ending
+          }
+          return result
+        },
+      }),
+    })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    await a.save({
+      id,
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now(),
+        idToken: [
+          part({ alg: 'RS256' }),
+          part({ sid: 'sid_1' }),
+          'signature',
+        ].join('.'),
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    const refreshed = await a.get({ id })
+
+    expect({
+      ended: ending !== undefined,
+      read: await b.get({ id }),
+      refreshed,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": true,
+        "read": undefined,
+        "refreshed": undefined,
+        "requests": [
+          "POST /oauth2/token",
+        ],
+      }
+    `)
+  }, 60_000)
+
+  test('returns the session that another replica saved during a refresh, from a store whose `update` runs its function before it returns a promise', async () => {
+    const entries = new Map<string, unknown>()
+    // A custom store whose `update` runs `fn` at once, so a throw of `fn` throws from the call.
+    const store = Store.from({
+      getItem: (key) => Promise.resolve(entries.get(key)),
+      removeItem: (key) => {
+        entries.delete(key)
+        return Promise.resolve()
+      },
+      setItem: (key, value) => {
+        entries.set(key, value)
+        return Promise.resolve()
+      },
+      update(key, fn) {
+        const { result, value } = fn(entries.get(key))
+        if (value === undefined) entries.delete(key)
+        else entries.set(key, value)
+        return Promise.resolve(result)
+      },
+    })
+    const id = 'session_1'
+    const session = (refreshToken: string) =>
+      Session.from({
+        accessToken: `access-${refreshToken}`,
+        expiresAt: Date.now(),
+        refreshToken,
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+    // Another replica saves a session under the ID while Tempo ID answers the refresh.
+    let b: ReturnType<typeof BackendSessions.create> | undefined
+    const server = Http.createServer((_, response) => {
+      void b!.save({ id, session: session('refresh-token-3') }).then(() => {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token-2',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-2',
+            token_type: 'Bearer',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const auth = Accounts.create({
+      clientId: 'https://app.example.com',
+      url: `http://127.0.0.1:${port}`,
+    }).config
+    const a = BackendSessions.create(auth, { store })
+    b = BackendSessions.create(auth, { store })
+    await a.save({ id, session: session('refresh-token') })
+
+    const refreshed = await a.get({ id })
+
+    expect(refreshed).toMatchInlineSnapshot(
+      { expiresAt: expect.any(Number) },
+      `
+      {
+        "accessToken": "access-refresh-token-3",
+        "expiresAt": Any<Number>,
+        "id": "session_1",
+        "method": "tempo-id",
+        "user": {
+          "email": "user@example.com",
+          "id": "user_1",
+        },
+      }
+    `,
+    )
+  })
+
   test('ends a session that one replica links while another replica closes its `sid` at a logout token', async () => {
     const store = Store.memory()
     const [a, b] = [replica(remote(store)), replica(remote(store))]
@@ -319,6 +494,180 @@ describe('BackendSessions.create', () => {
         "b",
       ]
     `)
+  })
+
+  test('reads a SIWE session only at the client ID of the instance that stored it', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      BackendSessions.create(
+        Accounts.create({ clientId, url: 'http://127.0.0.1:9' }).config,
+        { store },
+      ),
+    )
+    const now = Date.now()
+    const { id } = await own!.save({
+      session: {
+        address: '0x0000000000000000000000000000000000000001',
+        chainId: 42431,
+        expiresAt: now + 3_600_000,
+        issuedAt: now,
+        message: 'message',
+        method: 'siwe',
+      },
+    })
+
+    const [read, kept] = await Promise.all([
+      other!.get({ id }),
+      own!.get({ id }),
+    ])
+
+    expect({ kept: kept?.method, read }).toMatchInlineSnapshot(`
+      {
+        "kept": "siwe",
+        "read": undefined,
+      }
+    `)
+  })
+
+  test('ends a session of another app at a logout token with an ended marker when the store refuses its deletion, and sends its refresh token nowhere', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const memory = Store.memory()
+    const id = 'session_1'
+    // The store refuses the deletion of the session during the end, so the end writes its marker.
+    let refuse = true
+    const store = Store.from({
+      ...memory,
+      removeItem(key) {
+        if (refuse && key === `tempo-id:session:${id}`)
+          return Promise.reject(new Error('Refused deletion.'))
+        return memory.removeItem(key)
+      },
+    })
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      BackendSessions.create(
+        Accounts.create({ clientId, url: `http://127.0.0.1:${port}` }).config,
+        { store },
+      ),
+    )
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    await own!.save({
+      id,
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 3_600_000,
+        idToken: [
+          part({ alg: 'RS256' }),
+          part({ sid: 'sid_1' }),
+          'signature',
+        ].join('.'),
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    const ended = await other!
+      .end({ id, issuedAt: Date.now(), revoke: false, sid: 'sid_1' })
+      .catch((error: unknown) => (error as Error).message)
+    refuse = false
+    const stored = await memory.getItem(`tempo-id:session:${id}`)
+
+    expect({
+      ended,
+      read: await own!.get({ id }),
+      requests,
+      stored,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": "Refused deletion.",
+        "read": undefined,
+        "requests": [],
+        "stored": {
+          "expiresAt": 0,
+        },
+      }
+    `)
+  })
+
+  test('reads a SIWE session of an earlier release at each client ID, also with a `clientId` that the app added', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      BackendSessions.create(
+        Accounts.create({ clientId, url: 'http://127.0.0.1:9' }).config,
+        { store },
+      ),
+    )
+    const now = Date.now()
+    // An earlier release stored a SIWE session as the app passed it, with no owner.
+    await store.setItem('tempo-id:session:session_1', {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      clientId: 'tenant_1',
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    })
+
+    const reads = await Promise.all(
+      [own!, other!].map((sessions) => sessions.get({ id: 'session_1' })),
+    )
+
+    expect(
+      reads.map((read) => ({
+        clientId: (read as { clientId?: unknown } | undefined)?.clientId,
+        method: read?.method,
+      })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "clientId": "tenant_1",
+          "method": "siwe",
+        },
+        {
+          "clientId": "tenant_1",
+          "method": "siwe",
+        },
+      ]
+    `)
+  })
+})
+
+describe('BackendSessions.issuedAt', () => {
+  test('reads the `iat` of an unpadded base64url payload, in milliseconds', () => {
+    expect(
+      BackendSessions.issuedAt('e30.eyJpYXQiOjF9.signature'),
+    ).toMatchInlineSnapshot(`1000`)
+  })
+
+  test('reads no `iat` of a padded payload', () => {
+    expect(
+      BackendSessions.issuedAt('e30.eyJpYXQiOjEwfQ==.signature'),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('reads no `iat` of a payload with a long run of `=` before another character', () => {
+    expect(
+      BackendSessions.issuedAt(`e30.${'='.repeat(100_000)}e30.signature`),
+    ).toMatchInlineSnapshot(`undefined`)
   })
 })
 

@@ -225,7 +225,8 @@ export declare namespace RetryClosedError {
  * before a signature that a verifier checks. `verifyHash`, `verifyMessage`, and `verifyTypedData`
  * take the user's `accessToken` for the app, and count a live access key's signature only
  * when the token names the access key. Each returns `false` for the zero address, which signs
- * nothing, as `verifySiweMessage` does for a message that names it. `Actions.account.signMessage`
+ * nothing, as `verifySiweMessage` does for a message that names it. `verifySiweMessage` takes no
+ * token, so it returns `false` for an access key's signature. `Actions.account.signMessage`
  * and `signTypedData` of
  * `accounts/internal` sign as the owner explicitly, and that signature verifies before the
  * registration.
@@ -4774,8 +4775,8 @@ declare namespace Prepare {
  * Creates a Tempo client with an account and a chain, so its type holds both. Its `verifyHash`,
  * `verifyMessage`, and `verifyTypedData` take the app's `accessToken`, and count an access key's
  * signature only when the token names the access key, as `Verify.hash` describes. Its
- * `verifySiweMessage` refuses a message that names the zero address, as `Verify.siweMessage`
- * describes.
+ * `verifySiweMessage` refuses a message that names the zero address, and an access key's signature,
+ * as `Verify.siweMessage` describes.
  */
 function build(
   parameters: Omit<

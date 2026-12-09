@@ -446,8 +446,44 @@ describe('accounts.handler', () => {
         "Conflicting credentials: \`connections.metadata\` names the app and signs its client assertions with its \`privateKey\`. Remove \`clientAssertion\`, \`clientId\`, and \`clientSecret\`.",
         "Invalid \`connections.resource\`: https://api.example/mcp?tenant=a holds a query or a fragment, which Tempo ID discovers no resource with. Remove them.",
         "Invalid \`connections.resource\`: https://api.example/mcp# holds a query or a fragment, which Tempo ID discovers no resource with. Remove them.",
-        "Invalid \`handler.basePath\`: /.well-known/oauth-protected-resource does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.",
-        "Invalid \`handler.basePath\`: .other.example does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.",
+        "Invalid \`handler.basePath\`: /.well-known/oauth-protected-resource sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.",
+        "Invalid \`handler.basePath\`: .other.example does not start with /. Use a \`basePath\` that starts with /, such as /api.",
+      ]
+    `)
+  })
+
+  test('refuses a basePath that URL parsing resolves to another path, at creation', () => {
+    const connections = {
+      metadata: {
+        accessKey: { limits: [{ limit: '25', token: 'ousd' }] },
+        privateKey: { crv: 'P-256', kid: 'api', kty: 'EC', x: 'x', y: 'y' },
+      } as const,
+      resource: 'https://api.example/client.json',
+      store: Memory.create(),
+    }
+
+    const refused = [
+      '/api/../.well-known/oauth-protected-resource',
+      '/api/%2e%2e/.well-known/oauth-protected-resource',
+      '/./.well-known/oauth-protected-resource',
+      '/x\\..\\.well-known/oauth-protected-resource',
+      '/api/../accounts',
+    ].map((basePath) => {
+      try {
+        Accounts.create({ connections, handler: { basePath } })
+        return 'created'
+      } catch (error) {
+        return (error as Error).message
+      }
+    })
+
+    expect(refused).toMatchInlineSnapshot(`
+      [
+        "Invalid \`handler.basePath\`: /api/../.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api/%2e%2e/.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /./.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /x\\..\\.well-known/oauth-protected-resource changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api/../accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
       ]
     `)
   })

@@ -727,12 +727,29 @@ test.describe('mpp', () => {
       errors,
       page,
     }) => {
+      // The frame redeems the code of each request in the web message mode, and posts the token
+      // response. Each entry states whether the response holds a refresh token.
+      await page.addInitScript(() => {
+        const posted: boolean[] = []
+        ;(window as { posted?: boolean[] }).posted = posted
+        window.addEventListener('message', (event) => {
+          const data = event.data as {
+            authorization?: { refresh_token?: unknown }
+            type?: unknown
+          } | null
+          if (data?.type === 'tempo-id:embed.result')
+            posted.push(typeof data.authorization?.refresh_token === 'string')
+        })
+      })
       const key = await Web.enter_dialog(page, {
         capture,
         code,
         email,
         path: Apps.web.paths.mpp,
       })
+      const signedIn = await page.evaluate(
+        () => (window as { posted?: boolean[] }).posted?.length ?? 0,
+      )
 
       await test.step('shows the amount and the period of the merchant’s access key in the dialog', async () => {
         await Playwright.start(page, { name: 'Subscribe' })
@@ -766,6 +783,14 @@ test.describe('mpp', () => {
           // The page's own access key stays, beside the merchant's.
           const session = await Playwright.run(page, { name: 'Session' })
           expect(session.value.key.id).toBe(key.id)
+          // The approval asks for no refresh token, since the page keeps only the key authorization.
+          expect(
+            await page.evaluate(
+              (start) =>
+                (window as { posted?: boolean[] }).posted?.slice(start),
+              signedIn,
+            ),
+          ).toEqual([false])
           expect(
             await Chain.transfers({ hash: subscribed.value.receipt.reference }),
           ).toContainEqual({
