@@ -159,9 +159,10 @@ export class StoreRequiredError extends Error {
  * `dialog` has no page to show, so a `connect` without `signIn` or another such plugin throws
  * {@link SignInRequiredError} and sends no request. Outside a browser
  * without `store`, the instance holds no session, so a sign-in throws {@link StoreRequiredError} and
- * sends no request. Outside a page, `connect` and wagmi's `reconnect` read the store again without
- * a session, so a session that another instance saved to a shared store since, such as another
- * process's, connects with no sign-in. A session without an access key receives the Tempo Account
+ * sends no request. Outside a page, `connect` and wagmi's `reconnect` read the store again, so a
+ * session that another instance saved to a shared store since, such as another process's, connects
+ * with no sign-in. A `local` store with `connect`, such as `Store.memory`, tells the instance of
+ * each change, so they read it no more. A session without an access key receives the Tempo Account
  * that Tempo ID selects for the app, as `accounts.account.get` returns it.
  *
  * On a page of a first-party app, wagmi's `reconnect` renews a Tempo ID session whose access key
@@ -1767,7 +1768,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
      * instance of another context's change, such as another process's sign-in or sign-out on a
      * shared store, so it reads the store again, unless the call came during the instance's first
      * load, whose read is current. A page's other tabs send that message, so a page reads nothing
-     * more.
+     * more. Nor does a `local` store with `connect`, such as `Store.memory`: no other process holds
+     * its values, and every other instance on it posts each saved change through `connect`.
      */
     async function saved(
       options: SavedOptions = {},
@@ -1784,6 +1786,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       const session = await restored(options)
       if (typeof document !== 'undefined') return session
       if (loading || options.created) return session
+      const store = DefaultStore.get(context!.config.store)
+      if (store?.local && store.connect) return session
       // A held session can be stale: another context can end it, or save one that replaces it.
       // A failed read keeps the held session, or leaves none. No commit follows the adoption, so the
       // reload runs the plugins' hooks.
