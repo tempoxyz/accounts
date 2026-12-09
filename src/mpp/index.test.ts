@@ -3242,7 +3242,7 @@ describe('mpp', () => {
         ],
         "ranges": [
           {
-            "fromBlock": "0x1c19",
+            "fromBlock": "0x1c7d",
             "toBlock": undefined,
           },
         ],
@@ -3262,7 +3262,7 @@ describe('mpp', () => {
         ],
         "ranges": [
           {
-            "fromBlock": "0x1c19",
+            "fromBlock": "0x1c7d",
             "toBlock": undefined,
           },
         ],
@@ -3271,7 +3271,7 @@ describe('mpp', () => {
     `)
   })
 
-  test('sends a charge once more without the key authorization once another transaction registered its access key in a block above the height that the payer read', async () => {
+  test('sends a charge once more without the key authorization once another transaction registered its access key in a block above the height that the payer read, also from a node that caps a log read at 1,000 blocks', async () => {
     const result = await registration({ lag: true, other: true })
 
     expect(result).toMatchInlineSnapshot(`
@@ -3282,7 +3282,7 @@ describe('mpp', () => {
         ],
         "ranges": [
           {
-            "fromBlock": "0x1c17",
+            "fromBlock": "0x1c7b",
             "toBlock": undefined,
           },
         ],
@@ -3301,7 +3301,7 @@ describe('mpp', () => {
         ],
         "ranges": [
           {
-            "fromBlock": "0x1c19",
+            "fromBlock": "0x1c7d",
             "toBlock": undefined,
           },
         ],
@@ -3856,6 +3856,9 @@ async function registration(options: {
             toBlock?: Hex.Hex | undefined
           }
           ranges.push({ fromBlock, toBlock })
+          // The node caps a log read at 1,000 blocks, as many providers do.
+          if (BigInt(toBlock ?? head) - BigInt(fromBlock ?? 0) + 1n > 1_000n)
+            throw new Error('The range exceeds 1,000 blocks.')
           const block = head - 1n
           if (block < BigInt(fromBlock ?? 0) || block > BigInt(toBlock ?? head))
             return []

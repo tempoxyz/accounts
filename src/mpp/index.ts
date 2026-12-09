@@ -333,12 +333,13 @@ const turnOf = Symbol('turn')
 const limitSpent = Symbol('limitSpent')
 
 /**
- * The number of blocks, up to the latest one, whose logs a charge reads for another transaction's
- * registration of its access key. That registration lands during the charge, after the fill found
- * no registration, so the window spans minutes beyond the charge's 25 second validity. A provider
- * that caps a log read at 1,000 blocks takes the range.
+ * The number of blocks, up to the latest one that the charge reads, whose logs a charge reads for
+ * another transaction's registration of its access key. That registration lands during the charge,
+ * after the fill found no registration, so the window spans minutes beyond the charge's 25 second
+ * validity. The log read ends at its node's own latest block, which can be above the height that the
+ * charge read, so the window leaves 100 blocks of a provider's cap of 1,000 to the blocks above it.
  */
-const registrationBlocks = 1_000n
+const registrationBlocks = 900n
 
 /**
  * The property of a request's `init` that marks its second send, after the chain refused the key
