@@ -1002,18 +1002,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             if (!pending) return undefined
             // A page reads its saved session at its start without a status, which stays `pending`
             // until the first `session.get` or status subscription, so `follow` read no mark of a
-            // session that only a transaction reads, such as after a reload. Its first fill reads
-            // the mark of each access key, once.
+            // session that only a transaction reads, such as after a reload. Its first fill on a chain
+            // reads the mark of each access key of that chain, once. An access key of another chain
+            // stays unparsed until a fill on its own chain.
             const session = context.session.get()
             if (session && context.session.status.get().status === 'pending')
               for (const accessKey of [
                 session.accessKey,
                 ...(session.accessKeys ?? []),
               ]) {
-                if (!accessKey || restored.has(markName(accessKey))) continue
+                if (!accessKey) continue
+                if (Number(accessKey.chainId) !== Number(key.chainId)) continue
+                const name = markName(accessKey)
+                if (restored.has(name)) continue
                 if (restored.size >= registeredLimit)
                   restored.delete(restored.values().next().value!)
-                restored.add(markName(accessKey))
+                restored.add(name)
                 hydrateAccessKey(accessKey)
               }
             // An instance that already holds the registration waits for no store.
