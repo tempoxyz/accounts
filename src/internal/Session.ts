@@ -3607,6 +3607,9 @@ export function create(options: create.Options): create.ReturnType {
           ? [revoking.refreshToken]
           : []),
       ]
+      // Whether the entry holds none of the tokens that a logout outlived, so their marks can go. A
+      // write that the store refused, or an entry that the sign-out never read, can still hold them.
+      let dropped = false
       const [, persisted] = await Promise.all([
         revoked.write(digests, marks, { always: keepalive }),
         (async () => {
@@ -3616,15 +3619,21 @@ export function create(options: create.Options): create.ReturnType {
           if (earlier === undefined) {
             const again = live.length > 0 ? await unanswered.read() : undefined
             if (!again) return live.length === 0 ? [] : undefined
-            return unanswered.write([
+            const written = await unanswered.write([
               ...again.filter(
                 (token) => !live.includes(token) && !outlived.includes(token),
               ),
               ...live,
             ])
+            dropped = written !== undefined
+            return written
           }
-          if (entry!.length > 0 || live.length > 0)
-            return unanswered.write(live)
+          if (entry!.length > 0 || live.length > 0) {
+            const written = await unanswered.write(live)
+            dropped = written !== undefined
+            return written
+          }
+          dropped = true
           return []
         })(),
       ])
@@ -3660,7 +3669,8 @@ export function create(options: create.Options): create.ReturnType {
       })
       retained.clear()
       for (const [token, remote] of kept) retained.set(token, remote)
-      for (const token of [...outlived, ...answered]) marked.delete(token)
+      for (const token of [...(dropped ? outlived : []), ...answered])
+        marked.delete(token)
       if (erased) throw erased.error
       if (signedOut) throw signedOut.error
       // The revocation of an unsaved session's token, or of a retained one, is the only end of that
