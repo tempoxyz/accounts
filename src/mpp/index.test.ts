@@ -122,6 +122,29 @@ describe('mpp', () => {
     )
   })
 
+  test("reads each option of a session manager from the caller's options, with them as a getter's receiver", () => {
+    const accounts = instance({})
+    // Whether each read of `maxDeposit` ran with the caller's options as the getter's receiver.
+    const receivers: boolean[] = []
+    // Frozen, as an app's constant options can be.
+    const parameters: { readonly maxDeposit: string } = Object.freeze({
+      get maxDeposit(): string {
+        receivers.push(this === parameters)
+        return this === parameters ? '1' : 'another'
+      },
+    })
+
+    accounts.mpp({ session: session({ expiry: 3600 }) }).session(parameters)
+
+    expect(receivers).toMatchInlineSnapshot(`
+      [
+        true,
+        true,
+        true,
+      ]
+    `)
+  })
+
   test.each([
     { chainless: false, skip: false },
     { chainless: true, skip: false },

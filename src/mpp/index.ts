@@ -2304,68 +2304,81 @@ function answered(
     (typeof options === 'boolean' ? options : options?.capture)
       ? 'capture'
       : 'bubble'
-  // The payer reads some options of `parameters` by name, also an inherited or non-enumerable one,
-  // and spreads the rest into the manager's. So the result keeps the prototype of `parameters` and
-  // each of its own properties as they are, rather than a spread's copy of the own enumerable ones.
-  return Object.create(parameters ? Object.getPrototypeOf(parameters) : null, {
-    ...(parameters ? Object.getOwnPropertyDescriptors(parameters) : {}),
-    // mppx's `webSocket` option takes a constructor, which it calls with `new`, so a subclass wraps
-    // the listeners of each socket.
-    webSocket: {
-      configurable: true,
-      enumerable: true,
-      writable: true,
-      value: class extends WebSocket {
-        // The wrapper of each function listener of `message`, by its phase. A second addition reuses
-        // it, so the socket runs the listener once, and a removal removes it.
-        readonly #wrappers = {
-          bubble: new WeakMap<EventListener, EventListener>(),
-          capture: new WeakMap<EventListener, EventListener>(),
-        }
+  // mppx's `webSocket` option takes a constructor, which it calls with `new`, so a subclass wraps
+  // the listeners of each socket.
+  const webSocket = class extends WebSocket {
+    // The wrapper of each function listener of `message`, by its phase. A second addition reuses
+    // it, so the socket runs the listener once, and a removal removes it.
+    readonly #wrappers = {
+      bubble: new WeakMap<EventListener, EventListener>(),
+      capture: new WeakMap<EventListener, EventListener>(),
+    }
 
-        override addEventListener(
-          type: string,
-          listener: EventListenerOrEventListenerObject,
-          options?: AddEventListenerOptions | boolean,
-        ) {
-          if (type !== 'message' || typeof listener !== 'function')
-            return super.addEventListener(type, listener, options)
-          const wrappers = this.#wrappers[phase(options)]
-          const answer = listener as (this: WebSocket, event: Event) => unknown
-          const done = () => {
-            answering.count -= 1
+    override addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: AddEventListenerOptions | boolean,
+    ) {
+      if (type !== 'message' || typeof listener !== 'function')
+        return super.addEventListener(type, listener, options)
+      const wrappers = this.#wrappers[phase(options)]
+      const answer = listener as (this: WebSocket, event: Event) => unknown
+      const done = () => {
+        answering.count -= 1
+      }
+      const wrapper =
+        wrappers.get(listener) ??
+        ((event: Event) => {
+          if (!requests(event)) return answer.call(this, event)
+          answering.count += 1
+          // mppx answers a voucher request in an async listener, which signs before it settles.
+          try {
+            void Promise.resolve(answer.call(this, event)).then(done, done)
+          } catch (error) {
+            done()
+            throw error
           }
-          const wrapper =
-            wrappers.get(listener) ??
-            ((event: Event) => {
-              if (!requests(event)) return answer.call(this, event)
-              answering.count += 1
-              // mppx answers a voucher request in an async listener, which signs before it settles.
-              try {
-                void Promise.resolve(answer.call(this, event)).then(done, done)
-              } catch (error) {
-                done()
-                throw error
-              }
-            })
-          wrappers.set(listener, wrapper)
+        })
+      wrappers.set(listener, wrapper)
 
-          return super.addEventListener(type, wrapper, options)
-        }
+      return super.addEventListener(type, wrapper, options)
+    }
 
-        override removeEventListener(
-          type: string,
-          listener: EventListenerOrEventListenerObject,
-          options?: EventListenerOptions | boolean,
-        ) {
-          const wrapper =
-            type === 'message' && typeof listener === 'function'
-              ? this.#wrappers[phase(options)].get(listener)
-              : undefined
-          return super.removeEventListener(type, wrapper ?? listener, options)
+    override removeEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: EventListenerOptions | boolean,
+    ) {
+      const wrapper =
+        type === 'message' && typeof listener === 'function'
+          ? this.#wrappers[phase(options)].get(listener)
+          : undefined
+      return super.removeEventListener(type, wrapper ?? listener, options)
+    }
+  }
+  if (!parameters) return { webSocket }
+  const source = parameters
+  // The payer reads some options by name, also an inherited or non-enumerable one, and spreads the
+  // rest into the manager's. So each option but `webSocket` reads from `parameters` itself, with
+  // it as the receiver of a getter, and the payer and the manager's guard read the same value. The
+  // proxy's own target is empty, so a frozen `parameters` holds no property that it must report.
+  const own = (key: PropertyKey) => key === 'webSocket'
+  return new Proxy(Object.create(null) as typeof source, {
+    get: (_, key) => (own(key) ? webSocket : Reflect.get(source, key, source)),
+    getOwnPropertyDescriptor(_, key) {
+      if (own(key))
+        return {
+          configurable: true,
+          enumerable: true,
+          value: webSocket,
+          writable: true,
         }
-      },
+      const descriptor = Reflect.getOwnPropertyDescriptor(source, key)
+      return descriptor && { ...descriptor, configurable: true }
     },
+    getPrototypeOf: () => Reflect.getPrototypeOf(source),
+    has: (_, key) => own(key) || Reflect.has(source, key),
+    ownKeys: () => [...new Set([...Reflect.ownKeys(source), 'webSocket'])],
   })
 }
 
