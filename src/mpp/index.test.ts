@@ -108,6 +108,20 @@ describe('mpp', () => {
     },
   )
 
+  test('refuses an inherited allowlist excluding the payer before requests, as an own one', () => {
+    const accounts = instance({})
+    // An options object that inherits `allowedChainIds`, as one that a class or `Object.create` makes.
+    const parameters = Object.create({ allowedChainIds: [4217] }) as {
+      allowedChainIds?: readonly number[] | undefined
+    }
+
+    expect(() =>
+      accounts.mpp({ session: session({ expiry: 3600 }) }).session(parameters),
+    ).toThrowErrorMatchingInlineSnapshot(
+      `[RangeError: The session excludes payer chain 42431. Include chain 42431 in allowedChainIds.]`,
+    )
+  })
+
   test.each([
     { chainless: false, skip: false },
     { chainless: true, skip: false },
