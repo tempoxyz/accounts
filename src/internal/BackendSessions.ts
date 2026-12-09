@@ -611,15 +611,17 @@ export function create(
       })
 
       /**
-       * Checks the callback's `state` against `pending`. Another Tempo ID deployment's redirect in a
-       * shared store redeems its code only at that deployment, so this instance leaves it for that
-       * deployment's instance. The check follows the state's, so a callback of another `state`
-       * refuses on `state`, and the handler keeps that redirect's cookie. A redirect that names no
+       * Checks the callback's `state` against `pending`. The redirect of another app or another
+       * Tempo ID deployment in a shared store completes only at its own instance, so this instance
+       * leaves it there. The check follows the state's, so a callback of another `state` refuses on
+       * `state`, and the handler keeps that redirect's cookie. A redirect that names no app or no
        * issuer completes.
        */
       function check(pending: StoredPending['pending']) {
         Callback.checkState(parsed, { state: pending.state })
-        const { issuer } = pending
+        const { clientId, issuer } = pending
+        if (clientId !== undefined && clientId !== auth.clientId)
+          throw new PendingNotFoundError()
         if (issuer !== undefined && issuer !== Verifier.issuerOf(auth))
           throw new PendingNotFoundError()
       }
