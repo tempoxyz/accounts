@@ -38,11 +38,13 @@ import type * as AccessToken from '../../AccessToken.js'
  * returns `false` before any request and without a read of the token for:
  *
  * - The zero address, which signs nothing, also with a `mode`.
+ * - A string that is no hex of whole bytes, such as one with an odd number of digits.
  * - A signature in an ERC-6492 or ERC-8010 wrapper that does not parse, or in more than two wrappers.
  * - An access key's keychain envelope without `accessToken`, or in a wrapper.
  * - A pre-authorized signature (TIP-1165), whose access key the token does not bind.
+ * - On a Tempo chain, a signature of a keychain type that does not parse.
  *
- * Throws `AccessToken.InvalidError` for a token that does not verify.
+ * @throws {AccessToken.InvalidError} For a token that does not verify.
  */
 export async function hash(
   client: Client<Transport, Chain>,
@@ -63,20 +65,15 @@ export async function hash(
   })()
   // An access key signs for an app, not as the account. Viem sends a wrapped signature, and any
   // signature in its default mode, to the account's code, so the refusal is local.
-  const unwrapped = signature === undefined ? undefined : unwrap(signature)
-  if (unwrapped === null) return false
-  if (unwrapped !== undefined && preAuthorized(unwrapped)) return false
-  const envelope = (() => {
-    if (!unwrapped) return undefined
-    try {
-      return SignatureEnvelope.deserialize(unwrapped)
-    } catch {
-      return undefined
-    }
-  })()
+  const inspected =
+    signature === undefined
+      ? undefined
+      : inspect(signature, { chain: client.chain })
+  if (inspected === null) return false
+  const envelope = inspected?.envelope
   if (
     envelope?.type === 'keychain' &&
-    (unwrapped !== signature || accessToken === undefined)
+    (inspected?.wrapped || accessToken === undefined)
   )
     return false
   if (accessToken === undefined) return await verifyHash(client, parameters)
@@ -116,8 +113,52 @@ export declare namespace hash {
   type Options = VerifyHashParameters & Bound
 }
 
+/** The first bytes of an access key's keychain envelope: version 1 and version 2. */
+const keychainTypes: readonly string[] = ['0x03', '0x04']
+
 /** The most wrappers of a signature: one of ERC-6492 and one of ERC-8010. */
 const wrapperLimit = 2
+
+/**
+ * Returns the signature envelope inside the ERC-6492 and ERC-8010 wrappers of `signature`, and
+ * whether a wrapper holds it. The envelope is absent for a signature that is none. Returns `null`
+ * for a signature that no call verifies, before any request:
+ *
+ * - A string that is no hex of whole bytes. Viem pads an odd number of digits, which these checks do
+ *   not read.
+ * - A wrapper that does not parse, or more wrappers than `wrapperLimit`.
+ * - A pre-authorized signature (TIP-1165), whose access key no token binds.
+ * - On a Tempo chain, a keychain type that does not parse. The chain parses some keychain envelopes
+ *   that ox does not, such as one whose WebAuthn client data ends with JSON whitespace.
+ */
+function inspect(signature: `0x${string}`, options: inspect.Options) {
+  const { chain } = options
+  if (!Hex.validate(signature, { even: true, strict: true })) return null
+  const unwrapped = unwrap(signature)
+  if (unwrapped === null || preAuthorized(unwrapped)) return null
+  const envelope = (() => {
+    try {
+      return SignatureEnvelope.deserialize(unwrapped)
+    } catch {
+      return undefined
+    }
+  })()
+  // Another chain sends the signature to the account's code, whatever its first byte.
+  if (
+    chain.verifyHash &&
+    !envelope &&
+    keychainTypes.includes(Hex.slice(unwrapped, 0, 1))
+  )
+    return null
+  return { envelope, wrapped: unwrapped !== signature }
+}
+
+declare namespace inspect {
+  type Options = {
+    /** The client's chain. A Tempo chain has its own `verifyHash`. */
+    chain: Chain
+  }
+}
 
 /**
  * Returns whether `signature` ends with the suffix of a pre-authorized signature (TIP-1165): an
@@ -169,8 +210,13 @@ export declare namespace message {
 /**
  * Returns whether `signature` signs the Sign-In with Ethereum message `message` for the address that
  * the message names, and the message is valid, as Viem's `verifySiweMessage` decides. Viem's action
- * verifies the hash itself, without {@link hash}. So the call returns `false` for a message that
- * names the zero address, which signs nothing, before any request.
+ * verifies the hash itself, without {@link hash}, and takes no access token. So the call returns
+ * `false` before any request for:
+ *
+ * - A message that names the zero address, which signs nothing.
+ * - An access key's keychain envelope, also in a wrapper, since no token binds it.
+ * - Each other signature that {@link hash} refuses before any request, such as one in more than two
+ *   wrappers.
  */
 export async function siweMessage(
   client: Client<Transport, Chain>,
@@ -178,6 +224,11 @@ export async function siweMessage(
 ) {
   const { address } = parseSiweMessage(options.message)
   if (address && isAddressEqual(address, zeroAddress)) return false
+  // An access key signs for an app, not as the account. Viem sends a wrapped signature to the
+  // account's code, so the refusal is local.
+  const inspected = inspect(options.signature, { chain: client.chain })
+  if (inspected === null || inspected.envelope?.type === 'keychain')
+    return false
 
   return await verifySiweMessage(client, options)
 }

@@ -61,6 +61,47 @@ function instance() {
   return { accounts, sent }
 }
 
+/** Returns a version 2 keychain envelope of a new access key's signature of `hash` for `address`. */
+async function keychain(address: `0x${string}`) {
+  const { r, s, yParity } = await sign({
+    hash: keccak256(concat(['0x04', hash, address])),
+    privateKey: generatePrivateKey(),
+  })
+  return SignatureEnvelope.serialize({
+    inner: {
+      signature: { r: BigInt(r), s: BigInt(s), yParity: yParity! },
+      type: 'secp256k1',
+    },
+    type: 'keychain',
+    userAddress: address,
+    version: 'v2',
+  })
+}
+
+/** Returns `signature` in an ERC-6492 wrapper. */
+function erc6492(signature: `0x${string}`) {
+  return SignatureErc6492.wrap({
+    data: '0x',
+    signature,
+    to: '0x0000000000000000000000000000000000000002',
+  })
+}
+
+/** Returns `signature` in an ERC-8010 wrapper. */
+function erc8010(signature: `0x${string}`) {
+  return SignatureErc8010.wrap({
+    authorization: {
+      address: '0x0000000000000000000000000000000000000003',
+      chainId: 4217,
+      nonce: 0n,
+      r: 1n,
+      s: 1n,
+      yParity: 0,
+    },
+    signature,
+  })
+}
+
 /** Returns the results of `verify` for each signature in each mode. */
 async function each(
   verify: (
@@ -114,37 +155,9 @@ describe('hash', () => {
   test("refuses an access key's signature that the token does not bind before any request", async () => {
     const { accounts, sent } = instance()
     const address = '0x0000000000000000000000000000000000000001'
-    const { r, s, yParity } = await sign({
-      hash: keccak256(concat(['0x04', hash, address])),
-      privateKey: generatePrivateKey(),
-    })
-    const envelope = SignatureEnvelope.serialize({
-      inner: {
-        signature: { r: BigInt(r), s: BigInt(s), yParity: yParity! },
-        type: 'secp256k1',
-      },
-      type: 'keychain',
-      userAddress: address,
-      version: 'v2',
-    })
-    const erc6492 = (signature: `0x${string}`) =>
-      SignatureErc6492.wrap({
-        data: '0x',
-        signature,
-        to: '0x0000000000000000000000000000000000000002',
-      })
-    const erc8010 = (signature: `0x${string}`) =>
-      SignatureErc8010.wrap({
-        authorization: {
-          address: '0x0000000000000000000000000000000000000003',
-          chainId: 4217,
-          nonce: 0n,
-          r: 1n,
-          s: 1n,
-          yParity: 0,
-        },
-        signature,
-      })
+    const envelope = await keychain(address)
+    // Viem pads a string of an odd number of digits to `0x04…`, which names a keychain envelope.
+    const odd = `0x${envelope.slice(3)}` as const
     const attempt = (
       signature: `0x${string}`,
       options: { accessToken?: string | undefined } = {},
@@ -155,7 +168,18 @@ describe('hash', () => {
     const accessToken = 'access-token'
 
     const results = {
+      'keychain envelope of an odd number of digits': await attempt(odd, {
+        accessToken,
+      }),
+      'keychain envelope of an odd number of digits without a token':
+        await attempt(odd),
       'keychain envelope without a token': await attempt(envelope),
+      'keychain type that does not parse': await attempt('0x0400', {
+        accessToken,
+      }),
+      'keychain type that does not parse in ERC-8010': await attempt(
+        erc8010('0x0300'),
+      ),
       'keychain envelope in ERC-6492': await attempt(erc6492(envelope), {
         accessToken,
       }),
@@ -186,7 +210,11 @@ describe('hash', () => {
           "keychain envelope in ERC-6492 without a token": false,
           "keychain envelope in ERC-8010": false,
           "keychain envelope in ERC-8010 in ERC-6492": false,
+          "keychain envelope of an odd number of digits": false,
+          "keychain envelope of an odd number of digits without a token": false,
           "keychain envelope without a token": false,
+          "keychain type that does not parse": false,
+          "keychain type that does not parse in ERC-8010": false,
           "pre-authorized signature": false,
           "three wrappers": false,
           "wrapper that does not parse": false,
@@ -266,6 +294,53 @@ describe('siweMessage', () => {
         "results": [
           false,
         ],
+        "sent": [],
+      }
+    `)
+  })
+
+  test("refuses an access key's signature before any request, since the call takes no token", async () => {
+    const { accounts, sent } = instance()
+    const address = '0x0000000000000000000000000000000000000001'
+    const envelope = await keychain(address)
+    const message = createSiweMessage({
+      address,
+      chainId: 4217,
+      domain: 'app.example.com',
+      nonce: 'abcdefgh12345678',
+      uri: 'https://app.example.com',
+      version: '1',
+    })
+    const attempt = (signature: `0x${string}`) =>
+      accounts.viem.verifySiweMessage({ message, signature })
+
+    const results = {
+      'keychain envelope': await attempt(envelope),
+      'keychain envelope in ERC-6492': await attempt(erc6492(envelope)),
+      'keychain envelope in ERC-8010 in ERC-6492': await attempt(
+        erc6492(erc8010(envelope)),
+      ),
+      'keychain envelope of an odd number of digits': await attempt(
+        `0x${envelope.slice(3)}`,
+      ),
+      'keychain type that does not parse': await attempt('0x0400'),
+      'pre-authorized signature': await attempt(
+        concat([envelope, SignaturePreAuthorized.magicBytes]),
+      ),
+      'three wrappers': await attempt(erc6492(erc8010(erc6492(signatures[0])))),
+    }
+
+    expect({ results, sent }).toMatchInlineSnapshot(`
+      {
+        "results": {
+          "keychain envelope": false,
+          "keychain envelope in ERC-6492": false,
+          "keychain envelope in ERC-8010 in ERC-6492": false,
+          "keychain envelope of an odd number of digits": false,
+          "keychain type that does not parse": false,
+          "pre-authorized signature": false,
+          "three wrappers": false,
+        },
         "sent": [],
       }
     `)
