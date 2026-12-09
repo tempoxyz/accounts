@@ -2380,40 +2380,56 @@ describe('machines.session', () => {
   })
 
   describe('covered', () => {
+    // Each start names the count of other tabs' logouts once it started, and whether its refusal
+    // counted. The session's baseline holds 1 logout that started and none that ended.
     const cases = [
-      ['no logout of another tab started', [0, 0], [0, 0], false],
-      ["another tab's logout started", [0, 0], [1, 0], true],
+      ['no logout of another tab started', 0, [], false],
+      [
+        "another tab's logout started",
+        0,
+        [{ refused: false, remote: 2 }],
+        true,
+      ],
       [
         "another tab's logout started, and Tempo ID refused it",
-        [0, 0],
-        [1, 1],
+        0,
+        [{ refused: true, remote: 2 }],
         false,
       ],
       [
         "another tab's logout started before, and Tempo ID refused it after",
-        [1, 0],
-        [1, 1],
+        0,
+        [{ refused: true, remote: 1 }],
         false,
       ],
       [
-        "another tab's logout started before, and one more since",
-        [1, 0],
-        [2, 0],
+        "another tab's logout started before, and Tempo ID refused it after one more started",
+        0,
+        [
+          { refused: true, remote: 1 },
+          { refused: false, remote: 2 },
+        ],
         true,
       ],
       [
         'two logouts of other tabs started, and Tempo ID refused one',
-        [0, 0],
-        [2, 1],
+        0,
+        [
+          { refused: true, remote: 2 },
+          { refused: false, remote: 3 },
+        ],
         true,
       ],
+      ["another tab's logout without an ID started", 0, [], false],
+      ["another tab's logout ended", 1, [], true],
     ] as const
 
-    for (const [name, obtained, current, expected] of cases)
+    for (const [name, ended, starts, expected] of cases)
       test(`returns ${expected} when ${name}`, () => {
         const result = machines.covered({
-          current: { refused: current[1], remote: current[0] },
-          obtained: { refused: obtained[1], remote: obtained[0] },
+          current: { ended },
+          obtained: { ended: 0, remote: 1 },
+          starts,
         })
 
         expect(result).toBe(expected)
