@@ -81,7 +81,7 @@ describe('fromSession', () => {
       account: TempoAccount.deserialize({
         address: owner.address,
         keys: [],
-        owner: 'secp256k1',
+        owner: 'webAuthn',
         realm: { id: 'default', name: 'Tempo' },
       }),
     }
@@ -106,26 +106,32 @@ describe('fromSession', () => {
     `)
   })
 
-  test('selects no passkey signer for a threshold that only nine passkey approvals reach', () => {
+  test('signs no message with passkeys for a threshold that only nine passkey approvals reach', async () => {
     const accounts = [1, 2].map((weight) =>
       createPasskeyAccount({ weights: [weight, 1, 1, 1, 1, 1, 1, 1, 1] }),
     )
 
     // Nine passkeys of weight 1 reach the threshold of 9 only with nine approvals, more than one
-    // signature holds. With one of weight 2, eight approvals reach it.
-    const signers = accounts.map((account) =>
-      Signer.fromSession(
-        config,
-        { account },
-        { chainId: 4217, signer: 'fallback' },
+    // signature holds, so the message requires an access key. With one of weight 2, eight approvals
+    // reach it, and the passkeys sign. Node has no WebAuthn, so that ceremony rejects with WebAuthn's
+    // `SignFailedError`.
+    const errors = await Promise.all(
+      accounts.map(async (account) =>
+        Signer.fromSession(
+          config,
+          { account },
+          { chainId: 4217, signer: 'fallback' },
+        )
+          ?.signMessage({ message: 'hello' })
+          .catch((error: unknown) => error),
       ),
     )
 
-    expect(signers.map((signer) => signer !== undefined))
+    expect(errors.map((error) => (error as Error).constructor.name))
       .toMatchInlineSnapshot(`
       [
-        false,
-        true,
+        "AccessKeyRequiredError",
+        "SignFailedError",
       ]
     `)
   })

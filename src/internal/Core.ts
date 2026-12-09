@@ -299,13 +299,30 @@ export async function runAuthorize(
   // user overtakes this authorization, as one in this instance does. Another tab's restore of the
   // same user does not.
   if (!change.overtaken()) {
-    const latest = await context.session.reload().catch(() => undefined)
-    if (
-      latest &&
-      latest !== held &&
-      Session.subject(latest) !== Session.subject(session)
-    )
-      throw new SupersededError()
+    // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
+    // session that the reload adopts in place of its result, so the adoption runs the plugins'
+    // `afterSignIn` hooks, as the commit would. A call with a challenge always commits its result,
+    // whose `challengeSignature` the app verifies.
+    const keeps = !session.accessKey && parameters.challenge === undefined
+    const latest = await context.session
+      .reload({ hooks: keeps })
+      .catch(() => undefined)
+    if (latest && latest !== held) {
+      if (Session.subject(latest) !== Session.subject(session))
+        throw new SupersededError()
+      // The result keeps the same user's session that another context saved with an access key
+      // during the call, such as another tab's sign-in, only for the account that the call names,
+      // or that the result holds.
+      const wanted = parameters.account ?? session.account?.address
+      const kept = latest.accessKey?.account ?? latest.account?.address
+      if (
+        keeps &&
+        Session.tempoId(latest) &&
+        latest.accessKey &&
+        (wanted === undefined || (!!kept && Address.isEqual(kept, wanted)))
+      )
+        return { ...latest, upgradeAvailable: result.upgradeAvailable }
+    }
   }
   await change.commit(session)
   return { ...session, upgradeAvailable: result.upgradeAvailable }
@@ -469,7 +486,6 @@ export async function upgradeAccount(
       ? { signer: AccessKey.toAccount(AccessKey.from(accessKey)) }
       : {}),
     accessKey,
-    addOwner: parameters.addOwner,
     chain: chainId,
     getFn: parameters.getFn ?? context.config.getFn,
   })
@@ -497,8 +513,6 @@ export async function upgradeAccount(
 
 export declare namespace upgradeAccount {
   type Parameters = {
-    /** Adds the user's cloud wallet as a second owner in the same transaction. */
-    addOwner?: 'privy' | undefined
     /** Runs the passkey's ceremony in place of `navigator.credentials.get`. */
     getFn?: AccountActions.upgrade.Options['getFn']
   }

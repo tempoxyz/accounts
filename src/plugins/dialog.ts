@@ -249,7 +249,7 @@ export function create<const options extends dialog.Options = {}>(
       }
       /**
        * Drops the private key of the session's access key that an approval revoked, and keeps the
-       * access key as data, as `accessKey.revoke` of the `viem` plugin does. So the next transaction
+       * access key as data. So the next transaction
        * sends the node nothing that it refuses, and the store keeps no private key that signs
        * nothing. The access key keeps its `lifetime`, so no renewal requests a longer one. After its
        * expiry, the renewal refuses it with `missing_key`, since the session keeps no signer of it.
@@ -530,7 +530,7 @@ export function create<const options extends dialog.Options = {}>(
          * `accessKey`, `account`, and `chainId` for another of the app's access keys, such as one
          * that the app's server holds. Call it in a click handler, since a popup opens only within
          * the gesture. If the session holds the revoked access key, the call drops its private key
-         * and keeps it as data, as `accessKey.revoke` of the `viem` plugin does. On a page, a later
+         * and keeps it as data. On a page, a later
          * transfer then opens Tempo ID's payment page, and sends the node no transaction first.
          *
          * It runs `Actions.account.revokeAccessKey` with `mode: 'iframe'` or `mode: 'popup'`. A

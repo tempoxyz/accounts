@@ -195,16 +195,15 @@ export function passkey(options: passkey.Options = {}) {
         },
         /**
          * Registers a new passkey for the signed-in user, with the plugin's `createFn` and `getFn`, and returns
-         * its `address` and `id`. On a chain whose accounts are configurable, the passkey joins the
-         * account of `existingAccessKey` as an owner. Leaves the session as it is. Call it from a
-         * click, since the user approves two prompts.
+         * its `address` and `id`. The new passkey owns an account of its own. Leaves the session as
+         * it is. Call it from a click, since the user approves two prompts.
          *
          * After a `signOut` without `everywhere`, or one with it that rejects or whose logout has
          * no answer yet, such as after a reload during it, and before the next sign-in, the call throws `session_required` before any request or prompt, also in a new
          * instance on the same store, and in one that holds the session from before the sign-out,
          * such as a replica on the same `Store.postgres` table. The call reads the store for the
          * sign-out once. Such a sign-out can keep the browser's Tempo ID session, so the
-         * passkey would join the account of the user who signed out. A sign-in in another instance
+         * passkey would belong to the user who signed out. A sign-in in another instance
          * on the same store, such as another tab, is the next sign-in. The call reads the stored
          * session, and sets it as the instance's session. While a sign-out runs in the instance,
          * the call throws without that read.
@@ -240,10 +239,6 @@ export function passkey(options: passkey.Options = {}) {
          *   - `webauthn_rejected`: The credential or the proof does not verify, its step expired,
          *     or Tempo ID or wallet.tempo stores the credential ID. Run the action again.
          *   - `configurable_accounts_disabled`: The chain's accounts are not configurable.
-         *   - `foreign_account`: `account` is not the user's in the `default` realm.
-         *   - `not_configurable`: `account` is not configurable yet.
-         *   - `owner_exists`: A passkey owns `account` already.
-         *   - `config_conflict`: The chain holds a configuration that Tempo ID did not send.
          *   - `rate_limited`: The user exceeded the limit of account changes. Retry after
          *     `Retry-After` seconds.
          *   - `upstream_unavailable`: wallet.tempo or the chain failed. Retry later.
@@ -252,8 +247,7 @@ export function passkey(options: passkey.Options = {}) {
          *   request returns the authorization and access key refusals of `passkey.signIn`, before
          *   any prompt. A refusal after the store keeps the passkey on the device.
          *   - `code: 'invalid_request'` and `field: 'accessKey'`, without a `reason`: `accessKey`
-         *     came with `account`, `chain`, or `existingAccessKey`. The call throws before any
-         *     request.
+         *     came with `chain`. The call throws before any request.
          *   - `invalid_origin`: The page's origin is missing, or is no redirect URI's origin.
          *   - `invalid_field`: The access key names an account.
          *   - `passkey_register_not_permitted`: The instance's app does not hold the
@@ -290,10 +284,8 @@ export function passkey(options: passkey.Options = {}) {
          *
          * @example
          * ```ts
-         * const session = await accounts.email.signIn({ code, email: address })
-         * await accounts.passkey.register({ existingAccessKey: session.accessKey })
-         *
-         * // A user who holds no account after the emailed code:
+         * await accounts.email.signIn({ code, email: address })
+         * // The emailed code creates no account, so the new passkey's account holds the access key:
          * const signedIn = await accounts.passkey.register({ accessKey: permissions })
          * ```
          */
@@ -335,7 +327,7 @@ export function passkey(options: passkey.Options = {}) {
             throw new Accounts.RequestError({
               code: 'login_required',
               message:
-                'The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.',
+                'The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.',
               reason: 'session_required',
               status: 0,
             })
@@ -860,9 +852,8 @@ export declare namespace passkey {
   namespace register {
     /**
      * The parameters of a registration, one of two sets, which the types keep apart. A registration
-     * with `accessKey` takes `challenge`, and no `account`, `chain`, or `existingAccessKey`. A
-     * registration without `accessKey` takes `account`, `chain`, and `existingAccessKey`, and no
-     * `challenge`. Both take `createFn` and `registration`.
+     * with `accessKey` takes `challenge`, and no `chain`. A registration without `accessKey` takes
+     * `chain`, and no `challenge`. Both take `createFn` and `registration`.
      */
     type Parameters = Pick<
       PasskeyActions.register.Options,

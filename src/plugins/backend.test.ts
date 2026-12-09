@@ -117,7 +117,7 @@ describe('backend', () => {
     const account = TempoAccount.deserialize({
       address: signedIn.accessKey!.account,
       keys: [],
-      owner: 'secp256k1',
+      owner: 'webAuthn',
       realm: { id: 'default', name: 'Tempo' },
     })
 
@@ -870,7 +870,7 @@ describe('backend', () => {
     `)
   })
 
-  test("returns the disconnection's revoked and remaining access keys when the write of the index fails after the session is gone", async () => {
+  test("returns the disconnection's remaining access keys when the write of the index fails after the session is gone", async () => {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
       requests.push(`${request.method} ${request.url}`)
@@ -881,12 +881,6 @@ describe('backend', () => {
             {
               address: '0x0000000000000000000000000000000000000002',
               reason: 'webauthn_required',
-            },
-          ],
-          revoked: [
-            {
-              address: '0x0000000000000000000000000000000000000001',
-              transaction: null,
             },
           ],
         }),
@@ -944,12 +938,6 @@ describe('backend', () => {
             {
               "address": "0x0000000000000000000000000000000000000002",
               "reason": "webauthn_required",
-            },
-          ],
-          "revoked": [
-            {
-              "address": "0x0000000000000000000000000000000000000001",
-              "transaction": null,
             },
           ],
         },
@@ -2955,7 +2943,7 @@ describe('backend', () => {
         })
         .then(() => {
           response.writeHead(200, { 'content-type': 'application/json' })
-          response.end(JSON.stringify({ remaining: [], revoked: [] }))
+          response.end(JSON.stringify({ remaining: [] }))
         })
         .catch(() => {
           response.writeHead(500).end()
@@ -3018,7 +3006,6 @@ describe('backend', () => {
         "keptNewer": true,
         "result": {
           "remaining": [],
-          "revoked": [],
         },
       }
     `)

@@ -879,232 +879,6 @@ test.describe('access keys', () => {
         await capture('above the limit')
       })
     })
-
-    test('updates and revokes the access key with no page, for an app with `tempo-id:sign`', async ({
-      capture,
-      code,
-      email,
-      page,
-    }) => {
-      const recipient = privateKeyToAddress(generatePrivateKey())
-      const key = await Web.enter(page, {
-        accessKey: five,
-        capture,
-        clientId: Apps.web.clientIdSign,
-        code,
-        email,
-        retry: '0',
-      })
-
-      await test.step('updates the limit to 50 OUSD, and sends above the old limit', async () => {
-        // The node holds an access key from its first transaction.
-        const first = await Playwright.send(page, {
-          amount: '1',
-          to: recipient,
-        })
-        expect(first.state).toBe('fulfilled')
-        const update = await Playwright.run(page, {
-          name: 'Update the limit to 50 without a dialog',
-        })
-
-        expect(update).toEqual({
-          state: 'fulfilled',
-          value: {
-            limit: '50000000',
-            transactionHash: expect.stringMatching(/^0x/),
-          },
-        })
-        expect(await remaining(key)).toBe(50_000_000n)
-        const transfer = await Playwright.send(page, {
-          amount: '20',
-          to: recipient,
-        })
-        expect(transfer.state).toBe('fulfilled')
-        await capture('updated')
-      })
-
-      await test.step('revokes the access key, which then sends nothing', async () => {
-        const revocation = await Playwright.run(page, {
-          name: 'Revoke the access key without a dialog',
-        })
-
-        expect(revocation).toEqual({
-          state: 'fulfilled',
-          value: { transactionHash: expect.stringMatching(/^0x/) },
-        })
-        expect(
-          await Chain.accessKey({ accessKey: key.id, address: key.account }),
-        ).toMatchObject({ isRevoked: true })
-        // The session keeps the revoked access key without its material, as another app's access
-        // key. A `token.transferSync` of such a session opens Tempo ID's payment page, so the
-        // transaction sends its call through Viem's own action. On a page, Viem's error wraps the
-        // refusal of the account.
-        const transfer = await Playwright.calls(page, {
-          calls: [
-            Actions.token.transfer.call({
-              amount: 1_000_000n,
-              to: recipient,
-              token: Chain.ousd,
-            }),
-          ],
-        })
-        expect(transfer).toMatchObject({
-          state: 'rejected',
-          value: {
-            message: expect.stringContaining(
-              'Sign in with an access key on the chain.',
-            ),
-            name: 'TransactionExecutionError',
-          },
-        })
-        expect(
-          await Chain.balance({ address: recipient, token: Chain.ousd }),
-        ).toBe(21_000_000n)
-        await capture('revoked')
-      })
-    })
-
-    test('refuses an update with no page, and revokes with the access token, for an app without `tempo-id:sign`', async ({
-      capture,
-      code,
-      email,
-      errors,
-      page,
-    }) => {
-      const key = await Web.enter(page, {
-        accessKey: five,
-        capture,
-        code,
-        email,
-        retry: '0',
-      })
-
-      await test.step('rejects the update, and keeps the limit', async () => {
-        // The node holds an access key from its first transaction.
-        const first = await Playwright.send(page, {
-          amount: '1',
-          to: privateKeyToAddress(generatePrivateKey()),
-        })
-        expect(first.state).toBe('fulfilled')
-        const left = await remaining(key)
-        const update = await Playwright.run(page, {
-          name: 'Update the limit to 50 without a dialog',
-        })
-
-        expect(update).toMatchObject({
-          state: 'rejected',
-          value: {
-            name: 'Accounts.RequestError',
-            reason: 'sign_not_permitted',
-            status: 403,
-          },
-        })
-        expect(await remaining(key)).toBe(left)
-        await capture('update refused')
-      })
-
-      await test.step('revokes the session’s own access key with its access token', async () => {
-        const revocation = await Playwright.run(page, {
-          name: 'Revoke the access key without a dialog',
-        })
-
-        expect(revocation).toMatchObject({
-          state: 'fulfilled',
-          value: { transactionHash: expect.stringMatching(/^0x/) },
-        })
-        expect(
-          await Chain.accessKey({ accessKey: key.id, address: key.account }),
-        ).toMatchObject({ isRevoked: true })
-        await capture('revoked')
-      })
-
-      // The browser logs the refused update.
-      expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
-    })
-
-    test('throws RevokedError at a revocation with no page of an access key that Tempo ID revoked already, and a later transfer opens the payment page with no request to the node', async ({
-      capture,
-      code,
-      email,
-      errors,
-      page,
-    }) => {
-      const recipient = privateKeyToAddress(generatePrivateKey())
-      const key = await Web.enter(page, { capture, code, email })
-      const name = 'Revoke the access key without a dialog'
-
-      await test.step('loses the response of a revocation that Tempo ID sent, and keeps the session', async () => {
-        // Tempo ID revokes the access key, and the connection drops before the page reads the answer.
-        await page.route(
-          '**/v1/access-keys/revoke',
-          async (route) => {
-            await route.fetch()
-            await route.abort('failed')
-          },
-          { times: 1 },
-        )
-        const revocation = await Playwright.run(page, { name })
-
-        expect(revocation).toMatchObject({
-          state: 'rejected',
-          value: { name: 'TypeError' },
-        })
-        expect(
-          await Chain.accessKey({ accessKey: key.id, address: key.account }),
-        ).toMatchObject({ isRevoked: true })
-        await capture('response lost')
-      })
-
-      await test.step('throws RevokedError at the retry, which Tempo ID refuses for the revoked access key', async () => {
-        const revocation = await Playwright.run(page, { name })
-
-        expect(revocation).toMatchObject({
-          state: 'rejected',
-          value: { name: 'Accounts.RevokedError' },
-        })
-        await capture('revoked already')
-      })
-
-      await test.step('opens the payment page before any request to the node, and rejects the transfer on Reject', async () => {
-        // The requests that the node fills or takes as a transaction.
-        const sent: string[] = []
-        page.on('request', (request) => {
-          const method = (() => {
-            try {
-              return (request.postDataJSON() as { method?: unknown } | null)
-                ?.method
-            } catch {
-              return undefined
-            }
-          })()
-          if (
-            method === 'eth_fillTransaction' ||
-            method === 'eth_sendRawTransaction' ||
-            method === 'eth_sendRawTransactionSync'
-          )
-            sent.push(method)
-        })
-
-        await Playwright.submit(page, { amount: '1', to: recipient })
-        const payment = await Playwright.payment(await Playwright.dialog(page))
-
-        // The session holds the revoked access key without its private key, so the transfer signs
-        // nothing that the node refuses.
-        expect(sent).toEqual([])
-        await capture('payment page')
-        await payment.reject.click()
-        expect(
-          await Playwright.outcome(page, { name: 'Send OUSD' }),
-        ).toMatchObject({ state: 'rejected' })
-        await capture('rejected')
-      })
-
-      // The browser logs the lost response and the refused retry.
-      expect(errors.splice(0)).toEqual([
-        'Failed to load resource: net::ERR_FAILED',
-        Web.consoleErrors[404],
-      ])
-    })
   })
 
   test.describe('limits and expiry', () => {
@@ -1395,10 +1169,11 @@ test.describe('access keys', () => {
         })
       })
 
-    test('rejects a transfer after the expiry, ends the session, and authorizes a new access key', async ({
+    test('rejects a transfer after the expiry, ends the session, and refuses a new access key with no page', async ({
       capture,
       code,
       email,
+      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1438,28 +1213,24 @@ test.describe('access keys', () => {
         await capture('expired')
       })
 
-      await test.step('authorizes a new access key with no page, and sends with it', async () => {
+      await test.step('refuses a new access key with no page, since only the passkey signs it', async () => {
         const session = await Playwright.run(page, { name: 'Authorize' })
 
-        expect(session.state).toBe('fulfilled')
-        expect(session.value.key.id).not.toBe(key.id)
-        await expect(page.locator('#status')).toHaveText('signedIn')
-        const transfer = await Playwright.send(page, {
-          amount: '1',
-          to: recipient,
+        expect(session).toMatchObject({
+          state: 'rejected',
+          value: { reason: 'webauthn_required' },
         })
-        expect(transfer.state).toBe('fulfilled')
-        expect(
-          await Chain.balance({ address: recipient, token: Chain.ousd }),
-        ).toBe(2_000_000n)
-        await capture('authorized again')
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
+        await capture('refused')
       })
     })
 
-    test('renews the access key with no screen and no read of the fees for a transfer after the expiry, and sends it again', async ({
+    test('renews the access key at an approval for a transfer after the expiry, and sends it again', async ({
       capture,
       code,
       email,
+      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1470,7 +1241,7 @@ test.describe('access keys', () => {
         email,
       })
 
-      await test.step('sends a transfer after the expiry with a new access key, and shows no screen', async () => {
+      await test.step('sends a transfer after the expiry with a new access key that the passkey approves', async () => {
         const first = await Playwright.send(page, {
           amount: '1',
           to: recipient,
@@ -1480,30 +1251,22 @@ test.describe('access keys', () => {
         // The requests that fill, estimate, or send a transaction of the expired access key, which
         // the page knows from its clock, so the node receives none.
         const carried: string[] = []
-        // Each request to the node. The refused fill ends the preparation, so the node receives no
-        // read of the fees or estimate before the renewal.
-        const methods: string[] = []
         page.on('request', (request) => {
           if (!request.url().startsWith(Chain.rpcUrl)) return
           const body = request.postDataJSON() as
             | { method?: string; params?: readonly { keyId?: string }[] }
             | undefined
-          if (body?.method) methods.push(body.method)
           if (body?.params?.[0]?.keyId?.toLowerCase() === key.id.toLowerCase())
             carried.push(body.method!)
         })
-        // A screen would hold the transfer until an approval, and the step approves none.
-        const transfer = await Playwright.send(page, {
-          amount: '1',
-          to: recipient,
-        })
+        // Tempo ID refuses the renewal with no page, so the approval page opens for the passkey.
+        await Playwright.submit(page, { amount: '1', to: recipient })
+        await Playwright.approve(await Playwright.dialog(page))
+        const transfer = await Playwright.outcome(page, { name: 'Send OUSD' })
 
         expect(transfer.state).toBe('fulfilled')
         expect(carried).toEqual([])
-        expect(methods).toEqual([
-          'eth_fillTransaction',
-          'eth_sendRawTransactionSync',
-        ])
+        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
         const session = await Playwright.run(page, { name: 'Session' })
         expect(session.value.key.id).not.toBe(key.id)
         expect(
@@ -1513,10 +1276,11 @@ test.describe('access keys', () => {
       })
     })
 
-    test('shows reauthorizing while a transfer after the expiry renews the access key with no screen', async ({
+    test('shows reauthorizing while a transfer after the expiry renews the access key at an approval', async ({
       capture,
       code,
       email,
+      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1542,12 +1306,12 @@ test.describe('access keys', () => {
       })
 
       await test.step('shows reauthorizing during the renewal of the transfer, then signedIn', async () => {
-        const transfer = await Playwright.send(page, {
-          amount: '1',
-          to: recipient,
-        })
+        await Playwright.submit(page, { amount: '1', to: recipient })
+        await Playwright.approve(await Playwright.dialog(page))
+        const transfer = await Playwright.outcome(page, { name: 'Send OUSD' })
 
         expect(transfer.state).toBe('fulfilled')
+        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
         await expect(page.locator('#history')).toHaveText(
           'pending signedOut signedIn signedOut reauthorizing signedIn',
         )
@@ -1557,10 +1321,11 @@ test.describe('access keys', () => {
       })
     })
 
-    test('renews the access key with no screen for a transaction after the expiry whose fields are all given, and the node receives no send of the expired access key', async ({
+    test('renews the access key at an approval for a transaction after the expiry whose fields are all given, and the node receives no send of the expired access key', async ({
       capture,
       code,
       email,
+      errors,
       page,
     }) => {
       const recipient = privateKeyToAddress(generatePrivateKey())
@@ -1602,10 +1367,14 @@ test.describe('access keys', () => {
           if (body?.method?.startsWith('eth_sendRawTransaction'))
             sent.push(body.method)
         })
-        const transfer = await Playwright.calls(page, given)
+        // Tempo ID refuses the renewal with no page, so the approval page opens for the passkey.
+        await Playwright.submit_calls(page, given)
+        await Playwright.approve(await Playwright.dialog(page))
+        const transfer = await Playwright.outcome(page, { name: 'Send calls' })
 
         expect(transfer.state).toBe('fulfilled')
         expect(sent).toHaveLength(1)
+        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
         const session = await Playwright.run(page, { name: 'Session' })
         expect(session.value.key.id).not.toBe(key.id)
         expect(
