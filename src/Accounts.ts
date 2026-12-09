@@ -4392,10 +4392,10 @@ export function create<
     if (!keeps(session.get())) return
     void session
       .exclusive(async (hold) => {
-        const [latest, stored] = await Promise.all([
-          session.reload(),
-          chain.stored(),
-        ])
+        const [, stored] = await Promise.all([session.reload(), chain.stored()])
+        // A sign-out can end the session after the reload, while the stored chain reads, so the
+        // checks read the session that the instance holds now, with no await before the change.
+        const latest = session.get()
         // A guest session holds its own account, which no read replaces.
         if (!latest || Session.guest(latest) || !keeps(latest)) return
         if (stored !== chainId) return
