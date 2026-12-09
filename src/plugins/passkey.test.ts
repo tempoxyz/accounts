@@ -1368,6 +1368,7 @@ describe('passkey', () => {
     const paths: string[] = []
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const file = Path.join(directory, 'session.json')
+    const kept = Path.join(directory, 'kept.json')
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -1384,12 +1385,16 @@ describe('passkey', () => {
 
     try {
       await accounts.test.commit()
-      // The file loses its read permission, as after a change of its owner.
-      Fs.chmodSync(file, 0o000)
+      // A directory takes the file's place, so each read fails, also for a process that runs as root,
+      // which file permissions do not stop.
+      Fs.renameSync(file, kept)
+      Fs.mkdirSync(file)
       const name = (error: unknown) => (error as NodeJS.ErrnoException).code
       const signIn = await accounts.passkey
         .signIn({ accessKey: false })
         .catch(name)
+      // The direct sign-in sent nothing, before the prepare's own requests start.
+      const signInPaths = [...paths]
       const prepared = accounts.passkey.prepare({
         accessKey: false,
         available: true,
@@ -1403,7 +1408,8 @@ describe('passkey', () => {
         .register({ accessKey: { expiry: '1h' }, name: 'User' })
         .catch(name)
       paths.splice(0, before)
-      Fs.chmodSync(file, 0o600)
+      Fs.rmdirSync(file)
+      Fs.renameSync(kept, file)
       const session = await accounts.session.get()
 
       expect({
@@ -1412,13 +1418,15 @@ describe('passkey', () => {
         register,
         session: session?.refreshToken,
         signIn,
+        signInPaths,
       }).toMatchInlineSnapshot(`
         {
           "paths": [],
-          "preparedSignIn": "EACCES",
-          "register": "EACCES",
+          "preparedSignIn": "EISDIR",
+          "register": "EISDIR",
           "session": "refresh-token",
-          "signIn": "EACCES",
+          "signIn": "EISDIR",
+          "signInPaths": [],
         }
       `)
     } finally {

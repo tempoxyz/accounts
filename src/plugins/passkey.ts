@@ -546,14 +546,14 @@ export function passkey(options: passkey.Options = {}) {
                 // sign-in. It binds to the chain once the read settles, as the prepared request does.
                 const change = context.session.change({ loading: reading })
                 const read = await reading
+                // The sign-in sent nothing, so a sign-out during the read, or the error of a failed
+                // read, ends no session, and the handle requests no new options.
+                if (change.overtaken()) throw new Accounts.SupersededError()
                 if (
                   read &&
                   !(read.error instanceof StoreValue.InvalidValueError)
-                ) {
-                  // The sign-in sent nothing, so the error ends no session, whatever it is.
-                  if (change.overtaken()) throw new Accounts.SupersededError()
+                )
                   throw read.error
-                }
                 const next = chain === undefined ? undefined : config.chainId
                 if (prepared.stale(next))
                   // The realms read of the handle answered already, so the new options need none.
