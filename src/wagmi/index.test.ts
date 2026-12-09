@@ -1238,8 +1238,10 @@ describe('tempoId', () => {
         )
         .concat('signature')
         .join('.')
-    const store = await sessionStore({
-      accessToken: token(await Dpop.create()),
+    // A store that processes share, such as `Store.redis`.
+    const store = Store.from({
+      ...(await sessionStore({ accessToken: token(await Dpop.create()) })),
+      local: false,
     })
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
@@ -1278,7 +1280,8 @@ describe('tempoId', () => {
   })
 
   test("reconnects to a session that another instance saved to the shared store after the connector's first read", async () => {
-    const store = Store.memory()
+    // A store that processes share, such as `Store.redis`.
+    const store = Store.from({ ...Store.memory(), local: false })
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
     const saved = await (await sessionStore()).getItem(key)
@@ -1525,6 +1528,46 @@ describe('tempoId', () => {
     }).toMatchInlineSnapshot(`
       {
         "reads": 1,
+        "status": "connected",
+      }
+    `)
+  })
+
+  test('reads a `Store.memory` no more at `reconnect` with a held session', async () => {
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const memory = Store.memory()
+    await memory.setItem(key, await (await sessionStore()).getItem(key))
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      async getItem(name) {
+        if (name === key) reads.push(name)
+        return memory.getItem(name)
+      },
+    })
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+    })
+    await reconnect(config)
+    reads.length = 0
+
+    await reconnect(config)
+
+    expect({
+      reads: reads.length,
+      status: getConnection(config).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "reads": 0,
         "status": "connected",
       }
     `)
@@ -3541,7 +3584,6 @@ describe('wagmi', () => {
 
     expect(requests).toMatchInlineSnapshot(`
       [
-        "GET /v1/account",
         "GET /v1/account",
         "GET /v1/account",
       ]

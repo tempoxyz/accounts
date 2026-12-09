@@ -73,8 +73,8 @@ const preparedLifetime = 4 * 60 * 1000
  * A ceremony that the user cancels leaves them unspent for the next sign-in. A sign-in that sends
  * its assertion spends their challenge, so after a refusal the handle prepares new options.
  *
- * `prepare` never throws. If Tempo ID refuses the options request, the handle's next `signIn` within 4
- * minutes, on the same chain, throws that refusal without a request. Any other failed request leaves no options. The
+ * `prepare` never throws. If Tempo ID refuses the options request, each `signIn` of the handle within
+ * 4 minutes, on the same chain, throws that refusal without a request. Any other failed request leaves no options. The
  * handle's `signIn` then requests them, and throws what {@link signIn} throws.
  *
  * @example
@@ -99,7 +99,7 @@ export function prepare<
       ? available(auth).catch(() => false)
       : Promise.resolve(options.available).catch(() => false)
   // Requests options only where passkeys sign in, so no request fails on a page without them. A
-  // refusal repeats for the same options, so the handle keeps it for the next sign-in, as long as
+  // refusal repeats for the same options, so the handle keeps it for the sign-ins, as long as
   // it keeps options.
   const ahead = () => {
     // The request names the chain of this copy, which a switch during the request leaves as it is,
@@ -131,9 +131,12 @@ export function prepare<
       const entry = await taken
       const fresh = entry && entry.expiresAt > Date.now() ? entry : undefined
       // Tempo ID refused the options ahead of the sign-in on the same chain, so another request
-      // returns the same refusal. A switch since then names another chain in the request.
-      if (fresh && 'error' in fresh && fresh.chainId === auth.chainId)
+      // returns the same refusal, and the handle keeps it for the sign-ins after this one. A switch
+      // since then names another chain in the request.
+      if (fresh && 'error' in fresh && fresh.chainId === auth.chainId) {
+        pending ??= taken
         throw fresh.error
+      }
       const prepared =
         fresh && 'options' in fresh
           ? fresh
@@ -853,7 +856,7 @@ function refused(error: unknown) {
   )
 }
 
-/** A refusal of the options request ahead of a sign-in, which the next sign-in throws. */
+/** A refusal of the options request ahead of a sign-in, which each sign-in until it expires throws. */
 type Refusal = {
   /** The chain that the refused request named. */
   chainId: number

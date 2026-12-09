@@ -869,6 +869,9 @@ export type Accounts<
      *   - `duplicate_scope` or `invalid_recipients` with status 0: Two `accessKey.scopes` name
      *     one call on a target, or `spenders` or a scope's `recipients` hold the zero address or
      *     a repeated address. The call throws before any request, also without a Tempo ID session.
+     *   - `scope_without_limit` with status 0: An `accessKey.scopes` entry names a token that
+     *     Tempo ID lists, such as pathUSD, which `accessKey.limits` leaves out. The call throws
+     *     before any request, also without a Tempo ID session.
      *   - `expiry_exceeds_maximum`, `limit_exceeds_maximum`: The access key exceeds the headless
      *     [ceiling](https://github.com/tempoxyz/id/blob/main/docs/errors.md#headless-ceiling). An
      *     app with `tempo-id:sign` has no ceiling.

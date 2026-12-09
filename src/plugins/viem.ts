@@ -15,6 +15,7 @@ import {
   http,
   type LocalAccount,
   parseUnits,
+  RpcRequestError,
   type Transport,
 } from 'viem'
 import { getTransaction, getTransactionReceipt } from 'viem/actions'
@@ -428,9 +429,17 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // and each restore builds a new account, whose own manager attaches the authorization again,
       // which the node refuses. The store keeps the set across page loads.
       const registrations = new Set<string>()
+      // The registrations that a transaction of this instance made, which a fill that waited for its
+      // hold trusts without the node. A mark of the store can be stale, such as after a reset of a
+      // local chain, so the node decides a fill that carries an authorization that only it covers.
+      const registeredHere = new Set<string>()
       // The store reads of registration marks in progress, by registration, which `hydrate` starts
       // when a client of the session is created, and which the access key's next fill awaits.
       const reads_mark = new Map<string, Promise<void>>()
+      // The marks of a restored session that a fill read before the session's status left
+      // `pending`. A fill reads each once, so a mark that `forget` dropped stays dropped, also
+      // while the deletion from the store runs or after it failed.
+      const restored = new Set<string>()
       // On a backend, the marks live in the backend plugin's store, which replicas and the instances
       // of other requests share, also when the instance has a store of its own process.
       const store = () =>
@@ -697,6 +706,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         // the mark that `follow` deleted back for good.
         if (departed.has(name)) return
         remember(name)
+        if (registeredHere.size >= registeredLimit)
+          registeredHere.delete(registeredHere.values().next().value!)
+        registeredHere.add(name)
         // The write only saves a request of a later instance, and a remote store such as Redis
         // takes a round trip, so nothing awaits it, and a failed write changes nothing else.
         write(name, async () =>
@@ -733,6 +745,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        */
       function forget(name: string) {
         registrations.delete(name)
+        registeredHere.delete(name)
         // The next fill attaches the authorization whether the deletion lands or not.
         write(name, async () => store()?.removeItem(name))
       }
@@ -902,7 +915,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       /**
        * Waits until no other transaction carries the authorization of the registration `name`, and
        * holds it for the fill that starts. Returns the hold's count, and the function that reports
-       * the fill's result to its own hold. The hold lasts while its transaction can still register the access key, as
+       * the fill's result to its own hold, or `undefined` once a transaction of this instance
+       * registered the access key. The hold lasts while its transaction can still register the access key, as
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
       async function hold(name: string) {
@@ -934,6 +948,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           await waitFor(actor, machines.free, { timeout: turnLimit }).catch(
             () => undefined,
           )
+        // The transaction that held the registration registered the access key, so the fill
+        // carries no authorization, and takes no hold.
+        if (registeredHere.has(name)) return undefined
         actor.send({ type: 'fill.start' })
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
@@ -988,8 +1005,28 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 ? removed.get(registrationName(key))
                 : undefined)
             // The store's mark reaches `registrations` through `hydrate`, which starts its read when
-            // the client is created, so a transaction starts no store read.
+            // the client is created, so a transaction of a followed session starts no store read.
             if (!pending) return undefined
+            // A page reads its saved session at its start without a status, which stays `pending`
+            // until the first `session.get` or status subscription, so `follow` read no mark of a
+            // session that only a transaction reads, such as after a reload. Its first fill on a chain
+            // reads the mark of each access key of that chain, once. An access key of another chain
+            // stays unparsed until a fill on its own chain.
+            const session = context.session.get()
+            if (session && context.session.status.get().status === 'pending')
+              for (const accessKey of [
+                session.accessKey,
+                ...(session.accessKeys ?? []),
+              ]) {
+                if (!accessKey) continue
+                if (Number(accessKey.chainId) !== Number(key.chainId)) continue
+                const name = markName(accessKey)
+                if (restored.has(name)) continue
+                if (restored.size >= registeredLimit)
+                  restored.delete(restored.values().next().value!)
+                restored.add(name)
+                hydrateAccessKey(accessKey)
+              }
             // An instance that already holds the registration waits for no store.
             if (!registrations.has(registrationName(key)))
               await reads_mark.get(registrationName(key))
@@ -1199,9 +1236,31 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 })
               })()
               // The fill waits for an earlier transaction that carries the same authorization. Once
-              // that one lands, the node refuses this fill as registered, and Viem fills it again
-              // without the authorization.
-              const held = carried ? await hold(carried) : undefined
+              // that one lands, Viem fills it again without the authorization.
+              let held = carried ? await hold(carried) : undefined
+              // `hold` returns no hold for a registration it saw marked, but the mark can go before
+              // the fill resumes. The fill then waits for the hold again, so no fill sends the
+              // authorization without a hold, and none refuses it once the mark went.
+              while (carried && !held && !registeredHere.has(carried))
+                held = await hold(carried)
+              // A transaction of this instance registered the access key while this fill waited for
+              // its hold, so the node would refuse the authorization. The fill refuses it as the node
+              // does, without the request, and Viem's recovery fills it again without it.
+              if (carried && registeredHere.has(carried)) {
+                // A hold taken before the registration ends, so it keeps no store lock.
+                held?.settle('fill.refused')
+                if (recovering.size >= registeredLimit)
+                  recovering.delete(recovering.values().next().value!)
+                recovering.add(carried)
+                throw new RpcRequestError({
+                  body: { method: args.method, params: args.params },
+                  error: {
+                    code: -32003,
+                    message: 'Account keychain error: KeyAlreadyExists',
+                  },
+                  url: '',
+                })
+              }
               const result = await instance
                 .request(args, options)
                 // The node holds a sent transaction once the send settles, so a later fill reads the
@@ -1916,6 +1975,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * Returns the fee allowance that a deposit of `token` holds besides a call, in base units:
        * {@link Retry.fees} if `options.feeToken` is `token`, or without `options.feeToken`, if
        * `token` pays the network fees of `options.account`, else `0n`. A failed read returns `0n`.
+       * `options.paying`, a read of {@link pays} for `token` that already started, takes the place of
+       * a read.
        */
       async function fee(
         token: `0x${string}`,
@@ -1923,14 +1984,14 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           account: `0x${string}`
           chainId: number
           feeToken: `0x${string}` | undefined
+          paying?: Promise<boolean> | undefined
           transport: Transport
         },
       ) {
         const { account, chainId, feeToken, transport } = options
         if (feeToken) return Address.isEqual(feeToken, token) ? Retry.fees : 0n
-        const paying = await pays(token, { account, chainId, transport }).catch(
-          () => false,
-        )
+        const paying = await (options.paying ??
+          pays(token, { account, chainId, transport }).catch(() => false))
         return paying ? Retry.fees : 0n
       }
 
@@ -2911,7 +2972,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             parameters: named === undefined ? parameters : named,
           })
           // A named spend within the whole limit, whose fee the limit pays too, needs a higher limit.
-          const fee = within === true && (await band(limits))
+          // A spend above it leaves the old limit for the fee, which a limit below the fee allowance
+          // does not hold.
+          const fee =
+            (within === true ||
+              (within === false &&
+                Retry.within(limits, {
+                  parameters: { amount: Retry.fees, token: named?.token },
+                }) === false)) &&
+            (await band(limits))
           // Only a spend that Viem's error or a transaction request's transfer names raises a limit,
           // since the call's own `amount` can be that of a mint or a DEX call, which spends none of
           // the limit. A named spend within the whole limit, whose fee the limit pays too, raises it
@@ -2919,6 +2988,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           raise = named
             ? Retry.raise(named, {
                 band: fee,
+                limits,
                 within,
               })
             : undefined
@@ -2978,6 +3048,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 account: address,
                 chainId,
                 feeToken,
+                // The read of whether the named spend's token pays the fees, which started above,
+                // answers for the same token.
+                paying:
+                  named && Address.isEqual(named.token, failure.token)
+                    ? paying
+                    : undefined,
                 transport: options.transport,
               })
             : Promise.resolve(0n)
