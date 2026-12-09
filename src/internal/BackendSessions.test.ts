@@ -456,6 +456,52 @@ describe('BackendSessions.create', () => {
       }
     `)
   })
+
+  test('reads a SIWE session of an earlier release at each client ID, also with a `clientId` that the app added', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      BackendSessions.create(
+        Accounts.create({ clientId, url: 'http://127.0.0.1:9' }).config,
+        { store },
+      ),
+    )
+    const now = Date.now()
+    // An earlier release stored a SIWE session as the app passed it, with no owner.
+    await store.setItem('tempo-id:session:session_1', {
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 42431,
+      clientId: 'tenant_1',
+      expiresAt: now + 3_600_000,
+      issuedAt: now,
+      message: 'message',
+      method: 'siwe',
+    })
+
+    const reads = await Promise.all(
+      [own!, other!].map((sessions) => sessions.get({ id: 'session_1' })),
+    )
+
+    expect(
+      reads.map((read) => ({
+        clientId: (read as { clientId?: unknown } | undefined)?.clientId,
+        method: read?.method,
+      })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "clientId": "tenant_1",
+          "method": "siwe",
+        },
+        {
+          "clientId": "tenant_1",
+          "method": "siwe",
+        },
+      ]
+    `)
+  })
 })
 
 /**

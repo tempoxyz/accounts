@@ -2585,7 +2585,7 @@ describe('backend', () => {
     `)
   })
 
-  test('get reads a session of an earlier release only at the client ID of its access token', async () => {
+  test('get reads a session of an earlier release only at the client ID of its access token, also with a `clientId` that the app added', async () => {
     const store = Store.memory()
     const [own, other] = [
       'https://app.example.com',
@@ -2609,16 +2609,15 @@ describe('backend', () => {
         ].join('.'),
       },
     })
-    // An earlier release records no owner beside the session.
-    const {
-      clientId: _,
-      issuer: __,
-      ...earlier
-    } = (await store.getItem(`tempo-id:session:${id}`)) as Record<
-      string,
-      unknown
-    >
-    await store.setItem(`tempo-id:session:${id}`, earlier)
+    // An earlier release records no owner beside the session, and keeps each property that the app
+    // added to it, such as its own `clientId`.
+    const { owner: _, ...earlier } = (await store.getItem(
+      `tempo-id:session:${id}`,
+    )) as Record<string, unknown>
+    await store.setItem(`tempo-id:session:${id}`, {
+      ...earlier,
+      clientId: 'tenant_1',
+    })
 
     const [read, kept] = await Promise.all([
       other!.backend.get({ id }),

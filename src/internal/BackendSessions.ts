@@ -106,9 +106,12 @@ export function create(
   options: create.Options,
 ): create.ReturnType {
   const { indexes = true, shared = false, store } = options
-  // The app and the Tempo ID deployment of this instance. Each session that it stores records
-  // them, so an instance of another app or deployment on the store reads none of its sessions.
-  const owner = { clientId: auth.clientId, issuer: Verifier.issuerOf(auth) }
+  // The app and the Tempo ID deployment of this instance. Each Tempo ID session that it stores
+  // records both, and each SIWE session records the app, so another owner on the store reads none.
+  const owner: Owner = {
+    clientId: auth.clientId,
+    issuer: Verifier.issuerOf(auth),
+  }
 
   // The `complete` call in progress for each session ID, so a second callback redeems no code, and
   // `end` awaits it before it deletes the session.
@@ -460,7 +463,7 @@ export function create(
     const next = await settle({
       ...base,
       ...rest,
-      ...owner,
+      owner,
       ...(refused === undefined ? {} : { renewed: true }),
     })
     unknown.delete(refreshToken)
@@ -681,7 +684,7 @@ export function create(
         // The access key rebuilds from `accessKey`.
         const stored = {
           ...tagged(toStored(authorization), options.tag),
-          ...owner,
+          owner,
         }
         await saved?.catch(() => undefined)
         // A refresh in progress can delete the session that it read, such as one whose access key
@@ -965,8 +968,8 @@ export function create(
         // reads a second revocation of a token as reuse, which revokes the user's other sessions.
         const { session } = options
         const stored = siwe(session)
-          ? { ...session, clientId: owner.clientId }
-          : { ...tagged(toStored(session), options.tag), ...owner }
+          ? { ...session, owner: { clientId: owner.clientId } }
+          : { ...tagged(toStored(session), options.tag), owner }
         await store.setItem(sessionKey(id), stored, lifetime(stored))
         return 'sid' in stored ? stored.sid : undefined
       })().finally(() => {
@@ -1465,15 +1468,30 @@ const fundingLifetime = 10 * 60 * 1000
 type Stored = StoredTempoId | StoredSiwe
 
 /**
+ * The app and the Tempo ID deployment of an instance, which each session that it stores records.
+ * The stored entry holds them apart from the session's own properties, so a property that an app
+ * added to a session of an earlier release, such as `clientId`, decides nothing.
+ */
+type Owner = {
+  /** The `clientId` of the instance. */
+  clientId: string
+  /**
+   * The origin of the Tempo ID deployment that issued the tokens, as the instance's `url` names
+   * it.
+   */
+  issuer: string
+}
+
+/**
  * A SIWE session as `store` holds it, with the app that stored it. An entry of an earlier release
- * holds no `clientId`.
+ * holds no `owner`.
  */
 type StoredSiwe = Omit<SiweSession, 'id'> & {
   /**
-   * The `clientId` of the instance that stored the session. Absent in an entry of an earlier
-   * release.
+   * The app of the instance that stored the session. A SIWE session holds no tokens of a Tempo ID
+   * deployment, so it records none. Absent in an entry of an earlier release.
    */
-  clientId?: string | undefined
+  owner?: Pick<Owner, 'clientId'> | undefined
 }
 
 /**
@@ -1484,18 +1502,13 @@ type StoredSiwe = Omit<SiweSession, 'id'> & {
 type StoredTempoId = Omit<BackendSession, 'account' | 'id' | 'method'> & {
   /** The user's Tempo Account, serialized. */
   account?: TempoAccount.Serialized | undefined
-  /**
-   * The `clientId` of the instance that stored the session. Absent in an entry of an earlier
-   * release.
-   */
-  clientId?: string | undefined
-  /**
-   * The origin of the Tempo ID deployment that issued the tokens, as the instance's `url` names it.
-   * Absent in an entry of an earlier release.
-   */
-  issuer?: string | undefined
   /** Absent: the entry holds a Tempo ID session. */
   method?: undefined
+  /**
+   * The app and the Tempo ID deployment of the instance that stored the session. Absent in an
+   * entry of an earlier release.
+   */
+  owner?: Owner | undefined
   /** Exchanges for new tokens, and rotates on each refresh. Absent without `offline_access`. */
   refreshToken?: string | undefined
   /**
@@ -1658,15 +1671,23 @@ function holdsSession(value: unknown): value is Stored {
 
 /**
  * Returns whether `stored` belongs to `owner`, the app and the Tempo ID deployment of an instance.
- * An entry of an earlier release records neither, so the `client_id` claim of its access token
+ * An entry of an earlier release records no `owner`, so the `client_id` claim of its access token
  * names its app. Its `iss` claim can differ from the origin of the instance's `url`, so it decides
- * nothing. An entry without either belongs to each instance.
+ * nothing. An entry of an earlier release without that claim, or of a SIWE session, belongs to each
+ * instance.
  */
-function owns(owner: { clientId: string; issuer: string }, stored: Stored) {
-  if (stored.clientId !== undefined)
+function owns(owner: Owner, stored: Stored) {
+  // An app can add an `owner` property to a session of an earlier release, so only the shape that
+  // `save` writes counts as the record of the instance.
+  const recorded: unknown = stored.owner
+  if (
+    typeof recorded === 'object' &&
+    recorded !== null &&
+    typeof (recorded as Owner).clientId === 'string'
+  )
     return (
-      stored.clientId === owner.clientId &&
-      (stored.method === 'siwe' || stored.issuer === owner.issuer)
+      (recorded as Owner).clientId === owner.clientId &&
+      (stored.method === 'siwe' || (recorded as Owner).issuer === owner.issuer)
     )
   if (stored.method === 'siwe') return true
   const { client_id } = claims(stored.accessToken) ?? {}
@@ -1722,7 +1743,7 @@ export function issuedAt(accessToken: string | undefined) {
 /** Returns the session `id` without its refresh token. */
 function view(stored: Stored, id: string): BackendSession | SiweSession {
   if (stored.method !== 'siwe') return viewTempoId(stored, id)
-  const { clientId: _, ...session } = stored
+  const { owner: _, ...session } = stored
   return { ...session, id }
 }
 
@@ -1741,12 +1762,11 @@ export function viewSession(
 function viewTempoId(stored: StoredTempoId, id: string): BackendSession {
   const {
     account,
-    clientId: _,
-    issuer: __,
-    method: ___,
-    refreshToken: ____,
-    renewed: _____,
-    tag: ______,
+    method: _,
+    owner: __,
+    refreshToken: ___,
+    renewed: ____,
+    tag: _____,
     ...session
   } = stored
   return {
