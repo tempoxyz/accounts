@@ -302,8 +302,12 @@ export async function runAuthorize(
     // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
     // session that the reload adopts in place of its result, so the adoption runs the plugins'
     // `afterSignIn` hooks, as the commit would. A call with a challenge always commits its result,
-    // whose `challengeSignature` the app verifies.
-    const keeps = !session.accessKey && parameters.challenge === undefined
+    // whose `challengeSignature` the app verifies, and a call with `accessKey: false` its result
+    // without an access key.
+    const keeps =
+      !session.accessKey &&
+      parameters.challenge === undefined &&
+      parameters.accessKey !== false
     const latest = await context.session
       .reload({ hooks: keeps })
       .catch(() => undefined)
