@@ -5,7 +5,9 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import * as Esbuild from 'esbuild'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Address, Base64, Secp256k1 } from 'ox'
@@ -1518,6 +1520,64 @@ describe('backend', () => {
     )
   })
 
+  test('drops the access token at a redirect to another origin in a runtime whose fetch keeps it', async () => {
+    const requests: string[] = []
+    const record = (request: Http.IncomingMessage) =>
+      requests.push(
+        `${request.method} ${request.url} authorization=${request.headers.authorization ?? '-'}`,
+      )
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      record(request)
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      record(request)
+      response.writeHead(302, { location: `${other}/other` })
+      response.end()
+    })
+    // Workers before the compatibility date 2025-09-01 keep `Authorization` at another origin.
+    const miniflare = await worker([
+      "import * as Accounts from '../Accounts.ts'",
+      "import * as Store from '../Store.ts'",
+      "import { backend } from './backend.ts'",
+      'export default {',
+      '  async fetch(request) {',
+      '    const accounts = Accounts.create({',
+      "      clientId: 'https://app.example.com',",
+      '      plugins: [backend({ store: Store.memory() })],',
+      "      url: 'http://127.0.0.1:9',",
+      '    })',
+      '    const { session, url } = await request.json()',
+      '    const { id } = await accounts.backend.save({ session })',
+      '    const response = await accounts.backend.fetch({ id, url })',
+      '    return new Response(`${response.status} ${await response.text()}`)',
+      '  },',
+      '}',
+    ])
+
+    const response = await miniflare.dispatchFetch('http://localhost/', {
+      body: JSON.stringify({
+        session: session({ expiry: 3600 }),
+        url: `${api}/me`,
+      }),
+      method: 'POST',
+    })
+
+    expect({
+      requests,
+      response: await response.text(),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me authorization=Bearer access-token",
+          "GET /other authorization=-",
+        ],
+        "response": "200 other",
+      }
+    `)
+  }, 30_000)
+
   test('rejects with invalid_dpop_proof, and sends no request, for a session whose tokens another DPoP key binds', async () => {
     const accounts = Accounts.create({
       clientId: 'https://app.example.com',
@@ -3021,4 +3081,45 @@ function session(options: {
     ...(options.refreshToken ? { refreshToken: options.refreshToken } : {}),
     user: { email: 'user@example.com', id: 'user_1' },
   })
+}
+
+/** Starts a server on a free port of `127.0.0.1` until the test ends, and returns its origin. */
+async function listen(handler: Http.RequestListener) {
+  const server = Http.createServer(handler)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+/**
+ * Runs the module of `lines` in Workers at the compatibility date 2025-01-01 until the test ends.
+ * Imports resolve from this folder.
+ */
+async function worker(lines: readonly string[]) {
+  const output = await Esbuild.build({
+    bundle: true,
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:workers'],
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'browser',
+    stdin: {
+      contents: lines.join('\n'),
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+  const miniflare = new Miniflare(
+    convertV4MiniflareOptions({
+      compatibilityDate: '2025-01-01',
+      compatibilityFlags: ['nodejs_compat'],
+      modules: true,
+      script: output.outputFiles[0]!.text,
+    }),
+  )
+  onTestFinished(() => miniflare.dispose())
+  return miniflare
 }

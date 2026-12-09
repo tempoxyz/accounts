@@ -360,7 +360,8 @@ export function backend(options: backend.Options) {
          * no access token, and sends no request. If the API requires a DPoP nonce, its
          * `use_dpop_nonce` refusal sends the request once more with a proof of the nonce. The
          * instance keeps the last nonce of each API origin, so later requests send it in their first
-         * proof. If the response has status 401 and `WWW-Authenticate`
+         * proof. A redirect to another origin drops the access token. If the response has status 401
+         * and `WWW-Authenticate`
          * names `invalid_token`, such as after Tempo ID ended the user's session, the call refreshes
          * the session once. Without a challenge that holds an `error`, a JSON body whose `error` is
          * `invalid_token` refreshes it too. New tokens send the request again, if its body reads
@@ -419,11 +420,15 @@ export function backend(options: backend.Options) {
             return tokenHeaders && Object.fromEntries(new Headers(tokenHeaders))
           }
           const send = async (tokenHeaders: Record<string, string>) => {
-            const response = await (config.fetch ?? globalThis.fetch)(url, {
-              ...init,
-              headers: Api.requestHeaders(init.headers, { tokenHeaders }),
-              method,
-            })
+            const response = await Api.tokenFetch(
+              config.fetch ?? globalThis.fetch,
+              url,
+              {
+                ...init,
+                headers: Api.requestHeaders(init.headers, { tokenHeaders }),
+                method,
+              },
+            )
             // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. After the
             // refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
             const next =
