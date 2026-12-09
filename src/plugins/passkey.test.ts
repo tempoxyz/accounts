@@ -1276,6 +1276,94 @@ describe('passkey', () => {
     }
   })
 
+  test("prepare's signIn throws Store.InvalidFileError, and sends no request after the prepare, for a file that holds no valid JSON", async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      const prepared = accounts.passkey.prepare({
+        accessKey: false,
+        available: true,
+      })
+      await prepared.available
+      const before = paths.length
+      // Nothing listens at the URL, so the sign-in would reject with `Accounts.RequestError`.
+      const error = await prepared
+        .signIn()
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+      paths.splice(0, before)
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test('register with accessKey throws Store.InvalidFileError, and sends no request, for a file that holds no valid JSON', async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      // Nothing listens at the URL, so the registration would reject with `Accounts.RequestError`.
+      const error = await accounts.passkey
+        .register({
+          accessKey: {
+            expiry: '7d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+        })
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('register throws session_required, and sends no request, after a sign-out when the store refuses each read', async () => {
     const paths: string[] = []
     const path = Path.join(

@@ -278,6 +278,12 @@ export function passkey(options: passkey.Options = {}) {
          *   and the authenticator drops the new passkey. With `accessKey`, a sign-out that completes
          *   after the proof's assertion also throws it. Tempo ID then holds the passkey, and the call
          *   revokes the new tokens, so the user can sign in with the new passkey.
+         * @throws {Store.InvalidFileError} With `accessKey`, before any request, when the
+         *   `Store.file` file holds no valid JSON object. Remove the file, and sign in again.
+         * @throws {Error} With `accessKey`, before any request, with the store's error, when the
+         *   read of the store fails, such as for a database that does not respond. The store also
+         *   holds the session, so its save would fail after the creation prompt. A stored chain
+         *   selection that throws `Store.InvalidValueError` keeps the configured chain instead.
          * @throws {TypeError} On a page, when the instance's `store` has `json`, such as
          *   `Store.redis`, and the call generates an access key. The call throws before any
          *   request.
@@ -315,11 +321,15 @@ export function passkey(options: passkey.Options = {}) {
           // The access key names the instance's chain, so the stored selection loads beside the read
           // of the mark. A failed read keeps the chain. The change starts before both reads, so a
           // sign-out that completes during a read or a prompt overtakes the registration.
-          const loading = context.chain.load().catch(() => undefined)
+          const reading = context.chain.load().then(
+            () => undefined,
+            (error: unknown) => ({ error }),
+          )
+          const loading = reading.then(() => undefined)
           const change = context.session.change({ loading })
-          const [signedOut] = await Promise.all([
+          const [signedOut, read] = await Promise.all([
             context.session.signedOut(),
-            loading,
+            reading,
           ])
           if (signedOut)
             throw new Accounts.RequestError({
@@ -362,6 +372,11 @@ export function passkey(options: passkey.Options = {}) {
               superseded,
             )) as passkey.register.ReturnType<parameters>
 
+          // The store also holds the session, so after a failed read its save fails too, and the
+          // registration rejects before the creation prompt. An entry that holds no valid value
+          // fails its own read only, and keeps the chain.
+          if (read && !(read.error instanceof StoreValue.InvalidValueError))
+            return change.fail(read.error)
           const result = await PasskeyActions.register(config, {
             ...rest,
             accessKey,
@@ -399,7 +414,9 @@ export function passkey(options: passkey.Options = {}) {
          * handle's next `signIn` also requests options on that chain. Prepare a new handle after a
          * `signOut` or `switchChain` to keep that request out of the gesture. A `signIn` during
          * the passkey prompt of the handle's sign-in, such as at a double click, returns that
-         * sign-in's promise, with no request or prompt of its own.
+         * sign-in's promise, with no request or prompt of its own. If the read of the store fails,
+         * such as for a `Store.file` file that holds no valid JSON, the handle's `signIn` throws
+         * the store's error before any request or prompt, as `passkey.signIn` does.
          *
          * @example
          * ```ts
@@ -521,6 +538,18 @@ export function passkey(options: passkey.Options = {}) {
                 const change = context.session.change(
                   next === undefined ? { loading: loaded } : { chainId: next },
                 )
+                // The store also holds the session, so after a failed read its save fails too, and
+                // the sign-in rejects before the passkey prompt. A read that succeeded settles at
+                // once. A failed read reads the store again.
+                const read = await context.chain.load().then(
+                  () => undefined,
+                  (error: unknown) => ({ error }),
+                )
+                if (
+                  read &&
+                  !(read.error instanceof StoreValue.InvalidValueError)
+                )
+                  return change.fail(read.error)
                 if (prepared.stale(next))
                   // The realms read of the handle answered already, so the new options need none.
                   prepared = request(prepared.available, next)
