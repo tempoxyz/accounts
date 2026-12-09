@@ -438,19 +438,27 @@ describe('fetch', () => {
           init,
           url: `${api}${path}`,
         }).then(
-          async (response) =>
-            `${response.status} ${await response.text()} redirected=${response.redirected} url=${response.url.replace(other, '<other>').replace(api, '<api>')}`,
+          async (response) => {
+            const clone = response.clone()
+            const describe = async (response: Response) =>
+              `${response.status} ${await response.text()} redirected=${response.redirected} type=${response.type} url=${response.url.replace(other, '<other>').replace(api, '<api>')}`
+            const [first, second] = await Promise.all([
+              describe(response),
+              describe(clone),
+            ])
+            return first === second ? first : `${first} clone: ${second}`
+          },
           (error: Error) => `${error.name}: ${error.message}`,
         ),
       )
 
     expect(results).toMatchInlineSnapshot(`
       [
-        "200 other redirected=true url=<other>/other",
-        "200 other redirected=true url=<other>/other",
+        "200 other redirected=true type=basic url=<other>/other",
+        "200 other redirected=true type=basic url=<other>/other",
         "TypeError: Integrity mismatch: the response body matches no hash of \`integrity\`. Set \`integrity\` to a hash of the final response body.",
-        "200 api redirected=false url=<api>/me",
-        "200 other redirected=true url=<other>/other",
+        "200 api redirected=false type=basic url=<api>/me",
+        "200 other redirected=true type=basic url=<other>/other",
       ]
     `)
   })

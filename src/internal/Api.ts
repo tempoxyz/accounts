@@ -656,9 +656,8 @@ async function final(
   const strength = Math.max(-1, ...hashes.map((hash) => hash.strength))
   const algorithm = integrityAlgorithms[strength]
   if (algorithm === undefined) {
-    if (redirected)
-      Object.defineProperty(response, 'redirected', { value: true })
-    return response
+    if (!redirected) return response
+    return keep(response, { redirected: true })
   }
 
   const bytes = new Uint8Array(await response.arrayBuffer())
@@ -674,9 +673,29 @@ async function final(
     )
 
   const copy = new Response(response.body === null ? null : bytes, response)
-  Object.defineProperty(copy, 'url', { value: response.url })
-  if (redirected) Object.defineProperty(copy, 'redirected', { value: true })
-  return copy
+  return keep(copy, {
+    redirected: redirected || response.redirected,
+    type: response.type,
+    url: response.url,
+  })
+}
+
+/**
+ * Sets `properties` on `response`, and on every response its `clone()` returns, since a clone
+ * copies only the response's internal state.
+ */
+function keep(
+  response: Response,
+  properties: Partial<Pick<Response, 'redirected' | 'type' | 'url'>>,
+): Response {
+  const clone = response.clone.bind(response)
+  for (const [name, value] of Object.entries(properties))
+    Object.defineProperty(response, name, { configurable: true, value })
+  Object.defineProperty(response, 'clone', {
+    configurable: true,
+    value: () => keep(clone(), properties),
+  })
+  return response
 }
 
 declare namespace final {
