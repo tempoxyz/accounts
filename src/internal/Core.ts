@@ -102,6 +102,13 @@ export declare namespace authorize {
      * `account`. `true` on an instance without `accessKey`. Defaults to `false`.
      */
     renew?: boolean | undefined
+    /**
+     * Whether the call restores the session in the background, as `session.get` does, such as with
+     * `reauthorizeOnMount: { accessKey: false }`. A restore keeps the same user's session that another
+     * context saved with an access key during the call also for `accessKey: false`. Defaults to
+     * `false`.
+     */
+    restore?: boolean | undefined
   }
 
   type ReturnType =
@@ -302,11 +309,12 @@ export async function runAuthorize(
     // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
     // session that the reload adopts in place of its result. A call with a challenge always commits
     // its result, whose `challengeSignature` the app verifies, and a call with `accessKey: false` its
-    // result without an access key.
+    // result without an access key, except for a background restore, which never drops another
+    // context's sign-in with an access key.
     const keeps =
       !session.accessKey &&
       parameters.challenge === undefined &&
-      parameters.accessKey !== false
+      (parameters.accessKey !== false || !!parameters.restore)
     // The result keeps the same user's session that another context saved with an access key
     // during the call, such as another tab's sign-in, only for the account that the call names, or
     // that the result holds.

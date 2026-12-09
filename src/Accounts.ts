@@ -4149,6 +4149,7 @@ export function create<
                   ...authorizeParameters,
                   change,
                   keep,
+                  restore: true,
                   renew:
                     accessKey_option === undefined && merged.account !== false,
                 }).catch((error: unknown) => {
