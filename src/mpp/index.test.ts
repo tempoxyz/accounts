@@ -7,12 +7,15 @@ import { PGlite } from '@electric-sql/pglite'
 import Esbuild from 'esbuild'
 import { Challenge, Credential } from 'mppx'
 import { Mppx, Store as MppxStore, tempo } from 'mppx/server'
-import { Methods } from 'mppx/tempo'
+import { Methods, Session as Tip1034 } from 'mppx/tempo'
 import * as ChildProcess from 'node:child_process'
+import * as Crypto from 'node:crypto'
 import * as Fs from 'node:fs/promises'
 import * as Http from 'node:http'
+import type * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import type * as Stream from 'node:stream'
 import { Address, Base64, Bytes, Hash, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -764,6 +767,107 @@ describe('mpp', () => {
     expect(signedOut).toMatchInlineSnapshot(
       `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
     )
+  })
+
+  test.each(['expiry', 'signOut'] as const)(
+    'signs no voucher that the endpoint of a stream requests during `close`, and closes the stream with code 3008, once the session ends by %s',
+    async (kind) => {
+      const held = session({ expiry: kind === 'expiry' ? 2 : 3600 })
+      const peer = await stream(held.accessKey!)
+      const store = Store.memory()
+      const accounts = instance({ store })
+      const parameters = { channelStore: peer.channelStore }
+      const manager = await (async () => {
+        if (kind === 'expiry')
+          return accounts.mpp({ session: held }).session(parameters)
+        await store.setItem(name, { state: { session: held }, version: 0 })
+        await accounts.session.get()
+        return accounts.mpp.session(parameters)
+      })()
+      const socket = manager.ws(`${peer.url.replace('http', 'ws')}/stream`)
+      await expect.poll(() => peer.frames.length).toBe(1)
+      peer.receipt('1000000')
+      await socket
+
+      if (kind === 'signOut') await accounts.signOut()
+      const closed = manager.close().catch((error: unknown) => error)
+      await expect
+        .poll(() => peer.frames.at(-1))
+        .toBe('{"mpp":"payment-close-request"}')
+      if (kind === 'expiry')
+        await expect
+          .poll(() => AccessKey.expired(held.accessKey!), { timeout: 4_000 })
+          .toBe(true)
+      // The endpoint holds its close-ready frame, so the `close` waits, and requests a larger voucher.
+      peer.needVoucher({ accepted: '1000000', required: '2000000' })
+      await expect.poll(() => peer.closes.length).toBe(1)
+
+      expect({
+        closes: peer.closes,
+        frames: peer.frames.map((frame) => JSON.parse(frame).mpp),
+      }).toMatchInlineSnapshot(`
+        {
+          "closes": [
+            3008,
+          ],
+          "frames": [
+            "authorization",
+            "payment-close-request",
+          ],
+        }
+      `)
+      expect(await closed).toMatchInlineSnapshot(
+        `[Error: The client's account is signed out. Sign in before sending.]`,
+      )
+    },
+    10_000,
+  )
+
+  test('registers a `message` listener of a stream once per phase, and removes it, on the WebSocket of a session manager', async () => {
+    const held = session({ expiry: 3600 })
+    const peer = await stream(held.accessKey!)
+    const sockets: WebSocket[] = []
+    const manager = instance()
+      .mpp({ session: held })
+      .session({
+        channelStore: peer.channelStore,
+        // Records each socket of the manager.
+        webSocket: class extends WebSocket {
+          constructor(url: string | URL, protocols?: string | string[]) {
+            super(url, protocols)
+            sockets.push(this)
+          }
+        },
+      })
+    const opened = manager.ws(`${peer.url.replace('http', 'ws')}/stream`)
+    await expect.poll(() => peer.frames.length).toBe(1)
+    peer.receipt('1000000')
+    await opened
+    const socket = sockets[0]!
+    const delivered: number[] = []
+    const received: string[] = []
+    const listener = () => received.push(`frame ${delivered.length}`)
+    socket.addEventListener('message', () => delivered.push(delivered.length))
+
+    socket.addEventListener('message', listener)
+    socket.addEventListener('message', listener)
+    socket.addEventListener('message', listener, { capture: true })
+    peer.receipt('1000000')
+    await expect.poll(() => delivered.length).toBe(1)
+    socket.removeEventListener('message', listener)
+    peer.receipt('1000000')
+    await expect.poll(() => delivered.length).toBe(2)
+    socket.removeEventListener('message', listener, { capture: true })
+    peer.receipt('1000000')
+    await expect.poll(() => delivered.length).toBe(3)
+
+    expect(received).toMatchInlineSnapshot(`
+      [
+        "frame 1",
+        "frame 1",
+        "frame 2",
+      ]
+    `)
   })
 
   test('keeps a session manager paying with its access key once the same user signs in with another access key', async () => {
@@ -3243,6 +3347,145 @@ function server(
     fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
       handle(new Request(input, init))) as typeof globalThis.fetch,
     requests,
+  }
+}
+
+/**
+ * Returns a WebSocket endpoint of a paid stream on an open channel of `accessKey`, with a deposit
+ * of 10000000 and no voucher, and a `channelStore` that holds the channel. It challenges each HTTP
+ * request, records each text frame and each close code of the client, and sends frames on demand.
+ */
+async function stream(accessKey: NonNullable<Session.Session['accessKey']>) {
+  const chainId = 42431
+  const escrow = Tip1034.Precompile.Protocol.tip20ChannelEscrow
+  const token = '0x20c0000000000000000000000000000000000000'
+  const descriptor = {
+    authorizedSigner: Address.fromPublicKey(
+      Secp256k1.getPublicKey({ privateKey: accessKey.privateKey! }),
+    ),
+    expiringNonceHash: Bytes.toHex(Bytes.random(32)),
+    operator: '0x0000000000000000000000000000000000000000',
+    payee: '0x00000000000000000000000000000000000000aa',
+    payer: accessKey.account,
+    salt: Bytes.toHex(Bytes.random(32)),
+    token,
+  } as const
+  const channelId = Tip1034.Precompile.Channel.computeId({
+    ...descriptor,
+    chainId,
+    escrow,
+  })
+  const challenge = Challenge.fromMethod(Methods.session, {
+    id: 'stream',
+    realm: 'mpp.test',
+    request: {
+      amount: '1',
+      chainId,
+      currency: token,
+      decimals: 6,
+      recipient: descriptor.payee,
+      sessionProtocol: 'v2',
+      unitType: 'chunk',
+    },
+  })
+  const closes: number[] = []
+  const frames: string[] = []
+  const sockets: Stream.Duplex[] = []
+  // A server sends each frame unmasked.
+  const send = (text: string) => {
+    const payload = Buffer.from(text)
+    const header =
+      payload.length < 126
+        ? Buffer.from([0x81, payload.length])
+        : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 0xff])
+    for (const socket of sockets) socket.write(Buffer.concat([header, payload]))
+  }
+
+  const api = Http.createServer((_, response) => {
+    response
+      .writeHead(402, { 'WWW-Authenticate': Challenge.serialize(challenge) })
+      .end()
+  })
+  api.on('upgrade', (request, socket) => {
+    sockets.push(socket)
+    const accept = Crypto.createHash('sha1')
+      .update(
+        `${request.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`,
+      )
+      .digest('base64')
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nUpgrade: websocket\r\n\r\n`,
+    )
+    let buffer = Buffer.alloc(0)
+    socket.on('data', (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk])
+      // A client masks each frame. Its frames here hold less than 64 KiB.
+      while (buffer.length >= 2) {
+        const short = buffer[1]! & 0x7f
+        const offset = short === 126 ? 4 : 2
+        const length = short === 126 ? buffer.readUInt16BE(2) : short
+        if (buffer.length < offset + 4 + length) return
+        const mask = buffer.subarray(offset, offset + 4)
+        const payload = Buffer.from(
+          buffer
+            .subarray(offset + 4, offset + 4 + length)
+            .map((byte, index) => byte ^ mask[index % 4]!),
+        )
+        const opcode = buffer[0]! & 0x0f
+        buffer = buffer.subarray(offset + 4 + length)
+        if (opcode === 1) frames.push(payload.toString())
+        if (opcode === 8) {
+          closes.push(payload.readUInt16BE(0))
+          socket.end(Buffer.from([0x88, 0]))
+        }
+      }
+    })
+  })
+  await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', resolve))
+  onTestFinished(() => {
+    for (const socket of sockets) socket.destroy()
+    return new Promise<void>((resolve) => api.close(() => resolve()))
+  })
+  const { port } = api.address() as Net.AddressInfo
+  const url = `http://127.0.0.1:${port}`
+
+  const channelStore = Tip1034.Client.createChannelStore()
+  await channelStore.set({
+    chainId,
+    channelId,
+    cumulativeAmount: 0n,
+    deposit: 10_000_000n,
+    descriptor,
+    escrow,
+    opened: true,
+    origin: url,
+  })
+  const { Protocol } = Tip1034.Precompile
+  return {
+    channelStore,
+    closes,
+    frames,
+    needVoucher: (amounts: { accepted: string; required: string }) =>
+      send(
+        Protocol.formatNeedVoucherMessage({
+          acceptedCumulative: amounts.accepted,
+          channelId,
+          deposit: '10000000',
+          requiredCumulative: amounts.required,
+        }),
+      ),
+    receipt: (acceptedCumulative: string) =>
+      send(
+        Protocol.formatReceiptMessage(
+          Protocol.createSessionReceipt({
+            acceptedCumulative: BigInt(acceptedCumulative),
+            challengeId: challenge.id,
+            channelId,
+            spent: 0n,
+          }),
+        ),
+      ),
+    url,
   }
 }
 
