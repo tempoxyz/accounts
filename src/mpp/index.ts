@@ -3669,27 +3669,55 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   return !(input instanceof Request && input.body instanceof ReadableStream)
 }
 
+/** The members of a `RequestInit` that `Request` reads, also where a proxy lists none of them. */
+const requestMembers = [
+  'body',
+  'cache',
+  'credentials',
+  'duplex',
+  'headers',
+  'integrity',
+  'keepalive',
+  'method',
+  'mode',
+  'priority',
+  'redirect',
+  'referrer',
+  'referrerPolicy',
+  'signal',
+  'window',
+] as const
+
 /**
- * Returns every member of `init` that a read of it finds, own or inherited, enumerable or not, for a
- * copy of it. A spread drops inherited and non-enumerable members, such as the `method` and `body`
- * of the request, a refusal of a payment method in `Accept-Payment` of its `headers`, or an option
- * of the runtime's `fetch`, such as `dispatcher` or `cf`. It reads each member once, as `fetch`
- * does, so a getter that answers differently on each read gives the copy one value.
+ * Returns the members of `init` for a copy of it: the members that `Request` reads, and each other
+ * member that `init` or its prototypes hold, enumerable or not, such as the `dispatcher` or `cf`
+ * option of the runtime's `fetch`. A spread drops inherited and non-enumerable members, such as
+ * the `method` and `body` of the request, or a refusal of a payment method in `Accept-Payment`.
+ * It reads each member once, as `fetch` does, so a getter that answers differently on each read
+ * gives the copy one value.
  */
 function membersOf(init: RequestInit | undefined): RequestInit {
   const members: Record<PropertyKey, unknown> = {}
   if (!init) return members
+
+  const keys = new Set<PropertyKey>(requestMembers)
+  // A proxy can give a cycle of prototypes, so the walk visits each object once.
+  const visited = new Set<object>()
   for (
     let object: object | null = init;
-    object && object !== Object.prototype;
+    object && object !== Object.prototype && !visited.has(object);
     object = Object.getPrototypeOf(object)
-  )
-    for (const member of Reflect.ownKeys(object)) {
-      if (member === 'constructor' || Object.hasOwn(members, member)) continue
-      // A getter reads with `init` as its receiver, as `Request` reads it.
-      const value = (init as Record<PropertyKey, unknown>)[member]
-      if (value !== undefined) members[member] = value
-    }
+  ) {
+    visited.add(object)
+    for (const key of Reflect.ownKeys(object))
+      if (key !== 'constructor') keys.add(key)
+  }
+
+  for (const key of keys) {
+    // A getter reads with `init` as its receiver, as `Request` reads it.
+    const value = (init as Record<PropertyKey, unknown>)[key]
+    if (value !== undefined) members[key] = value
+  }
   return members
 }
 
