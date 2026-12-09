@@ -15,6 +15,7 @@ import {
   test as base,
   type BrowserContext,
   type CDPSession,
+  errors,
   expect,
   type FrameLocator,
   type Locator,
@@ -851,38 +852,58 @@ export async function signIn(
   // A wait that rejects, such as at the close of a popup, never wins the race.
   const settled = <value>(promise: Promise<value>) =>
     promise.catch(() => new Promise<never>(() => {}))
+  // A locator's wait reads the page, and each read holds a gesture, so each wait stops once the race
+  // ends. Otherwise the page's next call that needs no gesture, such as a blocked popup, finds one.
+  let ended = false
+  const until = <value>(wait: (timeout: number) => Promise<value>) =>
+    settled(
+      (async () => {
+        while (!ended) {
+          try {
+            return await wait(1_000)
+          } catch (error) {
+            if (!(error instanceof errors.TimeoutError)) throw error
+          }
+        }
+        throw new Error('The race ended.')
+      })(),
+    )
   const button = target.getByRole('button', { name: 'Create wallet' })
-  const prompted = settled(button.waitFor().then(() => 'prompted' as const))
+  const prompted = until((timeout) => button.waitFor({ timeout })).then(
+    () => 'prompted' as const,
+  )
   // An approval page creates the account at Approve. A sign-in without an access key or a challenge
   // creates none, and leaves Tempo ID's page: the dialog closes, or the popup closes or returns.
-  const approval = settled(
-    target
-      .getByRole('button', { name: 'Approve' })
-      .waitFor()
-      .then(() => 'approval' as const),
-  )
+  const approval = until((timeout) =>
+    target.getByRole('button', { name: 'Approve' }).waitFor({ timeout }),
+  ).then(() => 'approval' as const)
   const left = (
     'owner' in target
-      ? settled(target.owner().waitFor({ state: 'hidden' }))
+      ? until((timeout) => target.owner().waitFor({ state: 'hidden', timeout }))
       : Promise.race([
           target.waitForEvent('close').then(() => undefined),
-          settled(target.waitForURL((url) => url.origin !== TempoId.url)),
+          until((timeout) =>
+            target.waitForURL((url) => url.origin !== TempoId.url, { timeout }),
+          ),
         ])
   ).then(() => 'left' as const)
   const step = await Promise.race([settled(created), prompted, approval, left])
+  ended = true
   if (step === 'created' || step === 'left') return
   // A full page's caller reads and approves the approval, which creates the account.
   if (step === 'approval' && !('owner' in target)) return
   if (step === 'approval') {
     await approve(target)
     // A frame that may not create a passkey offers a popup, whose page creates the account.
-    const offered = settled(
+    ended = false
+    const offered = until((timeout) =>
       prompt(page)
         .getByRole('button', { name: 'Continue' })
-        .waitFor()
-        .then(() => 'offered' as const),
-    )
-    if ((await Promise.race([settled(created), offered])) === 'created') return
+        .waitFor({ timeout }),
+    ).then(() => 'offered' as const)
+    const next = await Promise.race([settled(created), offered])
+    ended = true
+    if (next === 'created') return
     const window = await popup(page, {
       open: () => choose(page, { name: 'Continue' }),
     })
