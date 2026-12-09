@@ -611,8 +611,12 @@ describe('behavior: app-provided feePayer URL that redirects', () => {
 
     // The fill fails on the redirect response itself, not elsewhere.
     expect(error?.name).toMatchInlineSnapshot(`"TransactionExecutionError"`)
-    expect(error?.details.match(/Status: \d+/)?.[0]).toMatchInlineSnapshot(`"Status: 307"`)
-    expect(error?.details).toContain('Details: Temporary Redirect')
+    expect(error?.details.match(/(Status|Details): [\w ]+/g)).toMatchInlineSnapshot(`
+      [
+        "Status: 307",
+        "Details: Temporary Redirect",
+      ]
+    `)
   })
 })
 
