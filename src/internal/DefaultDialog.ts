@@ -51,6 +51,7 @@ export const signInIds = new Set([
   'email',
   'local',
   'passkey',
+  'privy',
   'redirect',
 ])
 
@@ -62,6 +63,7 @@ export type SignInId =
   | 'email'
   | 'local'
   | 'passkey'
+  | 'privy'
   | 'redirect'
 
 /** The dialog plugin, with its default options. */

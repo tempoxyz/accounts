@@ -51,10 +51,20 @@ export async function signIn(
     subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
   })
   const tokens = Api.tokens(body)
-  const [linked] = body.tempo ?? []
+  // An account that the client cannot rebuild stays out, so the sign-in still sets its session, as
+  // every other sign-in does. The linked wallet signs as an EOA, so it needs no `getFn`.
+  const account = (() => {
+    const [linked] = body.tempo ?? []
+    if (!linked) return undefined
+    try {
+      return ApiAccount.tempoAccount(linked)
+    } catch {
+      return undefined
+    }
+  })()
   return {
     ...tokens,
-    ...(linked ? { account: ApiAccount.tempoAccount(linked) } : {}),
+    ...(account ? { account } : {}),
     user: Api.user(tokens),
   }
 }

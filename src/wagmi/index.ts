@@ -1977,6 +1977,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // The window of a recovery's record counts to the start of the read, so a slow refusal never
       // opens a second refresh.
       const sentAt = Date.now()
+      // A wallet that `account.unlink` unlinks during the read stays out of the session.
+      const unlinks = InternalSession.machines.unlinks(held)
       const read = await getInstance()
         .account.get({ accessToken, chainId })
         .then(
@@ -2002,6 +2004,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           return { session: latest }
         // A switch during the read reads the account on its own chain.
         if (getInstance().chain.get() !== chainId) return { session: latest }
+        if (InternalSession.machines.unlinked(latest, { unlinks }))
+          return { session: latest }
         if (
           Session.subject(latest) !== Session.subject(held) ||
           latest.accessKey?.keyAuthorization.keyId !==

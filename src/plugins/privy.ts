@@ -4,6 +4,7 @@
  * @module
  */
 import type * as PrivyActions from '../actions/privy.js'
+import * as InternalSession from '../internal/Session.js'
 import * as SignIn from '../internal/SignIn.js'
 import type * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
@@ -53,17 +54,29 @@ export function privy() {
           // The change starts at the call, so a sign-out after it overtakes it.
           const loading = context.chain.load().catch(() => undefined)
           const change = context.session.change({ loading })
-          await loading
+          const [held] = await Promise.all([
+            context.session.load().catch(() => undefined),
+            loading,
+          ])
           const PrivyActions = await import('../actions/privy.js')
           const result = await PrivyActions.signIn(config, {
             identityToken: parameters.identityToken,
           }).catch(change.fail)
           // An instance without accounts keeps none, as every other sign-in, though Tempo ID linked it.
-          const session = SignIn.toSession(
+          const signedIn = SignIn.toSession(
             config.account === false
               ? { ...result, account: undefined }
               : result,
           )
+          // The same user's unlink during the exchange keeps its count, and drops the account that
+          // the response lists, as an authorization's commit does.
+          const latest = change.overtaken()
+            ? undefined
+            : await context.session.reload().catch(() => undefined)
+          const session = InternalSession.machines.authorized(signedIn, {
+            held,
+            latest,
+          })
           await change.commit(session)
           return session
         },
