@@ -3770,7 +3770,7 @@ describe('create', () => {
     expect(await instance.reads()).toMatchInlineSnapshot(`false`)
   })
 
-  test('resolves `reads` without a rejection once the actor stops during a read', async () => {
+  test('resolves `reads` with `false` once the actor stops during a read, also for a call after the stop', async () => {
     const instance = create({
       chainId: () => 42431,
       enabled: true,
@@ -3789,6 +3789,7 @@ describe('create', () => {
     instance.actor!.stop()
 
     expect(await reads).toMatchInlineSnapshot(`false`)
+    expect(await instance.reads()).toMatchInlineSnapshot(`false`)
     resolve()
     await reading
   })

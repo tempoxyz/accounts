@@ -3050,8 +3050,12 @@ export function create(options: create.Options): create.ReturnType {
       }
     },
     async reads() {
-      if (!actor || actor.getSnapshot().context.reads === 0) return false
-      // An actor that stops ends its reads with it, so the wait resolves, and never rejects.
+      // An actor that stopped ends its reads with it, and notifies no later wait.
+      if (!actor) return false
+      const snapshot = actor.getSnapshot()
+      if (snapshot.status !== 'active' || snapshot.context.reads === 0)
+        return false
+      // An actor that stops during the wait ends it, so the wait resolves, and never rejects.
       return await waitFor(actor, (snapshot) => snapshot.context.reads === 0)
         .then(() => true)
         .catch(() => false)
