@@ -636,6 +636,56 @@ describe('mpp', () => {
     `)
   })
 
+  test('sends a request of an `init` whose proxy throws on an inherited member', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = new Proxy<RequestInit>(
+      Object.assign(Object.create({ metadata: 'metadata' }), {
+        body: 'hello',
+        method: 'POST',
+      }),
+      {
+        get(target, key, receiver) {
+          if (key === 'metadata')
+            throw new Error('metadata is read outside of a route')
+          return Reflect.get(target, key, receiver)
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(
+      await Promise.all(
+        endpoint.requests.map(async (request) => [
+          request.method,
+          await request.text(),
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+      ]
+    `)
+  })
+
   test('sends a request of an `init` that refuses to give its prototype', async () => {
     const endpoint = server()
     const fetch = instance({ fetch: endpoint.fetch }).mpp({
