@@ -449,6 +449,134 @@ export declare namespace requestHeaders {
   }
 }
 
+/** The statuses of a redirect that `fetch` follows (Fetch standard, "redirect status"). */
+const redirectStatuses = new Set([301, 302, 303, 307, 308])
+
+/** The redirects that {@link tokenFetch} follows before it throws, as `fetch` does. */
+const redirectsLimit = 20
+
+/** The values of `Referrer-Policy` (Referrer Policy, "referrer policy"). */
+const referrerPolicies = new Set<string>([
+  'no-referrer',
+  'no-referrer-when-downgrade',
+  'origin',
+  'origin-when-cross-origin',
+  'same-origin',
+  'strict-origin',
+  'strict-origin-when-cross-origin',
+  'unsafe-url',
+])
+
+/**
+ * Sends a request that holds the headers of an access token, which {@link requestHeaders} returns,
+ * and follows its redirects as `fetch` does (Fetch standard, "HTTP-redirect fetch"). A redirect to
+ * another origin drops the `Authorization`, `Cookie`, `DPoP`, and `Proxy-Authorization` headers.
+ * Some runtimes keep them, such as Workers before the compatibility date 2025-09-01. The
+ * `Referrer-Policy` of a redirect applies to the requests after it. In a page, the browser follows
+ * the redirects, since `manual` hides `Location`. An `init.redirect` other than `follow` goes to
+ * `fn` as it is.
+ *
+ * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, to a URL with a
+ * username or password, to another origin with `init.mode` `same-origin`, or after 20 redirects.
+ */
+export async function tokenFetch(
+  fn: typeof globalThis.fetch,
+  url: URL,
+  init: tokenFetch.Init,
+): Promise<Response> {
+  if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
+    return fn(url, init)
+
+  const headers = new Headers(init.headers)
+  let body = init.body ?? null
+  let method = init.method
+  let referrerPolicy = init.referrerPolicy
+  let current = url
+  for (let redirects = 0; ; redirects++) {
+    const response = await fn(current, {
+      ...init,
+      body,
+      headers,
+      method,
+      redirect: 'manual',
+      ...(referrerPolicy !== undefined ? { referrerPolicy } : {}),
+    })
+    const location = response.headers.get('location')
+    if (!redirectStatuses.has(response.status) || location === null)
+      return response
+    // A stream body reads once, so the call returns the redirect that would send it again.
+    const changes =
+      (response.status === 303 && method !== 'HEAD') ||
+      ((response.status === 301 || response.status === 302) &&
+        method === 'POST')
+    if (!changes && !resendable(body)) return response
+    await response.body?.cancel()
+    // The message never names the URL: its userinfo, query, or fragment can hold a token.
+    const next = (() => {
+      try {
+        return new URL(location, current)
+      } catch {
+        throw new TypeError('Invalid redirect: the location is malformed.')
+      }
+    })()
+    if (next.protocol !== 'http:' && next.protocol !== 'https:')
+      throw new TypeError(
+        'Invalid redirect: the location is not an http or https URL.',
+      )
+    if (redirects === redirectsLimit)
+      throw new TypeError('Too many redirects: the request stopped after 20.')
+    // A URL with a username or password fails to construct a request.
+    if (next.username !== '' || next.password !== '')
+      throw new TypeError(
+        'Invalid redirect: the location holds a username or password.',
+      )
+    if (init.mode === 'same-origin' && next.origin !== url.origin)
+      throw new TypeError(
+        'Invalid redirect: the location is at another origin, and the mode is same-origin.',
+      )
+
+    if (changes) {
+      body = null
+      method = 'GET'
+      for (const name of [
+        'content-encoding',
+        'content-language',
+        'content-location',
+        'content-type',
+      ])
+        headers.delete(name)
+    }
+    if (next.origin !== current.origin)
+      for (const name of [
+        'authorization',
+        'cookie',
+        'dpop',
+        'proxy-authorization',
+      ])
+        headers.delete(name)
+    // The last known value of the header applies (Referrer Policy, "parse a referrer policy").
+    referrerPolicy =
+      response.headers
+        .get('referrer-policy')
+        ?.split(',')
+        .map((token) => token.trim())
+        .reverse()
+        .find((token): token is ReferrerPolicy =>
+          referrerPolicies.has(token),
+        ) ?? referrerPolicy
+    current = next
+  }
+}
+
+export declare namespace tokenFetch {
+  type Init = RequestInit & {
+    /** The request's headers, with the access token, as {@link requestHeaders} returns them. */
+    headers: Headers
+    /** The request's method, in upper case. */
+    method: string
+  }
+}
+
 /**
  * Returns the URL of the page or the worker that runs the instance, or `undefined` outside a
  * browser, such as in Node or React Native. A `location` getter that throws, as in Deno without
@@ -1066,10 +1194,12 @@ export type TokenResponse = {
 }
 
 /**
- * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse
- * throws `server_error` with status 200, since the response arrived.
+ * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
+ * `exp` has passed, or whose `aud` names an app other than `options.clientId` throws `server_error`
+ * with status 200, since the response arrived.
  */
-export function user(tokens: Tokens): User {
+export function user(tokens: Tokens, options: user.Options = {}): User {
+  const { clientId } = options
   // The parser's error quotes the claims, which are part of the token, so the refusal quotes none
   // of them and has no `cause`.
   const claims = (() => {
@@ -1096,9 +1226,50 @@ export function user(tokens: Tokens): User {
       typeof (parsed as { sub?: unknown }).sub !== 'string'
     )
       throw refusal()
-    return parsed as { email: string; sub: string }
+    return parsed as {
+      aud?: unknown
+      email: string
+      exp?: unknown
+      sub: string
+    }
   })()
+
+  // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
+  // expired, names no user of this sign-in.
+  if (
+    claims.exp !== undefined &&
+    (typeof claims.exp !== 'number' || claims.exp * 1000 <= Date.now())
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        'Expired ID token: the response holds an ID token whose `exp` has passed. Check the device clock, then sign in again.',
+      status: 200,
+    })
+  const audiences = [claims.aud].flat()
+  if (
+    clientId !== undefined &&
+    claims.aud !== undefined &&
+    (audiences.length === 0 || audiences.some((entry) => entry !== clientId))
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        "Invalid ID token: the response holds an ID token for another app than the instance's `clientId`. Check the `clientId`, then sign in again.",
+      status: 200,
+    })
+
   return { email: claims.email, id: claims.sub }
+}
+
+export declare namespace user {
+  type Options = {
+    /**
+     * The app that the ID token names in `aud`, such as the `clientId` of the redirect that issued it.
+     * Absent, `user` reads an ID token of any `aud`.
+     */
+    clientId?: string | undefined
+  }
 }
 
 /**
