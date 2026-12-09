@@ -576,8 +576,6 @@ export function create(options: create.Options): create.ReturnType {
   // The order of the latest clear of the mark, and of the latest mark write.
   let clearedAt = 0
   let markedAt = 0
-  // The IDs of the signed-out marks that this instance wrote, which its later marks replace.
-  const marks = new Set<string>()
   // The write of the ID of the latest signed-out mark, which the caller of a sign-out waits for.
   let identifying: Promise<unknown> | undefined
 
@@ -1873,53 +1871,45 @@ export function create(options: create.Options): create.ReturnType {
    * such as at a sign-in. The caller sets the instance's own copy at once, before the write. A
    * failed write fails nothing. The mark holds `true`, which every released version reads, and its
    * ID sits under a key of its own, so the undo of a late write deletes no mark that another context
-   * wrote after it, such as another tab's sign-out. A sign-out in another context that the late
-   * write replaced empties the stored session, so the undo then keeps the mark too.
+   * wrote after it, such as another tab's sign-out.
    */
-  async function mark(value: boolean) {
+  async function mark(
+    value: boolean,
+    options: {
+      /** Resolves whether the sign-out ends a stored session. */
+      ends?: Promise<boolean> | undefined
+    } = {},
+  ) {
     const key = `${name}:signed-out`
     const owner = `${name}:signed-out:id`
     if (value) {
       // React Native's shim provides `getRandomValues` only, which `Bytes.random` needs, not
       // `randomUUID`.
       const id = Bytes.toHex(Bytes.random(16))
-      // An instance without a session ends none, so a stored mark with its ID stays as it is, and a
-      // second sign-out, such as a CLI's logout run again, writes nothing. A failed read tells
-      // nothing, so the mark is written.
-      const sessionless = !actor || !context().session
-      const reads = sessionless
-        ? Promise.all(
-            [key, owner].map((entry) =>
-              (async () => store?.getItem(entry))().catch(() => undefined),
-            ),
-          )
-        : undefined
-      const kept = async () => {
-        if (!reads) return false
-        const [stored, held] = await reads
-        return stored === true && held !== undefined
-      }
+      const order = ++markOrder
       // The mark starts in the same tick as the sign-out, so a sign-out that the store starts during
       // the write finds no run to join, since the run waits for the write.
-      const flag = sessionless
-        ? (async () => {
-            if (await kept()) return
-            await store?.setItem(key, true)
-          })().catch(() => undefined)
-        : (async () => store?.setItem(key, true))().catch(() => undefined)
-      // The ID replaces only an ID of this instance, so the undo of a late mark deletes no mark of
-      // another context, such as another tab's sign-out during the write. The ID is read once the
-      // mark landed, so it holds any such sign-out's ID. Each mark writes an ID of its own, so the
-      // undo of an earlier mark never matches a later one. The run never waits for the ID, so a
-      // sign-out that the store starts meanwhile can join the run.
+      const flag = (async () => store?.setItem(key, true))().catch(
+        () => undefined,
+      )
+      // A mark that a clear followed during its write is obsolete, so its ID replaces no ID of
+      // another context, such as another tab's sign-out during the write, and its undo then keeps
+      // that mark. Any other mark replaces the stored ID, so the undo of an obsolete mark that runs
+      // meanwhile deletes no newer mark. Each mark writes an ID of its own, so the undo of an
+      // earlier mark never matches a later one. The run never waits for the ID, so a sign-out that
+      // the store starts meanwhile can join the run.
+      // An instance without a session that ends no stored session either, such as a CLI's logout
+      // run again, keeps a stored ID as it is, so the second sign-out changes nothing.
+      const sessionless = !actor || !context().session
       const identify = (async () => {
-        if (await kept()) return
         await flag
-        const held = await (async () => store?.getItem(owner))().catch(
-          () => undefined,
-        )
-        if (typeof held === 'string' && !marks.has(held)) return
-        marks.add(id)
+        const idle = sessionless && options.ends && !(await options.ends)
+        if (idle || clearedAt > order) {
+          const held = await (async () => store?.getItem(owner))().catch(
+            () => undefined,
+          )
+          if (held !== undefined) return
+        }
         await store?.setItem(owner, id)
       })().catch(() => undefined)
       identifying = identify
@@ -1927,11 +1917,9 @@ export function create(options: create.Options): create.ReturnType {
         flag,
         (later) =>
           (async () => {
-            // A store can land the ID before the mark, so a clear during the write can delete the ID
-            // alone. Another mark's ID then keeps the mark, and a missing one leaves the decision to
-            // the stored session.
-            const held = await store?.getItem(owner)
-            if (held !== undefined && held !== id) return
+            // A mark without this ID is another context's, or its ID failed to land, so it stays.
+            const owned = async () => (await store?.getItem(owner)) === id
+            if (!(await owned())) return
             // A sign-in of this instance that cleared the mark saves its session after its clear, so
             // the stored session reads empty only once that save ended. A failed read tells nothing,
             // so the mark goes, as after the instance's own sign-in.
@@ -1943,11 +1931,14 @@ export function create(options: create.Options): create.ReturnType {
               },
             })
             if (stored === undefined && !failed) return
-            // A later sign-out of this instance that started during the reads keeps its mark.
+            // A later sign-out of this instance that started during the reads keeps its mark, and so
+            // does a sign-out of another context, which replaced the ID meanwhile.
             if (later()) return
+            if (!(await owned())) return
             await remove()
           })().catch(() => undefined),
         identify,
+        order,
       )
     }
     clearedAt = ++markOrder
@@ -1975,8 +1966,8 @@ export function create(options: create.Options): create.ReturnType {
     write: Promise<unknown>,
     undo: (later: () => boolean) => Promise<unknown>,
     rest: Promise<unknown> = Promise.resolve(),
+    order = ++markOrder,
   ) {
-    const order = ++markOrder
     markedAt = order
     await write
     // The undo runs beside the sign-out, which never waits for it or for `rest`, the writes that
@@ -3231,7 +3222,13 @@ export function create(options: create.Options): create.ReturnType {
       // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
       if (actor) actor.send({ everywhere, type: 'signOut.start' })
       else markedLocal = !everywhere
-      const marked = logout ? markLogout(logout) : mark(true)
+      // Resolves whether the sign-out ends a stored session, once it read the session. A failed run
+      // ends none.
+      let found: ((ends: boolean) => void) | undefined
+      const ends = new Promise<boolean>((resolve) => {
+        found = resolve
+      })
+      const marked = logout ? markLogout(logout) : mark(true, { ends })
       // The caller waits for the ID of the mark too, such as a CLI before it exits. A call that joins
       // the run waits for no ID, since the store can wait for that call during the write of the ID.
       let identified = logout ? undefined : identifying
@@ -3255,13 +3252,14 @@ export function create(options: create.Options): create.ReturnType {
         await end({
           everywhere,
           latest: () => latest === handle,
+          onRead: (session) => found?.(!!session),
           onSignInUrl: (url) => {
             signInUrl = url
           },
           returnTo,
           revoked,
         })
-      })()
+      })().finally(() => found?.(false))
       const run: Promise<string | undefined> = (async () => {
         await Promise.all([
           ending,
@@ -3365,6 +3363,8 @@ export function create(options: create.Options): create.ReturnType {
     everywhere: boolean
     /** Returns whether the run is the latest, which a call joins, as it empties the session. */
     latest?: (() => boolean) | undefined
+    /** Receives the session that the sign-out ends, or none, once it read the store. */
+    onRead?: ((session: Session.Any | undefined) => void) | undefined
     onSignInUrl?: ((url: string) => void) | undefined
     returnTo?: string | undefined
     revoked?: string | undefined
@@ -3400,6 +3400,7 @@ export function create(options: create.Options): create.ReturnType {
     // sign-out ends the session that it empties.
     const local = actor ? context().session : undefined
     if (unread) before = local
+    options.onRead?.(before)
     // After a failed write, the store can hold an earlier copy of the session, or none, such as after
     // a sign-in whose save the store refused. The instance then holds the latest tokens.
     // Only the session that the failed write held counts, not one that the instance adopted since.
