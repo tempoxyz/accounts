@@ -29,12 +29,21 @@ import {
   custom,
   formatUnits,
   parseUnits,
-  TransactionReceiptNotFoundError,
   UnknownRpcError,
 } from 'viem'
-import { getTransactionReceipt } from 'viem/actions'
+import {
+  getBlockNumber,
+  getContractEvents,
+  getTransactionReceipt,
+} from 'viem/actions'
 import { tempoModerato } from 'viem/chains'
-import { type Account, Actions, ExecutionError } from 'viem/tempo'
+import {
+  Abis,
+  type Account,
+  Actions,
+  Addresses,
+  ExecutionError,
+} from 'viem/tempo'
 import * as AccountActions from '../actions/account.js'
 import * as Guest from '../actions/guest.js'
 import * as AccessKey from '../internal/AccessKey.js'
@@ -322,6 +331,13 @@ const turnOf = Symbol('turn')
  * reads the chain no more for that access key.
  */
 const limitSpent = Symbol('limitSpent')
+
+/**
+ * The blocks before the latest one whose logs a charge reads for another transaction's registration
+ * of its access key. That registration lands during the charge, after the fill found no
+ * registration, so the window spans minutes beyond the charge's 25 second validity.
+ */
+const registrationBlocks = 1_000n
 
 /**
  * The property of a request's `init` that marks its second send, after the chain refused the key
@@ -2825,8 +2841,7 @@ function create(options: {
 
   /**
    * Returns the receipt read of the transaction of a charge's credential, which reads the chain at
-   * most once, so `superseded` and `reverted` share one read. Returns `undefined` for a
-   * credential that names no transaction.
+   * most once. Returns `undefined` for a credential that names no transaction.
    */
   function receiptOf(serialized: string): Inclusion | undefined {
     const signed = transaction(serialized)
@@ -2849,10 +2864,11 @@ function create(options: {
   /**
    * Returns whether the chain refuses the signed transaction of `serialized` for good, since it
    * attaches the key authorization of an access key that another sender registered, such as a
-   * charge of another instance on the same `store`. Records the registration then, so the next
-   * charge attaches no key authorization. Returns `false` after a failed read.
+   * charge of another instance on the same `store`. Only a `KeyAuthorized` log of another
+   * transaction in the last {@link registrationBlocks} blocks proves it. Records the registration
+   * then, so the next charge attaches no key authorization. Returns `false` after a failed read.
    */
-  async function superseded(serialized: string, receipt: Inclusion) {
+  async function superseded(serialized: string) {
     if (!keyed) return false
     const signed = transaction(serialized)
     if (!signed?.keyAuthorization) return false
@@ -2871,14 +2887,31 @@ function create(options: {
         () => false,
       )
     if (!registered) return false
-    // The receipt read follows the registration read, so a transaction of this request that
-    // registered the access key shows its receipt. Once the chain holds the access key, a
-    // transaction that attaches its key authorization never lands.
-    const read = await receipt.read()
-    const included =
-      'receipt' in read ||
-      !(read.error instanceof TransactionReceiptNotFoundError)
-    if (included) return false
+    // A missing receipt proves nothing, since the receipt read can reach a node behind the one of
+    // the registration read. A log of the registration names its transaction on any node. Once the
+    // chain holds the access key, a transaction that attaches its key authorization never lands.
+    const other = await getBlockNumber(client)
+      .then((latest) =>
+        getContractEvents(client, {
+          abi: Abis.accountKeychain,
+          address: Addresses.accountKeychain,
+          args: { account: keyed.address, publicKey: accessKeyAddress },
+          eventName: 'KeyAuthorized',
+          fromBlock:
+            latest > registrationBlocks ? latest - registrationBlocks : 0n,
+          toBlock: latest,
+        }),
+      )
+      .then(
+        (logs) =>
+          logs.some(
+            (log) =>
+              !!log.transactionHash &&
+              log.transactionHash.toLowerCase() !== signed.hash.toLowerCase(),
+          ),
+        () => false,
+      )
+    if (!other) return false
     landed(signed.serialized, () => Promise.resolve(true))
     return true
   }
@@ -2887,9 +2920,9 @@ function create(options: {
    * Returns {@link LimitError} for a charge whose transaction landed and reverted since the limit
    * that remains no longer covers it, such as after a concurrent charge of the same access key
    * spent the limit between the fill and the broadcast. Only a failed response reads the receipt and
-   * the limit, in parallel. A receipt that `superseded` read is not read again, and a successful one
-   * reads no limit. Returns `undefined` for a transaction that succeeded or that the chain
-   * holds no receipt of, for another credential, and after a failed read.
+   * the limit, in parallel. A successful receipt reads no limit. Returns `undefined` for a
+   * transaction that succeeded or that the chain holds no receipt of, for another credential, and
+   * after a failed read.
    */
   async function reverted(
     receipt: Inclusion,
@@ -3073,8 +3106,7 @@ function create(options: {
         // sends again.
         call.credentials === 1 &&
         resendable(input, init) &&
-        receipt &&
-        (await superseded(call.credential, receipt))
+        (await superseded(call.credential))
       ) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)

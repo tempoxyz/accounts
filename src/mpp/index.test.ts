@@ -5,7 +5,7 @@
  */
 import { PGlite } from '@electric-sql/pglite'
 import Esbuild from 'esbuild'
-import { Challenge } from 'mppx'
+import { Challenge, Credential } from 'mppx'
 import { Mppx, Store as MppxStore, tempo } from 'mppx/server'
 import { Methods } from 'mppx/tempo'
 import * as ChildProcess from 'node:child_process'
@@ -14,15 +14,19 @@ import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Address, Base64, Bytes, Hash, type Hex, Secp256k1 } from 'ox'
-import { KeyAuthorization, TempoAddress } from 'ox/tempo'
+import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
 import {
   createClient,
   custom,
+  encodeAbiParameters,
   encodeErrorResult,
+  encodeEventTopics,
+  encodeFunctionResult,
   http,
   type Transport,
+  zeroAddress,
 } from 'viem'
-import { Abis } from 'viem/tempo'
+import { Abis, Addresses } from 'viem/tempo'
 import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Guest from '../actions/guest.js'
@@ -3007,6 +3011,33 @@ describe('mpp', () => {
       }
     `)
   })
+
+  test("returns the endpoint's failure after one charge whose own transaction registered its access key, also once the node misses its receipt", async () => {
+    const result = await registration({ other: false })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+        ],
+        "status": 500,
+      }
+    `)
+  })
+
+  test('sends a charge once more without the key authorization once another transaction registered its access key', async () => {
+    const result = await registration({ other: true })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+          false,
+        ],
+        "status": 200,
+      }
+    `)
+  })
 })
 
 /** Returns an instance with the `mpp` plugin, whose chain and Tempo ID are at a URL where nothing listens. */
@@ -3270,4 +3301,127 @@ function session(options: {
     expiresAt: Date.now() + 60 * 60 * 1000,
     user: { email: 'user@example.com', id: 'user_1' },
   })
+}
+
+/**
+ * Runs one `fetch` of an access key that the chain does not hold, against an endpoint that answers
+ * 500 to its first credential. The chain registers the access key through the first credential's
+ * transaction, or with `options.other` through another transaction before it, which refuses the
+ * first credential's. The node finds no receipt of any transaction.
+ */
+async function registration(options: { other: boolean }) {
+  const token = '0x20c0000000000000000000000000000000000000'
+  const owner = Secp256k1.randomPrivateKey()
+  const fixed = session({
+    expiry: 3600,
+    limits: [{ limit: 5_000_000n, token }],
+    owner,
+  })
+  const account = fixed.accessKey!.account
+  const accessKey = fixed.accessKey!.keyAuthorization.keyId as Address.Address
+  // The hashes of the transactions that registered the access key.
+  const registrations: Hex.Hex[] = options.other ? [`0x${'22'.repeat(32)}`] : []
+  const transport = custom(
+    {
+      // oxlint-disable-next-line typescript/require-await
+      async request(args: { method: string; params?: unknown }) {
+        const [first] = (args.params ?? []) as [Record<string, unknown>]
+        if (args.method === 'eth_chainId') return '0xa5bf'
+        if (args.method === 'eth_blockNumber') return '0x100'
+        if (args.method === 'eth_fillTransaction')
+          return {
+            tx: {
+              ...first,
+              chainId: '0xa5bf',
+              gas: '0x30d40',
+              maxFeePerGas: '0x4a817c800',
+              maxPriorityFeePerGas: '0x1',
+              type: '0x76',
+            },
+          }
+        if (args.method === 'eth_call') {
+          const held = registrations.length > 0
+          return encodeFunctionResult({
+            abi: Abis.accountKeychain,
+            functionName: 'getKey',
+            result: {
+              enforceLimits: held,
+              expiry: held ? BigInt(Math.floor(Date.now() / 1000) + 3600) : 0n,
+              isRevoked: false,
+              keyId: held ? accessKey : zeroAddress,
+              signatureType: 0,
+            },
+          })
+        }
+        // The node is behind the one of the registration read, so it holds no receipt.
+        if (args.method === 'eth_getTransactionReceipt') return null
+        if (args.method === 'eth_getLogs')
+          return registrations.map((transactionHash, index) => ({
+            address: Addresses.accountKeychain,
+            blockHash: `0x${'11'.repeat(32)}`,
+            blockNumber: '0xff',
+            data: encodeAbiParameters(
+              [{ type: 'uint8' }, { type: 'uint64' }],
+              [0, BigInt(Math.floor(Date.now() / 1000) + 3600)],
+            ),
+            logIndex: `0x${index.toString(16)}`,
+            removed: false,
+            topics: encodeEventTopics({
+              abi: Abis.accountKeychain,
+              args: { account, publicKey: accessKey },
+              eventName: 'KeyAuthorized',
+            }),
+            transactionHash,
+            transactionIndex: '0x0',
+          }))
+        throw new Error(`The node does not answer ${args.method}.`)
+      },
+    },
+    { retryCount: 0 },
+  )
+  const payment = Mppx.create({
+    methods: [
+      tempo.charge({
+        chainId: 42431,
+        currency: token,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        store: MppxStore.memory(),
+      }),
+    ],
+    realm: 'mpp.test',
+    secretKey: crypto.randomUUID(),
+  })
+  // Whether the transaction of each credential that the endpoint received attaches the key authorization.
+  const credentials: boolean[] = []
+  const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init)
+    const header = request.headers.get('authorization')
+    if (!header) {
+      const result = await payment.tempo.charge({ amount: '1' })(request)
+      if (result.status !== 402) throw new Error('Expected a challenge.')
+      return result.challenge
+    }
+    const signed = Credential.deserialize<{ signature: Hex.Hex }>(header)
+      .payload.signature as TxEnvelopeTempo.Serialized
+    const authorizes = !!TxEnvelopeTempo.deserialize(signed).keyAuthorization
+    credentials.push(authorizes)
+    // The chain refuses a key authorization of an access key that it holds.
+    if (authorizes && registrations.length === 0)
+      registrations.push(Hash.keccak256(signed))
+    if (credentials.length === 1)
+      return new Response('The handler failed.', { status: 500 })
+    return new Response('paid')
+  }) as typeof globalThis.fetch
+  const accounts = Accounts.create({
+    chain: 42431,
+    clientId: 'https://app.example.com',
+    plugins: [viem({ transport }), mpp({ fetch })],
+    url: 'http://127.0.0.1:9',
+  })
+
+  const response = await accounts
+    .mpp({ session: fixed })
+    .fetch('http://mpp.test/paid')
+
+  return { credentials, status: response.status }
 }
