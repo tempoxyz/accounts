@@ -3713,16 +3713,20 @@ function membersOf(init: RequestInit | undefined): RequestInit {
   if (!init) return members
 
   const read = new Set<PropertyKey>()
+  // The members that read `undefined`, which the copy keeps only where `init` holds them.
+  const absent = new Set<PropertyKey>()
   // A key such as `__proto__` is a member of the copy, not its prototype.
+  const define = (key: PropertyKey, value: unknown) =>
+    Object.defineProperty(members, key, {
+      configurable: true,
+      enumerable: true,
+      value,
+      writable: true,
+    })
   const copy = (key: PropertyKey, value: unknown) => {
     read.add(key)
-    if (value !== undefined)
-      Object.defineProperty(members, key, {
-        configurable: true,
-        enumerable: true,
-        value,
-        writable: true,
-      })
+    if (value === undefined) absent.add(key)
+    else define(key, value)
   }
   for (const key of requestMembers)
     // A getter reads with `init` as its receiver, as `Request` reads it.
@@ -3736,11 +3740,27 @@ function membersOf(init: RequestInit | undefined): RequestInit {
   ) {
     visited.add(object)
     for (const key of Reflect.ownKeys(object)) {
-      if (key === 'constructor' || read.has(key)) continue
+      if (key === 'constructor') continue
+      const own = object === init
+      if (read.has(key)) {
+        // An own member of `init` that reads `undefined` stays in the copy, as a spread keeps it,
+        // so it shadows a member of `Object.prototype`, such as a `dispatcher` that `Request`
+        // would read there.
+        if (
+          own &&
+          absent.has(key) &&
+          Reflect.getOwnPropertyDescriptor(object, key)?.enumerable
+        )
+          define(key, undefined)
+        continue
+      }
       const descriptor = Reflect.getOwnPropertyDescriptor(object, key)
       // A spread reads each own enumerable member of `init`, a getter too.
-      if (object === init && descriptor?.enumerable)
-        copy(key, (init as Record<PropertyKey, unknown>)[key])
+      if (own && descriptor?.enumerable) {
+        const value = (init as Record<PropertyKey, unknown>)[key]
+        copy(key, value)
+        if (value === undefined) define(key, undefined)
+      }
       // A nearer accessor shadows a data member of a farther prototype.
       else if (!descriptor || !('value' in descriptor)) read.add(key)
       // A data member reads through `init`, so a proxy can answer it as `fetch` would read it. The

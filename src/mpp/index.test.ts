@@ -522,6 +522,55 @@ describe('mpp', () => {
   )
 
   test.each(['fixed', 'stored'] as const)(
+    'keeps an own member of `init` that is `undefined` for a payer of a %s session, so no member of `Object.prototype` replaces it',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      // The dispatchers of the requests that reach the endpoint.
+      const dispatchers: unknown[] = []
+      const accounts = instance({
+        fetch: (input, init) => {
+          dispatchers.push(
+            Object.getOwnPropertyDescriptor(init ?? {}, 'dispatcher')?.value,
+          )
+          return endpoint.fetch(input, init)
+        },
+        store,
+      })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      // A dispatcher that a dependency adds to `Object.prototype`.
+      Object.defineProperty(Object.prototype, 'dispatcher', {
+        configurable: true,
+        get: () => 'ambient',
+      })
+      try {
+        await fetch('http://mpp.test/proof', {
+          dispatcher: undefined,
+          method: 'PUT',
+        } as RequestInit)
+      } finally {
+        delete (Object.prototype as { dispatcher?: unknown }).dispatcher
+      }
+
+      expect(dispatchers).toMatchInlineSnapshot(`
+        [
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ]
+      `)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
     'reads a member of `init` that answers `undefined` once for a payer of a %s session',
     async (payer) => {
       const store = Store.memory()
