@@ -1009,6 +1009,97 @@ describe('viem', () => {
     `)
   })
 
+  test('raises the limit of a retried transfer above a whole limit below the fee allowance by the fee allowance too, when its token pays the fee', async () => {
+    const store = Store.memory()
+    const owner = Secp256k1.randomPrivateKey()
+    const path = '0x20c0000000000000000000000000000000000000' as const
+    const accessKey = createAccessKey({
+      chainId: 4217,
+      limits: [{ limit: 50_000n, token: path }],
+      owner,
+    })
+    await store.setItem(
+      'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",4217]',
+      {
+        state: {
+          session: Session.from({
+            accessKey,
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const requested: unknown[] = []
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: 'cli:acme-example',
+      fetch: (_input, init) => {
+        const encoded = new URLSearchParams(String(init?.body ?? '')).get(
+          'key_authorization',
+        )
+        if (encoded)
+          requested.push(
+            (JSON.parse(Base64.toString(encoded)) as { limits?: unknown })
+              .limits,
+          )
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'access_denied' }), {
+            headers: { 'content-type': 'application/json' },
+            status: 400,
+          }),
+        )
+      },
+      plugins: [
+        device({ onCode: () => {} }),
+        viem({
+          chain: tempo.extend({ feeToken: path }),
+          transport: custom({
+            request(args) {
+              if (args.method === 'eth_chainId')
+                return Promise.resolve('0x1079')
+              if (args.method === 'eth_call')
+                return Promise.resolve(`0x${'00'.repeat(32)}`)
+              return Promise.reject(
+                Object.assign(
+                  new Error(
+                    'execution reverted: Account keychain error: SpendingLimitExceeded(SpendingLimitExceeded)',
+                  ),
+                  { code: 3, data: '0x8a9e71ea' },
+                ),
+              )
+            },
+          }),
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    await accounts.viem.token
+      .transferSync({
+        amount: 2_000_000n,
+        to: '0x000000000000000000000000000000000000dEaD',
+        token: path,
+      })
+      .catch(() => undefined)
+
+    // The new limit holds the transfer of 2 and the fee allowance of 0.1.
+    expect(requested).toMatchInlineSnapshot(`
+      [
+        [
+          {
+            "limit": "0x200b20",
+            "token": "0x20C0000000000000000000000000000000000000",
+          },
+        ],
+      ]
+    `)
+  })
+
   test('raises the limit of a retried standalone transfer at the limit for fees only when the fee manager names no other fee token of the account', async () => {
     const path = '0x20c0000000000000000000000000000000000000' as const
     const ousd = Tokens.ousd(4217).address

@@ -2942,7 +2942,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             parameters: named === undefined ? parameters : named,
           })
           // A named spend within the whole limit, whose fee the limit pays too, needs a higher limit.
-          const fee = within === true && (await band(limits))
+          // A spend above it leaves the old limit for the fee, which a limit below the fee allowance
+          // does not hold.
+          const fee =
+            (within === true ||
+              (within === false &&
+                Retry.within(limits, {
+                  parameters: { amount: Retry.fees, token: named?.token },
+                }) === false)) &&
+            (await band(limits))
           // Only a spend that Viem's error or a transaction request's transfer names raises a limit,
           // since the call's own `amount` can be that of a mint or a DEX call, which spends none of
           // the limit. A named spend within the whole limit, whose fee the limit pays too, raises it
@@ -2950,6 +2958,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           raise = named
             ? Retry.raise(named, {
                 band: fee,
+                limits,
                 within,
               })
             : undefined
