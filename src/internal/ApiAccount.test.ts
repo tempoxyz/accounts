@@ -63,7 +63,7 @@ describe('authorization', () => {
     }).toMatchInlineSnapshot(`
       {
         "code": "server_error",
-        "message": "Invalid key authorization: the response authorizes another access key than the request names. Pass the access key that the request named, then sign in again.",
+        "message": "Invalid key authorization: the response authorizes another access key than the request names. Sign in again.",
         "name": "Accounts.RequestError",
         "status": 200,
       }

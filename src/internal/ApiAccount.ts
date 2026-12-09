@@ -83,7 +83,7 @@ export function authorization<chainId extends number = number>(
         cause: error,
         code: 'server_error',
         message:
-          'Invalid key authorization: the response authorizes another access key than the request names. Pass the access key that the request named, then sign in again.',
+          'Invalid key authorization: the response authorizes another access key than the request names. Sign in again.',
         status: 200,
       })
     }
