@@ -512,6 +512,43 @@ test.describe('access keys', () => {
       })
     })
 
+    test('requests a higher limit with the whole fee allowance for a transfer above a whole limit below it, and sends it again', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const recipient = privateKeyToAddress(generatePrivateKey())
+      const key = await Web.enter_dialog(page, {
+        accessKey: {
+          expiry: '1d',
+          limits: [{ limit: '0.05', token: 'ousd' }],
+        },
+        capture,
+        code,
+        email,
+      })
+
+      // The new limit holds the transfer of 2, the old limit of 0.05, and the 0.05 that the old
+      // limit lacks of the fee allowance of 0.1.
+      await test.step('sends 2 OUSD with an access key of a limit of 2.1 that the user approves', async () => {
+        await Playwright.submit(page, { amount: '2', to: recipient })
+        await Playwright.approve(await Playwright.dialog(page))
+
+        const transfer = await Playwright.outcome(page, { name: 'Send OUSD' })
+        expect(transfer.state).toBe('fulfilled')
+        const session = await Playwright.run(page, { name: 'Session' })
+        expect(session.value.key.id).not.toBe(key.id)
+        expect(
+          await Chain.balance({ address: recipient, token: Chain.ousd }),
+        ).toBe(2_000_000n)
+        const left = await remaining(session.value.key)
+        expect(left).toBeLessThan(100_000n)
+        expect(left).toBeGreaterThan(100_000n - fee)
+        await capture('sent above the whole limit')
+      })
+    })
+
     // The second transfer is above the limit of 11 that the first one's sign-in grants, or
     // equal to it, so the limit also pays its fee.
     for (const entry of [

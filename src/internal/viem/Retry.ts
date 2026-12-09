@@ -780,10 +780,13 @@ export declare namespace within {
 /**
  * Returns the amount that a new access key's limit adds to the old limit of the token of `spend`,
  * which a spending limit refused. A new access key holds no spend, so only the whole limit decides.
+ * A spend above the whole limit leaves the old limit for the fee, so with `band` the raise adds the part
+ * of the fee allowance that the old limit lacks.
  *
  * | `within`    | `band`  | Returns                            |
  * | ----------- | ------- | ---------------------------------- |
- * | `false`     | any     | `spend`                            |
+ * | `false`     | `false` | `spend`                            |
+ * | `false`     | `true`  | `spend` and the allowance beyond `limits` |
  * | `true`      | `true`  | {@link fees} of the token of `spend` |
  * | `true`      | `false` | `undefined`                        |
  * | `undefined` | any     | `undefined`                        |
@@ -795,8 +798,16 @@ export declare namespace within {
  * ```
  */
 export function raise(spend: Spend, options: raise.Options): Spend | undefined {
-  const { band, within } = options
-  if (within === false) return spend
+  const { band, limits, within } = options
+  if (within === false) {
+    const entry = limits?.find((limit) =>
+      Address.isEqual(limit.token, spend.token),
+    )
+    const rest = entry && band ? fees - BigInt(entry.limit) : 0n
+    return rest > 0n
+      ? { amount: spend.amount + rest, token: spend.token }
+      : spend
+  }
   if (within === true && band) return { amount: fees, token: spend.token }
   return undefined
 }
@@ -808,6 +819,10 @@ export declare namespace raise {
      * sponsor or another token can pay the fee instead.
      */
     band: boolean
+    /** The whole limits of the access key that the spending limit refused. */
+    limits?:
+      | readonly { limit: bigint | `0x${string}`; token: `0x${string}` }[]
+      | undefined
     /** Whether the whole limit holds the spend, as {@link within} returns it. */
     within: boolean | undefined
   }
