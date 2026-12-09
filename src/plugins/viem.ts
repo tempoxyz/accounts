@@ -998,11 +998,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 ? removed.get(registrationName(key))
                 : undefined)
             // The store's mark reaches `registrations` through `hydrate`, which starts its read when
-            // the client is created, so a transaction starts no store read.
+            // the client is created, so a transaction of a followed session starts no store read.
             if (!pending) return undefined
             // A page reads its saved session at its start without a status, which stays `pending`
             // until the first `session.get` or status subscription, so `follow` read no mark of a
-            // session that only a transaction reads, such as after a reload. Its fill reads it.
+            // session that only a transaction reads, such as after a reload. Its first fill reads
+            // the mark of each access key, once.
             const session = context.session.get()
             if (session && context.session.status.get().status === 'pending')
               for (const accessKey of [
