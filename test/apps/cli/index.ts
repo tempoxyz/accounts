@@ -15,6 +15,7 @@
  * | Command              | Effect                                                                     |
  * | -------------------- | -------------------------------------------------------------------------- |
  * | `authorize`          | Starts a grant for an access key of its own, and saves the device code     |
+ * | `connection`         | Prints the device of each access key of the session's connection           |
  * | `login`              | Signs in with `device.signIn`, and saves the session                       |
  * | `logout`             | Signs out                                                                  |
  * | `mcp <url> <tool>`   | Calls a tool of an MCP server, and pays its charge with the access key     |
@@ -28,6 +29,7 @@
  * | Flag               | Effect                                                                       |
  * | ------------------ | ---------------------------------------------------------------------------- |
  * | `--challenge`      | A message that the sign-in signs                                             |
+ * | `--device`         | The name of the device that the sign-in requests                             |
  * | `--expiry`         | The expiry of each access key, such as `15s`. Defaults to `1d`               |
  * | `--funding`        | The amount that the sign-in needs in the account, as JSON                    |
  * | `--limit`          | The OUSD that each access key may send. Defaults to `100`                    |
@@ -118,6 +120,7 @@ const commands = {
     const request = {
       ...(flags['no-access-key'] ? { accessKey: false as const } : {}),
       ...(flags.challenge === undefined ? {} : { challenge: flags.challenge }),
+      ...(flags.device === undefined ? {} : { device: flags.device }),
       ...funding(flags),
     }
     if (!flags['sign-out'])
@@ -138,6 +141,14 @@ const commands = {
       // no timer and no request remains, so a sign-in that polls after the sign-out holds it open.
       lines.close()
     }
+  },
+  async connection(context) {
+    const { accounts } = context
+    // A new process reads its session from the file first, and the connection needs one.
+    await signedIn(accounts)
+
+    const connection = await accounts.connection.get()
+    return connection.accessKeys.map((accessKey) => accessKey.device)
   },
   async logout(context) {
     await context.accounts.signOut()
@@ -360,6 +371,7 @@ function parse() {
     allowPositionals: true,
     options: {
       challenge: { type: 'string' },
+      device: { type: 'string' },
       expiry: { default: '1d', type: 'string' },
       funding: { type: 'string' },
       limit: { default: '100', type: 'string' },

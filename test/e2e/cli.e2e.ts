@@ -267,6 +267,34 @@ test.describe('cli', () => {
       })
     })
 
+    test('names the device of the sign-in in the access key of the connection', async ({
+      capture,
+      cli,
+      code,
+      email,
+      page,
+      terminal,
+    }) => {
+      await enter(page, {
+        args: ['--device', 'Build server'],
+        capture,
+        cli,
+        code,
+        email,
+        terminal,
+      })
+
+      await test.step('lists the device of the sign-in for the access key of the connection', async () => {
+        const connection = await cli.run({ args: ['connection'] })
+
+        expect(connection.outcome).toEqual({
+          state: 'fulfilled',
+          value: ['Build server'],
+        })
+        await terminal('connection')
+      })
+    })
+
     test('rejects the sign-in with the refusal when the user denies the request', async ({
       capture,
       cli,

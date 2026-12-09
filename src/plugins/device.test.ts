@@ -31,48 +31,6 @@ describe('device', () => {
     })
   }
 
-  test('signIn names the device of the code request as `device`, in place of the hostname', async () => {
-    // The server records the body of each code request, and refuses it.
-    const bodies: string[] = []
-    const server = Http.createServer((request, response) => {
-      let body = ''
-      request.on('data', (chunk) => (body += chunk))
-      request.on('end', () => {
-        bodies.push(body)
-        response.writeHead(400, { 'content-type': 'application/json' })
-        response.end(JSON.stringify({ error: 'invalid_request' }))
-      })
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const { port } = server.address() as Net.AddressInfo
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'cli:acme-example',
-      plugins: [device({ onCode: () => {} })],
-      store: Store.memory(),
-      url: `http://127.0.0.1:${port}`,
-    })
-
-    try {
-      await accounts.device
-        .signIn({ accessKey: false, device: 'Build server' })
-        .catch(() => undefined)
-      await accounts.device
-        .request({ accessKey: false, device: 'Build server' })
-        .catch(() => undefined)
-
-      expect(bodies.map((body) => new URLSearchParams(body).get('device')))
-        .toMatchInlineSnapshot(`
-        [
-          "Build server",
-          "Build server",
-        ]
-      `)
-    } finally {
-      await new Promise((resolve) => server.close(resolve))
-    }
-  })
-
   test('authorize throws RequestError with status 0 when the code request receives no response', async () => {
     const accounts = create()
 

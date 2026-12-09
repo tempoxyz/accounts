@@ -71,7 +71,7 @@ export class OnCodeRequiredError extends Error {
  * ```
  */
 export function device(options: device.Options = {}) {
-  const { onCode } = options
+  const { device: name, onCode } = options
   // The sign-ins in progress of each instance, with whether a completed change overtook each. An
   // instance without a session serves many users, so its sign-outs overtake none.
   const pending = new WeakMap<Config, Set<Entry>>()
@@ -135,7 +135,7 @@ export function device(options: device.Options = {}) {
             DeviceActions.authorize(context.config, {
               accessKey,
               challenge: parameters.challenge,
-              device: parameters.device,
+              device: parameters.device ?? name,
               funding: parameters.funding,
               resource: parameters.resource,
               scope: parameters.scope,
@@ -185,10 +185,10 @@ export function device(options: device.Options = {}) {
         async authorize(
           parameters: device.authorize.Parameters,
         ): Promise<device.authorize.ReturnType> {
-          const grant = await DeviceActions.authorize(
-            context.config,
-            parameters,
-          )
+          const grant = await DeviceActions.authorize(context.config, {
+            ...parameters,
+            device: parameters.device ?? name,
+          })
           return {
             deviceCode: grant.deviceCode,
             expiresIn: grant.expiresIn,
@@ -576,6 +576,12 @@ type Entry = {
 export declare namespace device {
   type Options = {
     /**
+     * The name that the device page shows for each code request of the instance, up to 64
+     * characters, such as `Build server`. The `viem` plugin's retry sends it too. The `device` of a
+     * call replaces it. Defaults to the hostname in Node, Bun, and Deno, or `Unknown device`.
+     */
+    device?: string | undefined
+    /**
      * Shows the user code and the page to approve it on, such as in a terminal. `device.signIn`
      * needs it, and so does the `viem` plugin's retry outside a page. Absent, only
      * `device.authorize` and `device.poll` run.
@@ -659,8 +665,7 @@ export declare namespace device {
       challenge?: string | undefined
       /**
        * The name that the device page shows, and that the access key's connection lists as
-       * `device`, up to 64 characters, such as `Build server`. Defaults to the hostname in Node,
-       * Bun, and Deno, or `Unknown device`, such as in React Native.
+       * `device`, up to 64 characters, such as `Build server`. Defaults to the plugin's `device`.
        */
       device?: string | undefined
       /**
