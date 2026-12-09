@@ -3672,13 +3672,14 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
 /**
  * The members of a `RequestInit` that `Request` or the runtime's `fetch` reads, also where a proxy
  * lists none of them. A read of one that throws rejects the request, as `fetch` does, so a
- * `dispatcher` that throws never sends through the default one.
+ * `dispatcher` that throws never sends through the default one. They read in the order of the
+ * dictionary that `Request` reads, as a getter can answer from a member read before it.
  */
 const requestMembers = [
-  'dispatcher',
   'body',
   'cache',
   'credentials',
+  'dispatcher',
   'duplex',
   'headers',
   'integrity',

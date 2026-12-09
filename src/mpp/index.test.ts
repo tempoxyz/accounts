@@ -705,6 +705,46 @@ describe('mpp', () => {
     expect(endpoint.requests.length).toMatchInlineSnapshot(`0`)
   })
 
+  test('reads the members of `init` in the order of `Request`', async () => {
+    const endpoint = server()
+    const reads: string[] = []
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = new Proxy<RequestInit>(
+      {},
+      {
+        get(target, key, receiver) {
+          if (typeof key === 'string') reads.push(key)
+          return Reflect.get(target, key, receiver)
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect([...new Set(reads)].slice(0, 16)).toMatchInlineSnapshot(`
+      [
+        "body",
+        "cache",
+        "credentials",
+        "dispatcher",
+        "duplex",
+        "headers",
+        "integrity",
+        "keepalive",
+        "method",
+        "mode",
+        "priority",
+        "redirect",
+        "referrer",
+        "referrerPolicy",
+        "signal",
+        "window",
+      ]
+    `)
+  })
+
   test('sends a request of an `init` that refuses to give its prototype', async () => {
     const endpoint = server()
     const fetch = instance({ fetch: endpoint.fetch }).mpp({
