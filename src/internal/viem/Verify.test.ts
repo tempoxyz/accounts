@@ -3,7 +3,11 @@
  * server: a transport and a fetch that record each request, and answer none.
  * @module
  */
-import { custom } from 'viem'
+import { SignatureErc6492 } from 'ox/erc6492'
+import { SignatureErc8010 } from 'ox/erc8010'
+import { SignatureEnvelope, SignaturePreAuthorized } from 'ox/tempo'
+import { concat, custom, keccak256 } from 'viem'
+import { generatePrivateKey, sign } from 'viem/accounts'
 import { createSiweMessage } from 'viem/siwe'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../../Accounts.js'
@@ -95,6 +99,114 @@ describe('hash', () => {
       address: '0x0000000000000000000000000000000000000001',
       hash,
       signature: signatures[0],
+    })
+
+    expect({ result, sent }).toMatchInlineSnapshot(`
+      {
+        "result": false,
+        "sent": [
+          "eth_call",
+        ],
+      }
+    `)
+  })
+
+  test("refuses an access key's signature that the token does not bind before any request", async () => {
+    const { accounts, sent } = instance()
+    const address = '0x0000000000000000000000000000000000000001'
+    const { r, s, yParity } = await sign({
+      hash: keccak256(concat(['0x04', hash, address])),
+      privateKey: generatePrivateKey(),
+    })
+    const envelope = SignatureEnvelope.serialize({
+      inner: {
+        signature: { r: BigInt(r), s: BigInt(s), yParity: yParity! },
+        type: 'secp256k1',
+      },
+      type: 'keychain',
+      userAddress: address,
+      version: 'v2',
+    })
+    const erc6492 = (signature: `0x${string}`) =>
+      SignatureErc6492.wrap({
+        data: '0x',
+        signature,
+        to: '0x0000000000000000000000000000000000000002',
+      })
+    const erc8010 = (signature: `0x${string}`) =>
+      SignatureErc8010.wrap({
+        authorization: {
+          address: '0x0000000000000000000000000000000000000003',
+          chainId: 4217,
+          nonce: 0n,
+          r: 1n,
+          s: 1n,
+          yParity: 0,
+        },
+        signature,
+      })
+    const attempt = (
+      signature: `0x${string}`,
+      options: { accessToken?: string | undefined } = {},
+    ) =>
+      accounts.viem
+        .verifyHash({ ...options, address, hash, signature })
+        .catch((error: Error) => error.message)
+    const accessToken = 'access-token'
+
+    const results = {
+      'keychain envelope without a token': await attempt(envelope),
+      'keychain envelope in ERC-6492': await attempt(erc6492(envelope), {
+        accessToken,
+      }),
+      'keychain envelope in ERC-8010': await attempt(erc8010(envelope), {
+        accessToken,
+      }),
+      'keychain envelope in ERC-8010 in ERC-6492': await attempt(
+        erc6492(erc8010(envelope)),
+        { accessToken },
+      ),
+      'keychain envelope in ERC-6492 without a token': await attempt(
+        erc6492(envelope),
+      ),
+      'pre-authorized signature': await attempt(
+        concat([envelope, SignaturePreAuthorized.magicBytes]),
+        { accessToken },
+      ),
+      'three wrappers': await attempt(erc6492(erc8010(erc6492(signatures[0])))),
+      'wrapper that does not parse': await attempt(
+        concat(['0x00', SignatureErc6492.magicBytes]),
+      ),
+    }
+
+    expect({ results, sent }).toMatchInlineSnapshot(`
+      {
+        "results": {
+          "keychain envelope in ERC-6492": false,
+          "keychain envelope in ERC-6492 without a token": false,
+          "keychain envelope in ERC-8010": false,
+          "keychain envelope in ERC-8010 in ERC-6492": false,
+          "keychain envelope without a token": false,
+          "pre-authorized signature": false,
+          "three wrappers": false,
+          "wrapper that does not parse": false,
+        },
+        "sent": [],
+      }
+    `)
+  })
+
+  test("asks the chain for a wrapped signature that is no access key's", async () => {
+    const { accounts, sent } = instance()
+
+    const result = await accounts.viem.verifyHash({
+      address: '0x0000000000000000000000000000000000000001',
+      hash,
+      signature: SignatureErc6492.wrap({
+        data: '0x',
+        signature: signatures[0],
+        to: '0x0000000000000000000000000000000000000002',
+      }),
     })
 
     expect({ result, sent }).toMatchInlineSnapshot(`
