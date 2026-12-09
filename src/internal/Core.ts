@@ -300,12 +300,15 @@ export async function runAuthorize(
   // same user does not.
   if (!change.overtaken()) {
     const latest = await context.session.reload().catch(() => undefined)
-    if (
-      latest &&
-      latest !== held &&
-      Session.subject(latest) !== Session.subject(session)
-    )
-      throw new SupersededError()
+    if (latest && latest !== held) {
+      if (Session.subject(latest) !== Session.subject(session))
+        throw new SupersededError()
+      // A result without an access key, such as for `passkey: 'skip'`, keeps the same user's
+      // session that another context saved with an access key during the call, such as another
+      // tab's sign-in. Adopting it from no session counts as no sign-in, so it overtakes nothing.
+      if (Session.tempoId(latest) && latest.accessKey && !session.accessKey)
+        return { ...latest, upgradeAvailable: result.upgradeAvailable }
+    }
   }
   await change.commit(session)
   return { ...session, upgradeAvailable: result.upgradeAvailable }
