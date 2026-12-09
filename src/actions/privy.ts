@@ -26,8 +26,6 @@ import type { User } from '../internal/User.js'
  *     token, or it names a guest or no email. Request a new identity token from Privy.
  *   - `token_exchange_not_permitted`: The app has no Privy app.
  *   - `upstream_unavailable`: Privy's keys did not load. Retry later.
- *   - `wallet_linked`: Another user holds the wallet or linked it first, another app linked it, or
- *     the user holds another wallet in the realm.
  *
  * @example
  * ```ts

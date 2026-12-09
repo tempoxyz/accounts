@@ -70,13 +70,20 @@ export function privy() {
           )
           // The same user's unlink during the exchange keeps its count, and drops the account that
           // the response lists, as an authorization's commit does.
-          const latest = change.overtaken()
-            ? undefined
-            : await context.session.reload().catch(() => undefined)
-          const session = InternalSession.machines.authorized(signedIn, {
-            held,
-            latest,
-          })
+          const reloaded = change.overtaken()
+            ? { latest: undefined }
+            : await context.session.reload().then(
+                (latest) => ({ latest }),
+                () => undefined,
+              )
+          // A failed read cannot rule out an unlink, so the session keeps no account. A later read of
+          // the account restores it.
+          const session = reloaded
+            ? InternalSession.machines.authorized(signedIn, {
+                held,
+                latest: reloaded.latest,
+              })
+            : SignIn.toSession({ ...result, account: undefined })
           await change.commit(session)
           return session
         },

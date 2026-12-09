@@ -64,6 +64,11 @@ export declare namespace TempoAccount {
     /** The owner key's address. */
     address: `0x${string}`
     /**
+     * The app that linked the wallet, for a `linked` key. Only that app signs for the wallet and
+     * unlinks it.
+     */
+    app?: { clientId: string } | undefined
+    /**
      * The passkey that holds the key, for a `webAuthn` key that is one of the user's passkeys. On a
      * chain with configurable accounts, the account signs with it as an owner.
      */

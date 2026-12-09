@@ -436,7 +436,6 @@ export declare namespace RequestError {
     | 'unsupported_token'
     | 'upgrade_required'
     | 'upstream_unavailable'
-    | 'wallet_linked'
     | 'wallet_signature_required'
     | 'webauthn_rejected'
     | 'webauthn_required'

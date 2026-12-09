@@ -89,9 +89,17 @@ export function funding(options: funding.Options = {}) {
        */
       const resolve = (chainId: number) => {
         const own = (session: Session.Any | undefined) => {
+          const account = session?.account
+          // Another app can unlink a wallet that it linked, and this session never learns of it, so
+          // such an account is read again. A wallet that this app linked leaves at its own unlink.
+          const linkedElsewhere = account?.keys.some(
+            (key) =>
+              key.type === 'linked' &&
+              key.app?.clientId !== context.config.clientId,
+          )
           const held =
-            (chainId === context.config.chainId
-              ? session?.account?.address
+            (chainId === context.config.chainId && !linkedElsewhere
+              ? account?.address
               : undefined) ??
             [session?.accessKey, ...(session?.accessKeys ?? [])].find(
               (entry) => entry && Number(entry.chainId) === chainId,

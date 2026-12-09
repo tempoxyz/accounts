@@ -91,6 +91,7 @@ export function tempoAccount(
     ) ?? account.config.owners[0]
   const keys = account.config.owners.map((entry) => ({
     address: entry.owner,
+    ...(entry.app ? { app: { clientId: entry.app.clientId } } : {}),
     // A credential whose key derives another address signs for no owner.
     ...(entry.credential && matches(entry.credential, entry.owner)
       ? { credential: entry.credential }
