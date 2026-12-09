@@ -6,6 +6,7 @@
 import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
 import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import type * as Funding from '../internal/Funding.js'
@@ -811,6 +812,12 @@ export function redirect(options: redirect.Options = {}) {
               const completion = (async () => {
                 const change = context.session.change()
                 const config = configOf(context)
+                // Only a callback with a code restores a session. The read of the sign-out mark runs
+                // beside the code exchange, since a silent redirect's session needs it. A sign-out
+                // that starts after the change overtakes the change, and the commit revokes its tokens.
+                const signedOut = params.has('code')
+                  ? context.session.signedOut()
+                  : undefined
                 // A page holds one result for each app and chain, a failure too, which applies once.
                 const RedirectActions = await import('../actions/redirect.js')
                 const result = await RedirectActions.complete(config).catch(
@@ -835,6 +842,16 @@ export function redirect(options: redirect.Options = {}) {
                 // chain, which applies once, so an instance created after a sign-out restores no session.
                 if (!result || applied.has(result)) return
                 applied.add(result)
+                // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
+                // redirect that started before it restores no session, as a silent sign-in after it
+                // starts none. No session holds the refresh token, so the restore revokes it.
+                if (SignIn.silentResult(result) && (await signedOut)) {
+                  if (result.refreshToken)
+                    await Api.revoke(config, {
+                      refreshToken: result.refreshToken,
+                    }).catch(() => undefined)
+                  return
+                }
                 await change.commit(SignIn.toSession(result))
               })().finally(() => {
                 completing.set(context.config, Promise.resolve())
@@ -1030,7 +1047,8 @@ export declare namespace redirect {
        * and no error. It requests no access key, and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
        * loops. After a failed pushed request, it waits a minute. With `open`, a sign-out before it
-       * returns `undefined` without a request.
+       * returns `undefined` without a request. Without `open`, the callback's page restores no
+       * session after a sign-out without `everywhere`, and revokes the refresh token.
        */
       prompt?: 'none' | undefined
       /**
