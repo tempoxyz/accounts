@@ -3732,7 +3732,8 @@ function membersOf(init: RequestInit | undefined): RequestInit {
         copy(key, (init as Record<PropertyKey, unknown>)[key])
       // A nearer accessor shadows a data member of a farther prototype.
       else if (!descriptor || !('value' in descriptor)) read.add(key)
-      else copy(key, descriptor.value)
+      // A data member reads through `init`, so a proxy can answer it as `fetch` would read it.
+      else copy(key, (init as Record<PropertyKey, unknown>)[key])
     }
   }
   return members

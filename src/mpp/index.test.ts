@@ -602,6 +602,40 @@ describe('mpp', () => {
     `)
   })
 
+  test('copies an inherited member of `init` as its proxy answers it', async () => {
+    const endpoint = server()
+    const dispatchers: unknown[] = []
+    const fetch = instance({
+      fetch: ((input, init) => {
+        dispatchers.push(
+          (init as { dispatcher?: unknown } | undefined)?.dispatcher,
+        )
+        return endpoint.fetch(input, init)
+      }) as typeof globalThis.fetch,
+    }).mpp({ session: session({ expiry: 3600 }) }).fetch
+    const init = new Proxy<RequestInit>(
+      Object.create({ dispatcher: 'dispatcher' }),
+      {
+        get(target, key, receiver) {
+          return key === 'dispatcher'
+            ? 'proxied'
+            : Reflect.get(target, key, receiver)
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(dispatchers).toMatchInlineSnapshot(`
+      [
+        "proxied",
+        "proxied",
+        "proxied",
+        "proxied",
+      ]
+    `)
+  })
+
   test('sends a request of an `init` that refuses to give its prototype', async () => {
     const endpoint = server()
     const fetch = instance({ fetch: endpoint.fetch }).mpp({
