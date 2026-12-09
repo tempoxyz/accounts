@@ -454,24 +454,63 @@ describe('relay guard', () => {
       [
         {
           "code": -32601,
-          "message": "Method not found: the route relays only the methods that Viem's \`withRelay\` sends.",
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
           "status": 200,
         },
         {
           "code": -32601,
-          "message": "Method not found: the route relays only the methods that Viem's \`withRelay\` sends.",
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
           "status": 200,
         },
         {
           "code": -32601,
-          "message": "Method not found: the route relays only the methods that Viem's \`withRelay\` sends.",
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
           "status": 200,
         },
         {
           "code": -32601,
-          "message": "Method not found: the route relays only the methods that Viem's \`withRelay\` sends.",
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
           "status": 200,
         },
+      ]
+    `)
+  })
+
+  test('answers a notification of a method outside those of `withRelay` with 204, and a request without a method string with -32600, before `authorize` and the relay', async () => {
+    const keys = await issuer()
+    const users: string[] = []
+    const api = instance(keys, {
+      authorize: (options) => {
+        users.push(options.token.userId)
+      },
+    })
+    const token = await keys.sign()
+    const request = (body: unknown) =>
+      new Request('https://app.example/api/relay', {
+        body: JSON.stringify(body),
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        method: 'POST',
+      })
+
+    const responses: unknown[] = []
+    for (const body of [
+      { jsonrpc: '2.0', method: 'eth_getLogs', params: [] },
+      { id: 1, jsonrpc: '2.0', params: [] },
+      { id: 2, jsonrpc: '2.0', method: 1 },
+    ]) {
+      const response = await api.relay.fetch(request(body))
+      responses.push(`${response.status} ${await response.text()}`)
+    }
+
+    expect(users).toMatchInlineSnapshot(`[]`)
+    expect(responses).toMatchInlineSnapshot(`
+      [
+        "204 ",
+        "200 {"error":{"code":-32600,"message":"Invalid request: the request names no method. Send a JSON-RPC request with a \`method\` string."},"id":null,"jsonrpc":"2.0"}",
+        "200 {"error":{"code":-32600,"message":"Invalid request: the request names no method. Send a JSON-RPC request with a \`method\` string."},"id":null,"jsonrpc":"2.0"}",
       ]
     `)
   })

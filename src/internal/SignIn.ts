@@ -249,7 +249,10 @@ export function interactive(error: unknown): boolean {
 /** Private property marking an interactive OIDC refusal of a `prompt=none` redirect. */
 const silentRefusalKey = Symbol('tempo-id:silent-refusal')
 
-/** Private property marking the authorization of a `prompt=none` redirect. */
+/**
+ * Private property marking the authorization of a `prompt=none` redirect, with whether a sign-out
+ * followed it, or `undefined` when no read ran.
+ */
 const silentResultKey = Symbol('tempo-id:silent-result')
 
 /** Marks `error` as an interactive refusal of a `prompt=none` redirect. */
@@ -258,9 +261,17 @@ export function markSilent(error: Error): void {
   Object.defineProperty(error, silentRefusalKey, { value: true })
 }
 
-/** Marks `result` as the authorization of a `prompt=none` redirect. */
-export function markSilentResult(result: object): void {
-  Object.defineProperty(result, silentResultKey, { value: true })
+/**
+ * Marks `result` as the authorization of a `prompt=none` redirect, with whether a sign-out
+ * followed it. `undefined` means that no read ran, so the reader of the result reads it.
+ */
+export function markSilentResult(
+  result: object,
+  options: { signedOut: boolean | undefined },
+): void {
+  Object.defineProperty(result, silentResultKey, {
+    value: { signedOut: options.signedOut },
+  })
 }
 
 /** Returns whether `error` is an interactive refusal of a `prompt=none` redirect. */
@@ -272,13 +283,17 @@ export function silentRefusal(error: unknown): boolean {
   )
 }
 
-/** Returns whether `result` is the authorization of a `prompt=none` redirect. */
-export function silentResult(result: unknown): boolean {
-  return (
-    typeof result === 'object' &&
-    result !== null &&
-    Reflect.get(result, silentResultKey) === true
-  )
+/**
+ * Returns the mark of `result`, the authorization of a `prompt=none` redirect, with whether a
+ * sign-out followed it, or `undefined` for an interactive redirect's.
+ */
+export function silentResult(
+  result: unknown,
+): { signedOut: boolean | undefined } | undefined {
+  if (typeof result !== 'object' || result === null) return undefined
+  return Reflect.get(result, silentResultKey) as
+    | { signedOut: boolean | undefined }
+    | undefined
 }
 
 /**

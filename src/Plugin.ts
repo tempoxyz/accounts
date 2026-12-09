@@ -201,6 +201,11 @@ export type Context = {
      * call reads again.
      */
     load: () => Promise<void>
+    /**
+     * Reads the chain ID that a new instance on the same store selects: the stored selection, else
+     * the configured chain. It selects nothing. Rejects when the read fails.
+     */
+    stored: () => Promise<number>
     /** Calls `listener` at each change of the chain. Returns the function that unsubscribes. */
     subscribe: (
       listener: (chainId: number, previous: number) => void,
@@ -240,8 +245,10 @@ export type Context = {
     change: (options?: ChangeOptions) => Change
     /**
      * Revokes the refresh token of `session`, which no change saved, such as a renewal that a retry
-     * discards, beside the caller. It ends no Tempo ID session. A revocation without an answer
-     * enters the store's unanswered entry, so the next sign-out sends it again.
+     * discards, beside the caller. It ends no Tempo ID session. It waits for a sign-out with
+     * `everywhere` of the instance, and sends nothing during another instance's logout, or after a
+     * logout since the call, which ends the token. A revocation without an answer enters the
+     * store's unanswered entry, so the next sign-out sends it again.
      */
     discard: (session: Session.Any) => void
     /**
@@ -278,6 +285,12 @@ export type Context = {
      * it as the prefix of its own key.
      */
     name: string
+    /**
+     * Resolves once every `session.get` and `authorize` call that runs now settles, with whether
+     * one ran. A call that starts before the last one settles also counts. Resolves at once with
+     * `false` without one. Never rejects.
+     */
+    reads: () => Promise<boolean>
     /**
      * Refreshes the session's tokens after Tempo ID refused its live access token, and returns the
      * session. The call joins a refresh in progress in the instance, which then sends no second

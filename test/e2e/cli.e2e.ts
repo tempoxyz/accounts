@@ -12,7 +12,7 @@
 import type { Page } from '@playwright/test'
 import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
-import { parseUnits } from 'viem'
+import { getAddress, parseUnits } from 'viem'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -163,7 +163,7 @@ test.describe('cli', () => {
       page,
       terminal,
     }) => {
-      const login = cli.start({ args: ['login'] })
+      const login = cli.start({ args: ['login', '--device', 'laptop'] })
 
       const printed =
         await test.step('prints the device page’s URL and a code', async () => {
@@ -219,6 +219,19 @@ test.describe('cli', () => {
         expect(await mode(cli.file)).toBe(0o600)
         await capture('approved')
         await terminal('signed in')
+      })
+
+      await test.step('returns the access key with the name that the sign-in passed as `device`', async () => {
+        // The commands run in turn, so the transcript shows each one's output whole.
+        const whoami = await cli.run({ args: ['whoami'] })
+        const connection = await cli.run({ args: ['connection'] })
+        const session = whoami.outcome.value as Session
+
+        expect(connection.outcome).toEqual({
+          state: 'fulfilled',
+          value: [{ address: getAddress(session.key!.id), device: 'laptop' }],
+        })
+        await terminal('connection')
       })
     })
 
@@ -577,7 +590,7 @@ test.describe('cli', () => {
             'Sign a message as your Tempo Account',
           )
           await expect(device.note).toContainText(
-            /Signs as 0x[0-9a-fA-F]{40} on chain local\./,
+            /Signs as 0x[0-9a-fA-F]{40} on Local\./,
           )
           await expect(device.message).toHaveText(challenge)
           await capture('challenge')

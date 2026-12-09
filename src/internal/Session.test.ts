@@ -606,6 +606,7 @@ describe('machines.session', () => {
           [
             {
               "ended": 0,
+              "refused": 0,
               "remote": 0,
               "running": 1,
               "started": 1,
@@ -614,6 +615,7 @@ describe('machines.session', () => {
             },
             {
               "ended": 0,
+              "refused": 0,
               "remote": 0,
               "running": 1,
               "started": 1,
@@ -622,6 +624,7 @@ describe('machines.session', () => {
             },
             {
               "ended": 0,
+              "refused": 0,
               "remote": 0,
               "running": 0,
               "started": 1,
@@ -772,6 +775,7 @@ describe('machines.session', () => {
         [
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 0,
             "started": 1,
@@ -780,6 +784,7 @@ describe('machines.session', () => {
           },
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 1,
             "started": 2,
@@ -788,6 +793,7 @@ describe('machines.session', () => {
           },
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 0,
             "started": 2,
@@ -812,6 +818,7 @@ describe('machines.session', () => {
         [
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 1,
             "started": 1,
@@ -820,6 +827,7 @@ describe('machines.session', () => {
           },
           {
             "ended": 0,
+            "refused": 0,
             "remote": 0,
             "running": 0,
             "started": 1,
@@ -837,6 +845,7 @@ describe('machines.session', () => {
 
       expect(actor.getSnapshot().context.logouts).toEqual({
         ended: 0,
+        refused: 0,
         remote: 1,
         running: 0,
         started: 1,
@@ -854,6 +863,24 @@ describe('machines.session', () => {
 
       expect(actor.getSnapshot().context.logouts).toEqual({
         ended: 1,
+        refused: 0,
+        remote: 1,
+        running: 0,
+        started: 1,
+        succeeded: 0,
+        unknown: 0,
+      })
+    })
+
+    test("counts another tab's logout that revoked no token apart from its start", () => {
+      const actor = createActor(machines.session).start()
+
+      actor.send({ type: 'logout.remote' })
+      actor.send({ type: 'logout.remote_refuse' })
+
+      expect(actor.getSnapshot().context.logouts).toEqual({
+        ended: 0,
+        refused: 1,
         remote: 1,
         running: 0,
         started: 1,
@@ -1719,6 +1746,24 @@ describe('machines.session', () => {
         false,
       ],
       ['a sign-in, after a sign-out', {}, { signOuts: 1 }, true],
+      [
+        "a sign-in, after the end of another tab's logout that started before it",
+        { excused: 1 },
+        { signOuts: 1 },
+        false,
+      ],
+      [
+        "a sign-in, after a sign-out and the end of another tab's logout that started before it",
+        { excused: 1 },
+        { signOuts: 2 },
+        true,
+      ],
+      [
+        "a restore, after the end of another tab's logout that started before it",
+        { excused: 1, restore: true },
+        { signOuts: 1 },
+        true,
+      ],
     ] as const
 
     for (const [name, change, current, expected] of cases)
@@ -1729,6 +1774,7 @@ describe('machines.session', () => {
 
         const result = machines.overtaken({
           current: context(current),
+          excused: 'excused' in change ? change.excused : 0,
           restore: 'restore' in change ? change.restore : undefined,
           started,
           update: 'update' in change ? change.update : undefined,
@@ -2112,6 +2158,45 @@ describe('machines.session', () => {
       })
   })
 
+  describe('outlived', () => {
+    const marked = new Map([
+      ['m1', { ended: 0, remote: 1 }],
+      ['m2', { ended: 1, remote: 1 }],
+    ])
+    const cases = [
+      [
+        'no logout since the tokens entered',
+        { current: { ended: 1 }, starts: [] },
+        ['m1'],
+      ],
+      [
+        "another tab's logout with an ID that started since",
+        { current: { ended: 1 }, starts: [{ refused: false, remote: 2 }] },
+        ['m1', 'm2'],
+      ],
+      [
+        "another tab's logout with an ID that Tempo ID refused",
+        { current: { ended: 1 }, starts: [{ refused: true, remote: 2 }] },
+        ['m1'],
+      ],
+      [
+        "another tab's logout with an ID that started before the tokens entered",
+        { current: { ended: 1 }, starts: [{ refused: false, remote: 1 }] },
+        ['m1'],
+      ],
+      [
+        "another tab's logout that ended since",
+        { current: { ended: 2 }, starts: [] },
+        ['m1', 'm2'],
+      ],
+    ] as const
+
+    for (const [name, options, expected] of cases)
+      test(`returns ${JSON.stringify(expected)} for ${name}`, () => {
+        expect(machines.outlived({ ...options, marked })).toEqual(expected)
+      })
+  })
+
   describe('retains', () => {
     const base = {
       live: ['u1'],
@@ -2294,13 +2379,133 @@ describe('machines.session', () => {
         { remote: 1, running: 1, started: 2, succeeded: 0, unknown: 0 },
         true,
       ],
+      [
+        "another tab's logout ended",
+        none,
+        {
+          ended: 1,
+          remote: 0,
+          running: 0,
+          started: 0,
+          succeeded: 0,
+          unknown: 0,
+        },
+        true,
+      ],
+      [
+        "another tab's logout that started before ended",
+        { remote: 1, running: 0, started: 1, succeeded: 0, unknown: 0 },
+        {
+          ended: 1,
+          remote: 1,
+          running: 0,
+          started: 1,
+          succeeded: 0,
+          unknown: 0,
+        },
+        true,
+      ],
     ] as const
 
     for (const [name, started, current, expected] of cases)
       test(`returns ${expected} when ${name}`, () => {
         const result = machines.restored({
-          current: context({ logouts: { ended: 0, ...current } }),
-          started: context({ logouts: { ended: 0, ...started } }),
+          current: context({ logouts: { ended: 0, refused: 0, ...current } }),
+          started: context({ logouts: { ended: 0, refused: 0, ...started } }),
+          starts: [],
+        })
+
+        expect(result).toBe(expected)
+      })
+
+    // Each start names the count of other tabs' logouts once it started, and whether its refusal
+    // counted. One logout of another tab started since the restore started, unless a case says two.
+    const refusals = [
+      [
+        "another tab's logout with an ID that Tempo ID refused",
+        1,
+        [{ refused: true, remote: 1 }],
+        false,
+      ],
+      [
+        "another tab's logout with an ID that reported no refusal",
+        1,
+        [{ refused: false, remote: 1 }],
+        true,
+      ],
+      [
+        "another tab's logout without an ID beside one that Tempo ID refused",
+        2,
+        [{ refused: true, remote: 1 }],
+        true,
+      ],
+    ] as const
+
+    for (const [name, remote, starts, expected] of refusals)
+      test(`returns ${expected} when ${name}`, () => {
+        const result = machines.restored({
+          current: context({
+            logouts: { ...none, ended: 0, refused: 1, remote, started: 0 },
+          }),
+          started: context({ logouts: { ...none, ended: 0, refused: 0 } }),
+          starts,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
+  describe('covered', () => {
+    // Each start names the count of other tabs' logouts once it started, and whether its refusal
+    // counted. The session's baseline holds 1 logout that started and none that ended.
+    const cases = [
+      ['no logout of another tab started', 0, [], false],
+      [
+        "another tab's logout started",
+        0,
+        [{ refused: false, remote: 2 }],
+        true,
+      ],
+      [
+        "another tab's logout started, and Tempo ID refused it",
+        0,
+        [{ refused: true, remote: 2 }],
+        false,
+      ],
+      [
+        "another tab's logout started before, and Tempo ID refused it after",
+        0,
+        [{ refused: true, remote: 1 }],
+        false,
+      ],
+      [
+        "another tab's logout started before, and Tempo ID refused it after one more started",
+        0,
+        [
+          { refused: true, remote: 1 },
+          { refused: false, remote: 2 },
+        ],
+        true,
+      ],
+      [
+        'two logouts of other tabs started, and Tempo ID refused one',
+        0,
+        [
+          { refused: true, remote: 2 },
+          { refused: false, remote: 3 },
+        ],
+        true,
+      ],
+      ["another tab's logout without an ID started", 0, [], false],
+      ["another tab's logout ended", 1, [], true],
+    ] as const
+
+    for (const [name, ended, starts, expected] of cases)
+      test(`returns ${expected} when ${name}`, () => {
+        const result = machines.covered({
+          current: { ended },
+          obtained: { ended: 0, remote: 1 },
+          starts,
         })
 
         expect(result).toBe(expected)
@@ -2338,9 +2543,49 @@ describe('machines.session', () => {
     for (const [name, started, current, expected] of cases)
       test(`returns ${expected} when ${name}`, () => {
         const result = machines.loggedOut({
-          current: context({ logouts: { ended: 0, ...current } }),
-          started: context({ logouts: { ended: 0, ...started } }),
+          current: context({ logouts: { ended: 0, refused: 0, ...current } }),
+          started: context({ logouts: { ended: 0, refused: 0, ...started } }),
         })
+
+        expect(result).toBe(expected)
+      })
+  })
+
+  describe('tallies', () => {
+    const cases = [
+      ['a start without an ID', { id: undefined, refused: false }, true],
+      ['a start of a new logout', { id: 'a', refused: false }, true],
+      [
+        'a start of a logout that counted',
+        { id: 'a', refused: false, seen: false },
+        false,
+      ],
+      [
+        'a start of a logout whose refusal counted',
+        { id: 'a', refused: false, seen: true },
+        false,
+      ],
+      [
+        'a refusal of a logout that counted',
+        { id: 'a', refused: true, seen: false },
+        true,
+      ],
+      [
+        'a refusal that counted already',
+        { id: 'a', refused: true, seen: true },
+        false,
+      ],
+      [
+        'a refusal of a logout that did not count',
+        { id: 'a', refused: true },
+        false,
+      ],
+      ['a refusal without an ID', { id: undefined, refused: true }, false],
+    ] as const
+
+    for (const [name, options, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.tallies({ seen: undefined, ...options })
 
         expect(result).toBe(expected)
       })
@@ -3280,6 +3525,7 @@ describe('machines.session', () => {
     load: () => [{ type: 'load' }],
     'logout.remote': () => [{ type: 'logout.remote' }],
     'logout.remote_end': () => [{ type: 'logout.remote_end' }],
+    'logout.remote_refuse': () => [{ type: 'logout.remote_refuse' }],
     // A logout succeeds only while its run is in progress.
     'logout.succeed': (snapshot) =>
       snapshot.context.logouts.running > 0 ? [{ type: 'logout.succeed' }] : [],
@@ -3413,6 +3659,7 @@ describe('machines.session', () => {
             ...events.load(snapshot),
             ...events['logout.remote'](snapshot),
             ...events['logout.remote_end'](snapshot),
+            ...events['logout.remote_refuse'](snapshot),
             ...events['logout.succeed'](snapshot),
             ...events['logout.unknown'](snapshot),
             ...events['preflight.end'](snapshot),
@@ -3582,11 +3829,15 @@ describe('create', () => {
   test("overtakes a restore at another instance's sign-in of the same user for another Tempo Account", async () => {
     const store = Store.memory()
     const user = { email: 'tempo-id-test@example.org', id: 'user_1' }
-    const session = (address: `0x${string}`) =>
+    const expiresAt = Date.now() + 3_600_000
+    // Both sessions expire at once, so only the later `receivedAt` of the second sign-in makes it
+    // newer, also where both are created in the same millisecond.
+    const session = (address: `0x${string}`, options: { receivedAt: number }) =>
       Session.from({
         accessToken: `access-${address}`,
         address,
-        expiresAt: Date.now() + 3_600_000,
+        expiresAt,
+        receivedAt: options.receivedAt,
         refreshToken: `refresh-${address}`,
         user,
       })
@@ -3600,11 +3851,11 @@ describe('create', () => {
       })
     const a = instance()
     const b = instance()
-    await a.change().commit(session('0xa'))
+    await a.change().commit(session('0xa', { receivedAt: 1 }))
     await b.load()
 
     const restore = a.change({ restore: true })
-    await b.change().commit(session('0xb'))
+    await b.change().commit(session('0xb', { receivedAt: 2 }))
     await expect.poll(() => a.get()?.address).toBe('0xb')
 
     expect(restore.overtaken()).toMatchInlineSnapshot(`true`)
@@ -3719,6 +3970,75 @@ describe('create', () => {
         },
       }
     `)
+  })
+
+  test('resolves `reads` once the last read ends, also a read that starts before an earlier one ends', async () => {
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    const deferred = () => {
+      let resolve = () => {}
+      const promise = new Promise<void>((resolve_) => {
+        resolve = resolve_
+      })
+      return { promise, resolve }
+    }
+    const events: string[] = []
+
+    expect(await instance.reads()).toMatchInlineSnapshot(`false`)
+
+    const first = deferred()
+    const second = deferred()
+    const reading = instance.read(() => first.promise)
+    const reads = instance.reads().then((read) => {
+      events.push('reads')
+      return read
+    })
+    const next = instance.read(() => second.promise)
+    first.resolve()
+    await reading
+    events.push('first')
+    second.resolve()
+    await next
+    events.push('second')
+
+    expect(await reads).toMatchInlineSnapshot(`true`)
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "first",
+        "second",
+        "reads",
+      ]
+    `)
+    expect(await instance.reads()).toMatchInlineSnapshot(`false`)
+  })
+
+  test('resolves `reads` with `false` once the actor stops during a read, also for a call after the stop', async () => {
+    const instance = create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
+    let resolve = () => {}
+    const reading = instance.read(
+      () =>
+        new Promise<void>((resolve_) => {
+          resolve = resolve_
+        }),
+    )
+    const reads = instance.reads()
+    instance.actor!.stop()
+
+    expect(await reads).toMatchInlineSnapshot(`false`)
+    expect(await instance.reads()).toMatchInlineSnapshot(`false`)
+    resolve()
+    await reading
   })
 
   test('empties an expired session on update commit without flashing signedIn and revokes the new refresh token', async () => {

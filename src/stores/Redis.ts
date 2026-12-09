@@ -73,10 +73,13 @@ export function create(client: create.Client): Store.Store {
     try {
       return await client.sendCommand(args)
     } catch (error) {
-      const code =
-        error instanceof Error
-          ? /^[A-Z][A-Z0-9_]*\b/.exec(error.message)?.[0]
-          : undefined
+      const code = (() => {
+        if (!(error instanceof Error)) return undefined
+        // An `ioredis` Cluster client with auto-pipelining refuses a command whose keys occupy two
+        // hash slots before it sends it, with a message of its own, where Redis answers `CROSSSLOT`.
+        if (error.message === crossSlot) return 'CROSSSLOT'
+        return /^[A-Z][A-Z0-9_]*\b/.exec(error.message)?.[0]
+      })()
       throw new Error(
         code ? `${args[0]} failed with ${code}.` : `${args[0]} failed.`,
       )
@@ -285,6 +288,10 @@ export function create(client: create.Client): Store.Store {
     update,
   }
 }
+
+/** The refusal of an `ioredis` Cluster client for a command whose keys occupy two hash slots. */
+const crossSlot =
+  'All the keys in a pipeline command should belong to the same slot'
 
 /**
  * Milliseconds that a `lock` holds without a renewal, so the lock of a crashed holder expires. A

@@ -249,8 +249,8 @@ describe('fetch', () => {
           "api /me",
         ],
         "results": [
-          "{"message":"Invalid redirect: the location holds a username or password.","name":"TypeError"}",
-          "{"message":"Invalid redirect: the location is at another origin, and the mode is same-origin.","name":"TypeError"}",
+          "{"message":"Invalid redirect: the location holds a username or password. Send the request to the final URL without them.","name":"TypeError"}",
+          "{"message":"Invalid redirect: the location is at another origin, and the mode is same-origin. Send the request to the final URL, or set \`mode\` to \`cors\`.","name":"TypeError"}",
           "200 api",
         ],
       }
@@ -295,6 +295,172 @@ describe('fetch', () => {
           "-",
         ]
       `)
+  })
+
+  test('keeps the referrer that a redirect reduced or removed, also after a later redirect with unsafe-url', async () => {
+    const referrers: string[] = []
+    // Two ports of one host are two origins.
+    const other = await listen((_, response) => {
+      response.writeHead(302, {
+        location: `${api}/end`,
+        'referrer-policy': 'unsafe-url',
+      })
+      response.end()
+    })
+    const api: string = await listen((request, response) => {
+      const url = new URL(request.url ?? '/', 'http://x')
+      if (url.pathname === '/end') {
+        referrers.push(request.headers.referer ?? '-')
+        return response.end('api')
+      }
+      response.writeHead(302, {
+        location: `${other}/other`,
+        'referrer-policy': url.searchParams.get('policy') ?? '',
+      })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    for (const policy of ['no-referrer', 'origin', 'unsafe-url'])
+      await Actions.fetch(auth, {
+        accessToken: 'access-token',
+        init: {
+          referrer: `${api}/page?token=secret`,
+          referrerPolicy: 'unsafe-url',
+        },
+        url: `${api}/start?policy=${policy}`,
+      })
+
+    expect(referrers.map((referrer) => referrer.replace(api, '<api>')))
+      .toMatchInlineSnapshot(`
+        [
+          "-",
+          "<api>/",
+          "<api>/page?token=secret",
+        ]
+      `)
+  })
+
+  test('sends no referrer policy after a redirect with one, if the caller set no referrer or referrer policy', async () => {
+    const policies: string[] = []
+    const fetch: typeof globalThis.fetch = (input, init) => {
+      policies.push(init?.referrerPolicy ?? '-')
+      return globalThis.fetch(input, init)
+    }
+    const api = await listen((request, response) => {
+      if (request.url === '/me') return response.end('api')
+      response.writeHead(302, { location: '/me', 'referrer-policy': 'origin' })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com', fetch })
+
+    const response = await Actions.fetch(auth, {
+      accessToken: 'access-token',
+      url: `${api}/redirect`,
+    })
+
+    expect({
+      policies,
+      response: `${response.status} ${await response.text()}`,
+    }).toMatchInlineSnapshot(`
+      {
+        "policies": [
+          "-",
+          "-",
+        ],
+        "response": "200 api",
+      }
+    `)
+  })
+
+  test('keeps the method and content headers of a GET at a 303, and makes a POST a GET without them', async () => {
+    const requests: string[] = []
+    const api = await listen((request, response) => {
+      requests.push(
+        `${request.method} ${request.url} content-type=${request.headers['content-type'] ?? '-'} content-language=${request.headers['content-language'] ?? '-'}`,
+      )
+      if (request.url === '/me') return response.end('api')
+      response.writeHead(303, { location: '/me' })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    for (const method of ['GET', 'POST'])
+      await Actions.fetch(auth, {
+        accessToken: 'access-token',
+        init: {
+          ...(method === 'POST' ? { body: '{}' } : {}),
+          headers: {
+            'content-language': 'en',
+            'content-type': 'application/json',
+          },
+          method,
+        },
+        url: `${api}/redirect`,
+      })
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "GET /redirect content-type=application/json content-language=en",
+        "GET /me content-type=application/json content-language=en",
+        "POST /redirect content-type=application/json content-language=en",
+        "GET /me content-type=- content-language=-",
+      ]
+    `)
+  })
+
+  test('checks `integrity` against the final response only, and sets `redirected` and the final URL after a redirect', async () => {
+    // Two ports of one host are two origins.
+    const other = await listen((_, response) => response.end('other'))
+    const api = await listen((request, response) => {
+      if (request.url === '/me') return response.end('api')
+      response.writeHead(302, { location: `${other}/other` })
+      response.end('redirect')
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+    const integrity = async (text: string) =>
+      `sha256-${Base64.fromBytes(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))))}`
+
+    const results = []
+    for (const [path, init] of [
+      ['/redirect', { integrity: await integrity('other') }],
+      [
+        '/redirect',
+        { integrity: `sha256-unknown ${await integrity('other')}` },
+      ],
+      ['/redirect', { integrity: await integrity('redirect') }],
+      ['/me', { integrity: await integrity('api') }],
+      ['/redirect', {}],
+    ] as const)
+      results.push(
+        await Actions.fetch(auth, {
+          accessToken: 'access-token',
+          init,
+          url: `${api}${path}`,
+        }).then(
+          async (response) => {
+            const clone = response.clone()
+            const describe = async (response: Response) =>
+              `${response.status} ${await response.text()} redirected=${response.redirected} type=${response.type} url=${response.url.replace(other, '<other>').replace(api, '<api>')}`
+            const [first, second] = await Promise.all([
+              describe(response),
+              describe(clone),
+            ])
+            return first === second ? first : `${first} clone: ${second}`
+          },
+          (error: Error) => `${error.name}: ${error.message}`,
+        ),
+      )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "200 other redirected=true type=basic url=<other>/other",
+        "200 other redirected=true type=basic url=<other>/other",
+        "TypeError: Integrity mismatch: the response body matches no hash of \`integrity\`. Set \`integrity\` to a hash of the final response body.",
+        "200 api redirected=false type=basic url=<api>/me",
+        "200 other redirected=true type=basic url=<other>/other",
+      ]
+    `)
   })
 
   test('throws invalid_dpop_proof, and sends no request, for a DPoP token that no key or another key of the instance binds', async () => {

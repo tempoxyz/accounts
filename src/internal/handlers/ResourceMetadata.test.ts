@@ -446,8 +446,8 @@ describe('accounts.handler', () => {
         "Conflicting credentials: \`connections.metadata\` names the app and signs its client assertions with its \`privateKey\`. Remove \`clientAssertion\`, \`clientId\`, and \`clientSecret\`.",
         "Invalid \`connections.resource\`: https://api.example/mcp?tenant=a holds a query or a fragment, which Tempo ID discovers no resource with. Remove them.",
         "Invalid \`connections.resource\`: https://api.example/mcp# holds a query or a fragment, which Tempo ID discovers no resource with. Remove them.",
-        "Invalid \`handler.basePath\`: /.well-known/oauth-protected-resource does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.",
-        "Invalid \`handler.basePath\`: .other.example does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.",
+        "Invalid \`handler.basePath\`: /.well-known/oauth-protected-resource sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.",
+        "Invalid \`handler.basePath\`: .other.example does not start with /. Use a \`basePath\` that starts with /, such as /api.",
       ]
     `)
   })
