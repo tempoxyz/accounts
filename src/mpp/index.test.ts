@@ -3575,6 +3575,8 @@ async function stream(accessKey: NonNullable<Session.Session['accessKey']>) {
       // A client masks each frame. Its frames here hold less than 64 KiB.
       while (buffer.length >= 2) {
         const short = buffer[1]! & 0x7f
+        // A frame of 126 bytes or more holds its length in the 2 bytes after the first 2.
+        if (short === 126 && buffer.length < 4) return
         const offset = short === 126 ? 4 : 2
         const length = short === 126 ? buffer.readUInt16BE(2) : short
         if (buffer.length < offset + 4 + length) return
