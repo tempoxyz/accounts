@@ -1373,6 +1373,7 @@ export function mpp(options: mpp.Options = {}) {
             let sent = false
             const tracked = {
               ...init,
+              ...headersOf(init),
               [credentialCreated]: () => {
                 sent = true
               },
@@ -3021,7 +3022,7 @@ function create(options: {
       // No charge makes a malformed `maxAmount` valid, so the payer refuses it before any request.
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
       const call: Turn = {}
-      const tracked = { ...init, [turnOf]: call }
+      const tracked = { ...init, ...headersOf(init), [turnOf]: call }
       // A credential that the endpoint did not answer with success can still land, such as a
       // transaction that the endpoint broadcast before it failed. So its turn lasts until it expires,
       // and the next charge then finds the registration on the chain.
@@ -3063,7 +3064,11 @@ function create(options: {
       ) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
-        return created.fetch(input, { ...init, [resent]: true } as RequestInit)
+        return created.fetch(input, {
+          ...init,
+          ...headersOf(init),
+          [resent]: true,
+        } as RequestInit)
       }
       // A concurrent charge of the access key can spend the limit after this charge's fill, so its
       // transaction lands and reverts, and the endpoint fails. The charge then rejects as one above
@@ -3329,6 +3334,17 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   if (init?.body !== undefined && init.body !== null)
     return Api.resendable(init.body as RequestInit['body'])
   return !(input instanceof Request && input.body instanceof ReadableStream)
+}
+
+/**
+ * Returns the own `headers` of `init` for a copy of it. A spread drops inherited and non-enumerable
+ * `headers`, and with them a refusal of a payment method in `Accept-Payment`.
+ */
+function headersOf(
+  init: RequestInit | undefined,
+): Pick<RequestInit, 'headers'> {
+  const headers = init?.headers
+  return headers === undefined ? {} : { headers }
 }
 
 /**

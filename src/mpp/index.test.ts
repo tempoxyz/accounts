@@ -290,6 +290,47 @@ describe('mpp', () => {
     expect(fetch).toHaveBeenCalledOnce()
   })
 
+  test.each([
+    { headers: 'inherited', payer: 'fixed' },
+    { headers: 'inherited', payer: 'stored' },
+    { headers: 'non-enumerable', payer: 'fixed' },
+    { headers: 'non-enumerable', payer: 'stored' },
+  ] as const)(
+    'sends no charge credential for a charge opt-out in $headers headers of a payer of a $payer session',
+    async ({ headers, payer }) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      const optOut = { 'Accept-Payment': 'tempo/charge;q=0' }
+      const init: RequestInit =
+        headers === 'inherited'
+          ? Object.create({ headers: optOut })
+          : Object.defineProperty({}, 'headers', { value: optOut })
+
+      const error = await fetch('http://mpp.test/proof', init).catch(
+        (error: Error) => error.message,
+      )
+
+      expect({ credentials: endpoint.credentials, error })
+        .toMatchInlineSnapshot(`
+        {
+          "credentials": [
+            false,
+          ],
+          "error": "No method found for challenges: tempo.charge. Available: tempo.charge",
+        }
+      `)
+    },
+  )
+
   test('preserves the receiver of inherited SSE signal getters', async () => {
     class Options {
       #controller = new AbortController()
