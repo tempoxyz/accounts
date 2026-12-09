@@ -1686,6 +1686,56 @@ describe('fetch', () => {
     )
   })
 
+  test('POST /logout ends each sign-in in progress, so its callback signs nobody in, and the session that its callback stored ends', async () => {
+    const accounts = instance()
+    const { id } = await accounts.backend.save({ session: session() })
+    const login = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
+    )
+    const state = new URL(login.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    const pending = login.headers
+      .getSetCookie()
+      .find((cookie) => cookie.startsWith(BackendCookie.pendingPrefix))!
+      .split('=')[0]!
+      .slice(BackendCookie.pendingPrefix.length)
+    // A callback that the sign-out overtakes stores its session under the ID of the sign-in.
+    await accounts.backend.save({ id: pending, session: session() })
+
+    const logout = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/logout`, {
+        headers: {
+          cookie: `${cookies(login)}; __Host-tempo-id.sid=${id}`,
+          origin,
+        },
+        method: 'POST',
+      }),
+    )
+    const callback = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/callback?code=code&state=${state}`, {
+        headers: { cookie: cookies(login, logout) },
+      }),
+    )
+
+    expect(logout.headers.getSetCookie().map(masked)).toMatchInlineSnapshot(`
+      [
+        "__Host-tempo-id.sid=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.signed-out=1; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=34560000",
+        "__Host-tempo-id.pending.<id>=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.dialog=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.pending=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+        "__Host-tempo-id.return=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0",
+      ]
+    `)
+    expect(await accounts.backend.get({ id: pending })).toMatchInlineSnapshot(
+      `undefined`,
+    )
+    expect(
+      `${callback.status} ${callback.headers.get('location')}`,
+    ).toMatchInlineSnapshot(`"200 null"`)
+  })
+
   test('POST /backchannel-logout answers 400 for a body without a logout token, and for a token that does not verify, and keeps the session', async () => {
     const accounts = instance()
     const { id } = await accounts.backend.save({ session: session() })

@@ -156,7 +156,7 @@ const relayScript = `(() => {
  * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
  * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB |
- * | `POST /logout` | Ends the session, deletes its cookie, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
+ * | `POST /logout` | Ends the session and each sign-in in progress, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
  * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended |
  * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }` |
  * | `POST /siwe`, `POST /siwe/verify` | With `siwe`, verifies `{ address, message, signature }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method } }` |
@@ -1208,8 +1208,10 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Ends the cookie's session, deletes the cookie, and answers 204. Only a request from the app's
-   * own origin may sign out, since the browser sends the cookie with a cross-site form post. In the
+   * Ends the cookie's session, deletes the cookie, and answers 204. The route also ends each sign-in
+   * in progress, and deletes its cookie, so no callback of a sign-in that started before the sign-out
+   * signs the browser in again. Only a request from the app's own origin may sign out, since the
+   * browser sends the cookie with a cross-site form post. In the
    * token mode, ends the session of the bearer token without a cookie, also for a request from the
    * plugin's `origin`. A request with both the cookie and a bearer token ends the cookie's session,
    * and needs the app's own origin. If the revocation or the store fails, the route answers 503
@@ -1255,14 +1257,25 @@ export function create(options: create.Options): create.ReturnType {
           value: '1',
         }),
       )
+    // A sign-in that started before the sign-out completes no session after it. A callback that the
+    // sign-out overtook can already have stored its session, so the session of each sign-in ends too.
+    const entries = pendings(request, { scope })
+    if (entries.length > 0)
+      for (const cookie of pendingCookies(request, { entries: [], scope }))
+        headers.append('set-cookie', cookie)
     // The cookie goes either way. A failed revocation, store, or Durable Object call keeps the
     // session in the store until it expires, but the browser no longer names it.
-    const ended = id
-      ? await backend.end({ id }).then(
-          () => true,
-          () => false,
-        )
-      : true
+    const [ended] = await Promise.all([
+      id
+        ? backend.end({ id }).then(
+            () => true,
+            () => false,
+          )
+        : true,
+      ...entries.map((entry) =>
+        backend.end({ id: entry.id }).catch(() => undefined),
+      ),
+    ])
     if (!ended)
       return Response.json(
         { error: 'temporarily_unavailable' },
