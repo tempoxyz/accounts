@@ -3693,9 +3693,9 @@ const requestMembers = [
  * members, such as the `method` and `body` of the request, or a refusal of a payment method in
  * `Accept-Payment`. The copy reads each member that `Request` reads once, as `fetch` does, so a
  * getter that answers differently on each read gives the copy one value. It also takes each other
- * data member of `init` and its prototypes, such as the `dispatcher` or `cf` option of the
- * runtime's `fetch`. It calls no other getter, since `fetch` reads none, and a getter of a
- * `Request` subclass can throw.
+ * member that a spread takes, and each other data member of `init` and its prototypes, such as the
+ * `dispatcher` or `cf` option of the runtime's `fetch`. It calls no inherited getter outside
+ * them, since `fetch` reads none, and a getter of a `Request` subclass can throw.
  */
 function membersOf(init: RequestInit | undefined): RequestInit {
   const members: Record<PropertyKey, unknown> = {}
@@ -3721,18 +3721,30 @@ function membersOf(init: RequestInit | undefined): RequestInit {
   for (
     let object: object | null = init;
     object && object !== Object.prototype && !visited.has(object);
-    object = Object.getPrototypeOf(object)
+    object = prototypeOf(object)
   ) {
     visited.add(object)
     for (const key of Reflect.ownKeys(object)) {
       if (key === 'constructor' || read.has(key)) continue
       const descriptor = Reflect.getOwnPropertyDescriptor(object, key)
+      // A spread reads each own enumerable member of `init`, a getter too.
+      if (object === init && descriptor?.enumerable)
+        copy(key, (init as Record<PropertyKey, unknown>)[key])
       // A nearer accessor shadows a data member of a farther prototype.
-      if (!descriptor || !('value' in descriptor)) read.add(key)
+      else if (!descriptor || !('value' in descriptor)) read.add(key)
       else copy(key, descriptor.value)
     }
   }
   return members
+}
+
+/** Returns the prototype of `object`, or `null` when a proxy refuses to give it. */
+function prototypeOf(object: object): object | null {
+  try {
+    return Object.getPrototypeOf(object)
+  } catch {
+    return null
+  }
 }
 
 /**

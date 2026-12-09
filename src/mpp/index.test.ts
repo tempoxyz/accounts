@@ -573,6 +573,80 @@ describe('mpp', () => {
     `)
   })
 
+  test('copies an own getter of `init` for an option of the runtime', async () => {
+    const endpoint = server()
+    const dispatchers: unknown[] = []
+    const fetch = instance({
+      fetch: ((input, init) => {
+        dispatchers.push(
+          (init as { dispatcher?: unknown } | undefined)?.dispatcher,
+        )
+        return endpoint.fetch(input, init)
+      }) as typeof globalThis.fetch,
+    }).mpp({ session: session({ expiry: 3600 }) }).fetch
+    const init = {
+      get dispatcher() {
+        return 'dispatcher'
+      },
+    }
+
+    await fetch('http://mpp.test/proof', init as RequestInit)
+
+    expect(dispatchers).toMatchInlineSnapshot(`
+      [
+        "dispatcher",
+        "dispatcher",
+        "dispatcher",
+        "dispatcher",
+      ]
+    `)
+  })
+
+  test('sends a request of an `init` that refuses to give its prototype', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = new Proxy<RequestInit>(
+      { body: 'hello', method: 'POST' },
+      {
+        getPrototypeOf() {
+          throw new Error('prototype is refused')
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(
+      await Promise.all(
+        endpoint.requests.map(async (request) => [
+          request.method,
+          await request.text(),
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+      ]
+    `)
+  })
+
   test('copies an own `__proto__` of `init` as a member', async () => {
     const endpoint = server()
     const members: unknown[] = []
