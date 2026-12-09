@@ -10,7 +10,8 @@ import type * as Plugin from '../Plugin.js'
  * authorizations that the page starts as it renders, such as a restore at mount, already run.
  */
 export async function rendered() {
-  if (document.readyState !== 'complete')
+  // Outside a page, such as in a worker, the load already ended.
+  if (typeof document !== 'undefined' && document.readyState !== 'complete')
     await new Promise((resolve) =>
       window.addEventListener('load', resolve, { once: true }),
     )
@@ -25,26 +26,15 @@ export async function rendered() {
  */
 export async function settled(
   session: Pick<Plugin.Context['session'], 'reads' | 'settled'>,
-  options: settled.Options = {},
 ) {
-  const { rendered: rendered_ = rendered, tick = idle } = options
-  await rendered_()
+  await rendered()
   while (true) {
     const read = await session.reads()
     const authorized = await session.settled()
     if (!read && !authorized) return
     // The page starts its next read or authorization after the last one ends, such as on its
     // next task, so the wait checks again at the next idle main thread.
-    await tick()
-  }
-}
-
-export declare namespace settled {
-  type Options = {
-    /** Resolves once the page rendered. Defaults to {@link rendered}. */
-    rendered?: (() => Promise<void>) | undefined
-    /** Resolves at the next idle main thread. Defaults to an idle callback within 1 second. */
-    tick?: (() => Promise<void>) | undefined
+    await idle()
   }
 }
 

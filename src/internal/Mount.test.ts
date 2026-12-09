@@ -1,88 +1,70 @@
 /**
- * Runs the wait of the dialog's preload for the page's mount against a session whose reads and
- * authorizations the test starts and ends.
+ * Runs the wait of the dialog's preload for the page's mount against a session, outside a page,
+ * where the load already ended and the idle main thread is the next task.
  * @module
  */
+import * as Store from '../Store.js'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Mount from './Mount.js'
+import { create } from './Session.js'
 
 describe('settled', () => {
-  test('resolves after the page rendered, without a read or an authorization', async () => {
-    const events: string[] = []
-    const record = <value>(event: string, value: value) => {
-      events.push(event)
-      return Promise.resolve(value)
-    }
+  /** Returns a session on a store of its own. */
+  const session = () =>
+    create({
+      chainId: () => 42431,
+      enabled: true,
+      name: 'tempo-id:session',
+      signOut: () => Promise.resolve(),
+      store: Store.memory(),
+    })
 
-    await Mount.settled(
-      {
-        reads: () => record('reads', false),
-        settled: () => record('settled', false),
-      },
-      {
-        rendered: () => record('rendered', undefined),
-        tick: () => record('tick', undefined),
-      },
+  /** Returns a promise with the function that resolves it. */
+  const deferred = () => {
+    let resolve = () => {}
+    const promise = new Promise<void>((resolve_) => {
+      resolve = resolve_
+    })
+    return { promise, resolve }
+  }
+
+  test('resolves without a read or an authorization', async () => {
+    await expect(Mount.settled(session())).resolves.toMatchInlineSnapshot(
+      `undefined`,
     )
-
-    expect(events).toMatchInlineSnapshot(`
-      [
-        "rendered",
-        "reads",
-        "settled",
-      ]
-    `)
   })
 
   test('waits for an authorization that the page starts after its first read ends', async () => {
-    // The page's first `session.get` runs at the idle main thread. At the next task, the page
-    // starts a `session.get` with `reauthorize`, whose authorization runs.
+    const instance = session()
     const events: string[] = []
-    const record = <value>(event: string, value: value) => {
-      events.push(event)
-      return Promise.resolve(value)
-    }
-    let authorizations = 0
-    let reads = 1
-    let ticks = 0
+    const first = deferred()
+    const second = deferred()
+    // The page awaits a first `session.get`, then starts a `session.get` with `reauthorize`,
+    // whose authorization runs.
+    const page = (async () => {
+      await instance.read(() => first.promise)
+      events.push('first')
+      await instance.read(() => instance.authorize(() => second.promise))
+      events.push('second')
+    })()
 
-    await Mount.settled(
-      {
-        reads() {
-          const read = reads > 0
-          reads = 0
-          return record(`reads ${read}`, read)
-        },
-        settled() {
-          const authorized = authorizations > 0
-          authorizations = 0
-          return record(`settled ${authorized}`, authorized)
-        },
-      },
-      {
-        rendered: () => record('rendered', undefined),
-        tick() {
-          ticks++
-          if (ticks === 1) {
-            authorizations = 1
-            reads = 1
-          }
-          return record('tick', undefined)
-        },
-      },
-    )
+    const settled = Mount.settled(instance).then(() => {
+      events.push('settled')
+    })
+    // The idle main thread comes while the first read still waits for the store.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    first.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    events.push('authorizing')
+    second.resolve()
+    await Promise.all([page, settled])
 
     expect(events).toMatchInlineSnapshot(`
       [
-        "rendered",
-        "reads true",
-        "settled false",
-        "tick",
-        "reads true",
-        "settled true",
-        "tick",
-        "reads false",
-        "settled false",
+        "first",
+        "authorizing",
+        "second",
+        "settled",
       ]
     `)
   })
