@@ -333,9 +333,10 @@ const turnOf = Symbol('turn')
 const limitSpent = Symbol('limitSpent')
 
 /**
- * The blocks before the latest one whose logs a charge reads for another transaction's registration
- * of its access key. That registration lands during the charge, after the fill found no
- * registration, so the window spans minutes beyond the charge's 25 second validity.
+ * The number of blocks, up to the latest one, whose logs a charge reads for another transaction's
+ * registration of its access key. That registration lands during the charge, after the fill found
+ * no registration, so the window spans minutes beyond the charge's 25 second validity. A provider
+ * that caps a log read at 1,000 blocks takes the range.
  */
 const registrationBlocks = 1_000n
 
@@ -2945,12 +2946,11 @@ function create(options: {
     const receipt: Inclusion = {
       read() {
         pending ??= getTransactionReceipt(client, { hash: signed.hash }).then(
-          (value) => (receipt.settled = { receipt: value }),
-          (error: unknown) => (receipt.settled = { error }),
+          (value) => ({ receipt: value }),
+          (error: unknown) => ({ error }),
         )
         return pending
       },
-      settled: undefined,
     }
     return receipt
   }
@@ -2969,42 +2969,42 @@ function create(options: {
 
     const client = getClient({ chainId })
     const { accessKeyAddress } = keyed
-    const registered = await Actions.accessKey
-      .getMetadata(client, {
-        accessKey: accessKeyAddress,
-        account: keyed.address,
-      })
-      .then(
-        (metadata) =>
-          !metadata.isRevoked &&
-          Address.isEqual(metadata.address, accessKeyAddress),
-        () => false,
-      )
-    if (!registered) return false
+    // The height starts the log read only, so it runs beside the registration read. Viem's cached
+    // height can be below the registration's block, so the read skips the cache.
+    const [registered, latest] = await Promise.all([
+      Actions.accessKey
+        .getMetadata(client, {
+          accessKey: accessKeyAddress,
+          account: keyed.address,
+        })
+        .then(
+          (metadata) =>
+            !metadata.isRevoked &&
+            Address.isEqual(metadata.address, accessKeyAddress),
+          () => false,
+        ),
+      getBlockNumber(client, { cacheTime: 0 }).catch(() => undefined),
+    ])
+    if (!registered || latest === undefined) return false
     // A missing receipt proves nothing, since the receipt read can reach a node behind the one of
     // the registration read. A log of the registration names its transaction on any node. Once the
     // chain holds the access key, a transaction that attaches its key authorization never lands.
-    const other = await getBlockNumber(client)
-      .then((latest) =>
-        getContractEvents(client, {
-          abi: Abis.accountKeychain,
-          address: Addresses.accountKeychain,
-          args: { account: keyed.address, publicKey: accessKeyAddress },
-          eventName: 'KeyAuthorized',
-          fromBlock:
-            latest > registrationBlocks ? latest - registrationBlocks : 0n,
-          toBlock: latest,
-        }),
-      )
-      .then(
-        (logs) =>
-          logs.some(
-            (log) =>
-              !!log.transactionHash &&
-              log.transactionHash.toLowerCase() !== signed.hash.toLowerCase(),
-          ),
-        () => false,
-      )
+    // The log read names no upper block, so its node reads up to its own latest block, and a lower
+    // height of another node drops no registration.
+    const logs = await getContractEvents(client, {
+      abi: Abis.accountKeychain,
+      address: Addresses.accountKeychain,
+      args: { account: keyed.address, publicKey: accessKeyAddress },
+      eventName: 'KeyAuthorized',
+      fromBlock:
+        latest >= registrationBlocks ? latest - registrationBlocks + 1n : 0n,
+    }).catch(() => undefined)
+    // A node can answer a malformed log, which proves nothing.
+    const other = logs?.some(
+      (log) =>
+        typeof log.transactionHash === 'string' &&
+        log.transactionHash.toLowerCase() !== signed.hash.toLowerCase(),
+    )
     if (!other) return false
     landed(signed.serialized, () => Promise.resolve(true))
     return true
@@ -3014,9 +3014,8 @@ function create(options: {
    * Returns {@link LimitError} for a charge whose transaction landed and reverted since the limit
    * that remains no longer covers it, such as after a concurrent charge of the same access key
    * spent the limit between the fill and the broadcast. Only a failed response reads the receipt and
-   * the limit, in parallel. A successful receipt reads no limit. Returns `undefined` for a
-   * transaction that succeeded or that the chain holds no receipt of, for another credential, and
-   * after a failed read.
+   * the limit, in parallel. Returns `undefined` for a transaction that succeeded or that the chain
+   * holds no receipt of, for another credential, and after a failed read.
    */
   async function reverted(
     receipt: Inclusion,
@@ -3024,7 +3023,6 @@ function create(options: {
   ) {
     // Without signed limits, the access key spends any amount, so a revert is not of a limit.
     if (!keyed || !charge || !limits) return undefined
-    if (receipt.settled && !failed(receipt.settled)) return undefined
     const client = getClient({ chainId })
     const [settled, read] = await Promise.all([
       receipt.read(),
@@ -3420,8 +3418,6 @@ function create(options: {
 type Inclusion = {
   /** Reads the receipt, once. A later call returns the same read. */
   read: () => Promise<Inclusion.Settled>
-  /** The settled read. Absent before the read settles. */
-  settled: Inclusion.Settled | undefined
 }
 
 declare namespace Inclusion {

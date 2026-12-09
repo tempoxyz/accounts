@@ -3165,6 +3165,12 @@ describe('mpp', () => {
         "credentials": [
           true,
         ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c19",
+            "toBlock": undefined,
+          },
+        ],
         "status": 500,
       }
     `)
@@ -3179,7 +3185,52 @@ describe('mpp', () => {
           true,
           false,
         ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c19",
+            "toBlock": undefined,
+          },
+        ],
         "status": 200,
+      }
+    `)
+  })
+
+  test('sends a charge once more without the key authorization once another transaction registered its access key in a block above the height that the payer read', async () => {
+    const result = await registration({ lag: true, other: true })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+          false,
+        ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c17",
+            "toBlock": undefined,
+          },
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test("returns the endpoint's failure once the node answers a registration log whose transaction hash is no string", async () => {
+    const result = await registration({ malformed: true, other: true })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          true,
+        ],
+        "ranges": [
+          {
+            "fromBlock": "0x1c19",
+            "toBlock": undefined,
+          },
+        ],
+        "status": 500,
       }
     `)
   })
@@ -3591,9 +3642,16 @@ function session(options: {
  * Runs one `fetch` of an access key that the chain does not hold, against an endpoint that answers
  * 500 to its first credential. The chain registers the access key through the first credential's
  * transaction, or with `options.other` through another transaction before it, which refuses the
- * first credential's. The node finds no receipt of any transaction.
+ * first credential's. The node finds no receipt of any transaction. Its log read takes the range
+ * that the request names, up to its latest block where the request names none.
  */
-async function registration(options: { other: boolean }) {
+async function registration(options: {
+  /** Whether the height read reaches a node behind the block of the registration. */
+  lag?: boolean | undefined
+  /** Whether each registration log names a number as its transaction hash. */
+  malformed?: boolean | undefined
+  other: boolean
+}) {
   const token = '0x20c0000000000000000000000000000000000000'
   const owner = Secp256k1.randomPrivateKey()
   const fixed = session({
@@ -3605,13 +3663,22 @@ async function registration(options: { other: boolean }) {
   const accessKey = fixed.accessKey!.keyAuthorization.keyId as Address.Address
   // The hashes of the transactions that registered the access key.
   const registrations: Hex.Hex[] = options.other ? [`0x${'22'.repeat(32)}`] : []
+  // The latest block of the log read's node, and the block of each registration, which lands just
+  // below it.
+  const head = 0x2000n
+  // The range of each log read.
+  const ranges: {
+    fromBlock?: string | undefined
+    toBlock?: string | undefined
+  }[] = []
   const transport = custom(
     {
       // oxlint-disable-next-line typescript/require-await
       async request(args: { method: string; params?: unknown }) {
         const [first] = (args.params ?? []) as [Record<string, unknown>]
         if (args.method === 'eth_chainId') return '0xa5bf'
-        if (args.method === 'eth_blockNumber') return '0x100'
+        if (args.method === 'eth_blockNumber')
+          return `0x${(options.lag ? head - 2n : head).toString(16)}`
         if (args.method === 'eth_fillTransaction')
           return {
             tx: {
@@ -3639,11 +3706,19 @@ async function registration(options: { other: boolean }) {
         }
         // The node is behind the one of the registration read, so it holds no receipt.
         if (args.method === 'eth_getTransactionReceipt') return null
-        if (args.method === 'eth_getLogs')
+        if (args.method === 'eth_getLogs') {
+          const { fromBlock, toBlock } = first as {
+            fromBlock?: Hex.Hex | undefined
+            toBlock?: Hex.Hex | undefined
+          }
+          ranges.push({ fromBlock, toBlock })
+          const block = head - 1n
+          if (block < BigInt(fromBlock ?? 0) || block > BigInt(toBlock ?? head))
+            return []
           return registrations.map((transactionHash, index) => ({
             address: Addresses.accountKeychain,
             blockHash: `0x${'11'.repeat(32)}`,
-            blockNumber: '0xff',
+            blockNumber: `0x${block.toString(16)}`,
             data: encodeAbiParameters(
               [{ type: 'uint8' }, { type: 'uint64' }],
               [0, BigInt(Math.floor(Date.now() / 1000) + 3600)],
@@ -3655,9 +3730,10 @@ async function registration(options: { other: boolean }) {
               args: { account, publicKey: accessKey },
               eventName: 'KeyAuthorized',
             }),
-            transactionHash,
+            transactionHash: options.malformed ? 1 : transactionHash,
             transactionIndex: '0x0',
           }))
+        }
         throw new Error(`The node does not answer ${args.method}.`)
       },
     },
@@ -3706,6 +3782,11 @@ async function registration(options: { other: boolean }) {
   const response = await accounts
     .mpp({ session: fixed })
     .fetch('http://mpp.test/paid')
+    .catch((error: unknown) => error)
 
-  return { credentials, status: response.status }
+  return {
+    credentials,
+    ranges,
+    status: response instanceof Response ? response.status : response,
+  }
 }
