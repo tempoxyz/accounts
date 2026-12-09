@@ -326,10 +326,13 @@ test.describe('wagmi', () => {
         await expect(status(other)).toHaveText('disconnected')
         await Playwright.uncovered(page)
         await Playwright.uncovered(other)
-        // Tempo ID refuses each renewal with `webauthn_required`, which the browser logs.
-        const logged = errors.splice(0)
-        expect(logged.length).toBeGreaterThan(0)
-        expect(new Set(logged)).toEqual(new Set([Web.consoleErrors[403]]))
+        // Tempo ID refuses each renewal with `webauthn_required`, which the browser logs. The tabs
+        // share one renewal, so the refusal logs in this tab or in the other, which no fixture reads.
+        expect(
+          errors
+            .splice(0)
+            .filter((logged) => logged !== Web.consoleErrors[403]),
+        ).toEqual([])
         await capture('disconnected', page)
         await capture('disconnected in the other tab', other)
       })
