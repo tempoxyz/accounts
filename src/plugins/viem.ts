@@ -3408,19 +3408,26 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                           return undefined
                         }
                       })()
+                      // The request is read before the send, so a change to it during the wait drops
+                      // no other access key.
+                      const { accessKey } = parameters
+                      const chain =
+                        parameters.chain === null
+                          ? null
+                          : (parameters.chain ?? client.chain)
                       const result =
                         await client.accessKey.revokeSync(parameters)
                       // With `chain: null`, `account: null`, or a JSON-RPC account, the wallet picks
                       // the chain or the account at the send, so the session stays as it is.
                       if (
-                        parameters.chain !== null &&
+                        chain !== null &&
                         address !== undefined &&
                         result.receipt.status === 'success'
                       )
                         await drop({
-                          accessKey: parameters.accessKey,
+                          accessKey,
                           account: address,
-                          chainId: (parameters.chain ?? client.chain).id,
+                          chainId: chain.id,
                           // The revocation landed, so a failed write of the session returns the
                           // receipt still. The material that stays signs nothing on the chain.
                         }).catch(() => undefined)

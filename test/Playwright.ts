@@ -199,10 +199,10 @@ export declare namespace approve {
  */
 export function authenticators(context: BrowserContext) {
   const entries = new Map<Page, Promise<authenticators.Entry>>()
+  const known = new Map<string, authenticators.Credential>()
 
   /** Adds the authenticator of `page`, with the passkeys of the others. */
   async function attach(page: Page): Promise<authenticators.Entry> {
-    const others = [...entries.values()]
     const session = await context.newCDPSession(page)
     await session.send('WebAuthn.enable')
     const { authenticatorId } = await session.send(
@@ -218,32 +218,20 @@ export function authenticators(context: BrowserContext) {
         },
       },
     )
-    const copied = new Set<string>()
-    for (const pending of others) {
-      // A popup can close before its authenticator attaches.
-      const from = await pending.catch(() => undefined)
-      if (!from) continue
-      const { credentials } = await from.session
-        .send('WebAuthn.getCredentials', {
-          authenticatorId: from.authenticatorId,
-        })
-        // The page of a closed popup answers nothing.
-        .catch(() => ({ credentials: [] }))
-      for (const credential of credentials) {
-        if (copied.has(credential.credentialId)) continue
-        copied.add(credential.credentialId)
-        await session.send('WebAuthn.addCredential', {
-          authenticatorId,
-          credential,
-        })
-      }
-    }
+    // Each passkey that a page of the context created, since its page can close or lose its
+    // authenticator, such as a popup that ends its sign-in.
+    for (const credential of known.values())
+      await session.send('WebAuthn.addCredential', {
+        authenticatorId,
+        credential: credential as never,
+      })
     for (const event of [
       'WebAuthn.credentialAdded',
       'WebAuthn.credentialAsserted',
     ] as const)
       session.on(event, (params) => {
         const { credential } = params
+        known.set(credential.credentialId, credential)
         // Copies the passkey into the authenticator of each other page. A page can close during
         // the copy, such as a popup that ends its sign-in.
         ;(async () => {
@@ -307,6 +295,8 @@ export function authenticators(context: BrowserContext) {
 }
 
 export declare namespace authenticators {
+  /** A passkey of a virtual authenticator, as CDP's `WebAuthn` domain describes it. */
+  type Credential = { credentialId: string }
   /** The authenticator of a page, and the CDP session that drives it. */
   type Entry = {
     /** The ID of the virtual authenticator. */

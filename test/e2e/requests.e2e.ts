@@ -300,8 +300,6 @@ test.describe('requests', () => {
         await capture('challenge', window)
         const closing = window.waitForEvent('close')
         await Playwright.signIn(window, { code, email })
-        // A new user's approval creates the account.
-        await Playwright.approve(window)
         await closing
 
         expect(
@@ -447,8 +445,6 @@ test.describe('requests', () => {
         ])
         await capture('challenge')
         await Playwright.signIn(page, { code, email })
-        // A new user's approval creates the account.
-        await Playwright.approve(page)
         await page.waitForURL(`${Apps.web.url}${Apps.web.paths.redirect}`)
 
         await expect(page.locator('#status')).toHaveText('signedIn')
@@ -631,7 +627,9 @@ test.describe('requests', () => {
         })
 
       await test.step('returns a session with the signature, with no page of Tempo ID', async () => {
-        const session = await Playwright.run(page, { name: 'Authorize' })
+        const session = await Playwright.run(page, {
+          name: 'Authorize with the passkey',
+        })
 
         expect(session).toMatchObject({
           state: 'fulfilled',
@@ -685,7 +683,9 @@ test.describe('requests', () => {
       })
 
       await test.step('returns a session with an access key that carries the proof', async () => {
-        const session = await Playwright.run(page, { name: 'Authorize' })
+        const session = await Playwright.run(page, {
+          name: 'Authorize with the passkey',
+        })
 
         expect(session).toMatchObject({
           state: 'fulfilled',

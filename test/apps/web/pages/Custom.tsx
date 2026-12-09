@@ -28,6 +28,11 @@ export async function start() {
     actions: {
       Authorize: async () =>
         App.describe(await accounts.authorize(App.request())),
+      // A click runs the ceremony of the passkey that owns the account, on this page.
+      'Authorize with the passkey': async () =>
+        App.describe(
+          await accounts.authorize({ ...App.request(), passkey: true }),
+        ),
       'Passkey available': () => accounts.passkey.available(),
       'Prepare a passkey sign-in': async () => {
         prepared = accounts.passkey.prepare(App.request())
