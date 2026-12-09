@@ -457,6 +457,78 @@ describe('BackendSessions.create', () => {
     `)
   })
 
+  test('ends a session of another app at a logout token with an ended marker when the store refuses its deletion, and sends its refresh token nowhere', async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const memory = Store.memory()
+    const id = 'session_1'
+    // The store refuses the deletion of the session during the end, so the end writes its marker.
+    let refuse = true
+    const store = Store.from({
+      ...memory,
+      removeItem(key) {
+        if (refuse && key === `tempo-id:session:${id}`)
+          return Promise.reject(new Error('Refused deletion.'))
+        return memory.removeItem(key)
+      },
+    })
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      BackendSessions.create(
+        Accounts.create({ clientId, url: `http://127.0.0.1:${port}` }).config,
+        { store },
+      ),
+    )
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    await own!.save({
+      id,
+      session: Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 3_600_000,
+        idToken: [
+          part({ alg: 'RS256' }),
+          part({ sid: 'sid_1' }),
+          'signature',
+        ].join('.'),
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    })
+
+    const ended = await other!
+      .end({ id, issuedAt: Date.now(), revoke: false, sid: 'sid_1' })
+      .catch((error: unknown) => (error as Error).message)
+    refuse = false
+    const stored = await memory.getItem(`tempo-id:session:${id}`)
+
+    expect({
+      ended,
+      read: await own!.get({ id }),
+      requests,
+      stored,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": "Refused deletion.",
+        "read": undefined,
+        "requests": [],
+        "stored": {
+          "expiresAt": 0,
+        },
+      }
+    `)
+  })
+
   test('reads a SIWE session of an earlier release at each client ID, also with a `clientId` that the app added', async () => {
     const store = Store.memory()
     const [own, other] = [

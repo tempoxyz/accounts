@@ -775,10 +775,13 @@ export function create(
             issuedAfter(issuedAt(stored.accessToken), options.issuedAt)
           )
             return
+          // A session that holds a refresh token stays redeemable until it is gone, so a failed
+          // deletion writes an ended marker in its place, also for a session of another app.
+          const refreshable = refreshTokenOf(stored)
           // Tempo ID issued the refresh token of another app's session to that app, so only its own
           // instance revokes it, and this one sends it nowhere.
           const refreshToken =
-            stored && owns(owner, stored) ? refreshTokenOf(stored) : undefined
+            stored && owns(owner, stored) ? refreshable : undefined
           // A session that Tempo ID ended holds a revoked refresh token, whose revocation reads as reuse.
           const storedIssuedAt =
             stored && 'accessToken' in stored
@@ -838,7 +841,7 @@ export function create(
           await store
             .removeItem(sessionKey(id))
             .catch(async (error: unknown) => {
-              if (refreshToken) {
+              if (refreshable) {
                 const written = await store
                   .setItem(
                     sessionKey(id),
@@ -849,7 +852,7 @@ export function create(
                     () => true,
                     () => false,
                   )
-                if (!written) revoked.add(refreshToken)
+                if (!written && refreshToken) revoked.add(refreshToken)
               }
               throw error
             })
