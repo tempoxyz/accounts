@@ -2070,10 +2070,11 @@ export declare namespace from {
  * @throws {Error} For a plugin whose `id` is a member of every instance: `account`, `authorize`,
  *   `chain`, `config`, `connection`, `connections`, `handler`, `session`, `signOut`, or
  *   `switchChain`.
+ * @throws {Error} For a `handler.basePath` that does not start with `/`, or changes when a URL
+ *   parses it.
  * @throws {Error} With `connections.metadata`, for `clientAssertion`, `clientId`, or
  *   `clientSecret`, for a `connections.resource` with a query or a fragment, and for a `basePath`
- *   that does not start with `/`, changes when a URL parses it, or sits inside
- *   `/.well-known/oauth-protected-resource`.
+ *   that sits inside `/.well-known/oauth-protected-resource`.
  * @throws {Error} For `handler.relay` without the `relay` plugin in `plugins`.
  *
  * @example
@@ -2143,6 +2144,18 @@ export function create<
     throw new TypeError(
       "Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as `dpop({ store: Store.file() })` for a `cli:` client ID.",
     )
+  // The router compares each request's parsed `pathname` with paths that join `basePath` as text.
+  // A `basePath` without a leading `/` would join the host. A `basePath` that parsing changes,
+  // such as one with a `..` segment, would match no request.
+  const base = (handlerOptions.basePath ?? Handler.basePath).replace(/\/+$/, '')
+  if (base && !base.startsWith('/'))
+    throw new Error(
+      `Invalid \`handler.basePath\`: ${base} does not start with /. Use a \`basePath\` that starts with /, such as /api.`,
+    )
+  if (new URL(`http://localhost${base}/`).pathname !== `${base}/`)
+    throw new Error(
+      `Invalid \`handler.basePath\`: ${base} changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.`,
+    )
   // An API that Tempo ID discovers authenticates as the app of the document that the handler
   // serves, with the document's key. The signer loads at its first call, so a page's bundle holds
   // no signing code.
@@ -2160,27 +2173,10 @@ export function create<
         `Invalid \`connections.resource\`: ${connectionsOptions.resource} holds a query or a fragment, which Tempo ID discovers no resource with. Remove them.`,
       )
     const resource = new URL(connectionsOptions.resource)
-    // The paths join the origin as text, so a `basePath` without a leading `/` would join the
-    // host. A `basePath` inside the metadata's path would share a path with the metadata.
-    const base = (handlerOptions.basePath ?? Handler.basePath).replace(
-      /\/+$/,
-      '',
-    )
-    if (
-      (base && !base.startsWith('/')) ||
-      `${base}/`.startsWith('/.well-known/oauth-protected-resource/')
-    )
+    // A `basePath` inside the metadata's path would share a path with the metadata.
+    if (`${base}/`.startsWith('/.well-known/oauth-protected-resource/'))
       throw new Error(
-        `Invalid \`handler.basePath\`: ${base} does not start with /, or sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.`,
-      )
-    // The metadata and the router key each path by its parsed `pathname`, so a `basePath` that
-    // parsing changes, such as one with a `..` segment, would place the client ID at another path.
-    if (
-      new URL(`${resource.origin}${base}/client.json`).pathname !==
-      `${base}/client.json`
-    )
-      throw new Error(
-        `Invalid \`handler.basePath\`: ${base} changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.`,
+        `Invalid \`handler.basePath\`: ${base} sits inside /.well-known/oauth-protected-resource, where the handler serves the resource's metadata. Use another \`basePath\`, such as /api.`,
       )
     merged.clientId = `${resource.origin}${base}/client.json`
     // Tempo ID accepts only its issuer as the audience, so an instance that reaches it at another

@@ -3053,6 +3053,45 @@ describe('create', () => {
     expect(response.status).toMatchInlineSnapshot(`405`)
   })
 
+  test('throws for a `handler.basePath` without `connections.metadata` that does not start with / or that URL parsing changes, whose routes would match no request', () => {
+    const results = [
+      '',
+      '/accounts/',
+      '//accounts',
+      'accounts',
+      '/api/../accounts',
+      '/api/%2e%2e/accounts',
+      '/./accounts',
+      '/api\\accounts',
+      '/my accounts',
+    ].map((basePath) => {
+      try {
+        Accounts.create({
+          clientId: 'https://app.example',
+          handler: { basePath },
+          store: false,
+        })
+        return 'created'
+      } catch (error) {
+        return (error as Error).message
+      }
+    })
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "created",
+        "created",
+        "created",
+        "Invalid \`handler.basePath\`: accounts does not start with /. Use a \`basePath\` that starts with /, such as /api.",
+        "Invalid \`handler.basePath\`: /api/../accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api/%2e%2e/accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /./accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api\\accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /my accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+      ]
+    `)
+  })
+
   test('throws ChainNameInvalidError for a `chain` that names no chain, such as an environment variable', () => {
     const errors = ['localnet', '1337', 'Testnet'].map((chain) => {
       try {
