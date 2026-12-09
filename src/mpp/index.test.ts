@@ -376,7 +376,7 @@ describe('mpp', () => {
   )
 
   test.each(['fixed', 'stored'] as const)(
-    'sends the inherited method and body of `init` of a payer of a %s session',
+    'sends the inherited members of `init` of a payer of a %s session',
     async (payer) => {
       const store = Store.memory()
       await store.setItem(name, {
@@ -384,44 +384,64 @@ describe('mpp', () => {
         version: 0,
       })
       const endpoint = server()
-      const accounts = instance({ fetch: endpoint.fetch, store })
+      // A runtime's `fetch` reads its own options of `init`, such as undici's `dispatcher`.
+      const dispatchers: unknown[] = []
+      const accounts = instance({
+        fetch: ((input, init) => {
+          dispatchers.push(
+            (init as { dispatcher?: unknown } | undefined)?.dispatcher,
+          )
+          return endpoint.fetch(input, init)
+        }) as typeof globalThis.fetch,
+        store,
+      })
       const fetch =
         payer === 'fixed'
           ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
           : accounts.fetch
       const init: RequestInit = Object.create({
         body: 'hello',
+        dispatcher: 'dispatcher',
         method: 'POST',
       })
 
       await fetch('http://mpp.test/proof', init)
 
-      expect(
-        await Promise.all(
+      expect({
+        dispatchers,
+        requests: await Promise.all(
           endpoint.requests.map(async (request) => ({
             body: await request.text(),
             method: request.method,
           })),
         ),
-      ).toMatchInlineSnapshot(`
-        [
-          {
-            "body": "hello",
-            "method": "POST",
-          },
-          {
-            "body": "hello",
-            "method": "POST",
-          },
-          {
-            "body": "hello",
-            "method": "POST",
-          },
-          {
-            "body": "hello",
-            "method": "POST",
-          },
-        ]
+      }).toMatchInlineSnapshot(`
+        {
+          "dispatchers": [
+            "dispatcher",
+            "dispatcher",
+            "dispatcher",
+            "dispatcher",
+          ],
+          "requests": [
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+          ],
+        }
       `)
     },
   )

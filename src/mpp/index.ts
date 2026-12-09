@@ -3671,37 +3671,26 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   return !(input instanceof Request && input.body instanceof ReadableStream)
 }
 
-/** The members of a `RequestInit` that `Request` reads. */
-const initMembers = [
-  'body',
-  'cache',
-  'credentials',
-  'duplex',
-  'headers',
-  'integrity',
-  'keepalive',
-  'method',
-  'mode',
-  'priority',
-  'redirect',
-  'referrer',
-  'referrerPolicy',
-  'signal',
-  'window',
-] as const
-
 /**
- * Returns the members of `init` that `Request` reads, for a copy of it. A spread drops inherited and
- * non-enumerable members, such as the `method` and `body` of the request, or a refusal of a payment
- * method in `Accept-Payment` of its `headers`.
+ * Returns every member of `init` that a read of it finds, own or inherited, enumerable or not, for a
+ * copy of it. A spread drops inherited and non-enumerable members, such as the `method` and `body`
+ * of the request, a refusal of a payment method in `Accept-Payment` of its `headers`, or an option
+ * of the runtime's `fetch`, such as `dispatcher` or `cf`.
  */
 function membersOf(init: RequestInit | undefined): RequestInit {
   const members: Record<string, unknown> = {}
   if (!init) return members
-  for (const member of initMembers) {
-    const value = (init as Record<string, unknown>)[member]
-    if (value !== undefined) members[member] = value
-  }
+  for (
+    let object: object | null = init;
+    object && object !== Object.prototype;
+    object = Object.getPrototypeOf(object)
+  )
+    for (const member of Object.getOwnPropertyNames(object)) {
+      if (member === 'constructor' || member in members) continue
+      // A getter reads with `init` as its receiver, as `Request` reads it.
+      const value = (init as Record<string, unknown>)[member]
+      if (value !== undefined) members[member] = value
+    }
   return members
 }
 
