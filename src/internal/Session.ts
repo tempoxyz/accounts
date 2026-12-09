@@ -1623,9 +1623,10 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Revokes the refresh token of `session`, a sign-in's whose save the store refused, under the
-   * lock, unless a logout since `started`, the commit that received it, can have revoked it, or a
-   * context revoked it. It ends no Tempo ID session. A revocation without an answer enters the
+   * Revokes the refresh token of `session`, a sign-in's whose save the store refused or that a
+   * caller discards, under the lock, unless a logout since `started`, the commit that received it,
+   * can have revoked it, another context's logout runs, or a context revoked it. It ends no Tempo ID
+   * session. A revocation without an answer enters the
    * unanswered entry, or the instance's retained tokens when the store refuses the entry, so the
    * next sign-out sends it again.
    */
@@ -1655,7 +1656,15 @@ export function create(options: create.Options): create.ReturnType {
           // A logout ended the Tempo ID session that issued the token, and a second revocation of
           // the token counts as a reuse.
           if (restored) return true
-          const digests = await revoked.read()
+          const [digests, logout] = await Promise.all([
+            revoked.read(),
+            (async () => store?.getItem(`${name}:signed-out:logout`))().catch(
+              () => undefined,
+            ),
+          ])
+          // The mark of a logout in progress, such as another tab's, which started before this
+          // instance heard of it, shows a logout that ends the Tempo ID session that issued the token.
+          if (typeof logout === 'string') return true
           if (revoked.has(digests, session)) return true
           // No store holds the token, so a revocation without an answer keeps it for the next
           // sign-out.
@@ -2982,7 +2991,9 @@ export function create(options: create.Options): create.ReturnType {
       }
     },
     discard(session) {
-      void revokeExpired(session, { unsaved: true })
+      // A logout since the call can have ended the token, and a second revocation counts as a reuse.
+      if (actor) void revokeUnsaved(session, context())
+      else void revokeExpired(session, { unsaved: true })
     },
     async ended() {
       if (!actor || !context().signingOut) return false
@@ -3761,8 +3772,10 @@ export declare namespace create {
     delegate: <value>(fn: () => Promise<value>) => Promise<value>
     /**
      * Revokes the refresh token of `session`, which no change saved, such as a renewal that a retry
-     * discards, beside the caller. It ends no Tempo ID session. A revocation without an answer enters
-     * the unanswered entry, so the next sign-out sends it again.
+     * discards, beside the caller. It ends no Tempo ID session. It waits for a sign-out with
+     * `everywhere` of the instance, and sends nothing during another context's logout, or after a
+     * logout since the call, which ends the token. A revocation without an answer enters the
+     * unanswered entry, so the next sign-out sends it again.
      */
     discard: (session: Session.Any) => void
     /**
@@ -5619,6 +5632,7 @@ export namespace machines {
    * | Since the restore started                                 | Result      |
    * | --------------------------------------------------------- | ----------- |
    * | Another tab's logout started, whatever its outcome        | `true`      |
+   * | Another tab's logout ended, also one that started before  | `true`      |
    * | A logout of this instance succeeded                       | `true`      |
    * | A logout of this instance has an unknown outcome          | `true`      |
    * | A sign-out with `everywhere` of this instance runs now    | `undefined` |
@@ -5629,6 +5643,7 @@ export namespace machines {
   ): machines.restored.ReturnType {
     const { current, started } = options
     if (current.logouts.remote !== started.logouts.remote) return true
+    if (current.logouts.ended !== started.logouts.ended) return true
     if (current.logouts.succeeded !== started.logouts.succeeded) return true
     if (current.logouts.unknown !== started.logouts.unknown) return true
     if (current.logouts.running > 0) return undefined

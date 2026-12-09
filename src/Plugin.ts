@@ -240,8 +240,10 @@ export type Context = {
     change: (options?: ChangeOptions) => Change
     /**
      * Revokes the refresh token of `session`, which no change saved, such as a renewal that a retry
-     * discards, beside the caller. It ends no Tempo ID session. A revocation without an answer
-     * enters the store's unanswered entry, so the next sign-out sends it again.
+     * discards, beside the caller. It ends no Tempo ID session. It waits for a sign-out with
+     * `everywhere` of the instance, and sends nothing during another instance's logout, or after a
+     * logout since the call, which ends the token. A revocation without an answer enters the
+     * store's unanswered entry, so the next sign-out sends it again.
      */
     discard: (session: Session.Any) => void
     /**

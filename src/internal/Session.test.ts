@@ -2294,6 +2294,32 @@ describe('machines.session', () => {
         { remote: 1, running: 1, started: 2, succeeded: 0, unknown: 0 },
         true,
       ],
+      [
+        "another tab's logout ended",
+        none,
+        {
+          ended: 1,
+          remote: 0,
+          running: 0,
+          started: 0,
+          succeeded: 0,
+          unknown: 0,
+        },
+        true,
+      ],
+      [
+        "another tab's logout that started before ended",
+        { remote: 1, running: 0, started: 1, succeeded: 0, unknown: 0 },
+        {
+          ended: 1,
+          remote: 0,
+          running: 0,
+          started: 1,
+          succeeded: 0,
+          unknown: 0,
+        },
+        true,
+      ],
     ] as const
 
     for (const [name, started, current, expected] of cases)

@@ -91,6 +91,13 @@ export function complete(
     early?.catch(() => undefined)
     // The callback's last `state` is the authorization response's, and names its redirect's entry.
     const state = url.searchParams.getAll('state').at(-1)
+    // Only a silent redirect reads the sign-out mark, beside the code exchange. The tab's ticket or
+    // mark shows a silent redirect before the store's first read. A failed read counts as none.
+    const read = () => (async () => options.signedOut?.())().catch(() => false)
+    const signedOut_early =
+      (ticket?.state === state ? ticket : started)?.silent === true
+        ? read()
+        : undefined
     const entry = await (async () => {
       if (state === undefined) return undefined
       const key = storeKey(state)
@@ -253,6 +260,9 @@ export function complete(
       ours && early ? early : redeem(auth, { pending: stored, url })
     // A failed removal surfaces first, below, so a refused exchange is not unhandled meanwhile.
     exchange.catch(() => undefined)
+    // A redirect of an earlier version, without `silent`, counts as interactive.
+    const signedOut =
+      stored.silent === true ? (signedOut_early ?? read()) : undefined
     // A failed removal fails the sign-in, so the exchange's tokens, which no session will hold, are
     // revoked.
     await removed?.catch(async (error: unknown) => {
@@ -266,9 +276,8 @@ export function complete(
       body,
       pending: stored,
     })) as handleCallback.WithoutAccessKey | Authorization
-    // The mark of a silent redirect lets the `redirect` plugin restore no session after a sign-out.
-    // A redirect of an earlier version, without `silent`, counts as interactive.
-    if (stored.silent === true) SignIn.markSilentResult(authorization)
+    // The mark lets the `redirect` plugin restore no session of a silent redirect after a sign-out.
+    if (await signedOut) SignIn.markSignedOut(authorization)
     return authorization
   })()
   results.set(owner, result)
@@ -282,6 +291,12 @@ export declare namespace complete {
      * to rebuild the app's own access key.
      */
     accessKey?: AccessKey.own.Options | undefined
+    /**
+     * Resolves whether a sign-out followed the sign-in, such as `session.signedOut` of a plugin's
+     * context. Only the callback of a `prompt=none` redirect calls it, beside the code exchange. A
+     * rejection counts as `false`. Absent, no read runs.
+     */
+    signedOut?: (() => Promise<boolean>) | undefined
   }
 
   /**

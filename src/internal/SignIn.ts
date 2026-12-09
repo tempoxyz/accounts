@@ -249,8 +249,8 @@ export function interactive(error: unknown): boolean {
 /** Private property marking an interactive OIDC refusal of a `prompt=none` redirect. */
 const silentRefusalKey = Symbol('tempo-id:silent-refusal')
 
-/** Private property marking the authorization of a `prompt=none` redirect. */
-const silentResultKey = Symbol('tempo-id:silent-result')
+/** Private property marking the authorization of a `prompt=none` redirect that a sign-out followed. */
+const signedOutResultKey = Symbol('tempo-id:signed-out-result')
 
 /** Marks `error` as an interactive refusal of a `prompt=none` redirect. */
 export function markSilent(error: Error): void {
@@ -258,9 +258,9 @@ export function markSilent(error: Error): void {
   Object.defineProperty(error, silentRefusalKey, { value: true })
 }
 
-/** Marks `result` as the authorization of a `prompt=none` redirect. */
-export function markSilentResult(result: object): void {
-  Object.defineProperty(result, silentResultKey, { value: true })
+/** Marks `result` as the authorization of a `prompt=none` redirect that a sign-out followed. */
+export function markSignedOut(result: object): void {
+  Object.defineProperty(result, signedOutResultKey, { value: true })
 }
 
 /** Returns whether `error` is an interactive refusal of a `prompt=none` redirect. */
@@ -272,12 +272,15 @@ export function silentRefusal(error: unknown): boolean {
   )
 }
 
-/** Returns whether `result` is the authorization of a `prompt=none` redirect. */
-export function silentResult(result: unknown): boolean {
+/**
+ * Returns whether `result` is the authorization of a `prompt=none` redirect that a sign-out
+ * followed.
+ */
+export function signedOutResult(result: unknown): boolean {
   return (
     typeof result === 'object' &&
     result !== null &&
-    Reflect.get(result, silentResultKey) === true
+    Reflect.get(result, signedOutResultKey) === true
   )
 }
 

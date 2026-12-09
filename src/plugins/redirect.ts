@@ -6,7 +6,6 @@
 import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
 import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
-import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import type * as Funding from '../internal/Funding.js'
@@ -812,28 +811,24 @@ export function redirect(options: redirect.Options = {}) {
               const completion = (async () => {
                 const change = context.session.change()
                 const config = configOf(context)
-                // Only a callback with a code restores a session. The read of the sign-out mark runs
-                // beside the code exchange, since a silent redirect's session needs it. A sign-out
-                // that starts after the change overtakes the change, and the commit revokes its tokens.
-                const signedOut = params.has('code')
-                  ? context.session.signedOut()
-                  : undefined
                 // A page holds one result for each app and chain, a failure too, which applies once.
+                // Only a silent redirect reads the sign-out mark, beside the code exchange. A sign-out
+                // that starts after the change overtakes the change, and the commit revokes its tokens.
                 const RedirectActions = await import('../actions/redirect.js')
-                const result = await RedirectActions.complete(config).catch(
-                  (error: unknown) => {
-                    if (typeof error === 'object' && error !== null) {
-                      if (applied.has(error)) return undefined
-                      applied.add(error)
-                    }
-                    // The user selected "Continue as guest", which issues no tokens.
-                    if (SignIn.guestSelected(context, error))
-                      return 'guest' as const
-                    // A silent sign-in that found no Tempo ID session restores no session, and no error.
-                    if (SignIn.silentRefusal(error)) return undefined
-                    return change.fail(error)
-                  },
-                )
+                const result = await RedirectActions.complete(config, {
+                  signedOut: () => context.session.signedOut(),
+                }).catch((error: unknown) => {
+                  if (typeof error === 'object' && error !== null) {
+                    if (applied.has(error)) return undefined
+                    applied.add(error)
+                  }
+                  // The user selected "Continue as guest", which issues no tokens.
+                  if (SignIn.guestSelected(context, error))
+                    return 'guest' as const
+                  // A silent sign-in that found no Tempo ID session restores no session, and no error.
+                  if (SignIn.silentRefusal(error)) return undefined
+                  return change.fail(error)
+                })
                 if (result === 'guest') {
                   await SignIn.guest(context, { change })
                   return
@@ -844,12 +839,10 @@ export function redirect(options: redirect.Options = {}) {
                 applied.add(result)
                 // A sign-out without `everywhere` keeps the browser's Tempo ID session, so a silent
                 // redirect that started before it restores no session, as a silent sign-in after it
-                // starts none. No session holds the refresh token, so the restore revokes it.
-                if (SignIn.silentResult(result) && (await signedOut)) {
-                  if (result.refreshToken)
-                    await Api.revoke(config, {
-                      refreshToken: result.refreshToken,
-                    }).catch(() => undefined)
+                // starts none. No session holds the refresh token, so the session revokes it under
+                // the lock, unless a logout can have ended it, and keeps one without an answer.
+                if (SignIn.signedOutResult(result)) {
+                  context.session.discard(SignIn.toSession(result))
                   return
                 }
                 await change.commit(SignIn.toSession(result))
@@ -1046,9 +1039,12 @@ export declare namespace redirect {
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
        * and no error. It requests no access key, and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
-       * loops. After a failed pushed request, it waits a minute. With `open`, a sign-out before it
-       * returns `undefined` without a request. Without `open`, the callback's page restores no
-       * session after a sign-out without `everywhere`, and revokes the refresh token.
+       * loops. After a failed pushed request, it waits a minute.
+       *
+       * With `open`, a sign-out before it returns `undefined` without a request. Without `open`,
+       * the callback's page restores no session after a sign-out without `everywhere`, and revokes
+       * the refresh token. During another tab's sign-out with `everywhere`, it sends no revocation,
+       * since that logout ends the token.
        */
       prompt?: 'none' | undefined
       /**
