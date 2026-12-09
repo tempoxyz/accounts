@@ -1030,8 +1030,13 @@ export declare namespace backend {
          * plugin, `tempo-id:challenge:` or `tempo-id:approval:`. A session ID holds only `A-Z`,
          * `a-z`, `0-9`, `-`, and `_`, so no session's key names the session of an instance that
          * shares the store, whose keys start with `tempo-id:session:[`. A session that an earlier
-         * release stored under another `id` still reads and ends. The store also holds the `viem`
-         * plugin's marks of registered access keys, under `tempo-id:registered:`. A redirect in
+         * release stored under another `id` still reads and ends. A Tempo ID session records the
+         * instance's `clientId` and the origin of its `url`, and a SIWE session records the
+         * `clientId`. An instance of another owner on the store serves and refreshes none of them. An
+         * earlier release recorded neither, so the `client_id` claim of the access token names the
+         * app of its session. Each instance serves and refreshes such a session without that claim,
+         * and serves each SIWE session of an earlier release. The store also holds the
+         * `viem` plugin's marks of registered access keys, under `tempo-id:registered:`. A redirect in
          * progress passes `expiresAt` to `setItem`, so the
          * store deletes an abandoned sign-in after 10 minutes, or 20 with `funding`. A session
          * passes one day after its access key's expiry, so the store deletes an abandoned session
