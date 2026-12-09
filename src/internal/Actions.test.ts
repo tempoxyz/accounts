@@ -152,6 +152,151 @@ describe('fetch', () => {
     `)
   }, 30_000)
 
+  test('drops cookies and proxy credentials at a redirect to another origin, and keeps them at the same origin', async () => {
+    const requests: string[] = []
+    const record = (request: Http.IncomingMessage) =>
+      requests.push(
+        `${request.url} authorization=${request.headers.authorization ?? '-'} cookie=${request.headers.cookie ?? '-'} proxy-authorization=${request.headers['proxy-authorization'] ?? '-'}`,
+      )
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      record(request)
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      record(request)
+      response.writeHead(302, {
+        location: request.url === '/same' ? '/cross' : `${other}/other`,
+      })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    const response = await Actions.fetch(auth, {
+      accessToken: 'access-token',
+      init: {
+        headers: {
+          cookie: 'session=secret',
+          'proxy-authorization': 'Basic secret',
+        },
+      },
+      url: `${api}/same`,
+    })
+
+    expect({
+      requests,
+      response: `${response.status} ${await response.text()}`,
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "/same authorization=Bearer access-token cookie=session=secret proxy-authorization=Basic secret",
+          "/cross authorization=Bearer access-token cookie=session=secret proxy-authorization=Basic secret",
+          "/other authorization=- cookie=- proxy-authorization=-",
+        ],
+        "response": "200 other",
+      }
+    `)
+  })
+
+  test('throws without the URL, and sends no request to the location, for a redirect to a URL with a username or password, or to another origin in same-origin mode', async () => {
+    const requests: string[] = []
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      requests.push(`other ${request.url}`)
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      requests.push(`api ${request.url}`)
+      if (request.url === '/me') return response.end('api')
+      const location = {
+        '/cross': `${other}/other`,
+        '/same': '/me',
+        '/userinfo': `http://user:secret@${new URL(other).host}/other`,
+      }[request.url ?? '']
+      response.writeHead(302, location ? { location } : {})
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    const results = []
+    for (const [path, init] of [
+      ['/userinfo', {}],
+      ['/cross', { mode: 'same-origin' }],
+      ['/same', { mode: 'same-origin' }],
+    ] as const)
+      results.push(
+        await Actions.fetch(auth, {
+          accessToken: 'access-token',
+          init,
+          url: `${api}${path}`,
+        }).then(
+          async (response) => `${response.status} ${await response.text()}`,
+          (error: Error) =>
+            JSON.stringify({
+              ...error,
+              message: error.message,
+              name: error.name,
+            }),
+        ),
+      )
+
+    expect({ requests, results }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "api /userinfo",
+          "api /cross",
+          "api /same",
+          "api /me",
+        ],
+        "results": [
+          "{"message":"Invalid redirect: the location holds a username or password.","name":"TypeError"}",
+          "{"message":"Invalid redirect: the location is at another origin, and the mode is same-origin.","name":"TypeError"}",
+          "200 api",
+        ],
+      }
+    `)
+  })
+
+  test('applies the referrer policy of a redirect to the requests after it', async () => {
+    const referrers: string[] = []
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      referrers.push(request.headers.referer ?? '-')
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      const policy = new URL(request.url ?? '/', 'http://x').searchParams.get(
+        'policy',
+      )
+      response.writeHead(302, {
+        location: `${other}/other`,
+        ...(policy ? { 'referrer-policy': policy } : {}),
+      })
+      response.end()
+    })
+    const auth = Accounts.from({ clientId: 'https://app.example.com' })
+
+    for (const policy of ['', 'no-referrer', 'origin', 'no-referrer, unknown'])
+      await Actions.fetch(auth, {
+        accessToken: 'access-token',
+        init: {
+          referrer: `${api}/page?token=secret`,
+          referrerPolicy: 'unsafe-url',
+        },
+        url: `${api}/redirect?policy=${encodeURIComponent(policy)}`,
+      })
+
+    expect(referrers.map((referrer) => referrer.replace(api, '<api>')))
+      .toMatchInlineSnapshot(`
+        [
+          "<api>/page?token=secret",
+          "-",
+          "<api>/",
+          "-",
+        ]
+      `)
+  })
+
   test('throws invalid_dpop_proof, and sends no request, for a DPoP token that no key or another key of the instance binds', async () => {
     const requests: string[] = []
     const fetch: typeof globalThis.fetch = (input, init) => {

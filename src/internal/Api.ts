@@ -455,14 +455,29 @@ const redirectStatuses = new Set([301, 302, 303, 307, 308])
 /** The redirects that {@link tokenFetch} follows before it throws, as `fetch` does. */
 const redirectsLimit = 20
 
+/** The values of `Referrer-Policy` (Referrer Policy, "referrer policy"). */
+const referrerPolicies = new Set<string>([
+  'no-referrer',
+  'no-referrer-when-downgrade',
+  'origin',
+  'origin-when-cross-origin',
+  'same-origin',
+  'strict-origin',
+  'strict-origin-when-cross-origin',
+  'unsafe-url',
+])
+
 /**
  * Sends a request that holds the headers of an access token, which {@link requestHeaders} returns,
  * and follows its redirects as `fetch` does (Fetch standard, "HTTP-redirect fetch"). A redirect to
- * another origin drops the `Authorization` and `DPoP` headers. Some runtimes keep them, such as
- * Workers before the compatibility date 2025-09-01. In a page, the browser follows the redirects,
- * since `manual` hides `Location`. An `init.redirect` other than `follow` goes to `fn` as it is.
+ * another origin drops the `Authorization`, `Cookie`, `DPoP`, and `Proxy-Authorization` headers.
+ * Some runtimes keep them, such as Workers before the compatibility date 2025-09-01. The
+ * `Referrer-Policy` of a redirect applies to the requests after it. In a page, the browser follows
+ * the redirects, since `manual` hides `Location`. An `init.redirect` other than `follow` goes to
+ * `fn` as it is.
  *
- * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, or after 20 redirects.
+ * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, to a URL with a
+ * username or password, to another origin with `init.mode` `same-origin`, or after 20 redirects.
  */
 export async function tokenFetch(
   fn: typeof globalThis.fetch,
@@ -475,6 +490,7 @@ export async function tokenFetch(
   const headers = new Headers(init.headers)
   let body = init.body ?? null
   let method = init.method
+  let referrerPolicy = init.referrerPolicy
   let current = url
   for (let redirects = 0; ; redirects++) {
     const response = await fn(current, {
@@ -483,6 +499,7 @@ export async function tokenFetch(
       headers,
       method,
       redirect: 'manual',
+      ...(referrerPolicy !== undefined ? { referrerPolicy } : {}),
     })
     const location = response.headers.get('location')
     if (!redirectStatuses.has(response.status) || location === null)
@@ -508,6 +525,15 @@ export async function tokenFetch(
       )
     if (redirects === redirectsLimit)
       throw new TypeError('Too many redirects: the request stopped after 20.')
+    // A URL with a username or password fails to construct a request.
+    if (next.username !== '' || next.password !== '')
+      throw new TypeError(
+        'Invalid redirect: the location holds a username or password.',
+      )
+    if (init.mode === 'same-origin' && next.origin !== url.origin)
+      throw new TypeError(
+        'Invalid redirect: the location is at another origin, and the mode is same-origin.',
+      )
 
     if (changes) {
       body = null
@@ -520,10 +546,24 @@ export async function tokenFetch(
       ])
         headers.delete(name)
     }
-    if (next.origin !== current.origin) {
-      headers.delete('authorization')
-      headers.delete('dpop')
-    }
+    if (next.origin !== current.origin)
+      for (const name of [
+        'authorization',
+        'cookie',
+        'dpop',
+        'proxy-authorization',
+      ])
+        headers.delete(name)
+    // The last known value of the header applies (Referrer Policy, "parse a referrer policy").
+    referrerPolicy =
+      response.headers
+        .get('referrer-policy')
+        ?.split(',')
+        .map((token) => token.trim())
+        .reverse()
+        .find((token): token is ReferrerPolicy =>
+          referrerPolicies.has(token),
+        ) ?? referrerPolicy
     current = next
   }
 }
