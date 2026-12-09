@@ -989,7 +989,8 @@ export type Accounts<
       /**
        * Returns the connection at `GET /v1/connection`: the app, and its live access keys, newest
        * first, with each one's `holder`, `{ kind: 'app' }`, or `{ kind: 'api', identifier, name }`
-       * for an API that holds it for the connection.
+       * for an API that holds it for the connection, and the `device` name of the device grant that
+       * approved it, or `null`.
        *
        * If Tempo ID refuses the session's live access token with `invalid_token`, and the token
        * targets Tempo ID alone, the call refreshes the tokens once and reads again. If Tempo ID
@@ -1497,6 +1498,12 @@ export type Accounts<
        * one call, so they send one authorization, and each returns its session. A call with an
        * object or a function runs its own authorization. `true` uses the instance's `accessKey`.
        * An object passes the parameters of `authorize`, and a function runs as the authorization.
+       * The instance's own authorization runs no passkey prompt: it passes `passkey: 'skip'` unless
+       * the object names `passkey`. A passkey-owned account then restores without an access key,
+       * and its passkey signs each later request. An instance with its own `accessKey` also restores
+       * an expired session without an access key. Only an expired access key that the sign-in alone
+       * named renews: the renewal needs the passkey, so Tempo ID refuses it, and the status becomes
+       * `signedOut`.
        * If an authorization runs, it spans the restore, so `session.status` is `pending`
        * throughout, or `reauthorizing` with the expired session. If no authorization can run, as
        * the next paragraph describes, the status keeps its value, such as `signedOut`. The result
@@ -4210,6 +4217,11 @@ export function create<
                   await change.check()
                 }
                 const authorized = await Core.runAuthorize(context, {
+                  // A restore runs no passkey prompt, so a passkey-owned account restores without
+                  // an access key, and its passkey signs each later request. Only the renewal of an
+                  // access key that the sign-in alone named runs no skip, so Tempo ID refuses it,
+                  // and the visitor signs in again.
+                  passkey: 'skip',
                   ...authorizeParameters,
                   change,
                   keep,

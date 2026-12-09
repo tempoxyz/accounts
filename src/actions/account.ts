@@ -160,7 +160,7 @@ const payDialog = {
  * @example
  * ```ts
  * const connection = await Actions.account.connection(auth, { accessToken })
- * // { accessKeys: [{ address: '0x…', holder: { kind: 'api', name: 'Example API', … }, … }], app: { … } }
+ * // { accessKeys: [{ address: '0x…', device: null, holder: { kind: 'api', name: 'Example API', … }, … }], app: { … } }
  * ```
  */
 export async function connection(
@@ -2372,6 +2372,11 @@ export declare namespace Connection {
     chainId: number
     /** When Tempo ID signed the access key, in milliseconds. */
     createdAt: number
+    /**
+     * The name that the device grant reported for the access key, such as `laptop`, or `null` for
+     * an access key from another flow.
+     */
+    device: string | null
     /** When the access key expires, in milliseconds. */
     expiresAt: number
     /** Who holds the access key: the app, or an API that holds it for the app's connection. */
@@ -2393,9 +2398,14 @@ export declare namespace Connection {
   /** A connection as Tempo ID's response holds it. */
   type Response = Omit<Connection, 'accessKeys'> & {
     /** The live access keys, with their times in Unix seconds. */
-    accessKeys: readonly (Omit<AccessKey, 'createdAt' | 'expiresAt'> & {
+    accessKeys: readonly (Omit<
+      AccessKey,
+      'createdAt' | 'device' | 'expiresAt'
+    > & {
       /** When Tempo ID signed the access key, in Unix seconds. */
       createdAt: number
+      /** The device grant's name. Absent from a Tempo ID that does not record it. */
+      device?: string | null | undefined
       /** What the access key may do, of which the package reads the expiry. */
       description: {
         /** When the access key expires, in Unix seconds. */
@@ -2413,6 +2423,7 @@ function toConnection(body: Connection.Response): Connection {
       address: entry.address,
       chainId: entry.chainId,
       createdAt: entry.createdAt * 1000,
+      device: entry.device ?? null,
       expiresAt: entry.description.expiry * 1000,
       holder: entry.holder,
     })),

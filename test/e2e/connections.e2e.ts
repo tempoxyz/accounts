@@ -269,6 +269,7 @@ test.describe('connections', () => {
                 address: getAddress(connection.key),
                 chainId: Chain.chain.id,
                 createdAt: expect.any(Number),
+                device: null,
                 expiresAt: expect.any(Number),
                 holder: {
                   identifier: Apps.backend.resources.prepared,
@@ -287,10 +288,17 @@ test.describe('connections', () => {
         await capture('connection')
       })
 
-      await test.step('ends the connection, and signs out', async () => {
+      await test.step('ends the connection, and signs out, and leaves the API access key for the passkey to revoke', async () => {
         expect(await Playwright.run(page, { name: 'Disconnect' })).toEqual({
           state: 'fulfilled',
-          value: { remaining: [] },
+          value: {
+            remaining: [
+              {
+                address: expect.stringMatching(/^0x[0-9a-fA-F]{40}$/),
+                reason: 'webauthn_required',
+              },
+            ],
+          },
         })
 
         await expect(page.locator('#status')).toHaveText('signedOut')

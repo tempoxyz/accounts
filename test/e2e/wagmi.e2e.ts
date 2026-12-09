@@ -238,14 +238,15 @@ test.describe('wagmi', () => {
       })
     })
 
-    test('renews a stored session whose access key expired at a return to the page, and connects with no sign-in', async ({
+    test('ends a stored session whose access key expired at a return to the page, since only the passkey renews it', async ({
       capture,
       code,
       email,
+      errors,
       page,
     }) => {
       // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
-      const account = await connect(page, {
+      await connect(page, {
         capture,
         code,
         email,
@@ -266,7 +267,7 @@ test.describe('wagmi', () => {
         await capture('expired')
       })
 
-      await test.step('renews the access key at the return, with one authorization and no dialog', async () => {
+      await test.step('disconnects at the return, after one refused authorization and no dialog', async () => {
         const requests: string[] = []
         page.on('request', (request) => {
           const url = new URL(request.url())
@@ -276,51 +277,27 @@ test.describe('wagmi', () => {
           )
             requests.push(`POST ${url.pathname}`)
         })
-        // Records each status that the page renders, from its first render.
-        await page.addInitScript(() => {
-          const statuses: string[] = []
-          Object.assign(window, { statuses })
-          new MutationObserver(() => {
-            const text = document.querySelector('#status')?.textContent
-            if (text && statuses.at(-1) !== text) statuses.push(text)
-          }).observe(document, {
-            characterData: true,
-            childList: true,
-            subtree: true,
-          })
-        })
         await page.goto(url)
 
-        await expect(status(page)).toHaveText('connected')
-        await expect(page.locator('#account')).toHaveText(account)
-        const after = (await Playwright.run(page, { name: 'Session' })).value
-        expect(after.key.id).not.toBe(before.key.id)
-        expect(
-          await page.evaluate(
-            () => (window as unknown as { statuses: string[] }).statuses,
-          ),
-        ).toEqual(['reconnecting', 'connected'])
+        await expect(status(page)).toHaveText('disconnected')
         await Playwright.uncovered(page)
-        // The revocation of the expired session's refresh token runs beside the renewal, in no
-        // order.
-        await expect.poll(() => requests).toContain('POST /oauth2/revoke')
-        expect(requests.toSorted()).toEqual([
-          'POST /oauth2/revoke',
-          'POST /v1/authorize',
-        ])
-        await capture('renewed')
+        expect(requests).toContain('POST /v1/authorize')
+        // Tempo ID refuses the renewal with `webauthn_required`, which the browser logs.
+        expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
+        await capture('disconnected')
       })
     })
 
-    test('renews a stored session whose access key expired once at a return to two tabs at once, and connects both tabs with no sign-in', async ({
+    test('ends a stored session whose access key expired at a return to two tabs at once, since only the passkey renews it', async ({
       capture,
       code,
       context,
       email,
+      errors,
       page,
     }) => {
       // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
-      const account = await connect(page, {
+      await connect(page, {
         capture,
         code,
         email,
@@ -342,38 +319,22 @@ test.describe('wagmi', () => {
         await capture('expired')
       })
 
-      await test.step('returns to both tabs at once, renews the access key with one authorization, and connects both tabs', async () => {
-        const requests: string[] = []
-        context.on('request', (request) => {
-          const url = new URL(request.url())
-          if (
-            url.origin === new URL(TempoId.url).origin &&
-            request.method() === 'POST'
-          )
-            requests.push(`POST ${url.pathname}`)
-        })
+      await test.step('returns to both tabs at once, and disconnects both after a refused authorization', async () => {
         await Promise.all([page.goto(url), other.goto(url)])
 
-        await expect(status(page)).toHaveText('connected')
-        await expect(status(other)).toHaveText('connected')
-        await expect(page.locator('#account')).toHaveText(account)
-        await expect(other.locator('#account')).toHaveText(account)
-        const after = (await Playwright.run(page, { name: 'Session' })).value
-        expect(after.key.id).not.toBe(before.key.id)
-        expect(
-          (await Playwright.run(other, { name: 'Session' })).value.key.id,
-        ).toBe(after.key.id)
+        await expect(status(page)).toHaveText('disconnected')
+        await expect(status(other)).toHaveText('disconnected')
         await Playwright.uncovered(page)
         await Playwright.uncovered(other)
-        // The revocation of the expired session's refresh token runs beside the renewal, in no
-        // order.
-        await expect.poll(() => requests).toContain('POST /oauth2/revoke')
-        expect(requests.toSorted()).toEqual([
-          'POST /oauth2/revoke',
-          'POST /v1/authorize',
-        ])
-        await capture('renewed', page)
-        await capture('renewed in the other tab', other)
+        // Tempo ID refuses each renewal with `webauthn_required`, which the browser logs. The tabs
+        // share one renewal, so the refusal logs in this tab or in the other, which no fixture reads.
+        expect(
+          errors
+            .splice(0)
+            .filter((logged) => logged !== Web.consoleErrors[403]),
+        ).toEqual([])
+        await capture('disconnected', page)
+        await capture('disconnected in the other tab', other)
       })
     })
 

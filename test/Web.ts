@@ -157,14 +157,13 @@ export function enroll(
   return test.step('signs in with the app’s own form, and registers a passkey', async () => {
     await page.goto(url({ ...query, clientId }))
     const session = await Playwright.signIn_custom(page, { code, email })
-    expect(session).toMatchObject({
-      state: 'fulfilled',
-      value: { address: expect.stringMatching(/^0x/) },
-    })
+    // The session names its address only with a challenge's signature, and its access key always.
+    const account = session.value?.key?.account ?? session.value?.address
+    expect(account).toMatch(/^0x/)
     expect(await authenticator.credentials()).toHaveLength(1)
 
     await capture('registered a passkey')
-    return { account: session.value.address }
+    return { account }
   })
 }
 

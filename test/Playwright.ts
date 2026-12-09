@@ -15,6 +15,7 @@ import {
   test as base,
   type BrowserContext,
   type CDPSession,
+  errors,
   expect,
   type FrameLocator,
   type Locator,
@@ -170,6 +171,8 @@ export async function approve(
   options: approve.Options = {},
 ) {
   await hydrated(target)
+  // An approval can start a passkey ceremony, which Chromium cancels in a page without focus.
+  if (!('owner' in target)) await target.bringToFront()
   const button = target.getByRole('button', { name: 'Approve' })
   if (options.held) {
     await expect(button).toBeEnabled()
@@ -197,10 +200,10 @@ export declare namespace approve {
  */
 export function authenticators(context: BrowserContext) {
   const entries = new Map<Page, Promise<authenticators.Entry>>()
+  const known = new Map<string, authenticators.Credential>()
 
   /** Adds the authenticator of `page`, with the passkeys of the others. */
   async function attach(page: Page): Promise<authenticators.Entry> {
-    const others = [...entries.values()]
     const session = await context.newCDPSession(page)
     await session.send('WebAuthn.enable')
     const { authenticatorId } = await session.send(
@@ -216,32 +219,20 @@ export function authenticators(context: BrowserContext) {
         },
       },
     )
-    const copied = new Set<string>()
-    for (const pending of others) {
-      // A popup can close before its authenticator attaches.
-      const from = await pending.catch(() => undefined)
-      if (!from) continue
-      const { credentials } = await from.session
-        .send('WebAuthn.getCredentials', {
-          authenticatorId: from.authenticatorId,
-        })
-        // The page of a closed popup answers nothing.
-        .catch(() => ({ credentials: [] }))
-      for (const credential of credentials) {
-        if (copied.has(credential.credentialId)) continue
-        copied.add(credential.credentialId)
-        await session.send('WebAuthn.addCredential', {
-          authenticatorId,
-          credential,
-        })
-      }
-    }
+    // Each passkey that a page of the context created, since its page can close or lose its
+    // authenticator, such as a popup that ends its sign-in.
+    for (const credential of known.values())
+      await session.send('WebAuthn.addCredential', {
+        authenticatorId,
+        credential: credential as never,
+      })
     for (const event of [
       'WebAuthn.credentialAdded',
       'WebAuthn.credentialAsserted',
     ] as const)
       session.on(event, (params) => {
         const { credential } = params
+        known.set(credential.credentialId, credential)
         // Copies the passkey into the authenticator of each other page. A page can close during
         // the copy, such as a popup that ends its sign-in.
         ;(async () => {
@@ -305,6 +296,8 @@ export function authenticators(context: BrowserContext) {
 }
 
 export declare namespace authenticators {
+  /** A passkey of a virtual authenticator, as CDP's `WebAuthn` domain describes it. */
+  type Credential = { credentialId: string }
   /** The authenticator of a page, and the CDP session that drives it. */
   type Entry = {
     /** The ID of the virtual authenticator. */
@@ -399,6 +392,15 @@ export declare namespace choose {
     /** The button's label. `Continue` opens the popup of the sign-in, and `Cancel` rejects the sign-in. */
     name: 'Cancel' | 'Continue'
   }
+}
+
+/**
+ * Continues as the signed-in user on Tempo ID's sign-in page in `target`: a page, or the frame of a
+ * dialog. Tempo ID shows the page to a returning user who holds a Tempo ID session.
+ */
+export async function continueAs(target: FrameLocator | Page) {
+  await hydrated(target)
+  await target.getByRole('button', { name: /^Continue as / }).click()
 }
 
 /**
@@ -816,6 +818,9 @@ export async function signIn(
   options: TestPlaywright.signIn.Options,
 ) {
   const page = 'owner' in target ? target.owner().page() : target
+  // Chromium cancels a passkey ceremony in a page without focus, such as after a test opens a
+  // second tab.
+  await page.bringToFront()
   const verified = page.waitForResponse((response) => {
     const { origin, pathname } = new URL(response.url())
     return (
@@ -844,12 +849,73 @@ export async function signIn(
   const response = await verified
   if (!(await response.text().catch(() => '')).includes('"type":"createOwner"'))
     return
+  // A wait that rejects, such as at the close of a popup, never wins the race.
+  const settled = <value>(promise: Promise<value>) =>
+    promise.catch(() => new Promise<never>(() => {}))
+  // A locator's wait reads the page, and each read holds a gesture, so each wait stops once the race
+  // ends. Otherwise the page's next call that needs no gesture, such as a blocked popup, finds one.
+  let ended = false
+  const until = <value>(wait: (timeout: number) => Promise<value>) =>
+    settled(
+      (async () => {
+        while (!ended) {
+          try {
+            return await wait(1_000)
+          } catch (error) {
+            if (!(error instanceof errors.TimeoutError)) throw error
+          }
+        }
+        throw new Error('The race ended.')
+      })(),
+    )
   const button = target.getByRole('button', { name: 'Create wallet' })
-  const prompted = button.waitFor().then(() => 'prompted' as const)
-  const step = await Promise.race([created, prompted])
-  // The other wait ends with the test, unanswered.
-  prompted.catch(() => undefined)
-  if (step === 'created') return
+  const prompted = until((timeout) => button.waitFor({ timeout })).then(
+    () => 'prompted' as const,
+  )
+  // An approval page creates the account at Approve. A sign-in without an access key or a challenge
+  // creates none, and leaves Tempo ID's page: the dialog closes, or the popup closes or returns.
+  const approval = until((timeout) =>
+    target.getByRole('button', { name: 'Approve' }).waitFor({ timeout }),
+  ).then(() => 'approval' as const)
+  const left = (
+    'owner' in target
+      ? until((timeout) => target.owner().waitFor({ state: 'hidden', timeout }))
+      : Promise.race([
+          target.waitForEvent('close').then(() => undefined),
+          until((timeout) =>
+            target.waitForURL((url) => url.origin !== TempoId.url, { timeout }),
+          ),
+        ])
+  ).then(() => 'left' as const)
+  const step = await Promise.race([settled(created), prompted, approval, left])
+  ended = true
+  if (step === 'created' || step === 'left') return
+  // A full page's caller reads and approves the approval, which creates the account.
+  if (step === 'approval' && !('owner' in target)) return
+  if (step === 'approval') {
+    await approve(target)
+    // A frame that may not create a passkey offers a popup, whose page creates the account.
+    ended = false
+    const offered = until((timeout) =>
+      prompt(page)
+        .getByRole('button', { name: 'Continue' })
+        .waitFor({ timeout }),
+    ).then(() => 'offered' as const)
+    const next = await Promise.race([settled(created), offered])
+    ended = true
+    if (next === 'created') return
+    const window = await popup(page, {
+      open: () => choose(page, { name: 'Continue' }),
+    })
+    await window.waitForURL(`${TempoId.url}/**`)
+    await window.bringToFront()
+    const action = window.getByRole('button', {
+      name: /^(Approve|Create wallet)$/,
+    })
+    await expect(action).toBeEnabled()
+    await action.click()
+    return
+  }
   await expect(button).toBeEnabled()
   if ((await target.locator('main[data-in-view]').count()) > 0)
     await shown(target)
