@@ -261,8 +261,8 @@ export function passkey(options: passkey.Options = {}) {
          *   - `foreign_account`: The app's realms do not reach the new passkey's account, after the
          *     store.
          *   - `code: 'server_error'`, without a `reason`, after the store: Tempo ID returned no
-         *     authorization, or one for another account, whose refresh token the call revokes.
-         *     Sign in with the new passkey.
+         *     authorization, or one for another account or for another access key, whose refresh
+         *     token the call revokes. Sign in with the new passkey.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. If the last request receives no response, Tempo
          *   ID can hold the passkey, so the authenticator keeps it.
@@ -647,6 +647,10 @@ export function passkey(options: passkey.Options = {}) {
          * @throws {Accounts.RequestError} With `invalid_field`, `rate_limited`,
          *   `upstream_unavailable`, or `unexpected`, when a field is missing or malformed, such as
          *   a padded `credentialId`, or a retry later may succeed.
+         * @throws {Accounts.RequestError} With `server_error` and `status` 200, when the response
+         *   holds a key authorization of another access key, or whose key ID is no address. The
+         *   user is signed in, and `signedIn` is `true`: the call revokes the refresh token of its
+         *   authorization, saves no new session, and empties the current one.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. Before the sign-in verifies, `signedIn` is
          *   `false` and the session does not change.

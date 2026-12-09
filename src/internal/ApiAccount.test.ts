@@ -1,8 +1,9 @@
 /**
- * Tests the authorization that `authorization` builds from Tempo ID's response.
+ * Tests the authorization that `authorization` builds from Tempo ID's response, and its refusal of a
+ * key authorization of another access key or whose key ID is no address.
  * @module
  */
-import { Address, Base64 } from 'ox'
+import { Address, Base64, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
@@ -65,6 +66,68 @@ describe('authorization', () => {
         "code": "server_error",
         "message": "Invalid key authorization: the response authorizes another access key than the request names. Sign in again.",
         "name": "Accounts.RequestError",
+        "status": 200,
+      }
+    `)
+  })
+
+  test('throws server_error with status 200 for a response whose key authorization names another access key than the generated material', async () => {
+    const body = await response(other)
+
+    const error = (() => {
+      try {
+        ApiAccount.authorization(body, {
+          material: { privateKey: Secp256k1.randomPrivateKey() },
+        })
+      } catch (error) {
+        return error as Error & { code?: string; status?: number }
+      }
+    })()
+
+    expect({
+      code: error?.code,
+      message: error?.message,
+      name: error?.name,
+      status: error?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "Invalid key authorization: the response authorizes another access key than the request names. Sign in again.",
+        "name": "Accounts.RequestError",
+        "status": 200,
+      }
+    `)
+  })
+
+  test('throws server_error with status 200 for a key authorization whose key ID is no address, and quotes none of it', async () => {
+    const body = await response(other)
+    body.key_authorization = {
+      ...body.key_authorization,
+      keyId: 'not-an-address-secret',
+    } as unknown as typeof body.key_authorization
+
+    const error = (() => {
+      try {
+        ApiAccount.authorization(body, { material: {}, signer: requested })
+      } catch (error) {
+        return error as Error & { code?: string; status?: number }
+      }
+    })()
+
+    expect({
+      cause: error?.cause,
+      code: error?.code,
+      message: error?.message,
+      name: error?.name,
+      quoted: String(error?.message).includes('not-an-address-secret'),
+      status: error?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "code": "server_error",
+        "message": "Invalid key authorization: the response holds a key authorization whose key ID is no address. Sign in again.",
+        "name": "Accounts.RequestError",
+        "quoted": false,
         "status": 200,
       }
     `)
