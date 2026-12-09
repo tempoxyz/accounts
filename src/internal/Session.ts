@@ -3352,20 +3352,18 @@ export function create(options: create.Options): create.ReturnType {
       // The revoked digests and the unanswered entry change only under the lock, so they are read
       // once, beside the store's session.
       let deferredReadError: unknown
-      const [{ failed, stored }, entry, digests, entries] = await Promise.all(
-        [
-          emptied.then(async (failed) => ({ failed, stored: await read() })),
-          unanswered.read(),
-          revoked.read(),
-          unsaved || deferredSuccessors.size > 0
-            ? rotations.read({
-                onError: (error) => {
-                  deferredReadError ??= error
-                },
-              })
-            : undefined,
-        ],
-      )
+      const [{ failed, stored }, entry, digests, entries] = await Promise.all([
+        emptied.then(async (failed) => ({ failed, stored: await read() })),
+        unanswered.read(),
+        revoked.read(),
+        unsaved || deferredSuccessors.size > 0
+          ? rotations.read({
+              onError: (error) => {
+                deferredReadError ??= error
+              },
+            })
+          : undefined,
+      ])
       // After a failed write, another context without a shared channel, such as another process, can
       // have rotated the instance's token and signed out. A revocation of a rotated token counts as a
       // reuse, so the instance's own token ends only while the rotations show it unrotated.
