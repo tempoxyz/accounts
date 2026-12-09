@@ -326,8 +326,12 @@ export type Context = {
      * for a caller that commits no session after it. Defaults to `false`.
      */
     reload: (options?: {
-      /** Whether an adoption runs the plugins' `afterSignIn` hooks. Defaults to `false`. */
-      hooks?: boolean | undefined
+      /**
+       * Whether an adoption runs the plugins' `afterSignIn` hooks, or a function that decides it from the
+       * adopted session, for a caller that commits a session after some adoptions only. Defaults
+       * to `false`.
+       */
+      hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       /**
        * The store's refresh token rotations, as `rotations` reads them beside the reload. If they
        * show the adopted session as the successor of the dropped refresh token, the adoption

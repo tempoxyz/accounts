@@ -10,7 +10,7 @@ import * as Path from 'node:path'
 import { Base64, Bytes, Hash, WebCryptoP256 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
-import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -1235,6 +1235,86 @@ describe('getSession', () => {
         "accessKey": undefined,
         "accessToken": "restored",
         "stored": "restored",
+      }
+    `)
+  })
+  test("runs the plugins' `afterSignIn` hooks for another user's session that overtakes an authorization with `accessKey: false`", async () => {
+    // Another context's messages reach this instance only through the store, as from a runtime
+    // whose message arrives after the reload.
+    const memory = { ...Store.memory(), connect: undefined }
+    const options = {
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [lock()],
+      redirectUri: 'https://app.example/',
+      store: memory,
+      url: 'https://id.invalid',
+    } as const
+    const other = Accounts.create(options)
+    const signedIn = await expired({
+      accessToken: 'other',
+      expiresIn: 3_600_000,
+      user: { email: 'other@example.com', id: 'user_2' },
+      valid: true,
+    })
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.sig`
+    const hooked: string[] = []
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        lock(),
+        Plugin.from({
+          hooks: {
+            afterSignIn: (_, session) => {
+              hooked.push(session.accessToken!)
+            },
+          },
+          id: 'hooks',
+        }),
+      ],
+      fetch: async (input) => {
+        const { pathname } = new URL(String(input))
+        if (pathname === '/v1/auth/session')
+          return Response.json({ user: { id: 'user_1' } })
+        if (pathname === '/v1/authorize') {
+          // Another context, such as another tab, signs another user in while the request runs.
+          await other.session_.change().commit(signedIn)
+          return Response.json({
+            tokens: {
+              access_token: 'restored',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: 'refresh-restored',
+            },
+            type: 'tokens',
+          })
+        }
+        return Response.json(
+          { error: 'temporarily_unavailable' },
+          { status: 503 },
+        )
+      },
+    })
+
+    const error = await accounts
+      .authorize({ accessKey: false })
+      .catch((error: Error) => error.name)
+    await vi.waitFor(() => expect(hooked).toEqual(['other']))
+
+    expect({
+      error,
+      hooked,
+      session: (await accounts.session_.load())?.accessToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SupersededError",
+        "hooked": [
+          "other",
+        ],
+        "session": "other",
       }
     `)
   })

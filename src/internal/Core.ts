@@ -300,31 +300,36 @@ export async function runAuthorize(
   // same user does not.
   if (!change.overtaken()) {
     // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
-    // session that the reload adopts in place of its result, so the adoption runs the plugins'
-    // `afterSignIn` hooks, as the commit would. A call with a challenge always commits its result,
-    // whose `challengeSignature` the app verifies, and a call with `accessKey: false` its result
-    // without an access key.
+    // session that the reload adopts in place of its result. A call with a challenge always commits
+    // its result, whose `challengeSignature` the app verifies, and a call with `accessKey: false` its
+    // result without an access key.
     const keeps =
       !session.accessKey &&
       parameters.challenge === undefined &&
       parameters.accessKey !== false
+    // The result keeps the same user's session that another context saved with an access key
+    // during the call, such as another tab's sign-in, only for the account that the call names, or
+    // that the result holds.
+    const kept = (latest: Session.Any): latest is Session.TempoIdSession => {
+      if (!keeps || !Session.tempoId(latest) || !latest.accessKey) return false
+      const wanted = parameters.account ?? session.account?.address
+      const account = latest.accessKey.account ?? latest.account?.address
+      return (
+        wanted === undefined || (!!account && Address.isEqual(account, wanted))
+      )
+    }
+    // The adoption runs the plugins' `afterSignIn` hooks where no commit follows it, as the commit would:
+    // for another user's session, which overtakes the call, and for a session that the call keeps.
     const latest = await context.session
-      .reload({ hooks: keeps })
+      .reload({
+        hooks: (latest) =>
+          Session.subject(latest) !== Session.subject(session) || kept(latest),
+      })
       .catch(() => undefined)
     if (latest && latest !== held) {
       if (Session.subject(latest) !== Session.subject(session))
         throw new SupersededError()
-      // The result keeps the same user's session that another context saved with an access key
-      // during the call, such as another tab's sign-in, only for the account that the call names,
-      // or that the result holds.
-      const wanted = parameters.account ?? session.account?.address
-      const kept = latest.accessKey?.account ?? latest.account?.address
-      if (
-        keeps &&
-        Session.tempoId(latest) &&
-        latest.accessKey &&
-        (wanted === undefined || (!!kept && Address.isEqual(kept, wanted)))
-      )
+      if (kept(latest))
         return { ...latest, upgradeAvailable: result.upgradeAvailable }
     }
   }
