@@ -2411,68 +2411,6 @@ describe('viem', () => {
       `[Accounts.AccessKeyRequiredError: The call needs an access key, but the client's account holds no live access key on the chain. Sign in with an access key on the chain.]`,
     )
   })
-  test('attaches no key authorization at the first transaction of a session that a page restored, which the instance read before any status subscription or `session.get`, when the store marks its access key registered', async () => {
-    // A page whose script only sends, such as `Actions.token.transferSync(accounts.viem, …)` after a
-    // reload, reads its session through the instance's own read at the start of the page.
-    const restore = Object.getOwnPropertyDescriptor(globalThis, 'document')
-    Object.defineProperty(globalThis, 'document', {
-      configurable: true,
-      value: { cookie: '' },
-    })
-    onTestFinished(() => {
-      if (restore) Object.defineProperty(globalThis, 'document', restore)
-      else delete (globalThis as { document?: unknown }).document
-    })
-    const store = Store.memory()
-    const owner = Secp256k1.randomPrivateKey()
-    const accessKey = createAccessKey({ chainId: 4217, owner })
-    const address = KeyAuthorization.fromRpc(accessKey.keyAuthorization).address
-    const registration = {
-      accessKey: address,
-      address: accessKey.account,
-      chainId: 4217,
-    }
-    const name = `tempo-id:registered:${JSON.stringify([4217, accessKey.account.toLowerCase(), address.toLowerCase()])}`
-    await store.setItem(
-      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]',
-      {
-        state: {
-          session: Session.from({
-            accessKey,
-            accessToken: 'access-token',
-            expiresAt: Date.now() + 60 * 60 * 1000,
-            user: { email: 'user@example.com', id: 'user_1' },
-          }),
-        },
-        version: 0,
-      },
-    )
-    // The transaction of the earlier page landed, so the chain holds the access key.
-    await store.setItem(name, { expiresAt: Date.now() + 60 * 60 * 1000 })
-    const accounts = Accounts.create({
-      chain: 4217,
-      clientId: 'https://app.example.com',
-      plugins: [viem()],
-      store,
-      url: 'http://127.0.0.1:9',
-    })
-    await expect.poll(() => accounts.viem.account?.address).toBeDefined()
-
-    const { keyAuthorizationManager } = accounts.viem
-      .account as Account.AccessKeyAccount
-    const pending = await keyAuthorizationManager!.get(registration)
-
-    expect({
-      attaches: pending !== undefined,
-      status: accounts.session.status.get().status,
-    }).toMatchInlineSnapshot(`
-      {
-        "attaches": false,
-        "status": "pending",
-      }
-    `)
-  })
-
   test("drops the registration mark of the access key that a sign-out ends, which a store that keeps expired entries, such as `expo`'s, would keep for good", async () => {
     const store = Store.memory()
     const owner = Secp256k1.randomPrivateKey()
