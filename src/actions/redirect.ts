@@ -793,9 +793,10 @@ async function finish_revoke(auth: Config, options: finish.Options) {
  * Returns the authorization of a redeemed code, with the access key of `pending`, or the tokens and
  * the user for a `Pending.WithoutAccessKey`. Throws a `RequestError` when a redirect with an access
  * key receives no key authorization, or when the token response does not parse, such as one without
- * an ID token. Each such failure has `signedIn`. A fault of the app's own access key throws as it
- * is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback without `accessKey`, and
- * `AccessKey.KeyTypeError` for an authorization of a configurable account.
+ * an ID token. An ID token whose `exp` has passed, or whose `aud` names another app than the
+ * redirect's `clientId`, throws too. Each such failure has `signedIn`. A fault of the app's own
+ * access key throws as it is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback
+ * without `accessKey`, and `AccessKey.KeyTypeError` for an authorization of a configurable account.
  */
 function finish(
   options: finish.Options,
@@ -811,7 +812,7 @@ function finish(
       accessKey: latest,
       chainId: _chainId,
       challenge: challenged,
-      clientId: _clientId,
+      clientId,
       configured: _configured,
       issuer: _issuer,
       key: earlier,
@@ -835,7 +836,7 @@ function finish(
       return {
         ...tokens,
         ...Api.challengeSignature(body, { challenged }),
-        user: Api.user(tokens),
+        user: Api.user(tokens, { clientId }),
       }
     }
     if (!body.account || !body.key_authorization)
@@ -860,7 +861,7 @@ function finish(
           account: body.account,
           keyAuthorization: body.key_authorization,
         }),
-        user: Api.user(tokens),
+        user: Api.user(tokens, { clientId }),
       }
     }
     const authorization = ApiAccount.authorization(
@@ -872,7 +873,12 @@ function finish(
         key_authorization: body.key_authorization,
         tokens: body,
       },
-      { challenged, material, signer: AccessKey.own(options.accessKey) },
+      {
+        challenged,
+        clientId,
+        material,
+        signer: AccessKey.own(options.accessKey),
+      },
     )
     // An earlier expiry means that Tempo ID shortened the request, so the lifetime counts from the
     // granted expiry, as for a sign-in that recorded none.
