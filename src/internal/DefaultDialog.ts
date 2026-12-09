@@ -801,6 +801,21 @@ function needsFullValidation(accessKey: Permissions) {
     )
   )
     return true
+  // `Request.permissions` refuses a scope on a listed token that the limits leave out, and only the
+  // loaded chunk holds the token list.
+  const limits = accessKey.limits
+  if (
+    limits &&
+    Array.isArray(accessKey.scopes) &&
+    accessKey.scopes.some(
+      (scope) =>
+        Address.validate(scope.address, { strict: false }) &&
+        !limits.some(
+          (entry) => entry.token.toLowerCase() === scope.address.toLowerCase(),
+        ),
+    )
+  )
+    return true
   return false
 }
 

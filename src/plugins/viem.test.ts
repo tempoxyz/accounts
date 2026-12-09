@@ -326,9 +326,7 @@ describe('viem', () => {
           "a:fill:authorization",
           "a:send",
           "a:receipt",
-          "a:lock",
-          "a:locked",
-          "a:fill:authorization",
+          "a:fill:none",
           "a:send",
           "a:receipt",
         ],
@@ -338,6 +336,54 @@ describe('viem', () => {
       }
     `)
   }, 30_000)
+
+  test('fills a second transaction of one instance, which waited for the hold of the first, without the authorization that the first registered', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() =>
+      Fs.rm(directory, { force: true, maxRetries: 10, recursive: true }),
+    )
+    const log: string[] = []
+    let land = () => {}
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+    const accounts = sharedInstance({
+      landed,
+      log,
+      name: 'a',
+      owner: Secp256k1.randomPrivateKey(),
+      path: Path.join(directory, 'store.json'),
+    })
+    await accounts.dialog.signIn()
+
+    const first = accounts.viem.sendTransactionSync(transaction)
+    await expect.poll(() => log.includes('a:send')).toBe(true)
+    const second = accounts.viem.sendTransactionSync(transaction)
+    land()
+    const results = await Promise.allSettled([first, second])
+
+    expect({
+      log,
+      statuses: results.map((result) => result.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "log": [
+          "a:lock",
+          "a:locked",
+          "a:fill:authorization",
+          "a:send",
+          "a:receipt",
+          "a:fill:none",
+          "a:send",
+          "a:receipt",
+        ],
+        "statuses": [
+          "fulfilled",
+          "fulfilled",
+        ],
+      }
+    `)
+  })
 
   test('sends the first transaction of an access key once the store ends the lock of its registration that a stopped process left', async () => {
     const { accounts, abandon } = await stalled()

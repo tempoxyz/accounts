@@ -339,6 +339,8 @@ describe('mpp', () => {
     { headers: 'inherited', payer: 'stored' },
     { headers: 'non-enumerable', payer: 'fixed' },
     { headers: 'non-enumerable', payer: 'stored' },
+    { headers: 'proxied', payer: 'fixed' },
+    { headers: 'proxied', payer: 'stored' },
   ] as const)(
     'sends no charge credential for a charge opt-out in $headers headers of a payer of a $payer session',
     async ({ headers, payer }) => {
@@ -354,10 +356,18 @@ describe('mpp', () => {
           ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
           : accounts.fetch
       const optOut = { 'Accept-Payment': 'tempo/charge;q=0' }
+      // A proxy can answer a read of `headers` that its own keys do not list.
       const init: RequestInit =
         headers === 'inherited'
           ? Object.create({ headers: optOut })
-          : Object.defineProperty({}, 'headers', { value: optOut })
+          : headers === 'non-enumerable'
+            ? Object.defineProperty({}, 'headers', { value: optOut })
+            : new Proxy(
+                {},
+                {
+                  get: (_, key) => (key === 'headers' ? optOut : undefined),
+                },
+              )
 
       const error = await fetch('http://mpp.test/proof', init).catch(
         (error: Error) => error.message,
@@ -374,6 +384,537 @@ describe('mpp', () => {
       `)
     },
   )
+
+  test.each(['fixed', 'stored'] as const)(
+    'sends the inherited members of `init` of a payer of a %s session',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      // A runtime's `fetch` reads its own options of `init`, such as undici's `dispatcher`.
+      const dispatchers: unknown[] = []
+      const accounts = instance({
+        fetch: ((input, init) => {
+          dispatchers.push(
+            (init as { dispatcher?: unknown } | undefined)?.dispatcher,
+          )
+          return endpoint.fetch(input, init)
+        }) as typeof globalThis.fetch,
+        store,
+      })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      const init: RequestInit = Object.create({
+        body: 'hello',
+        dispatcher: 'dispatcher',
+        method: 'POST',
+      })
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect({
+        dispatchers,
+        requests: await Promise.all(
+          endpoint.requests.map(async (request) => ({
+            body: await request.text(),
+            method: request.method,
+          })),
+        ),
+      }).toMatchInlineSnapshot(`
+        {
+          "dispatchers": [
+            "dispatcher",
+            "dispatcher",
+            "dispatcher",
+            "dispatcher",
+          ],
+          "requests": [
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+          ],
+        }
+      `)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
+    'reads each member of `init` once for a payer of a %s session',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      const methods = ['POST', 'PUT']
+      const init: RequestInit = {
+        body: 'hello',
+        get method() {
+          return methods.shift() ?? 'PATCH'
+        },
+      }
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect(endpoint.requests.map((request) => request.method))
+        .toMatchInlineSnapshot(`
+        [
+          "POST",
+          "POST",
+          "POST",
+          "POST",
+        ]
+      `)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
+    'reads the body of `init` once for a payer of a %s session, also to decide whether it can send again',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      let reads = 0
+      const init: RequestInit = {
+        get body() {
+          reads++
+          return 'hello'
+        },
+        method: 'POST',
+      }
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect(reads).toMatchInlineSnapshot(`1`)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
+    'keeps an own member of `init` that is `undefined` for a payer of a %s session, so no member of `Object.prototype` replaces it',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      // The dispatchers of the requests that reach the endpoint.
+      const dispatchers: unknown[] = []
+      const accounts = instance({
+        fetch: (input, init) => {
+          dispatchers.push(
+            Object.getOwnPropertyDescriptor(init ?? {}, 'dispatcher')?.value,
+          )
+          return endpoint.fetch(input, init)
+        },
+        store,
+      })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      // A dispatcher that a dependency adds to `Object.prototype`.
+      Object.defineProperty(Object.prototype, 'dispatcher', {
+        configurable: true,
+        get: () => 'ambient',
+      })
+      try {
+        await fetch('http://mpp.test/proof', {
+          dispatcher: undefined,
+          method: 'PUT',
+        } as RequestInit)
+      } finally {
+        delete (Object.prototype as { dispatcher?: unknown }).dispatcher
+      }
+
+      expect(dispatchers).toMatchInlineSnapshot(`
+        [
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ]
+      `)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
+    'reads a member of `init` that answers `undefined` once for a payer of a %s session',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      let reads = 0
+      // The own getter shadows the `method` of the prototype.
+      const init: RequestInit = Object.defineProperty(
+        Object.create({ method: 'PUT' }),
+        'method',
+        { enumerable: true, get: () => (reads++ === 0 ? undefined : 'DELETE') },
+      )
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect(endpoint.requests.map((request) => request.method))
+        .toMatchInlineSnapshot(`
+          [
+            "GET",
+            "GET",
+            "GET",
+            "GET",
+          ]
+        `)
+    },
+  )
+
+  test('sends a request of an `init` with a getter that throws', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    // A `Request` subclass of a framework can add a getter that throws outside its request.
+    class Init {
+      body = 'hello'
+      method = 'POST'
+      get page(): never {
+        throw new Error('page is read outside of a route')
+      }
+    }
+
+    await fetch('http://mpp.test/proof', new Init() as RequestInit)
+
+    expect(
+      await Promise.all(
+        endpoint.requests.map(async (request) => [
+          request.method,
+          await request.text(),
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+      ]
+    `)
+  })
+
+  test('copies an own getter of `init` for an option of the runtime', async () => {
+    const endpoint = server()
+    const dispatchers: unknown[] = []
+    const fetch = instance({
+      fetch: ((input, init) => {
+        dispatchers.push(
+          (init as { dispatcher?: unknown } | undefined)?.dispatcher,
+        )
+        return endpoint.fetch(input, init)
+      }) as typeof globalThis.fetch,
+    }).mpp({ session: session({ expiry: 3600 }) }).fetch
+    const init = {
+      get dispatcher() {
+        return 'dispatcher'
+      },
+    }
+
+    await fetch('http://mpp.test/proof', init as RequestInit)
+
+    expect(dispatchers).toMatchInlineSnapshot(`
+      [
+        "dispatcher",
+        "dispatcher",
+        "dispatcher",
+        "dispatcher",
+      ]
+    `)
+  })
+
+  test('copies an inherited member of `init` as its proxy answers it', async () => {
+    const endpoint = server()
+    const dispatchers: unknown[] = []
+    const fetch = instance({
+      fetch: ((input, init) => {
+        dispatchers.push(
+          (init as { dispatcher?: unknown } | undefined)?.dispatcher,
+        )
+        return endpoint.fetch(input, init)
+      }) as typeof globalThis.fetch,
+    }).mpp({ session: session({ expiry: 3600 }) }).fetch
+    const init = new Proxy<RequestInit>(
+      Object.create({ dispatcher: 'dispatcher' }),
+      {
+        get(target, key, receiver) {
+          return key === 'dispatcher'
+            ? 'proxied'
+            : Reflect.get(target, key, receiver)
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(dispatchers).toMatchInlineSnapshot(`
+      [
+        "proxied",
+        "proxied",
+        "proxied",
+        "proxied",
+      ]
+    `)
+  })
+
+  test('sends a request of an `init` whose proxy throws on an inherited member', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = new Proxy<RequestInit>(
+      Object.assign(Object.create({ metadata: 'metadata' }), {
+        body: 'hello',
+        method: 'POST',
+      }),
+      {
+        get(target, key, receiver) {
+          if (key === 'metadata')
+            throw new Error('metadata is read outside of a route')
+          return Reflect.get(target, key, receiver)
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(
+      await Promise.all(
+        endpoint.requests.map(async (request) => [
+          request.method,
+          await request.text(),
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+      ]
+    `)
+  })
+
+  test('rejects a request of an `init` whose `dispatcher` throws', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = Object.create({
+      get dispatcher(): never {
+        throw new Error('dispatcher is refused')
+      },
+    }) as RequestInit
+
+    await expect(
+      fetch('http://mpp.test/proof', init),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: dispatcher is refused]`,
+    )
+    expect(endpoint.requests.length).toMatchInlineSnapshot(`0`)
+  })
+
+  test('reads the members of `init` in the order of `Request`', async () => {
+    const endpoint = server()
+    const reads: string[] = []
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = new Proxy<RequestInit>(
+      {},
+      {
+        get(target, key, receiver) {
+          if (typeof key === 'string') reads.push(key)
+          return Reflect.get(target, key, receiver)
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect([...new Set(reads)].slice(0, 16)).toMatchInlineSnapshot(`
+      [
+        "body",
+        "cache",
+        "credentials",
+        "dispatcher",
+        "duplex",
+        "headers",
+        "integrity",
+        "keepalive",
+        "method",
+        "mode",
+        "priority",
+        "redirect",
+        "referrer",
+        "referrerPolicy",
+        "signal",
+        "window",
+      ]
+    `)
+  })
+
+  test('sends a request of an `init` that refuses to give its prototype', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = new Proxy<RequestInit>(
+      { body: 'hello', method: 'POST' },
+      {
+        getPrototypeOf() {
+          throw new Error('prototype is refused')
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(
+      await Promise.all(
+        endpoint.requests.map(async (request) => [
+          request.method,
+          await request.text(),
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+      ]
+    `)
+  })
+
+  test('copies an own `__proto__` of `init` as a member', async () => {
+    const endpoint = server()
+    const members: unknown[] = []
+    const fetch = instance({
+      fetch: ((input, init) => {
+        members.push(
+          init && Object.getOwnPropertyDescriptor(init, '__proto__')?.value,
+        )
+        return endpoint.fetch(input, init)
+      }) as typeof globalThis.fetch,
+    }).mpp({ session: session({ expiry: 3600 }) }).fetch
+    const init: RequestInit = JSON.parse('{ "__proto__": "proto" }')
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(members).toMatchInlineSnapshot(`
+      [
+        "proto",
+        "proto",
+        "proto",
+        "proto",
+      ]
+    `)
+  })
+
+  test('sends a request of an `init` whose prototype is itself', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init: RequestInit = new Proxy(
+      { method: 'POST' },
+      { getPrototypeOf: () => init },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(endpoint.requests.map((request) => request.method))
+      .toMatchInlineSnapshot(`
+      [
+        "POST",
+        "POST",
+        "POST",
+        "POST",
+      ]
+    `)
+  })
 
   test('preserves the receiver of inherited SSE signal getters', async () => {
     class Options {
@@ -2307,6 +2848,474 @@ describe('mpp', () => {
     `)
   })
 
+  test("passes the call's `resolveAccount` over the plugin's to a proof, and signs and sends no credential once it throws", async () => {
+    const endpoint = server()
+    const fixed = session({ expiry: 3600 })
+    const calls: unknown[] = []
+    const accounts = instance({
+      fetch: endpoint.fetch,
+      resolveAccount: () => {
+        calls.push('plugin')
+      },
+    })
+
+    const error = await accounts
+      .mpp({
+        resolveAccount: (info) => {
+          calls.push({
+            account: Address.isEqual(info.account, fixed.accessKey.account),
+            chainId: info.chainId,
+            operation: info.operation,
+          })
+          throw new Error('Refused.')
+        },
+        session: fixed,
+      })
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      calls,
+      credentials: endpoint.credentials,
+      error,
+    }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          {
+            "account": true,
+            "chainId": 42431,
+            "operation": {
+              "kind": "signPaymentProof",
+            },
+          },
+        ],
+        "credentials": [
+          false,
+        ],
+        "error": [Error: Refused.],
+      }
+    `)
+  })
+
+  test("passes the payer's `resolveAccount` to a session manager's channel, which the manager's own replaces, and sends no credential once it throws", async () => {
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'channel',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        sessionProtocol: 'v2',
+        suggestedDeposit: '5',
+        unitType: 'request',
+      },
+    })
+    const credentials: boolean[] = []
+    const calls: unknown[] = []
+    const accounts = instance({
+      fetch: ((input, init) => {
+        credentials.push(
+          new Headers(
+            init?.headers ??
+              (input instanceof Request ? input.headers : undefined),
+          ).has('Authorization'),
+        )
+        return Promise.resolve(
+          new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          }),
+        )
+      }) as typeof globalThis.fetch,
+    })
+    const payer = accounts.mpp({
+      resolveAccount: ({ operation }) => {
+        calls.push(['payer', operation.kind])
+        throw new Error('Refused by the payer.')
+      },
+      session: session({ expiry: 3600 }),
+    })
+
+    // The managers pay in turn, so `calls` holds their hooks in order.
+    const errors = [
+      await payer
+        .session()
+        .fetch('https://mpp.test/paid')
+        .catch((error: unknown) => error),
+      await payer
+        .session({
+          resolveAccount: ({ operation }) => {
+            calls.push(['manager', operation.kind])
+            throw new Error('Refused by the manager.')
+          },
+        })
+        .fetch('https://mpp.test/paid')
+        .catch((error: unknown) => error),
+    ]
+
+    expect({ calls, credentials, errors }).toMatchInlineSnapshot(`
+      {
+        "calls": [
+          [
+            "payer",
+            "authorizePaymentChannel",
+          ],
+          [
+            "manager",
+            "authorizePaymentChannel",
+          ],
+        ],
+        "credentials": [
+          false,
+          false,
+        ],
+        "errors": [
+          [Error: Refused by the payer.],
+          [Error: Refused by the manager.],
+        ],
+      }
+    `)
+  })
+
+  test("reads a stored channel's `authority` in `resolveAccount` only if the access key authorizes the channel", async () => {
+    const challenge = Challenge.fromMethod(Methods.session, {
+      id: 'channel',
+      realm: 'mpp.test',
+      request: {
+        amount: '0.01',
+        chainId: 42431,
+        currency: '0x20c0000000000000000000000000000000000000',
+        decimals: 6,
+        recipient: '0x00000000000000000000000000000000000000aa',
+        sessionProtocol: 'v2',
+        suggestedDeposit: '5',
+        unitType: 'request',
+      },
+    })
+    const fixed = session({ expiry: 3600 })
+    const accessKey = fixed.accessKey!.keyAuthorization.keyId as Address.Address
+    const other = Address.fromPublicKey(
+      Secp256k1.getPublicKey({ privateKey: Secp256k1.randomPrivateKey() }),
+    )
+    const payer = instance({
+      fetch: (() =>
+        Promise.resolve(
+          new Response(null, {
+            headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+            status: 402,
+          }),
+        )) as typeof globalThis.fetch,
+    }).mpp({ session: fixed })
+    const authorities: unknown[] = []
+
+    // The store holds an opened channel of the Tempo Account, whose vouchers `signer` authorizes.
+    // The manager reads the hook again for its retry, so only the first read counts.
+    for (const signer of [other, accessKey]) {
+      const reads: unknown[] = []
+      await payer
+        .session({
+          channelStore: {
+            delete: () => undefined,
+            get: () => ({
+              chainId: 42431,
+              channelId: `0x${'11'.repeat(32)}`,
+              cumulativeAmount: 0n,
+              deposit: 5_000_000n,
+              descriptor: {
+                authorizedSigner: signer,
+                expiringNonceHash: `0x${'22'.repeat(32)}`,
+                operator: '0x0000000000000000000000000000000000000000',
+                payee: '0x00000000000000000000000000000000000000aa',
+                payer: fixed.accessKey!.account,
+                salt: `0x${'33'.repeat(32)}`,
+                token: '0x20c0000000000000000000000000000000000000',
+              },
+              escrow: '0x4D50500000000000000000000000000000000000',
+              opened: true,
+              origin: 'https://mpp.test',
+            }),
+            set: () => undefined,
+          },
+          resolveAccount: ({ operation }) => {
+            reads.push(
+              operation.kind === 'authorizePaymentChannel'
+                ? operation.authority
+                : operation.kind,
+            )
+            throw new Error('Refused.')
+          },
+        })
+        .fetch('https://mpp.test/paid')
+        .catch(() => undefined)
+      authorities.push(reads[0])
+    }
+
+    expect(
+      authorities.map((authority) => {
+        if (authority === undefined) return 'none'
+        return Address.isEqual(authority as Address.Address, accessKey)
+          ? 'accessKey'
+          : 'other'
+      }),
+    ).toMatchInlineSnapshot(`
+      [
+        "none",
+        "accessKey",
+      ]
+    `)
+  })
+
+  test('rejects with the reason of an abort while `resolveAccount` waits, aborts its `signal`, and sends no credential', async () => {
+    const endpoint = server()
+    const controller = new AbortController()
+    const signals: AbortSignal[] = []
+
+    const fetched = instance({ fetch: endpoint.fetch })
+      .mpp({
+        // The hook waits on the user, who never answers.
+        resolveAccount: (info) => {
+          if (info.signal) signals.push(info.signal)
+          controller.abort(new Error('Aborted.'))
+          return new Promise<void>(() => undefined)
+        },
+        session: session({ expiry: 3600 }),
+      })
+      .fetch('http://mpp.test/proof', { signal: controller.signal })
+    const error = await fetched.catch((error: unknown) => error)
+
+    expect({
+      aborted: signals.map((signal) => signal.aborted),
+      credentials: endpoint.credentials,
+      error,
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": [
+          true,
+        ],
+        "credentials": [
+          false,
+        ],
+        "error": [Error: Aborted.],
+      }
+    `)
+  })
+
+  test('refuses a proof with Accounts.SignedOutError once another instance on the store signs out while `resolveAccount` runs', async () => {
+    // Processes share the store, as they share `Store.redis`.
+    const store = Store.from({ ...Store.memory(), local: false })
+    const endpoint = server()
+    const second = instance({
+      store: Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    await second.session.get()
+
+    const error = await instance({ fetch: endpoint.fetch, store })
+      .mpp({
+        resolveAccount: async () => {
+          await second.signOut().catch(() => undefined)
+        },
+      })
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({ credentials: endpoint.credentials, error }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test('refuses a proof whose challenge expires while `resolveAccount` runs, before the access key signs', async () => {
+    const endpoint = server()
+    let expires: string | undefined
+
+    // The endpoint's challenge expires shortly after its receipt.
+    const expiring = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await endpoint.fetch(input, init)
+      if (response.status !== 402) return response
+      expires = new Date(Date.now() + 200).toISOString()
+      const challenge = Challenge.from({
+        ...Challenge.fromResponse(response),
+        expires,
+      })
+      return new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(challenge) },
+        status: 402,
+      })
+    }
+    const error = await instance({ fetch: expiring })
+      .mpp({
+        resolveAccount: async () => {
+          await expect
+            .poll(() => Date.now() > Date.parse(expires!), { timeout: 2_000 })
+            .toBe(true)
+        },
+        session: session({ expiry: 3600 }),
+      })
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error: (error as Error).name,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": "PaymentExpiredError",
+      }
+    `)
+  })
+
+  test("signs a proof with the payer's account when `resolveAccount` returns another account", async () => {
+    const endpoint = server()
+    const fixed = session({ expiry: 3600 })
+    const other = Address.fromPublicKey(
+      Secp256k1.getPublicKey({ privateKey: Secp256k1.randomPrivateKey() }),
+    )
+    // A caller that bypasses the type, such as in JavaScript, can return an account.
+    const resolveAccount = (() => ({
+      address: other,
+      type: 'json-rpc',
+    })) as unknown as mpp.ResolveAccount
+
+    await instance({ fetch: endpoint.fetch })
+      .mpp({ resolveAccount, session: fixed })
+      .fetch('http://mpp.test/proof')
+      .catch(() => undefined)
+    const header = endpoint.requests[1]?.headers.get('authorization')
+    const source = header ? Credential.deserialize(header).source : undefined
+    const payer = source?.replace(
+      'did:pkh:eip155:42431:',
+      '',
+    ) as Address.Address
+
+    expect({
+      credentials: endpoint.credentials,
+      payer: Address.isEqual(payer, fixed.accessKey.account),
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+          true,
+          true,
+          true,
+        ],
+        "payer": true,
+      }
+    `)
+  })
+
+  test("offers a charge's machine-token route to `resolveAccount`, and refuses the direct payment that follows before the access key signs", async () => {
+    const endpoint = server({ amount: '0.5' })
+    const fixed = session({ expiry: 3600 })
+    const routes: unknown[] = []
+
+    // The endpoint offers the machine-token route, which mppx reads from the challenge.
+    const machine = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const response = await endpoint.fetch(input, init)
+      if (response.status !== 402) return response
+      const challenge = Challenge.fromResponse(response)
+      const rewritten = Challenge.from({
+        ...challenge,
+        request: {
+          ...challenge.request,
+          methodDetails: {
+            ...(challenge.request.methodDetails as
+              | Record<string, unknown>
+              | undefined),
+            machineTokenEnabled: true,
+          },
+        },
+      })
+      return new Response(null, {
+        headers: { 'WWW-Authenticate': Challenge.serialize(rewritten) },
+        status: 402,
+      })
+    }
+    // Nothing listens at the chain's URL, so the route's simulation fails, and mppx pays directly.
+    const error = await instance({ fetch: machine })
+      .mpp({
+        resolveAccount: ({ operation }) => {
+          if (operation.kind !== 'executeCalls') return
+          const to = operation.calls?.map((call) => call.to) ?? []
+          routes.push(to)
+          if (!to.includes('0xd05f8EdFBB54Da0d765C9fE9b2B3f7d2E3a8C466'))
+            throw new Error('Refused.')
+        },
+        session: fixed,
+      })
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials,
+      error,
+      routes,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+        ],
+        "error": [Error: Refused.],
+        "routes": [
+          [
+            "0x20c000000000000000000000f37de3740ADec032",
+            "0xd05f8EdFBB54Da0d765C9fE9b2B3f7d2E3a8C466",
+          ],
+          [
+            "0x20c0000000000000000000000000000000000000",
+          ],
+        ],
+      }
+    `)
+  })
+
+  test('reads no `resolveAccount` for a charge of a guest session that the missing `maxAmount` refuses', async () => {
+    const endpoint = server({ amount: '1' })
+    const calls: unknown[] = []
+    const accounts = instance({
+      fetch: endpoint.fetch,
+      resolveAccount: (info) => {
+        calls.push(info.operation)
+      },
+      store: Store.memory(),
+    })
+    await accounts.renew.commit(await Guest.session(accounts.config))
+
+    const error = await accounts
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      calls,
+      credentials: endpoint.credentials,
+      error: error instanceof MaxAmountRequiredError,
+    }).toMatchInlineSnapshot(`
+      {
+        "calls": [],
+        "credentials": [
+          false,
+        ],
+        "error": true,
+      }
+    `)
+  })
+
   test('holds the amount, the limit that is left, and the token of mpp.LimitError', () => {
     const error = new LimitError({
       amount: '0.5',
@@ -3342,6 +4351,8 @@ function instance(
     dpop?: Dpop.Dpop | undefined
     fetch?: typeof globalThis.fetch | undefined
     identity?: mpp.Identity | undefined
+    /** The plugin's hook of the signing account. Absent, the plugin holds none. */
+    resolveAccount?: mpp.ResolveAccount | undefined
     store?: Store.Store | undefined
     /** The transport of the chain's clients. Defaults to one to the URL where nothing listens. */
     transport?: Transport | undefined
@@ -3355,7 +4366,11 @@ function instance(
     ...(options.store ? { store: options.store } : {}),
     plugins: [
       viem({ transport: options.transport ?? http('http://127.0.0.1:9') }),
-      mpp({ fetch: options.fetch, identity: options.identity }),
+      mpp({
+        fetch: options.fetch,
+        identity: options.identity,
+        resolveAccount: options.resolveAccount,
+      }),
       renew(),
     ],
     url: 'http://127.0.0.1:9',

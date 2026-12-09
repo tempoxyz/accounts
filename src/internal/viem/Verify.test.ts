@@ -380,6 +380,72 @@ describe('message', () => {
 })
 
 describe('siweMessage', () => {
+  test('refuses a message that fails its own checks before reading the signature', async () => {
+    const message = createSiweMessage({
+      address: '0x0000000000000000000000000000000000000001',
+      chainId: 4217,
+      domain: 'app.example.com',
+      expirationTime: new Date('2026-01-02T00:00:00Z'),
+      nonce: 'abcdefgh12345678',
+      uri: 'https://app.example.com',
+      version: '1',
+    })
+    const results = {} as Record<string, unknown>
+    for (const [name, options] of [
+      [
+        'other address',
+        { address: '0x0000000000000000000000000000000000000002' },
+      ],
+      ['other domain', { domain: 'other.example.com' }],
+      ['other nonce', { nonce: 'other12345678901' }],
+      ['other scheme', { scheme: 'http' }],
+      ['expired', { time: new Date('2026-01-03T00:00:00Z') }],
+      ['no address', { message: message.replace(/^0x[0-9a-fA-F]{40}$/m, '') }],
+    ] as const) {
+      // A keychain type that does not parse reads the account's code, so a request shows that the
+      // call reached the signature.
+      const { accounts, sent } = instance({ code: '0x6080' })
+      results[name] = {
+        result: await accounts.viem.verifySiweMessage({
+          message,
+          signature: '0x0400',
+          time: new Date('2026-01-01T00:00:00Z'),
+          ...options,
+        }),
+        sent,
+      }
+    }
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "expired": {
+          "result": false,
+          "sent": [],
+        },
+        "no address": {
+          "result": false,
+          "sent": [],
+        },
+        "other address": {
+          "result": false,
+          "sent": [],
+        },
+        "other domain": {
+          "result": false,
+          "sent": [],
+        },
+        "other nonce": {
+          "result": false,
+          "sent": [],
+        },
+        "other scheme": {
+          "result": false,
+          "sent": [],
+        },
+      }
+    `)
+  })
+
   test('refuses a message that names the zero address before any request', async () => {
     const { accounts, sent } = instance()
     const message = createSiweMessage({

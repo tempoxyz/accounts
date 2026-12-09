@@ -1238,6 +1238,269 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn throws Store.InvalidFileError, and sends no request, for a file that holds no valid JSON', async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      // Nothing listens at the URL, so an options request would reject with `Accounts.RequestError`.
+      const error = await accounts.passkey
+        .signIn({ accessKey: false })
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test("prepare's signIn throws Store.InvalidFileError, and sends no request after the prepare, for a file that holds no valid JSON", async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      const prepared = accounts.passkey.prepare({
+        accessKey: false,
+        available: true,
+      })
+      await prepared.available
+      const before = paths.length
+      // Nothing listens at the URL, so the sign-in would reject with `Accounts.RequestError`.
+      const error = await prepared
+        .signIn()
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+      paths.splice(0, before)
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test('register with accessKey throws Store.InvalidFileError, and sends no request, for a file that holds no valid JSON', async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      // Nothing listens at the URL, so the registration would reject with `Accounts.RequestError`.
+      const error = await accounts.passkey
+        .register({
+          accessKey: {
+            expiry: '7d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+        })
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test("signIn, prepare's signIn and register with accessKey keep the session, throw the store's error, and send no request, for a file that the process cannot read", async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    const kept = Path.join(directory, 'kept.json')
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey(), committer()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      await accounts.test.commit()
+      // A directory takes the file's place, so each read fails, also for a process that runs as root,
+      // which file permissions do not stop.
+      Fs.renameSync(file, kept)
+      Fs.mkdirSync(file)
+      const name = (error: unknown) => (error as NodeJS.ErrnoException).code
+      const signIn = await accounts.passkey
+        .signIn({ accessKey: false })
+        .catch(name)
+      // The direct sign-in sent nothing, before the prepare's own requests start.
+      const signInPaths = [...paths]
+      const prepared = accounts.passkey.prepare({
+        accessKey: false,
+        available: true,
+      })
+      await expect
+        .poll(() => paths.includes('/v1/auth/passkey/options'))
+        .toBe(true)
+      const before = paths.length
+      const preparedSignIn = await prepared.signIn().catch(name)
+      const register = await accounts.passkey
+        .register({ accessKey: { expiry: '1h' }, name: 'User' })
+        .catch(name)
+      paths.splice(0, before)
+      Fs.rmdirSync(file)
+      Fs.renameSync(kept, file)
+      const session = await accounts.session.get()
+
+      expect({
+        paths,
+        preparedSignIn,
+        register,
+        session: session?.refreshToken,
+        signIn,
+        signInPaths,
+      }).toMatchInlineSnapshot(`
+        {
+          "paths": [],
+          "preparedSignIn": "EISDIR",
+          "register": "EISDIR",
+          "session": "refresh-token",
+          "signIn": "EISDIR",
+          "signInPaths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test("prepare's signIn requests the chain that a file selects once it holds valid JSON again, after the prepare's read failed", async () => {
+    const chains: number[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : input)
+          .pathname
+        if (
+          path === '/v1/auth/passkey/options' &&
+          typeof init?.body === 'string'
+        ) {
+          const body = JSON.parse(init.body) as {
+            continue?: {
+              authorize?: { key_authorization?: { chainId?: string } }
+            }
+          }
+          chains.push(
+            Number(body.continue?.authorize?.key_authorization?.chainId),
+          )
+        }
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      const prepared = accounts.passkey.prepare({
+        accessKey: { expiry: '1h' },
+        available: true,
+      })
+      await expect.poll(() => chains.length).toBe(1)
+      // The damaged file is removed, and another process on the file selects chain 1337.
+      Fs.rmSync(file)
+      const other = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [passkey()],
+        store: Store.file(file),
+        url: 'http://127.0.0.1:9',
+      })
+      await other.switchChain({ chainId: 1337 })
+      await prepared.signIn().catch(() => undefined)
+
+      expect({
+        chainId: accounts.config.chainId,
+        chains,
+      }).toMatchInlineSnapshot(`
+        {
+          "chainId": 1337,
+          "chains": [
+            42431,
+            1337,
+            1337,
+          ],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('register throws session_required, and sends no request, after a sign-out when the store refuses each read', async () => {
     const paths: string[] = []
     const path = Path.join(

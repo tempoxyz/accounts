@@ -106,8 +106,9 @@ export type Permissions<chainId extends number = number> = {
    * through. Absent without `limits`, the request sends no scopes, and the access key makes any
    * call. Named scopes replace the filled ones. An empty list throws `Accounts.RequestError` with
    * `empty_scopes` and status 0, two scopes of one call on a target throw `duplicate_scope`, and
-   * a repeated or zero address in a scope's `recipients` throws `invalid_recipients`, each with
-   * status 0, before the request that carries the access key. Only a headless
+   * a repeated or zero address in a scope's `recipients` throws `invalid_recipients`, and a scope
+   * on a token that Tempo ID lists, which `limits` leaves out, throws `scope_without_limit`, each
+   * with status 0, before the request that carries the access key. Only a headless
    * access key of an app with `tempo-id:sign` may make any call. Tempo ID refuses it elsewhere with
    * [`missing_permissions`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#missing_permissions).
    */

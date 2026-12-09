@@ -295,6 +295,9 @@ export function redirect(options: redirect.Options = {}) {
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
          *     [`duplicate_scope`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_scope)
          *     for two `accessKey.scopes` of one call on a target,
+         *     [`scope_without_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#scope_without_limit)
+         *     for an `accessKey.scopes` entry on a token that Tempo ID lists, such as pathUSD, when
+         *     `accessKey.limits` leaves the token out,
          *     [`invalid_recipients`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_recipients)
          *     for the zero address or a repeated address in `spenders` or a scope's `recipients`, or
          *     [`empty_limits`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#empty_limits)

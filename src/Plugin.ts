@@ -55,7 +55,9 @@ export type Plugin<
           | undefined
         /**
          * Runs after `signOut`, in the order of `plugins`. In a browser, it also runs after another
-         * tab's sign-out empties this instance's session.
+         * tab's sign-out empties this instance's session. Another instance's sign-out on the same
+         * store in the same process also runs it where a `device.signIn` is in progress, also where
+         * this instance holds no session.
          */
         afterSignOut?: ((context: Context) => Promise<void> | void) | undefined
         /**
