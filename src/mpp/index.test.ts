@@ -446,6 +446,42 @@ describe('mpp', () => {
     },
   )
 
+  test.each(['fixed', 'stored'] as const)(
+    'reads each member of `init` once for a payer of a %s session',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      const methods = ['POST', 'PUT']
+      const init: RequestInit = {
+        body: 'hello',
+        get method() {
+          return methods.shift() ?? 'PATCH'
+        },
+      }
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect(endpoint.requests.map((request) => request.method))
+        .toMatchInlineSnapshot(`
+        [
+          "POST",
+          "POST",
+          "POST",
+          "POST",
+        ]
+      `)
+    },
+  )
+
   test('preserves the receiver of inherited SSE signal getters', async () => {
     class Options {
       #controller = new AbortController()

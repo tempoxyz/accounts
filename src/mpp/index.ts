@@ -1409,7 +1409,6 @@ export function mpp(options: mpp.Options = {}) {
             // first credential, so no retry pays a settled charge again.
             let sent = false
             const tracked = {
-              ...init,
               ...membersOf(init),
               [credentialCreated]: () => {
                 sent = true
@@ -3363,7 +3362,7 @@ function create(options: {
       // No charge makes a malformed `maxAmount` valid, so the payer refuses it before any request.
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
       const call: Turn = {}
-      const tracked = { ...init, ...membersOf(init), [turnOf]: call }
+      const tracked = { ...membersOf(init), [turnOf]: call }
       // A credential that the endpoint did not answer with success can still land, such as a
       // transaction that the endpoint broadcast before it failed. So its turn lasts until it expires,
       // and the next charge then finds the registration on the chain.
@@ -3400,7 +3399,6 @@ function create(options: {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
         return created.fetch(input, {
-          ...init,
           ...membersOf(init),
           [resent]: true,
         } as RequestInit)
@@ -3675,20 +3673,21 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
  * Returns every member of `init` that a read of it finds, own or inherited, enumerable or not, for a
  * copy of it. A spread drops inherited and non-enumerable members, such as the `method` and `body`
  * of the request, a refusal of a payment method in `Accept-Payment` of its `headers`, or an option
- * of the runtime's `fetch`, such as `dispatcher` or `cf`.
+ * of the runtime's `fetch`, such as `dispatcher` or `cf`. It reads each member once, as `fetch`
+ * does, so a getter that answers differently on each read gives the copy one value.
  */
 function membersOf(init: RequestInit | undefined): RequestInit {
-  const members: Record<string, unknown> = {}
+  const members: Record<PropertyKey, unknown> = {}
   if (!init) return members
   for (
     let object: object | null = init;
     object && object !== Object.prototype;
     object = Object.getPrototypeOf(object)
   )
-    for (const member of Object.getOwnPropertyNames(object)) {
-      if (member === 'constructor' || member in members) continue
+    for (const member of Reflect.ownKeys(object)) {
+      if (member === 'constructor' || Object.hasOwn(members, member)) continue
       // A getter reads with `init` as its receiver, as `Request` reads it.
-      const value = (init as Record<string, unknown>)[member]
+      const value = (init as Record<PropertyKey, unknown>)[member]
       if (value !== undefined) members[member] = value
     }
   return members
