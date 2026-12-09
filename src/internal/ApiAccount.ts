@@ -14,20 +14,23 @@ import * as TempoAccount from './TempoAccount.js'
 /**
  * Builds an authorization from Tempo ID's response and the sign-in's access key: generated material, or
  * the app's `accessKey`. Throws `server_error` with status 200 for a response without the key
- * authorization, with one that does not parse, or with an account that is no address.
+ * authorization, with one that does not parse, with an account that is no address, or with an ID token
+ * that `Api.user` refuses.
  */
 export function authorization<chainId extends number = number>(
   body: Omit<Api.Headless, 'type'>,
   options: {
     /** Whether the request sent a challenge, whose signature the response then carries. */
     challenged?: boolean | undefined
+    /** The app that the ID token names in `aud`, as for `Api.user`. Absent, any `aud` passes. */
+    clientId?: string | undefined
     material: AccessKey.Material
     /** When the request that issued the tokens started, in milliseconds, as for `Api.tokens`. */
     sentAt?: number | undefined
     signer?: Account.Account | undefined
   },
 ): Authorization<chainId> {
-  const { material, sentAt, signer } = options
+  const { clientId, material, sentAt, signer } = options
   // A response to a request with an access key always carries one, so its absence is a fault.
   if (!body.account || !body.key_authorization)
     throw new RequestError({
@@ -69,7 +72,7 @@ export function authorization<chainId extends number = number>(
     signer: AccessKey.toAccount(accessKey, { signer }),
     ...Api.challengeSignature(body, { challenged: options.challenged }),
     accessKey,
-    user: Api.user(tokens_),
+    user: Api.user(tokens_, { clientId }),
   }
 }
 

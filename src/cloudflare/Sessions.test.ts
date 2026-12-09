@@ -480,6 +480,36 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     `)
   })
 
+  test('behavior: an object of a class without `config` reads a session only for a Worker of its Tempo ID, also after a Worker of another Tempo ID calls first', async () => {
+    const contents = [
+      'const create = (url) => Accounts.create({',
+      '  chain: 42431,',
+      "  clientId: 'https://app.example.com',",
+      '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
+      "  redirectUri: 'https://app.example.com/callback',",
+      '  url,',
+      '})',
+      "const [own, other] = [create('http://127.0.0.1:9'), create('http://127.0.0.1:10')]",
+      "const id = 'session_1'",
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, user: { email: "user@example.com", id: "user_1" } }',
+      'const read = (accounts) => accounts.backend.get({ id }).then((value) => value?.user.email ?? null)',
+      // The Worker of the other Tempo ID reaches the object first, as after the object loses its memory.
+      'const before = await read(other)',
+      'await own.backend.save({ id, session })',
+      'return Response.json({ before, other: await read(other), own: await read(own) })',
+    ]
+
+    const result = await run(contents, { config: '' })
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "before": null,
+        "other": null,
+        "own": "user@example.com",
+      }
+    `)
+  })
+
   test("behavior: refuses a call of an instance whose DPoP key differs from the DPoP key of the object's `config`", async () => {
     const [a, b] = await Promise.all([jwk(), jwk()])
     const config = (key: JsonWebKey | undefined) =>

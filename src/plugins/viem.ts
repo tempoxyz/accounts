@@ -221,7 +221,8 @@ export declare namespace RetryClosedError {
  * before a signature that a verifier checks. `verifyHash`, `verifyMessage`, and `verifyTypedData`
  * take the user's `accessToken` for the app, and count a live access key's signature only
  * when the token names the access key. Each returns `false` for the zero address, which signs
- * nothing, as `verifySiweMessage` does for a message that names it.
+ * nothing, as `verifySiweMessage` does for a message that names it. `verifySiweMessage` takes no
+ * token, so it returns `false` for an access key's signature.
  *
  * A transaction of an access key whose node fills its nonce, and that starts while another
  * transaction of the same account is in flight in the instance, takes an expiring nonce, as Viem's
@@ -4679,8 +4680,8 @@ declare namespace Prepare {
  * Creates a Tempo client with an account and a chain, so its type holds both. Its `verifyHash`,
  * `verifyMessage`, and `verifyTypedData` take the app's `accessToken`, and count an access key's
  * signature only when the token names the access key, as `Verify.hash` describes. Its
- * `verifySiweMessage` refuses a message that names the zero address, as `Verify.siweMessage`
- * describes.
+ * `verifySiweMessage` refuses a message that names the zero address, and an access key's signature,
+ * as `Verify.siweMessage` describes.
  */
 function build(
   parameters: Omit<

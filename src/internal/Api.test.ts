@@ -817,6 +817,39 @@ describe('user', () => {
       }
     `)
   })
+
+  test('reads the user of an ID token whose exp passed within a minute, and throws server_error for one whose exp passed over a minute ago', () => {
+    const now = Math.floor(Date.now() / 1_000)
+    const read = (exp: number) => {
+      const claims = { email: 'user@example.com', exp, sub: 'user_1' }
+      const payload = Base64.fromString(JSON.stringify(claims), {
+        pad: false,
+        url: true,
+      })
+      try {
+        return Api.user({
+          accessToken: 'access-token',
+          expiresAt: 0,
+          idToken: `header.${payload}.signature`,
+          refreshToken: 'refresh-token',
+        }).id
+      } catch (error) {
+        return (error as RequestError).message
+      }
+    }
+
+    expect({
+      fresh: read(now + 600),
+      overMinute: read(now - 61),
+      withinMinute: read(now - 30),
+    }).toMatchInlineSnapshot(`
+      {
+        "fresh": "user_1",
+        "overMinute": "Expired ID token: the response holds an ID token whose \`exp\` has passed. Check the device clock, then sign in again.",
+        "withinMinute": "user_1",
+      }
+    `)
+  })
 })
 
 describe('tokens', () => {
