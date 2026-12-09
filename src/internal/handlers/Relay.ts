@@ -73,8 +73,10 @@ const maxProofsPerKey = 1_000
  * receive that object in the route's own encoding, so each reads the request that the route checked.
  * An object that the runtime cannot encode answers 400, and an encoding above `maxBodySize` 413.
  *
- * With `verifier`, the route relays only the methods that Viem's `withRelay` sends. It answers any
- * other method with the JSON-RPC error -32601, before `authorize` runs.
+ * With `verifier`, the route relays only the methods that Viem's `withRelay` sends. Before
+ * `authorize` runs, it answers any other method with the JSON-RPC error -32601, and a request
+ * without a `method` string with -32600. A notification of any other method, which has no `id`,
+ * receives 204 with no body.
  */
 export function create(options: create.Options): Handler.Handler {
   const { authorize, url, verifier, ...rest } = options
@@ -288,16 +290,29 @@ export function create(options: create.Options): Handler.Handler {
       // The page's transport sends no other method to the route, so neither the relay's transport
       // nor the Tempo API with the app's key receives one.
       const { id, method } = body as { id?: unknown; method?: unknown }
-      if (typeof method !== 'string' || !methods.has(method))
+      if (typeof method !== 'string')
+        return Response.json({
+          error: {
+            code: -32600,
+            message:
+              'Invalid request: the request names no method. Send a JSON-RPC request with a `method` string.',
+          },
+          id: null,
+          jsonrpc: '2.0',
+        })
+      if (!methods.has(method)) {
+        // A request without `id` is a notification, which receives no answer (JSON-RPC 2.0 §4.1).
+        if (!('id' in body)) return new Response(null, { status: 204 })
         return Response.json({
           error: {
             code: -32601,
             message:
-              "Method not found: the route relays only the methods that Viem's `withRelay` sends.",
+              "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
           },
           id: typeof id === 'number' || typeof id === 'string' ? id : null,
           jsonrpc: '2.0',
         })
+      }
 
       const headers = new Headers(request.headers)
       headers.delete('content-length')
