@@ -686,6 +686,25 @@ describe('mpp', () => {
     `)
   })
 
+  test('rejects a request of an `init` whose `dispatcher` throws', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = Object.create({
+      get dispatcher(): never {
+        throw new Error('dispatcher is refused')
+      },
+    }) as RequestInit
+
+    await expect(
+      fetch('http://mpp.test/proof', init),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: dispatcher is refused]`,
+    )
+    expect(endpoint.requests.length).toMatchInlineSnapshot(`0`)
+  })
+
   test('sends a request of an `init` that refuses to give its prototype', async () => {
     const endpoint = server()
     const fetch = instance({ fetch: endpoint.fetch }).mpp({

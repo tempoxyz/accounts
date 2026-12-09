@@ -3669,8 +3669,13 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   return !(input instanceof Request && input.body instanceof ReadableStream)
 }
 
-/** The members of a `RequestInit` that `Request` reads, also where a proxy lists none of them. */
+/**
+ * The members of a `RequestInit` that `Request` or the runtime's `fetch` reads, also where a proxy
+ * lists none of them. A read of one that throws rejects the request, as `fetch` does, so a
+ * `dispatcher` that throws never sends through the default one.
+ */
 const requestMembers = [
+  'dispatcher',
   'body',
   'cache',
   'credentials',
@@ -3694,7 +3699,7 @@ const requestMembers = [
  * `Accept-Payment`. The copy reads each member that `Request` reads once, as `fetch` does, so a
  * getter that answers differently on each read gives the copy one value. It also takes each other
  * member that a spread takes, and each other data member of `init` and its prototypes, such as the
- * `dispatcher` or `cf` option of the runtime's `fetch`. It calls no inherited getter outside
+ * `cf` option of the runtime's `fetch`. It calls no inherited getter outside
  * them, since `fetch` reads none, and a getter of a `Request` subclass can throw.
  */
 function membersOf(init: RequestInit | undefined): RequestInit {
