@@ -194,6 +194,28 @@ describe('expo', () => {
     `)
   }, 20_000)
 
+  test('throws for the `dpop` plugin under a WebCrypto polyfill without a global CryptoKey, before any write of the secure store', async () => {
+    // A WebCrypto polyfill of React Native can define no global `CryptoKey`, so no stored DPoP key
+    // would pass as one at the next launch.
+    const output = await run(
+      [
+        "import { dpop } from './plugins/dpop.ts'",
+        "import { secureStore } from './plugins/expo.ts'",
+        'delete globalThis.CryptoKey',
+        'const store = secureStore()',
+        'const error = await dpop({ store }).then(() => null, (error) => error.message)',
+        "console.log(JSON.stringify({ error, stored: await store.getItem('tempo-id:dpop') ?? null }))",
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "error": "Invalid DPoP key: the runtime has no global \`CryptoKey\`, which identifies a stored DPoP key. Install a WebCrypto polyfill that defines it, or create the instance without \`dpop\`.",
+        "stored": null,
+      }
+    `)
+  }, 20_000)
+
   test('throws for the `dpop` plugin without a store beside the preset, whose next launch could not refresh the session', async () => {
     const output = await run(
       [
