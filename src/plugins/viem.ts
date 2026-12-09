@@ -437,6 +437,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
       // The store reads of registration marks in progress, by registration, which `hydrate` starts
       // when a client of the session is created, and which the access key's next fill awaits.
       const reads_mark = new Map<string, Promise<void>>()
+      // The marks of a restored session that a fill read before the session's status left
+      // `pending`. A fill reads each once, so a mark that `forget` dropped stays dropped, also
+      // while the deletion from the store runs or after it failed.
+      const restored = new Set<string>()
       // On a backend, the marks live in the backend plugin's store, which replicas and the instances
       // of other requests share, also when the instance has a store of its own process.
       const store = () =>
@@ -1001,7 +1005,16 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             // session that only a transaction reads, such as after a reload. Its fill reads it.
             const session = context.session.get()
             if (session && context.session.status.get().status === 'pending')
-              hydrate(session)
+              for (const accessKey of [
+                session.accessKey,
+                ...(session.accessKeys ?? []),
+              ]) {
+                if (!accessKey || restored.has(markName(accessKey))) continue
+                if (restored.size >= registeredLimit)
+                  restored.delete(restored.values().next().value!)
+                restored.add(markName(accessKey))
+                hydrateAccessKey(accessKey)
+              }
             // An instance that already holds the registration waits for no store.
             if (!registrations.has(registrationName(key)))
               await reads_mark.get(registrationName(key))
