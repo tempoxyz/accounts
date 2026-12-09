@@ -826,12 +826,10 @@ export function mpp(options: mpp.Options = {}) {
             witness: parameters.witness,
           },
           // mppx reads only the key authorization, so the request names no resource and asks for no
-          // refresh token, which nothing would keep or revoke.
+          // refresh token, which nothing would keep or revoke. Without a resource, the request asks
+          // only for the scopes that need none, which the instance's scope always holds.
           resource: [],
-          scope: context.config.scope
-            .split(' ')
-            .filter((entry) => entry !== 'offline_access')
-            .join(' '),
+          scope: 'openid email',
         })
         // mppx refuses a configurable signature with a generic error, so the payer names the fault.
         const { signature } = KeyAuthorization.fromRpc(
