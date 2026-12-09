@@ -1882,23 +1882,31 @@ export function create(options: create.Options): create.ReturnType {
       // An instance without a session ends none, so a stored mark with its ID stays as it is, and a
       // second sign-out, such as a CLI's logout run again, writes nothing.
       const sessionless = !actor || !context().session
-      // The ID follows the mark, so a clear during the mark's write deletes no ID that the undo then
-      // misses. Each mark writes an ID of its own, so the undo of an earlier mark's late write
-      // never matches a later one.
+      // Each mark writes an ID of its own, so the undo of an earlier mark's late write never matches
+      // a later one. The mark and its ID start in the same tick as the sign-out, so no clear starts
+      // between them, and a sign-out that the store starts during either write finds no run to join,
+      // since the run waits for both writes.
       return trackMark(
         (async () => {
-          if (
-            sessionless &&
-            (await store?.getItem(key)) === true &&
-            (await store?.getItem(owner)) !== undefined
-          )
-            return
-          await store?.setItem(key, true)
-          await store?.setItem(owner, id)
+          if (sessionless) {
+            const [stored, held] = await Promise.all([
+              store?.getItem(key),
+              store?.getItem(owner),
+            ])
+            if (stored === true && held !== undefined) return
+          }
+          await Promise.all([
+            store?.setItem(key, true),
+            store?.setItem(owner, id),
+          ])
         })().catch(() => undefined),
         (later) =>
           (async () => {
-            if ((await store?.getItem(owner)) !== id) return
+            // A store can land the ID before the mark, so a clear during the write can delete the ID
+            // alone. Another mark's ID then keeps the mark, and a missing one leaves the decision to
+            // the stored session.
+            const held = await store?.getItem(owner)
+            if (held !== undefined && held !== id) return
             // A sign-in of this instance that cleared the mark saves its session after its clear, so
             // the stored session reads empty only once that save ended. A failed read tells nothing,
             // so the mark goes, as after the instance's own sign-in.
@@ -1934,8 +1942,8 @@ export function create(options: create.Options): create.ReturnType {
 
   /**
    * Waits for the write of a mark. A clear that started during the write, such as a sign-in's, ran
-   * before the write ended, so `undo` deletes the mark again, unless a later mark started since,
-   * such as a later sign-out's.
+   * before the write ended, so `undo` then deletes the mark again, unless a later mark started
+   * since, such as a later sign-out's. A failed undo fails nothing.
    */
   async function trackMark(
     write: Promise<unknown>,
@@ -1944,8 +1952,10 @@ export function create(options: create.Options): create.ReturnType {
     const order = ++markOrder
     markedAt = order
     await write
+    // The undo runs beside the sign-out, which never waits for it. The undo waits for a sign-in's
+    // session write, and a store can hold that write until the sign-out ends.
     if (clearedAt > order && markedAt < clearedAt)
-      await undo(() => markedAt > clearedAt)
+      void undo(() => markedAt > clearedAt)
   }
 
   /**

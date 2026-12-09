@@ -14875,6 +14875,7 @@ describe('signOut', () => {
     expect(calls).toMatchInlineSnapshot(`
       [
         "get signed-out",
+        "get signed-out:id",
         "set signed-out",
         "set signed-out:id",
         "get session",
@@ -16847,6 +16848,184 @@ describe('signOut', () => {
     }
   })
 
+  test('ends a local sign-out whose store starts another sign-out and waits for it during the write of the ID of the mark', async () => {
+    // Tempo ID answers each revocation.
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        response.end('{}')
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const name = `tempo-id:session:["${url}","client_test",42431]`
+    const memory = Store.memory()
+    // The store's first write of the mark's ID starts another sign-out and waits for it.
+    let nested: Promise<void> | undefined
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      async setItem(key, value, options) {
+        if (key === `${name}:signed-out:id` && !nested) {
+          nested = accounts.signOut()
+          await nested
+        }
+        return memory.setItem(key, value, options)
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            async commit(session: Session.Any) {
+              await context.session.change().commit(session)
+            },
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url,
+    })
+    const session = () =>
+      Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+    await accounts.test.commit(session())
+
+    try {
+      let settled = false
+      const signOut = accounts.signOut()
+      void Promise.all([signOut, nested]).finally(() => {
+        settled = true
+      })
+      await expect.poll(() => settled).toBe(true)
+
+      expect({
+        signedOut: await memory.getItem(`${name}:signed-out`),
+        status: accounts.session.status.get().status,
+      }).toMatchInlineSnapshot(`
+        {
+          "signedOut": true,
+          "status": "signedOut",
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('ends a local sign-out whose late mark write lands after a sign-in, whose session write the store holds until the sign-out ends', async () => {
+    // Tempo ID answers each revocation.
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        response.end('{}')
+      })
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const name = `tempo-id:session:["${url}","client_test",42431]`
+    const memory = Store.memory()
+    // The local sign-out's mark write waits until the test releases it. The store holds the session
+    // write of the sign-in that follows until the sign-out ends.
+    let release: (() => void) | undefined
+    let deferring = false
+    let saving = false
+    let signOut: Promise<void> | undefined
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => memory.removeItem(key),
+      async setItem(key, value, options) {
+        if (key === `${name}:signed-out` && !release)
+          await new Promise<void>((resolve) => {
+            release = resolve
+          })
+        if (
+          deferring &&
+          key === name &&
+          (value as { state?: { session?: unknown } } | undefined)?.state
+            ?.session !== undefined
+        ) {
+          deferring = false
+          saving = true
+          await signOut?.catch(() => undefined)
+        }
+        return memory.setItem(key, value, options)
+      },
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            async commit(session: Session.Any) {
+              await context.session.change().commit(session)
+            },
+          }),
+          id: 'test',
+        }),
+      ],
+      store,
+      url,
+    })
+    const session = () =>
+      Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+    await accounts.test.commit(session())
+
+    try {
+      signOut = accounts.signOut()
+      await expect.poll(() => !!release).toBe(true)
+      // The sign-out empties the stored session while its mark write still runs.
+      await expect
+        .poll(async () => {
+          const stored = (await memory.getItem(name)) as
+            | { state?: { session?: unknown } }
+            | undefined
+          return stored?.state?.session === undefined
+        })
+        .toBe(true)
+      // The user signs in again while the sign-out still writes its mark.
+      deferring = true
+      const signIn = accounts.test.commit(session())
+      await expect.poll(() => saving).toBe(true)
+      release!()
+      let settled = false
+      void Promise.all([signOut, signIn]).finally(() => {
+        settled = true
+      })
+      await expect.poll(() => settled).toBe(true)
+      await expect
+        .poll(() => memory.getItem(`${name}:signed-out`))
+        .toBeUndefined()
+
+      expect(accounts.session.status.get().status).toMatchInlineSnapshot(
+        `"signedIn"`,
+      )
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('keeps the signed-out mark of a second local sign-out that starts while the first sign-out undoes its late mark write', async () => {
     // Tempo ID answers each revocation.
     const server = Http.createServer((request, response) => {
@@ -16887,8 +17066,7 @@ describe('signOut', () => {
             release = resolve
           })
         const result = await memory.setItem(key, value, options)
-        if (key === `${name}:signed-out:id` && reading === undefined)
-          armed = true
+        if (key === `${name}:signed-out` && reading === undefined) armed = true
         return result
       },
     })
@@ -17199,6 +17377,10 @@ describe('signOut', () => {
       await new Promise((resolve) => setTimeout(resolve, 50))
       save!()
       await Promise.all([local, signIn])
+      // The undo of the late mark runs beside the sign-out.
+      await expect
+        .poll(() => memory.getItem(`${name}:signed-out`))
+        .toBeUndefined()
 
       expect({
         session:
