@@ -294,7 +294,7 @@ test.describe('connections', () => {
           value: {
             remaining: [
               {
-                address: expect.stringMatching(/^0x[0-9a-fA-F]{40}$/),
+                address: getAddress(connection.key),
                 reason: 'webauthn_required',
               },
             ],
