@@ -581,7 +581,9 @@ export function mpp(options: mpp.Options = {}) {
             })
             for (const [key, value] of Object.entries(tokenHeaders))
               resent.set(key, value)
-            return identity(copy, { ...init, headers: resent })
+            // One request holds the headers of the resend, with no `init` headers over it, so an edit
+            // of the transport to the request it receives holds on the resend too.
+            return identity(new Request(copy, { headers: resent }), init)
           }
         : fetch
       instance.session.subscribe((next, before) => {

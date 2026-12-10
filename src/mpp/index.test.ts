@@ -3995,6 +3995,51 @@ describe('mpp', () => {
     `)
   })
 
+  test('keeps the header edits of the `fetch` transport on the request it sends again at a `use_dpop_nonce` refusal of an origin of `identity.scope`', async () => {
+    const { dpop, store } = await dpopSession()
+    const stored = (await store.getItem(name)) as {
+      state: { session: Record<string, unknown> }
+      version: number
+    }
+    await store.setItem(name, {
+      ...stored,
+      state: { session: { ...stored.state.session, idToken: 'id-token' } },
+    })
+    const api = nonceApi()
+    const idTokens: (string | null)[] = []
+    const accounts = instance({
+      dpop,
+      // The app's transport sends no ID token, as it edits the request it receives.
+      fetch: (input, init) => {
+        if (input instanceof Request) input.headers.delete('tempo-id-token')
+        idTokens.push(new Request(input, init).headers.get('tempo-id-token'))
+        return api.fetch(input, init)
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const response = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({
+      idTokens,
+      nonces: api.requests.map((request) => request.nonce),
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "idTokens": [
+          null,
+          null,
+        ],
+        "nonces": [
+          undefined,
+          "nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
   test('sends a request with an x402 payment header to an origin of `identity.scope` once, at a `use_dpop_nonce` refusal, as mppx sends a paid request', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()
