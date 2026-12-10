@@ -3,7 +3,7 @@
  * `open`, in a system browser on a device.
  * @module
  */
-import { Bytes, Hex, Json } from 'ox'
+import { Bytes, Hex } from 'ox'
 import type * as Accounts from '../Accounts.js'
 import { RedirectUriRequiredError, SupersededError } from '../Accounts.js'
 import * as Callback from '../internal/Callback.js'
@@ -106,18 +106,18 @@ export function redirect(options: redirect.Options = {}) {
   // The pending sign-in with `open` of each instance, which a sign-in of the same parameters, chain
   // and count of sign-outs joins. It keeps a snapshot of the parameters, so a later change of the
   // caller's object never matches the pending one.
-  const signingIn = new WeakMap<
-    Plugin.Context['config'],
-    {
-      /** Resolves with the chain of the request, once the stored selection loads. */
-      chainId: Promise<number>
-      /** The caller's object, which joins none once it no longer matches `snapshot`. */
-      parameters: redirect.signIn.Parameters
-      promise: Promise<Session.GuestSession | Session.Session | undefined>
-      signOuts: number
-      snapshot: string
-    }
-  >()
+  type Entry = {
+    /** Resolves with the chain of the request, once the stored selection loads. */
+    chainId: Promise<number>
+    /** The instance's default access key and resource at the call. */
+    defaults: { accessKey: unknown; resource: unknown }
+    /** The caller's object, which joins none once it no longer matches `snapshot`. */
+    parameters: redirect.signIn.Parameters
+    promise: Promise<Session.GuestSession | Session.Session | undefined>
+    signOuts: number
+    snapshot: string
+  }
+  const signingIn = new WeakMap<Plugin.Context['config'], Entry>()
   // The flag of each instance that signed out since its last sign-in through `open`, so a sign-in that
   // starts before the stored flag is written still sends `prompt=login`.
   const signingOut = new WeakMap<Plugin.Context['config'], string>()
@@ -408,7 +408,13 @@ export function redirect(options: redirect.Options = {}) {
           // A sign-out or a `switchChain` since the pending one started needs a sign-in of its own,
           // with `prompt=login` or on the new chain.
           if (!open) return signIn_(parameters)
-          const snapshot = snapshotOf(parameters)
+          // The instance's default access key and resource also shape the request. A function of the
+          // default access key returns its permissions at each call, so they compare as returned.
+          const defaults = {
+            accessKey: context.accessKey(),
+            resource: context.config.resource,
+          }
+          const snapshot = snapshotOf(parameters, defaults)
           const started = signOuts.get(context.config) ?? 0
           const joined = signingIn.get(context.config)
           if (
@@ -416,9 +422,9 @@ export function redirect(options: redirect.Options = {}) {
             !joined ||
             joined.signOuts !== started ||
             joined.snapshot !== snapshot ||
-            snapshotOf(joined.parameters) !== snapshot
+            snapshotOf(joined.parameters, joined.defaults) !== snapshot
           )
-            return start(parameters, snapshot, started)
+            return start(parameters, defaults, snapshot, started)
           // The pending request takes the stored chain selection, so the chains compare once it
           // loads. The read is the pending one's, so it adds no round.
           return (async () => {
@@ -432,38 +438,43 @@ export function redirect(options: redirect.Options = {}) {
               (signOuts.get(context.config) ?? 0) === started
             )
               return joined.promise
-            return start(parameters, snapshot, started)
+            return start(parameters, defaults, snapshot, started)
           })()
         },
       }
 
       /**
-       * Starts a sign-in with `open` and keeps it for a sign-in of the same snapshot to join. Without
-       * a snapshot, it keeps none.
+       * Starts a sign-in with `open` and keeps it, while `open` shows, for a sign-in of the same
+       * snapshot to join. Without a snapshot, or while another sign-in is kept, it keeps none.
        */
       function start(
         parameters: redirect.signIn.Parameters,
+        defaults: Entry['defaults'],
         snapshot: string | undefined,
         started: number,
       ) {
-        if (!snapshot) return signIn_(parameters)
-        // A copy, so a later change of the caller's object never changes the joined request.
-        const promise = signIn_({ ...parameters })
-        const entry = {
+        if (!snapshot || signingIn.has(context.config))
+          return signIn_(parameters)
+        const release = () => {
+          if (signingIn.get(context.config) === entry)
+            signingIn.delete(context.config)
+        }
+        // A copy, so a later change of the caller's object never changes the joined request. Once
+        // `open` settles, the sign-in joins none, so a hook of its commit that signs in again starts
+        // a sign-in of its own in place of a wait on itself.
+        const promise = signIn_({ ...parameters }, release)
+        const entry: Entry = {
           chainId: context.chain
             .load()
             .catch(() => undefined)
             .then(() => context.config.chainId),
+          defaults,
           parameters,
           promise,
           signOuts: started,
           snapshot,
         }
         signingIn.set(context.config, entry)
-        const release = () => {
-          if (signingIn.get(context.config) === entry)
-            signingIn.delete(context.config)
-        }
         // The cleanup only drops the entry. The caller gets `promise` and handles its rejection.
         void promise.then(release, release)
         return promise
@@ -471,6 +482,7 @@ export function redirect(options: redirect.Options = {}) {
 
       async function signIn_(
         parameters: redirect.signIn.Parameters,
+        shown?: () => void,
       ): Promise<Session.GuestSession | Session.Session | undefined> {
         // Without `open`, the sign-in leaves the page, so outside one, such as in Node, React
         // Native, a Web Worker or Deno with `--location`, it refuses before any read, and the
@@ -731,7 +743,9 @@ export function redirect(options: redirect.Options = {}) {
           loginHint,
           ...(signedOut ? { prompt: 'login' as const } : {}),
         })
-        const callback = await open(url, { redirectUri: pending.redirectUri })
+        const callback = await open(url, {
+          redirectUri: pending.redirectUri,
+        }).finally(shown)
         if (!callback) return undefined
         // A sign-out that completed while `open` was pending ended the session, so the sign-in
         // redeems no code. A redemption only issues tokens that the commit then revokes. The browser
@@ -963,18 +977,23 @@ const silentInterval = 60 * 60 * 1000
 const silentRetryInterval = 60 * 1000
 
 /**
- * Returns a snapshot of a sign-in's parameters as JSON, with its keys in order. Returns `undefined`,
- * so the sign-in joins none, for an object other than a plain one, whose values may come from its
+ * Returns a snapshot of a sign-in's parameters and the instance's defaults as JSON, with the keys of
+ * the parameters in order. A string and a bigint never share a snapshot. Returns `undefined`, so the
+ * sign-in joins none, for an object other than a plain one, whose values may come from its
  * prototype, and for a function, such as of an `accessKey`, whose result may change at each call.
  */
-function snapshotOf(parameters: redirect.signIn.Parameters) {
+function snapshotOf(parameters: redirect.signIn.Parameters, defaults: unknown) {
   const prototype = Object.getPrototypeOf(parameters)
   if (prototype !== Object.prototype && prototype !== null) return undefined
   const entries = Object.entries(parameters).sort(([a], [b]) =>
     a < b ? -1 : a > b ? 1 : 0,
   )
   if (entries.some(([, value]) => typeof value === 'function')) return undefined
-  return Json.stringify(entries)
+  return JSON.stringify([entries, defaults], (_, value: unknown) => {
+    if (typeof value === 'bigint') return `n:${value}`
+    if (typeof value === 'string') return `s:${value}`
+    return value
+  })
 }
 
 /**

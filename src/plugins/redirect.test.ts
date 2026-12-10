@@ -314,6 +314,106 @@ describe('redirect', () => {
     `)
   })
 
+  test("opens a sign-in of its own for a second sign-in after the instance's accessKey function returns other permissions", async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let limit: `${number}` = '100'
+    let opens = 0
+    const accounts = Accounts.create({
+      accessKey: (): Permissions.Permissions => ({
+        expiry: '1d',
+        limits: [{ limit, token: 'ousd' }],
+      }),
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    limit = '200'
+    const second = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+
+    expect({
+      opens,
+      results: await Promise.allSettled([first, second]),
+    }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own for a second sign-in whose limit is a string with the text of the first one’s bigint', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({
+      accessKey: { expiry: '1d', limits: [{ limit: 5000000n, token: 'ousd' }] },
+    })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({
+      accessKey: {
+        expiry: '1d',
+        // An app that passes an unchecked string, such as from a form.
+        limits: [{ limit: '5000000#__bigint' as `${number}`, token: 'ousd' }],
+      },
+    })
+    const settled = await Promise.allSettled([second])
+    dismissed.resolve(undefined)
+    await first
+
+    expect({ opens, settled }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "settled": [
+          {
+            "reason": [Permissions.InvalidLimitError: Invalid limit "5000000#__bigint": a decimal limit holds only digits and one ".", such as "10" or "0.5". Pass the limit without an exponent, or in base units as a bigint.],
+            "status": "rejected",
+          },
+        ],
+      }
+    `)
+  })
+
   test('joins a second sign-in while open shows the first on the stored chain selection, which differs from the configured chain', async () => {
     const dismissed = Promise.withResolvers<undefined>()
     let opens = 0
