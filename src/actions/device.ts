@@ -402,7 +402,7 @@ export async function authorize<
     // transaction against.
     claim:
       claimed &&
-      structuredClone({
+      copy({
         ...claimed.claim,
         keyAuthorization: claimed.keyAuthorization,
       }),
@@ -967,6 +967,19 @@ declare namespace answered {
     /** Aborts the wait for each response of the poll. Absent, a request ends only with its response. */
     signal?: AbortSignal | undefined
   }
+}
+
+/**
+ * Returns a deep copy of `value`, whose arrays and plain objects hold only primitives, arrays and
+ * plain objects, as a claim does. Hermes has no `structuredClone`, so the copy walks the value.
+ */
+function copy<value>(value: value): value {
+  if (Array.isArray(value)) return value.map(copy) as value
+  if (value && typeof value === 'object')
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, copy(item)]),
+    ) as value
+  return value
 }
 
 /** The message of each RFC 8628 error that ends the poll, as a CLI shows it. */
