@@ -3014,38 +3014,89 @@ describe('machines.session', () => {
   })
 
   describe('carried', () => {
-    const base = { accessToken: 'A1', user: { id: 'a' } }
+    const account = { address: '0x00000000000000000000000000000000000000Aa' }
+    const accessKey = { account: account.address, chainId: 1 }
+    const base = { accessToken: 'A1', account, user: { id: 'a' } }
     const held = { ...base, accessToken: 'A0', unlinks: 2 }
     const cases = [
-      ["a sign-in of the held session's user", base, held, true, 2],
+      [
+        "a sign-in of the held session's user after its unlinks",
+        base,
+        held,
+        held,
+        true,
+        { account, unlinks: 2 },
+      ],
+      [
+        'a sign-in that an unlink overlapped',
+        base,
+        held,
+        { ...held, unlinks: 1 },
+        true,
+        { account: undefined, unlinks: 2 },
+      ],
+      [
+        'a sign-in with an access key that an unlink overlapped',
+        { ...base, accessKey },
+        held,
+        { ...held, unlinks: 1 },
+        true,
+        { account, unlinks: 2 },
+      ],
+      [
+        "a sign-in that started on another user's session",
+        base,
+        held,
+        { ...held, user: { id: 'b' } },
+        true,
+        { account: undefined, unlinks: 2 },
+      ],
       [
         'a sign-in with more unlinks of its own',
         { ...base, unlinks: 3 },
         held,
+        { ...held, unlinks: 1 },
         true,
-        3,
+        { account, unlinks: 3 },
       ],
       [
         'a sign-in of another user',
         { ...base, user: { id: 'b' } },
         held,
-        true,
         undefined,
+        true,
+        { account, unlinks: undefined },
       ],
-      ['an update', base, held, false, undefined],
-      ['a sign-in without a held session', base, undefined, true, undefined],
+      [
+        'an update',
+        base,
+        held,
+        undefined,
+        false,
+        { account, unlinks: undefined },
+      ],
+      [
+        'a sign-in without a held session',
+        base,
+        undefined,
+        undefined,
+        true,
+        { account, unlinks: undefined },
+      ],
     ] as const
 
-    for (const [name, session, before, signIn, expected] of cases)
-      test(`keeps ${expected ?? 'no'} unlinks for ${name}`, () => {
+    for (const [name, session, current, started, signIn, expected] of cases)
+      test(`keeps ${expected.account ? 'the' : 'no'} account and ${expected.unlinks ?? 'no'} unlinks for ${name}`, () => {
         const result = machines.carried(session as Session.Any, {
-          held: before as never,
+          held: current as never,
           signIn,
+          started: started as never,
         })
 
-        expect(result && 'unlinks' in result ? result.unlinks : undefined).toBe(
-          expected,
-        )
+        expect({
+          account: result?.account,
+          unlinks: result && 'unlinks' in result ? result.unlinks : undefined,
+        }).toEqual(expected)
       })
   })
 

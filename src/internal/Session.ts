@@ -2608,6 +2608,7 @@ export function create(options: create.Options): create.ReturnType {
           const kept = machines.carried(placed, {
             held: context().session,
             signIn,
+            started: started.session,
           })
           // An update whose access keys expired while its request ran, such as a refresh, never
           // commits an expired session back to `signedIn` or writes it to the store. It empties
@@ -6978,19 +6979,32 @@ export namespace machines {
   /**
    * Returns the session that a commit saves. A sign-in of the user whose session the instance holds
    * keeps that session's count of unlinks, so an account read that began before an unlink saves no
-   * account into the new session. Any other commit returns `session` as it is.
+   * account into the new session. An unlink after the sign-in began can have removed the wallet
+   * that its response lists, so the session then takes no account without an access key. Any other
+   * commit returns `session` as it is.
    */
   export function carried<session extends Session.Any>(
     session: session | undefined,
     options: carried.Options,
   ): session | undefined {
-    const { held, signIn } = options
+    const { held, signIn, started } = options
     if (!session || !signIn || !Session.tempoId(session)) return session
     if (!held || Session.subject(held) !== Session.subject(session))
       return session
     const count = unlinks(held)
     if (count <= unlinks(session)) return session
-    return { ...session, unlinks: count }
+    // Another user's session, or none, at the start counts none of this user's unlinks, so each one
+    // ran after the sign-in began.
+    const before =
+      started && Session.subject(started) === Session.subject(session)
+        ? unlinks(started)
+        : 0
+    const drops = !session.accessKey && count > before
+    return {
+      ...session,
+      ...(drops ? { account: undefined } : {}),
+      unlinks: count,
+    }
   }
 
   export declare namespace carried {
@@ -6999,6 +7013,8 @@ export namespace machines {
       held: Session.Any | undefined
       /** Whether the commit is a sign-in, not an update or a restore. */
       signIn: boolean
+      /** The session that the instance held when the change started. */
+      started: Session.Any | undefined
     }
   }
 
