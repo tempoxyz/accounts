@@ -410,11 +410,23 @@ export function redirect(options: redirect.Options = {}) {
           if (!open) return signIn_(parameters)
           // The instance's default access key and resource also shape the request. A function of the
           // default access key returns its permissions at each call, so they compare as returned.
+          // Only a sign-in that takes the default reads it, and a read that throws joins none, so
+          // the request reports the error.
           const defaults = {
-            accessKey: context.accessKey(),
+            accessKey: (() => {
+              if (parameters.accessKey !== undefined) return undefined
+              try {
+                return context.accessKey()
+              } catch {
+                return unreadable
+              }
+            })(),
             resource: context.config.resource,
           }
-          const snapshot = snapshotOf(parameters, defaults)
+          const snapshot =
+            defaults.accessKey === unreadable
+              ? undefined
+              : snapshotOf(parameters, defaults)
           const started = signOuts.get(context.config) ?? 0
           const joined = signingIn.get(context.config)
           if (
@@ -976,9 +988,12 @@ const silentInterval = 60 * 60 * 1000
  */
 const silentRetryInterval = 60 * 1000
 
+/** Marks a default access key whose read threw, so the sign-in joins none. */
+const unreadable = Symbol('unreadable')
+
 /**
  * Returns a snapshot of a sign-in's parameters and the instance's defaults as JSON, with the keys of
- * the parameters in order. A string and a bigint never share a snapshot. Returns `undefined`, so the
+ * each plain object in order. A string and a bigint never share a snapshot. Returns `undefined`, so the
  * sign-in joins none, for an object other than a plain one, whose values may come from its
  * prototype, and for a function, such as of an `accessKey`, whose result may change at each call.
  */
@@ -992,6 +1007,15 @@ function snapshotOf(parameters: redirect.signIn.Parameters, defaults: unknown) {
   return JSON.stringify([entries, defaults], (_, value: unknown) => {
     if (typeof value === 'bigint') return `n:${value}`
     if (typeof value === 'string') return `s:${value}`
+    // Keys sort at each level, so objects that differ only in key order compare equal.
+    if (
+      typeof value === 'object' &&
+      value !== null &&
+      Object.getPrototypeOf(value) === Object.prototype
+    )
+      return Object.fromEntries(
+        Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      )
     return value
   })
 }

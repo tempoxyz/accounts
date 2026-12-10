@@ -414,6 +414,102 @@ describe('redirect', () => {
     `)
   })
 
+  test("joins a second sign-in with accessKey false, and reads no default of the instance's accessKey function", async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey: (): Permissions.Permissions => {
+        reads++
+        throw new Error('No default access key.')
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey: false })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, reads, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "reads": 0,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('joins a second sign-in whose accessKey holds the same permissions with its keys in another order', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({
+      accessKey: { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] },
+    })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({
+      accessKey: { limits: [{ token: 'ousd', limit: '100' }], expiry: '1d' },
+    })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
   test('joins a second sign-in while open shows the first on the stored chain selection, which differs from the configured chain', async () => {
     const dismissed = Promise.withResolvers<undefined>()
     let opens = 0
