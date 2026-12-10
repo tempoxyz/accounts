@@ -3867,6 +3867,9 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 chainId,
                 error,
                 feeToken: feeTokenOf(chainId),
+                // The reverted receipt's fee spent the limit of the transfer's token, so that token
+                // pays the fees, and no read that can fail decides the fee allowance.
+                paying: Promise.resolve(true),
                 // The transfer names the spend, which raises the limit by the fee allowance.
                 parameters: Actions.token.transfer.call(client, {
                   ...transfer,
