@@ -3428,26 +3428,12 @@ export function create<
               ),
               parameters.signal,
             )
-            // The `viem` plugin's settings, if installed, name the chain and its RPC; otherwise
-            // Tempo's default RPC reads the receipt without loading the `viem` plugin.
-            const namespace = (instance as { viem?: viem.Namespace }).viem
-            const settings = namespace?.[
-              ViemSettings.settings as never
-            ] as unknown as viem.Settings | undefined
             return await Guest.pay(config, {
               amount: parameters.amount,
               chainId,
               current: () => context.session.get(),
               fund: device?.fundGuest,
-              getClient: (options) => {
-                if (!settings) return Guest.defaultClient(options.chainId)
-                const chain = settings.chain(options.chainId)
-                if (!chain) return undefined
-                return Guest.client({
-                  chain,
-                  transport: settings.rpc(options.chainId),
-                })
-              },
+              getClient: (options) => guestClient(Guest, options),
               memo,
               reload: () => context.session.reload(),
               session: held,
@@ -3470,6 +3456,8 @@ export function create<
                     ...rest,
                     chainId,
                     current: () => context.session.get(),
+                    getClient: async (options) =>
+                      guestClient(await import('./actions/guest.js'), options),
                     memo,
                     saved,
                     session: held,
@@ -3501,6 +3489,8 @@ export function create<
                     ...rest,
                     chainId,
                     current: () => context.session.get(),
+                    getClient: async (options) =>
+                      guestClient(await import('./actions/guest.js'), options),
                     memo,
                     saved,
                     // A close of the page aborts the start, so no guest session commits after the payment.
@@ -4577,6 +4567,24 @@ export function create<
    * Signs out, as `signOut` does. `options.revoked` names a refresh token that Tempo ID revoked
    * already, which the sign-out sends no revocation of.
    */
+  /**
+   * Returns a client of the chain of `chainId` for a guest account's reads: the `viem` plugin's
+   * chain and RPC, if installed, or else Tempo's default RPC, without loading the `viem` plugin.
+   */
+  function guestClient(
+    Guest: typeof import('./actions/guest.js'),
+    options: { chainId: number },
+  ) {
+    const namespace = (instance as { viem?: viem.Namespace }).viem
+    const settings = namespace?.[ViemSettings.settings as never] as unknown as
+      | viem.Settings
+      | undefined
+    if (!settings) return Guest.defaultClient(options.chainId)
+    const chain = settings.chain(options.chainId)
+    if (!chain) return undefined
+    return Guest.client({ chain, transport: settings.rpc(options.chainId) })
+  }
+
   /**
    * Runs a guest payment with the `saved` hook of `pay_guest`. Once the payment settles after a save
    * of the guest account to a passkey, which removed the guest key pair, the instance's session ends

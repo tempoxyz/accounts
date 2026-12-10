@@ -7,6 +7,7 @@
 import { Address, Base64, Bytes, Hex } from 'ox'
 import type { Authentication, Types } from 'ox/webauthn'
 import {
+  type Client,
   formatTransactionReceipt,
   type RpcTransactionReceipt,
   type TransactionReceipt,
@@ -949,6 +950,7 @@ export async function pay_guest(
             chainId,
             checkout,
             redirectUri,
+            save: true,
           })
           // A store that lost the session's key pair holds a new guest account, which pays nothing
           // for this session.
@@ -965,11 +967,20 @@ export async function pay_guest(
             session: held,
             transaction,
           }),
-        // Only the key pair of the guest session that signed the save goes, and the instance's
-        // session then ends the guest session, through `options.saved`.
-        saved: async (held) => {
-          await (await loading).disconnect(auth, { publicKey: held.publicKey })
+        // The page's word is not enough: the chain must hold the signed upgrade, so the key pair
+        // goes only once the passkey owns the account. Only the key pair of the guest session that
+        // signed the save goes, and the instance's session then ends the guest session, through
+        // `options.saved`, which runs first so a failed removal still ends it.
+        saved: async (held, transaction) => {
+          const Guest = await loading
+          const client =
+            (await options.getClient?.({ chainId })) ??
+            Guest.defaultClient(chainId)
+          if (!client) return
+          if (!(await Guest.saved({ client, session: held, transaction })))
+            return
           options.saved?.(held)
+          await Guest.disconnect(auth, { publicKey: held.publicKey })
         },
         session: options.session,
         // The instance's session must hold the guest session before and after the signature.
@@ -1032,7 +1043,17 @@ export declare namespace pay_guest {
      */
     current?: (() => Session.Any | undefined) | undefined
     /**
-     * Runs once the save of the guest account to a passkey removed the key pair of `session`, the
+     * Returns a client of the chain of `chainId`, which reads the guest account's configuration once
+     * the page saves it to a passkey. Absent, or `undefined`, Tempo's default RPC of the chain reads
+     * it, and a chain without one keeps the key pair.
+     */
+    getClient?:
+      | ((options: {
+          chainId: number
+        }) => Client | undefined | Promise<Client | undefined>)
+      | undefined
+    /**
+     * Runs once the chain holds the save of the guest account to a passkey, before the removal of the key pair of `session`, the
      * guest session that signed it. `Accounts.create` ends that guest session once the payment
      * settles, so no later payment signs with the removed key pair.
      */
@@ -1937,7 +1958,9 @@ async function approve<held = never>(
     // this payment. The check accepts only the requested transfer, and the guest account signs one
     // transaction for each payment, so no second prepared transaction ever lands.
     // The guest session whose key signed the save of the account, which alone ends its key pair.
-    let upgraded: Session.GuestSession | undefined
+    let upgraded:
+      | { session: Session.GuestSession; transaction: `0x${string}` }
+      | undefined
     const listener = (event: MessageEvent) => {
       // Only this payment's own frame or popups post its messages.
       if (!event.source || !sources.has(event.source as Window)) return
@@ -1987,11 +2010,12 @@ async function approve<held = never>(
       // chain includes it, the page posts `tempo-id:guest.saved`, and the guest key pair goes.
       if (data.type === 'tempo-id:guest.save') {
         const save = guest.save
+        // The listener answers by message, so the signature runs apart from it.
         void (async () => {
           if (!save) throw new Error('The app does not save guest accounts.')
           const held = await session()
           const transaction = await save(data.transaction, held)
-          upgraded = held
+          upgraded = { session: held, transaction }
           return transaction
         })().then(
           (transaction) =>
@@ -2012,9 +2036,12 @@ async function approve<held = never>(
         return
       }
       if (data.type === 'tempo-id:guest.saved') {
-        // The page waits for no answer, so a failed removal leaves the key pair, which signs nothing
-        // for the saved account on this chain.
-        if (upgraded) void guest.saved?.(upgraded).catch(() => {})
+        // The page waits for no answer, so a failed check or removal leaves the key pair, which signs
+        // nothing for the saved account on this chain.
+        if (upgraded)
+          void guest
+            .saved?.(upgraded.session, upgraded.transaction)
+            .catch(() => {})
         return
       }
       if (data.type !== 'tempo-id:guest.sign') return
@@ -2223,10 +2250,16 @@ declare namespace approve {
               ) => Promise<`0x${string}`>)
             | undefined
           /**
-           * Ends the guest session's key pair once the chain includes the signed save, which the
-           * page posts as `tempo-id:guest.saved`. The passkey signs for the account after it.
+           * Checks that the chain holds the signed save, which the page posts as
+           * `tempo-id:guest.saved`, and ends the guest session and its key pair. The passkey signs
+           * for the account after it.
            */
-          saved?: ((session: Session.GuestSession) => Promise<void>) | undefined
+          saved?:
+            | ((
+                session: Session.GuestSession,
+                transaction: `0x${string}`,
+              ) => Promise<void>)
+            | undefined
           /**
            * The `state` of a guest offer, which the signed-out page's URL holds beside
            * `guest=offer`. The page's `tempo-id:guest.request` names it once the user selects

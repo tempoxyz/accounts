@@ -22,7 +22,8 @@ import {
   Signature,
   WebCryptoP256,
 } from 'ox'
-import { SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
+import { createClient, custom } from 'viem'
+import { AccountConfig, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
 import {
   accounts as AccountActions,
   token as TokenActions,
@@ -1624,6 +1625,76 @@ describe('Actions.guest.upgrade', () => {
 
     expect(error).toBeInstanceOf(Accounts.RequestError)
     expect((error as Accounts.RequestError).field).toBe('transaction')
+  })
+})
+
+describe('Actions.guest.saved', () => {
+  /** The passkey's address, the one owner after the save. */
+  const passkey = '0x000000000000000000000000000000000000bEEF'
+
+  /** Returns a client whose chain answers each read of a configuration commitment with `commitment`. */
+  function chain(commitment: `0x${string}`) {
+    return createClient({
+      transport: custom({
+        request: ({ method }) =>
+          method === 'eth_call'
+            ? Promise.resolve(commitment)
+            : Promise.reject(new Error(`Unexpected ${method}`)),
+      }),
+    })
+  }
+
+  test("is true once the guest account's commitment is the upgrade's, and false before", async () => {
+    const auth = config()
+    const session = await Guest.session(auth)
+    const signed = await Guest.upgrade(auth, {
+      chainId,
+      session,
+      transaction: transaction({
+        calls: [
+          AccountActions.upgrade.call({
+            owners: [{ owner: passkey, weight: 1 }],
+            threshold: 1,
+          }),
+        ],
+      }),
+    })
+    const commitment = AccountConfig.getCommitment(
+      AccountConfig.fromUpgrade(session.address, {
+        owners: [{ owner: passkey, weight: 1 }],
+        threshold: 1,
+      }),
+    )
+
+    expect([
+      await Guest.saved({
+        client: chain(commitment),
+        session,
+        transaction: signed,
+      }),
+      await Guest.saved({
+        client: chain(`0x${'00'.repeat(32)}`),
+        session,
+        transaction: signed,
+      }),
+    ]).toEqual([true, false])
+  })
+
+  test('the payment page learns that the app saves guest accounts from the guest request', async () => {
+    const auth = config()
+    const options = {
+      chainId,
+      checkout: 'c8f2a1d4-3b6e-4f70-9a51-0d2e7c4b9f13',
+      redirectUri: 'https://example.com/',
+    }
+
+    const plain = await Guest.request(auth, options)
+    const saves = await Guest.request(auth, { ...options, save: true })
+
+    expect([
+      JSON.parse(Base64.toString(plain.value)).save,
+      JSON.parse(Base64.toString(saves.value)).save,
+    ]).toEqual([undefined, true])
   })
 })
 

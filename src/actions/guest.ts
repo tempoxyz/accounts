@@ -16,7 +16,12 @@ import {
   PublicKey,
   WebCryptoP256,
 } from 'ox'
-import { SignatureEnvelope, TokenId, TxEnvelopeTempo } from 'ox/tempo'
+import {
+  AccountConfig,
+  SignatureEnvelope,
+  TokenId,
+  TxEnvelopeTempo,
+} from 'ox/tempo'
 import {
   type Chain,
   type Client,
@@ -1229,7 +1234,7 @@ export async function request(
   auth: Config,
   options: request.Options,
 ): Promise<request.ReturnType> {
-  const { chainId, checkout, redirectUri } = options
+  const { chainId, checkout, redirectUri, save } = options
   // A line break in the checkout ID would add a line to the signed message.
   if (!/^[\w-]{1,128}$/.test(checkout))
     throw new TypeError(
@@ -1264,6 +1269,8 @@ export async function request(
       exp: expiresAt,
       public_key: PublicKey.toHex(publicKey),
       redirect_uri: redirectUri,
+      // Unsigned: it only tells the page that the app's page answers `tempo-id:guest.save`.
+      ...(save ? { save: true } : {}),
       signature: Hex.concat(
         Hex.fromNumber(signature.r, { size: 32 }),
         Hex.fromNumber(signature.s, { size: 32 }),
@@ -1289,6 +1296,11 @@ export declare namespace request {
     checkout: string
     /** The registered redirect URI that the payment page returns to. */
     redirectUri: string
+    /**
+     * Whether the app's page saves the guest account to a passkey, which the request then tells the
+     * payment page, so it offers Save your account?. Unsigned, as it grants nothing.
+     */
+    save?: boolean | undefined
   }
 
   type ReturnType = {
@@ -1732,25 +1744,7 @@ export async function upgrade(
   // The call must be the upgrade to one owner of weight 1 at threshold 1, other than the guest
   // account itself: the user's passkey. Its calldata must encode exactly those arguments, so no
   // other owners or threshold, and no trailing bytes, reach the chain.
-  const owner = (() => {
-    try {
-      const { args, functionName } = decodeFunctionData({
-        abi: Abis.configurableAccount,
-        data: call.data ?? '0x',
-      })
-      if (functionName !== 'upgradeAccount') return undefined
-      const [threshold, owners] = args as readonly [
-        number,
-        readonly { owner: `0x${string}`; weight: number }[],
-      ]
-      const [first, ...others] = owners
-      if (threshold !== 1 || !first || others.length > 0 || first.weight !== 1)
-        return undefined
-      return first.owner
-    } catch {
-      return undefined
-    }
-  })()
+  const owner = upgradeOwner(call.data)
   if (
     !owner ||
     Address.isEqual(owner, session.address) ||
@@ -1793,6 +1787,83 @@ export declare namespace upgrade {
     session: Session.GuestSession
     /** The upgrade that the page posts. */
     transaction: unknown
+  }
+}
+
+/**
+ * Returns the one owner of the upgrade that `data` encodes, the user's passkey, or `undefined` for any
+ * other call. The upgrade must name one owner of weight 1 at threshold 1.
+ */
+function upgradeOwner(data: `0x${string}` | undefined) {
+  try {
+    const { args, functionName } = decodeFunctionData({
+      abi: Abis.configurableAccount,
+      data: data ?? '0x',
+    })
+    if (functionName !== 'upgradeAccount') return undefined
+    const [threshold, owners] = args as readonly [
+      number,
+      readonly { owner: `0x${string}`; weight: number }[],
+    ]
+    const [first, ...others] = owners
+    if (threshold !== 1 || !first || others.length > 0 || first.weight !== 1)
+      return undefined
+    return first.owner
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Returns whether the chain holds the save that `transaction` signed, an upgrade from {@link upgrade}:
+ * the guest account's configuration commitment is the upgrade's, whose one owner is the user's
+ * passkey. The guest key pair then signs nothing for the account on that chain. Reads the chain a few
+ * times, since an RPC node may lag the one that included the save.
+ *
+ * @example
+ * ```ts
+ * import { Actions } from 'accounts/internal'
+ *
+ * const done = await Actions.guest.saved({ client, session, transaction: signed })
+ * ```
+ */
+export async function saved(options: saved.Options): Promise<boolean> {
+  const { client, session, transaction } = options
+  const owner = (() => {
+    try {
+      const envelope = TxEnvelopeTempo.deserialize(
+        transaction as TxEnvelopeTempo.Serialized,
+      )
+      return upgradeOwner(envelope.calls?.[0]?.data)
+    } catch {
+      return undefined
+    }
+  })()
+  if (!owner) return false
+  const expected = AccountConfig.getCommitment(
+    AccountConfig.fromUpgrade(session.address, {
+      owners: [{ owner, weight: 1 }],
+      threshold: 1,
+    }),
+  )
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1_000))
+    const commitment = await AccountActions.getConfigCommitment(client, {
+      account: session.address,
+    }).catch(() => undefined)
+    if (commitment && Hex.isEqual(commitment, expected)) return true
+  }
+  return false
+}
+
+export declare namespace saved {
+  type Options = {
+    /** A client of the guest session's chain. */
+    client: Client
+    /** The guest session whose guest account the save upgraded. */
+    session: Session.GuestSession
+    /** The signed upgrade, from {@link upgrade}. */
+    transaction: `0x${string}`
   }
 }
 
