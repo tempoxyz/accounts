@@ -17,6 +17,7 @@ import type * as Accounts from '../Accounts.js'
 import { RequestError } from '../Accounts.js'
 import type * as AccessKey from './AccessKey.js'
 import type { Authorization } from './Authorization.js'
+import * as Claim from './Claim.js'
 import * as Dpop from './Dpop.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
@@ -157,6 +158,8 @@ export function redirectRefused(error: unknown): boolean {
 
 /** An OAuth error response, with Tempo ID's extension members. */
 export type ErrorBody = {
+  /** The pending claim of `claim_pending`, or the fresh one of `claim_expired`. */
+  claim?: Claim.PendingResponse | undefined
   /** The OAuth error code, which `reason` determines. */
   error: string
   /** The fault and its fix. Its wording may change. */
@@ -176,6 +179,7 @@ export type ErrorBody = {
 /** Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. */
 export function error(body: Partial<ErrorBody>, options: { status: number }) {
   return new RequestError({
+    ...(body.claim ? { claim: Claim.fromResponse(body.claim) } : {}),
     code: body.error ?? 'server_error',
     field: body.field,
     message:

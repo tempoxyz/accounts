@@ -639,6 +639,31 @@ export const accounts = Accounts.create({
 
 :::
 
+### Claim a configured account
+
+A program can configure a Tempo Account before the user signs in, such as a bot that holds funds for a user it knows only by a handle. Its owner key owns the account until the user claims it. `claim` names the account and its configuration on the chain, and the device page shows the claim. Once the user approves, the poll answers `claim_pending` with the digest that the owner key signs, `wait` submits the signature with <SourceLink name="claim" path="src/actions/account.ts">`Actions.account.claim`</SourceLink>, and Tempo ID broadcasts the transaction that hands the account to the user's passkey. `accessKey` keeps the owner key as an access key with limits after the claim.
+
+```ts [index.ts]
+import { Actions } from 'accounts/internal'
+import { privateKeyToAccount } from 'viem/accounts'
+import { accounts } from './tempo.config.js'
+
+const owner = privateKeyToAccount(process.env.OWNER_KEY as `0x${string}`)
+const grant = await Actions.device.authorize(accounts, {
+  accessKey: undefined,
+  claim: { // [!code hl]
+    account: '0x…', // [!code hl]
+    chain: 42431, // [!code hl]
+    config: { owners: [{ owner: owner.address, weight: 1 }], salt: '0x…', threshold: 1 }, // [!code hl]
+    sign: (digest) => owner.sign({ hash: digest }), // [!code hl]
+  }, // [!code hl]
+})
+console.log(`Open ${grant.verificationUriComplete} to claim the account.`)
+const { user } = await grant.wait()
+```
+
+A program that polls across requests calls `device.poll`, which returns `{ status: 'claim_pending', claim }`, and submits the signature of `claim.digest` with `Actions.account.claim`. The next poll returns the tokens. A claim that expired fails with `claim_expired`, and the next poll returns a fresh one.
+
 ### Poll across requests
 
 A server cannot hold one request open until the user approves. <SourceLink name="authorize" path="src/plugins/device.ts">`device.authorize`</SourceLink> starts the grant in one request, and <SourceLink name="poll" path="src/plugins/device.ts">`device.poll`</SourceLink> sends one poll in each later request.
