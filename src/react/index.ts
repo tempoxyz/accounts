@@ -97,8 +97,10 @@ export function react(options: react.Options = {}) {
               let failed = false
               const reauthorize = defaulted
                 ? async () => {
+                    // A mount runs no passkey prompt, so a passkey-owned account restores without
+                    // an access key.
                     const result = await instance
-                      .authorize()
+                      .authorize({ passkey: 'skip' })
                       .catch((error: unknown) => {
                         failed = machines.transient(error)
                         return undefined
@@ -154,7 +156,9 @@ export function react(options: react.Options = {}) {
          * of the status. The first render restores the saved session through
          * `accounts.session.get()`, which also completes a redirect's callback. With the plugin's
          * `reauthorizeOnMount`, it authorizes the browser's Tempo ID session when it finds no
-         * session, or an expired one. After an `accounts.signOut` without `everywhere`, in this
+         * session, or an expired one. The default authorization passes `passkey: 'skip'`, so a
+         * passkey-owned account restores without an access key, with no prompt. After an
+         * `accounts.signOut` without `everywhere`, in this
          * tab or another, it authorizes nothing until the next sign-in, and a component that mounts
          * then keeps the status `signedOut`. After one with `everywhere`, it authorizes nothing until the logout's
          * answer. After a reload during that logout, it authorizes nothing until the next sign-in.

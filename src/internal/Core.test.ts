@@ -10,7 +10,7 @@ import * as Path from 'node:path'
 import { Base64, Bytes, Hash, WebCryptoP256 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
-import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test, vi } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -995,6 +995,417 @@ describe('getSession', () => {
     await accounts.session.get()
 
     await expect.poll(() => signedIn).toEqual(['b'])
+  })
+  test("keeps another context's sign-in with an access key that the store saves during a restore whose result holds none, in an instance without a session, and runs the plugins' afterSignIn hooks for it", async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]'
+    const options = {
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [lock()],
+      redirectUri: 'https://app.example/',
+      store: memory,
+      url: 'https://id.invalid',
+    } as const
+    const other = Accounts.create(options)
+    const signedIn = await expired({
+      accessToken: 'other',
+      expiresIn: 3_600_000,
+      valid: true,
+    })
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.sig`
+    const hooked: string[] = []
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        lock(),
+        Plugin.from({
+          hooks: {
+            afterSignIn: (_, session) => {
+              hooked.push(session.accessToken!)
+            },
+          },
+          id: 'hooks',
+        }),
+      ],
+      fetch: async (input) => {
+        const { pathname } = new URL(String(input))
+        if (pathname === '/v1/auth/session')
+          return Response.json({ user: { id: 'user_1' } })
+        if (pathname === '/v1/authorize') {
+          // Another context, such as another tab, signs the same user in with an access key while
+          // the restore's request runs. Tempo ID answers `skip_passkey` without an access key.
+          await other.session_.change().commit(signedIn)
+          return Response.json({
+            tokens: {
+              access_token: 'restored',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: 'refresh-restored',
+            },
+            type: 'tokens',
+          })
+        }
+        return Response.json(
+          { error: 'temporarily_unavailable' },
+          { status: 503 },
+        )
+      },
+    })
+
+    const session = await accounts.session.get({ reauthorize: true })
+    const stored = (await memory.getItem(name)) as {
+      state: { session?: Session.Any | undefined }
+    }
+
+    await expect.poll(() => hooked).toEqual(['other'])
+    expect({
+      accessKey: session?.accessKey?.account,
+      accessToken: session?.accessToken,
+      hooked,
+      stored: stored.state.session?.accessToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessKey": "0x14791697260E4c9A71f18484C9f997B308e59325",
+        "accessToken": "other",
+        "hooked": [
+          "other",
+        ],
+        "stored": "other",
+      }
+    `)
+  })
+  test("commits its result in place of another context's sign-in with an access key for another account than the one that the authorization names", async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]'
+    const options = {
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [lock()],
+      redirectUri: 'https://app.example/',
+      store: memory,
+      url: 'https://id.invalid',
+    } as const
+    const other = Accounts.create(options)
+    const signedIn = await expired({
+      accessToken: 'other',
+      expiresIn: 3_600_000,
+      valid: true,
+    })
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.sig`
+    const hooked: string[] = []
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        lock(),
+        Plugin.from({
+          hooks: {
+            afterSignIn: (_, session) => {
+              hooked.push(session.accessToken!)
+            },
+          },
+          id: 'hooks',
+        }),
+      ],
+      fetch: async (input) => {
+        const { pathname } = new URL(String(input))
+        if (pathname === '/v1/auth/session')
+          return Response.json({ user: { id: 'user_1' } })
+        if (pathname === '/v1/authorize') {
+          // Another context, such as another tab, signs the same user in with an access key while
+          // the restore's request runs. Tempo ID answers `skip_passkey` without an access key.
+          await other.session_.change().commit(signedIn)
+          return Response.json({
+            tokens: {
+              access_token: 'restored',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: 'refresh-restored',
+            },
+            type: 'tokens',
+          })
+        }
+        return Response.json(
+          { error: 'temporarily_unavailable' },
+          { status: 503 },
+        )
+      },
+    })
+
+    const session = await accounts.authorize({
+      account: '0x0000000000000000000000000000000000000001',
+      passkey: 'skip',
+    })
+    const stored = (await memory.getItem(name)) as {
+      state: { session?: Session.Any | undefined }
+    }
+
+    expect({
+      accessKey: session?.accessKey?.account,
+      accessToken: session?.accessToken,
+      stored: stored.state.session?.accessToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessKey": undefined,
+        "accessToken": "restored",
+        "stored": "restored",
+      }
+    `)
+  })
+  test("commits its result without an access key in place of another context's sign-in with an access key, for an authorization with `accessKey: false`", async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]'
+    const options = {
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [lock()],
+      redirectUri: 'https://app.example/',
+      store: memory,
+      url: 'https://id.invalid',
+    } as const
+    const other = Accounts.create(options)
+    const signedIn = await expired({
+      accessToken: 'other',
+      expiresIn: 3_600_000,
+      valid: true,
+    })
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.sig`
+    const hooked: string[] = []
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        lock(),
+        Plugin.from({
+          hooks: {
+            afterSignIn: (_, session) => {
+              hooked.push(session.accessToken!)
+            },
+          },
+          id: 'hooks',
+        }),
+      ],
+      fetch: async (input) => {
+        const { pathname } = new URL(String(input))
+        if (pathname === '/v1/auth/session')
+          return Response.json({ user: { id: 'user_1' } })
+        if (pathname === '/v1/authorize') {
+          // Another context, such as another tab, signs the same user in with an access key while
+          // the restore's request runs. Tempo ID answers `skip_passkey` without an access key.
+          await other.session_.change().commit(signedIn)
+          return Response.json({
+            tokens: {
+              access_token: 'restored',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: 'refresh-restored',
+            },
+            type: 'tokens',
+          })
+        }
+        return Response.json(
+          { error: 'temporarily_unavailable' },
+          { status: 503 },
+        )
+      },
+    })
+
+    const session = await accounts.authorize({ accessKey: false })
+    const stored = (await memory.getItem(name)) as {
+      state: { session?: Session.Any | undefined }
+    }
+
+    expect({
+      accessKey: session?.accessKey?.account,
+      accessToken: session?.accessToken,
+      hooked,
+      stored: stored.state.session?.accessToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessKey": undefined,
+        "accessToken": "restored",
+        "hooked": [
+          "other",
+          "restored",
+        ],
+        "stored": "restored",
+      }
+    `)
+  })
+  test("keeps another context's sign-in of the same user with an access key, for a restore with `accessKey: false`", async () => {
+    const memory = Store.memory()
+    const name =
+      'tempo-id:session:["https://id.invalid","tempo-example-web",42431]'
+    const options = {
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [lock()],
+      redirectUri: 'https://app.example/',
+      store: memory,
+      url: 'https://id.invalid',
+    } as const
+    const other = Accounts.create(options)
+    const signedIn = await expired({
+      accessToken: 'other',
+      expiresIn: 3_600_000,
+      valid: true,
+    })
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.sig`
+    const hooked: string[] = []
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        lock(),
+        Plugin.from({
+          hooks: {
+            afterSignIn: (_, session) => {
+              hooked.push(session.accessToken!)
+            },
+          },
+          id: 'hooks',
+        }),
+      ],
+      fetch: async (input) => {
+        const { pathname } = new URL(String(input))
+        if (pathname === '/v1/auth/session')
+          return Response.json({ user: { id: 'user_1' } })
+        if (pathname === '/v1/authorize') {
+          // Another context, such as another tab, signs the same user in with an access key while
+          // the restore's request runs. Tempo ID answers without an access key.
+          await other.session_.change().commit(signedIn)
+          return Response.json({
+            tokens: {
+              access_token: 'restored',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: 'refresh-restored',
+            },
+            type: 'tokens',
+          })
+        }
+        return Response.json(
+          { error: 'temporarily_unavailable' },
+          { status: 503 },
+        )
+      },
+    })
+
+    const session = await accounts.session.get({
+      reauthorize: { accessKey: false },
+    })
+    const stored = (await memory.getItem(name)) as {
+      state: { session?: Session.Any | undefined }
+    }
+
+    expect({
+      accessKey: session?.accessKey?.account,
+      accessToken: session?.accessToken,
+      hooked,
+      stored: stored.state.session?.accessToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessKey": "0x14791697260E4c9A71f18484C9f997B308e59325",
+        "accessToken": "other",
+        "hooked": [
+          "other",
+        ],
+        "stored": "other",
+      }
+    `)
+  })
+  test("runs the plugins' `afterSignIn` hooks for another user's session that overtakes an authorization with `accessKey: false`", async () => {
+    // Another context's messages reach this instance only through the store, as from a runtime
+    // whose message arrives after the reload.
+    const memory = { ...Store.memory(), connect: undefined }
+    const options = {
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [lock()],
+      redirectUri: 'https://app.example/',
+      store: memory,
+      url: 'https://id.invalid',
+    } as const
+    const other = Accounts.create(options)
+    const signedIn = await expired({
+      accessToken: 'other',
+      expiresIn: 3_600_000,
+      user: { email: 'other@example.com', id: 'user_2' },
+      valid: true,
+    })
+    const idToken = `e30.${Base64.fromString(
+      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      { pad: false, url: true },
+    )}.sig`
+    const hooked: string[] = []
+    const accounts = Accounts.create({
+      ...options,
+      plugins: [
+        lock(),
+        Plugin.from({
+          hooks: {
+            afterSignIn: (_, session) => {
+              hooked.push(session.accessToken!)
+            },
+          },
+          id: 'hooks',
+        }),
+      ],
+      fetch: async (input) => {
+        const { pathname } = new URL(String(input))
+        if (pathname === '/v1/auth/session')
+          return Response.json({ user: { id: 'user_1' } })
+        if (pathname === '/v1/authorize') {
+          // Another context, such as another tab, signs another user in while the request runs.
+          await other.session_.change().commit(signedIn)
+          return Response.json({
+            tokens: {
+              access_token: 'restored',
+              expires_in: 3600,
+              id_token: idToken,
+              refresh_token: 'refresh-restored',
+            },
+            type: 'tokens',
+          })
+        }
+        return Response.json(
+          { error: 'temporarily_unavailable' },
+          { status: 503 },
+        )
+      },
+    })
+
+    const error = await accounts
+      .authorize({ accessKey: false })
+      .catch((error: Error) => error.name)
+    await vi.waitFor(() => expect(hooked).toEqual(['other']))
+
+    expect({
+      error,
+      hooked,
+      session: (await accounts.session_.load())?.accessToken,
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Accounts.SupersededError",
+        "hooked": [
+          "other",
+        ],
+        "session": "other",
+      }
+    `)
   })
 })
 
@@ -2360,7 +2771,7 @@ describe('upgradeAccount', () => {
   const response = (address: `0x${string}`): Api.TempoAccountResponse => ({
     address,
     config: {
-      owners: [{ owner: address, type: 'privy', weight: 1 }],
+      owners: [{ owner: address, type: 'webAuthn', weight: 1 }],
       salt: `0x${'00'.repeat(32)}`,
       threshold: 1,
       version: '0x0',

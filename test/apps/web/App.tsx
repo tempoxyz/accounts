@@ -33,7 +33,6 @@
  * | `second=1`         | On `/wagmi/`, the connector's config also holds the second node's chain         |
  * | `signInKey=1`      | On `/redirect/`, only "Sign in" names the access key, not the instance          |
  * | `store=memory`     | The instance keeps its session in `Store.memory`, which only its page holds     |
- * | `typedData`        | The typed data that "Sign typed data as the owner" signs, as `Json` writes it   |
  *
  * With `accessKey=false`, the page's "Sign in" and "Authorize" controls request no access key.
  * @module
@@ -51,7 +50,7 @@ import { react } from 'accounts/react'
 import { Json } from 'ox'
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
-import { http, parseUnits, type TypedDataDefinition } from 'viem'
+import { http, parseUnits } from 'viem'
 import { Addresses } from 'viem/tempo'
 import { tempoLocalnet } from 'viem/tempo/chains'
 import * as Dpop from './Dpop.js'
@@ -111,8 +110,9 @@ export const query = new URLSearchParams(window.location.search)
 export const url: string = import.meta.env.VITE_TEMPO_ID_URL
 
 /**
- * Returns what a spec reads of `session`: its user, its expiry, and its access key. Each token shows
- * as the first bytes of its SHA-256 hash, so a spec compares tokens, and the proof holds none.
+ * Returns what a spec reads of `session`: its user, its account, its expiry, and its access key.
+ * Each token shows as the first bytes of its SHA-256 hash, so a spec compares tokens, and the proof
+ * holds none.
  */
 export async function describe(session: Session.Session | undefined) {
   if (!session) return null
@@ -122,6 +122,7 @@ export async function describe(session: Session.Session | undefined) {
   ])
   return {
     accessToken,
+    account: session.account?.address ?? null,
     address: session.address ?? null,
     challengeSignature: session.challengeSignature ?? null,
     email: session.user.email,
@@ -497,14 +498,6 @@ function App(props: App.Props) {
       }
     },
     Refresh: async () => describe(await accounts.session.refresh()),
-    // The Viem client's action, which Tempo ID sends from the account with no page.
-    'Revoke the access key without a dialog': async () => {
-      const accessKey = (await accounts.session.get())?.accessKey
-        ?.keyAuthorization.keyId
-      if (!accessKey) return null
-      const { receipt } = await accounts.accessKey.revokeSync({ accessKey })
-      return { transactionHash: receipt.transactionHash }
-    },
     // Tempo ID revokes the refresh token, as it does from another device. The instance receives
     // no notice, so its next refresh meets the refusal.
     'Revoke the refresh token': async () => {
@@ -521,17 +514,6 @@ function App(props: App.Props) {
       return response.ok
     },
     Session: async () => describe(await accounts.session.get()),
-    // Tempo ID signs as the account's owner, with no page, for an app with `tempo-id:sign`.
-    'Sign a message as the owner': async () => {
-      const account = await accounts.account.get()
-      if (!account) return null
-      const text = message()
-      const signature = await Internal.Actions.account.signMessage(
-        accounts.config,
-        { account: account.address, chain: tempoLocalnet.id, message: text },
-      )
-      return { address: account.address, message: text, signature }
-    },
     // The access key signs. The client's `verifyMessage` counts its signature with the session's
     // access token, which names the access key.
     'Sign a message with the access key': async () => {
@@ -549,35 +531,6 @@ function App(props: App.Props) {
     },
     'Sign out': () => accounts.signOut(),
     'Sign out everywhere': () => accounts.signOut({ everywhere: true }),
-    'Sign typed data as the owner': async () => {
-      const account = await accounts.account.get()
-      if (!account) return null
-      const signature = await Internal.Actions.account.signTypedData(
-        accounts.config,
-        {
-          account: account.address,
-          chain: tempoLocalnet.id,
-          typedData: Json.parse(
-            query.get('typedData') ?? 'null',
-          ) as TypedDataDefinition,
-        },
-      )
-      return { address: account.address, signature }
-    },
-    // The Viem client's action, which Tempo ID sends from the account with no page.
-    'Update the limit to 50 without a dialog': async () => {
-      const accessKey = (await accounts.session.get())?.accessKey
-        ?.keyAuthorization.keyId
-      if (!accessKey) return null
-      const result = await accounts.accessKey.updateLimitSync({
-        accessKey,
-        ...limit,
-      })
-      return {
-        limit: String(result.limit),
-        transactionHash: result.receipt.transactionHash,
-      }
-    },
     'User info': async () => {
       const response = await accounts.session.fetch({
         url: new URL('/oauth2/userinfo', url),

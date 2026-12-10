@@ -1,6 +1,6 @@
 /**
- * Runs `Actions.passkey.register` with `accessKey` against a scripted Tempo ID, and checks the
- * tokens that the registration's own authorization returns.
+ * Runs `Actions.passkey.register` and `Actions.passkey.prepare` against a scripted Tempo ID, and
+ * checks the tokens and the ceremonies of their authorizations.
  * @module
  */
 import { Base64, Bytes } from 'ox'
@@ -141,7 +141,16 @@ async function setup() {
     scope: 'openid email offline_access',
     url: 'https://id.example.com',
   } as Config
-  return { accessKey, auth, createFn, getFn, verify }
+  return {
+    accessKey,
+    auth,
+    createFn,
+    getFn,
+    idToken,
+    keyAuthorization,
+    owner,
+    verify,
+  }
 }
 
 describe('register', () => {
@@ -212,6 +221,80 @@ describe('prepare', () => {
     expect(requests).toMatchInlineSnapshot(`
       [
         "POST /v1/auth/passkey/options",
+      ]
+    `)
+  })
+
+  test("signs the passkey step that follows the sign-in with the ceremony of its signIn, as a configurable account's sign-in returns", async () => {
+    const { accessKey, getFn, idToken, keyAuthorization, owner } = await setup()
+    const ceremonies: string[] = []
+    const requests: string[] = []
+    const options = Authentication.serializeOptions(
+      Authentication.getOptions({ challenge: '0x03', rpId: 'example.com' }),
+    )
+    // Answers each request as Tempo ID does, for a configurable account's sign-in.
+    const respond = (pathname: string) => {
+      if (pathname === '/v1/auth/passkey/options')
+        return Response.json({ options })
+      // The sign-in's assertion binds no account, so the response holds the passkey step.
+      if (pathname === '/v1/auth/passkey/verify')
+        return Response.json({
+          result: {
+            authorization: { next: { options, type: 'webAuthn' } },
+            type: 'authorization',
+          },
+          user: { id: 'user_1' },
+        })
+      if (pathname === '/v1/authorize')
+        return Response.json({
+          account: owner.address,
+          key_authorization: keyAuthorization,
+          tokens: {
+            access_token: 'access-token',
+            expires_in: lifetime,
+            id_token: idToken,
+            refresh_token: 'refresh-token',
+          },
+          type: 'tokens',
+        })
+      throw new Error(`Unexpected request to ${pathname}.`)
+    }
+    const auth = {
+      chainId: 42431,
+      clientId: 'example',
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
+        const { pathname } = new URL(String(input))
+        requests.push(`${init?.method ?? 'GET'} ${pathname}`)
+        return Promise.resolve().then(() => respond(pathname))
+      }) as typeof globalThis.fetch,
+      redirectUri: 'https://app.example.com/',
+      scope: 'openid email offline_access',
+      url: 'https://id.example.com',
+    } as Config
+
+    const prepared = Passkey.prepare(auth, {
+      accessKey: { account: accessKey, expiry: 0 },
+    })
+    const result = await prepared.signIn({
+      getFn: (() => {
+        ceremonies.push('passkey')
+        return getFn()
+      }) as never,
+    })
+
+    expect('next' in result).toMatchInlineSnapshot(`false`)
+    expect(ceremonies).toMatchInlineSnapshot(`
+      [
+        "passkey",
+        "passkey",
+      ]
+    `)
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "GET /v1/realms",
+        "POST /v1/auth/passkey/options",
+        "POST /v1/auth/passkey/verify",
+        "POST /v1/authorize",
       ]
     `)
   })

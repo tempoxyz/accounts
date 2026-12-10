@@ -207,12 +207,11 @@ export function backend(options: backend.Options) {
         /**
          * Ends the connection of the app and the session's user at
          * `POST /v1/connection/disconnect`, with the session's access token, after a refresh if
-         * necessary. Tempo ID removes the user's consent and every token of the app, and revokes each
-         * live access key of the connection, as `connection.disconnect` does on a page. The call then
-         * deletes the session without a revocation, as `end` with `revoke: false` does, since Tempo ID
-         * revoked its refresh token, and reads a second revocation as reuse. The user's Tempo ID
-         * session stays. Returns the revoked access keys, and in `remaining` those that Tempo ID could
-         * not revoke. A session that a sign-in stores under `id` during the request stays, if Tempo
+         * necessary. Tempo ID removes the user's consent and every token of the app, as
+         * `connection.disconnect` does on a page. The call then deletes the session without a
+         * revocation, as `end` with `revoke: false` does, since Tempo ID revoked its refresh token,
+         * and reads a second revocation as reuse. The user's Tempo ID session stays. Returns in
+         * `remaining` the connection's live access keys, which Tempo ID does not revoke. A session that a sign-in stores under `id` during the request stays, if Tempo
          * ID issued its tokens in a later second than the tokens of the request. Returns `undefined`
          * without a session, and for a SIWE session, and sends no request. The app deletes the
          * session cookie itself.
@@ -254,7 +253,7 @@ export function backend(options: backend.Options) {
             }),
           )
           await sessions.end({ id, issuedAt, revoke: false })
-          return { remaining: body.remaining ?? [], revoked: body.revoked }
+          return { remaining: body.remaining ?? [] }
         },
         /**
          * Revokes the session's refresh token at Tempo ID's `POST /oauth2/revoke`, then deletes the

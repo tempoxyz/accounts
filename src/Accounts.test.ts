@@ -4111,8 +4111,8 @@ describe('pay', () => {
           session: Session.from({
             account: {
               address: owner.address,
-              keys: [{ address: owner.address, type: 'secp256k1' }],
-              owner: 'secp256k1',
+              keys: [{ address: owner.address, type: 'webAuthn' }],
+              owner: 'webAuthn',
               owners: [],
               publicKey: '0x',
               realm: { id: 'default', name: 'Tempo' },
@@ -4749,7 +4749,6 @@ describe('RequestError', () => {
       'access_key_endpoint_failed',
       'access_key_pending',
       'access_key_taken',
-      'allowance_redeemed',
       'already_decided',
       'app_exists',
       'authorization_expired',
@@ -4803,10 +4802,8 @@ describe('RequestError', () => {
       'malformed_body',
       'missing_key',
       'missing_permissions',
-      'not_configurable',
       'origin_required',
       'owner_exists',
-      'owner_unavailable',
       'passkey_limit',
       'passkey_link_expired',
       'passkey_not_permitted',
@@ -20141,7 +20138,7 @@ describe('switchChain', () => {
           account: {
             address,
             keys: [],
-            owner: 'secp256k1',
+            owner: 'webAuthn',
             realm: { id: 'default', name: 'Tempo' },
           },
           expiresAt,
@@ -20229,7 +20226,7 @@ describe('switchChain', () => {
             account: {
               address: owner.address,
               keys: [],
-              owner: 'secp256k1',
+              owner: 'webAuthn',
               realm: { id: 'default', name: 'Tempo' },
             },
             expiresAt: Date.now() + 60 * 60 * 1000,
@@ -20605,7 +20602,7 @@ describe('switchChain', () => {
                   config: {
                     chainId: 1337,
                     owners: [
-                      { owner: owner.address, type: 'privy', weight: 1 },
+                      { owner: owner.address, type: 'webAuthn', weight: 1 },
                     ],
                     salt: `0x${'00'.repeat(32)}`,
                     threshold: 1,
