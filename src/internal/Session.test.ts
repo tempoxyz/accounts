@@ -3044,6 +3044,41 @@ describe('machines.session', () => {
       })
   })
 
+  describe('recounts', () => {
+    const held = { accessToken: 'A0', expiresAt: 1, user: { id: 'a' } }
+    const cases = [
+      [
+        'the held session with a higher count',
+        { ...held, unlinks: 1 },
+        held,
+        true,
+      ],
+      ['the held session itself', held, held, false],
+      [
+        'later tokens with a higher count',
+        { ...held, accessToken: 'A1', unlinks: 1 },
+        held,
+        false,
+      ],
+      [
+        'the held session with no higher count',
+        { ...held, unlinks: 0 },
+        held,
+        false,
+      ],
+      ['a session in place of none', { ...held, unlinks: 1 }, undefined, false],
+    ] as const
+
+    for (const [name, session, current, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.recounts(session as Session.Any, {
+          held: current as never,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
   describe('carried', () => {
     const account = { address: '0x00000000000000000000000000000000000000Aa' }
     const accessKey = { account: account.address, chainId: 1 }
@@ -3917,6 +3952,13 @@ describe('machines.session', () => {
             { everywhere: true, type: 'signOut.start' },
           ]
         : [],
+    // A reload raises the count only of a signed-in session, from the store's higher count.
+    'unlinks.read': (snapshot) =>
+      snapshot.matches('signedIn') &&
+      snapshot.context.session &&
+      machines.unlinks(snapshot.context.session) === 0
+        ? [{ type: 'unlinks.read', unlinks: 1 }]
+        : [],
   }
 
   /**
@@ -3981,6 +4023,7 @@ describe('machines.session', () => {
             ...events['signOut.reject'](snapshot),
             ...events['signOut.remote'](snapshot),
             ...events['signOut.start'](snapshot),
+            ...events['unlinks.read'](snapshot),
             ...(snapshot.matches('signedIn') ? [expiry] : []),
           ],
     serializeState: (snapshot: machines.session.Snapshot) => {

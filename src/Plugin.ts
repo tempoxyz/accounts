@@ -327,13 +327,6 @@ export type Context = {
      */
     reload: (options?: {
       /**
-       * Whether a session that the reload keeps takes the higher count of unlinks of the same user's
-       * stored session, such as another context's unlink whose access key expired since. The
-       * instance's session stays as it is, for a caller that commits the returned session.
-       * Defaults to `false`.
-       */
-      counts?: boolean | undefined
-      /**
        * Whether an adoption runs the plugins' `afterSignIn` hooks, or a function that decides it from the
        * adopted session, for a caller that commits a session after some adoptions only. Defaults
        * to `false`.

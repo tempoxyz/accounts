@@ -926,7 +926,6 @@ export function create(options: create.Options): create.ReturnType {
    */
   async function reload(
     options: {
-      counts?: boolean | undefined
       hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
     } = {},
@@ -977,12 +976,14 @@ export function create(options: create.Options): create.ReturnType {
     // of the same user. The store holds the session already, so the instance writes nothing, which
     // would overwrite a later refresh in another tab with its rotated token.
     if (!adopt) {
-      // A stored session whose access key expired never replaces the session, but its unlinks ran.
-      // A caller that commits the returned session keeps their count, so its commit drops the
-      // account. The instance's session stays, so a change in flight, such as a refresh, commits.
-      if (!options.counts) return current
+      // A stored session whose access key expired never replaces the session, but its unlinks ran,
+      // so the session takes their count. A later save or authorization then drops the account.
       if (machines.refusing({ context: context(), stored })) return current
-      return machines.counted(current, { stored })
+      const counted = machines.counted(current, { stored })
+      if (counted === current || !counted || !Session.tempoId(counted))
+        return current
+      actor.send({ type: 'unlinks.read', unlinks: counted.unlinks ?? 0 })
+      return context().session
     }
     const since = obtained
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
@@ -4120,13 +4121,6 @@ export declare namespace create {
      */
     reload: (options?: {
       /**
-       * Whether a session that the reload keeps takes the higher count of unlinks of the same user's
-       * stored session, such as another context's unlink whose access key expired since. The
-       * instance's session stays as it is, for a caller that commits the returned session.
-       * Defaults to `false`.
-       */
-      counts?: boolean | undefined
-      /**
        * Whether an adoption runs the plugins' `afterSignIn` hooks, or a function that decides it from the
        * adopted session, for a caller that commits a session after some adoptions only. Defaults
        * to `false`.
@@ -4676,6 +4670,21 @@ export namespace machines {
       })),
       /** Clears the signed-out mark after a change committed a session that is no update. */
       commit: assign({ marked: false }),
+      /**
+       * Raises the session's count of unlinks to another context's, whose session the instance does
+       * not adopt. It counts no change, so a change in flight, such as a refresh, still commits.
+       */
+      count: assign((args) => {
+        assertEvent(args.event, 'unlinks.read')
+        const { context, event } = args
+        if (!context.session || !Session.tempoId(context.session)) return {}
+        const session = { ...context.session, unlinks: event.unlinks }
+        return {
+          // The expired session's copy stays the expired session, which `select` compares by identity.
+          ...(context.expired === context.session ? { expired: session } : {}),
+          session,
+        }
+      }),
       /** Counts an authorization's `before` that started. */
       preflight: assign((args) => ({
         preflights: args.context.preflights + 1,
@@ -5156,6 +5165,7 @@ export namespace machines {
       'signOut.reject': { actions: 'reject', guard: 'sessionless' },
       'signOut.remote': { actions: ['signOut', 'remote'], target: '.settling' },
       'signOut.start': { actions: 'start' },
+      'unlinks.read': { actions: 'count' },
     },
     states: {
       pending: {},
@@ -5552,6 +5562,12 @@ export namespace machines {
           everywhere: boolean
           /** A sign-out run started, which follows the run before it. */
           type: 'signOut.start'
+        }
+      | {
+          /** A reload kept the session, and read the same user's stored session with more unlinks. */
+          type: 'unlinks.read'
+          /** The stored session's count of unlinks. */
+          unlinks: number
         }
 
     /** A running instance of {@link machine}. */
@@ -7001,6 +7017,34 @@ export namespace machines {
     type Options = {
       /** The session that the store holds. */
       stored: Session.Any | undefined
+    }
+  }
+
+  /**
+   * Returns whether `session` is `options.held` with only a higher count of unlinks, as a reload
+   * sets it after another context's unlink. Such a session is no adoption of another context's.
+   */
+  export function recounts(
+    session: Session.Any,
+    options: recounts.Options,
+  ): boolean {
+    const { held } = options
+    if (!held || session === held) return false
+    if (!Session.tempoId(session) || !Session.tempoId(held)) return false
+    if (unlinks(session) <= unlinks(held)) return false
+    // The count copies the held session, so every other field keeps its value.
+    const keys = new Set([...Object.keys(session), ...Object.keys(held)])
+    keys.delete('unlinks')
+    return [...keys].every(
+      (key) =>
+        session[key as keyof typeof session] === held[key as keyof typeof held],
+    )
+  }
+
+  export declare namespace recounts {
+    type Options = {
+      /** The session that the instance held before the reload. */
+      held: Session.Any | undefined
     }
   }
 

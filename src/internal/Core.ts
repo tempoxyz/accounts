@@ -333,7 +333,6 @@ export async function runAuthorize(
     ? { latest: undefined }
     : await context.session
         .reload({
-          counts: true,
           hooks: (latest) =>
             Session.subject(latest) !== Session.subject(session) ||
             kept(latest),
@@ -343,7 +342,13 @@ export async function runAuthorize(
           () => undefined,
         )
   const latest = reloaded?.latest
-  if (latest && latest !== held) {
+  // A reload that only raised the count of unlinks adopted no session, so the commit drops the
+  // account that an unlink removed.
+  if (
+    latest &&
+    latest !== held &&
+    !InternalSession.machines.recounts(latest, { held })
+  ) {
     if (Session.subject(latest) !== Session.subject(session))
       throw new SupersededError()
     if (kept(latest))
