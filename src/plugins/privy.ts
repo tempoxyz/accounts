@@ -41,16 +41,34 @@ export function privy() {
          * names one. On an instance with `account: false`, the session holds no account, though
          * Tempo ID still links the wallet.
          *
+         * With `wallet`, the session also holds an access key that the wallet signs: `accessKey`,
+         * else the instance's. Without `wallet`, the sign-in requests no access key.
+         *
+         * @throws {TypeError} Before any request, for `accessKey` without `wallet`.
          * @throws {Accounts.RequestError} The refusals of `Actions.privy.signIn`. The session stays.
          *
          * @example
          * ```ts
          * const session = await accounts.privy.signIn({ identityToken })
+         *
+         * // With an access key that the embedded wallet signs.
+         * const keyed = await accounts.privy.signIn({ accessKey, identityToken, wallet })
          * ```
          */
         async signIn(
           parameters: privy.signIn.Parameters,
         ): Promise<privy.signIn.ReturnType> {
+          // Only a sign-in with `wallet` requests an access key, since only the wallet signs one.
+          // Both checks throw before the change starts.
+          if (!parameters.wallet && parameters.accessKey)
+            throw new TypeError(
+              'Missing `wallet`: the embedded wallet signs the access key as its own account. Pass `wallet` with `address` and `sign`, or remove `accessKey`.',
+            )
+          const accessKey = parameters.wallet
+            ? SignIn.accessKey(context, parameters.accessKey, {
+                account: config.account !== false,
+              })
+            : undefined
           // The change starts at the call, so a sign-out after it overtakes it.
           const loading = context.chain.load().catch(() => undefined)
           const change = context.session.change({ loading })
@@ -61,7 +79,9 @@ export function privy() {
             import('../actions/privy.js'),
           ])
           const result = await PrivyActions.signIn(config, {
+            ...(accessKey ? { accessKey } : {}),
             identityToken: parameters.identityToken,
+            ...(parameters.wallet ? { wallet: parameters.wallet } : {}),
           }).catch(change.fail)
           // An instance without accounts keeps none, as every other sign-in, though Tempo ID linked it.
           const signedIn = SignIn.toSession(
@@ -93,7 +113,13 @@ export function privy() {
 
 export declare namespace privy {
   namespace signIn {
-    type Parameters = PrivyActions.signIn.Options
+    type Parameters = Omit<PrivyActions.signIn.Options, 'accessKey'> & {
+      /**
+       * What the access key may do, a function that returns it, or `false` for none. Absent, the
+       * instance's `accessKey` applies. Needs `wallet`.
+       */
+      accessKey?: SignIn.AccessKeyOption
+    }
 
     /** The session, with the linked wallet's Tempo Account as `account`, if any. */
     type ReturnType = Session.Session & {
