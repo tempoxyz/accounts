@@ -1391,11 +1391,14 @@ export function mpp(options: mpp.Options = {}) {
       /**
        * Loads the instance's stored session. Another instance on the store, such as another process
        * of a server, signs in without a message to this one, so an instance without a session reads
-       * the store again before a payment refuses it. A failed read keeps the session empty.
+       * the store again before a payment refuses it. The first load reads the store already, so it
+       * reads no more. A failed read keeps the session empty.
        */
       async function load() {
+        const loaded = context.session.status.get().status !== 'pending'
         await context.session.load()
-        if (context.session.get() || messaged(instance.config.store)) return
+        if (!loaded || context.session.get()) return
+        if (messaged(instance.config.store)) return
         await context.session.reload().catch(() => undefined)
       }
 
