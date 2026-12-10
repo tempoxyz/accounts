@@ -926,6 +926,7 @@ export function create(options: create.Options): create.ReturnType {
    */
   async function reload(
     options: {
+      counts?: boolean | undefined
       hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
     } = {},
@@ -976,19 +977,12 @@ export function create(options: create.Options): create.ReturnType {
     // of the same user. The store holds the session already, so the instance writes nothing, which
     // would overwrite a later refresh in another tab with its rotated token.
     if (!adopt) {
-      // A stored session whose access key expired never replaces the session, but its unlinks ran,
-      // so the session keeps their count. An authorization or an unlink then drops the account.
-      const counted = machines.refusing({ context: context(), stored })
-        ? current
-        : machines.counted(current, { stored })
-      if (counted === current) return current
-      actor.send({
-        renewing: context().renewing,
-        session: counted,
-        signIn: false,
-        type: 'adopt',
-      })
-      return context().session
+      // A stored session whose access key expired never replaces the session, but its unlinks ran.
+      // A caller that commits the returned session keeps their count, so its commit drops the
+      // account. The instance's session stays, so a change in flight, such as a refresh, commits.
+      if (!options.counts) return current
+      if (machines.refusing({ context: context(), stored })) return current
+      return machines.counted(current, { stored })
     }
     const since = obtained
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
@@ -4125,6 +4119,13 @@ export declare namespace create {
      * for a caller that commits no session after it. Defaults to `false`.
      */
     reload: (options?: {
+      /**
+       * Whether a session that the reload keeps takes the higher count of unlinks of the same user's
+       * stored session, such as another context's unlink whose access key expired since. The
+       * instance's session stays as it is, for a caller that commits the returned session.
+       * Defaults to `false`.
+       */
+      counts?: boolean | undefined
       /**
        * Whether an adoption runs the plugins' `afterSignIn` hooks, or a function that decides it from the
        * adopted session, for a caller that commits a session after some adoptions only. Defaults

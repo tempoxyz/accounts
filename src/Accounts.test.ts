@@ -11858,7 +11858,7 @@ describe('session.get', () => {
     `)
   })
 
-  test("keeps the unlinks of another context's expired session of the same user at a reload", async () => {
+  test("returns the unlinks of another context's expired session of the same user at a counting reload", async () => {
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
     const memory = Store.memory()
@@ -11870,7 +11870,7 @@ describe('session.get', () => {
           actions: (context) => ({
             commit: (session: Session.Any) =>
               context.session.change().commit(session),
-            reload: () => context.session.reload(),
+            reload: () => context.session.reload({ counts: true }),
           }),
           id: 'test',
         }),
@@ -11898,14 +11898,18 @@ describe('session.get', () => {
     })
 
     const reloaded = await accounts.test.reload()
+    const held = await accounts.session.get()
 
+    // The returned session carries the count for a commit, and the instance's session stays, so a
+    // change in flight, such as a refresh, still commits.
     expect({
-      accessToken: reloaded?.accessToken,
-      unlinks: reloaded && 'unlinks' in reloaded ? reloaded.unlinks : undefined,
+      held: held && 'unlinks' in held ? held.unlinks : undefined,
+      reloaded:
+        reloaded && 'unlinks' in reloaded ? reloaded.unlinks : undefined,
     }).toMatchInlineSnapshot(`
       {
-        "accessToken": "access-token",
-        "unlinks": 1,
+        "held": undefined,
+        "reloaded": 1,
       }
     `)
   })

@@ -333,6 +333,7 @@ export async function runAuthorize(
     ? { latest: undefined }
     : await context.session
         .reload({
+          counts: true,
           hooks: (latest) =>
             Session.subject(latest) !== Session.subject(session) ||
             kept(latest),

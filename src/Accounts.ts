@@ -3263,7 +3263,7 @@ export function create<
         )
           throw error
         await session.exclusive(async (hold) => {
-          const latest = await session.reload()
+          const latest = await session.reload({ counts: true })
           if (!latest || !Session.tempoId(latest)) return
           if (Session.subject(latest) !== subject) return
           // The account at the wallet's address, or one whose `linked` key is the wallet.
