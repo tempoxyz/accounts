@@ -3249,7 +3249,8 @@ export function create<
         // account drops it, since a later read replaces only an absent account. A failed unlink
         // does both too: its response can be lost after the unlink, and a later read restores a
         // wallet that stays linked. A refusal before Tempo ID reads the wallet's link, such as
-        // `rate_limited`, leaves the wallet linked, so the session keeps it.
+        // `rate_limited`, leaves the wallet linked, so the session keeps it. So does
+        // `wallet_owns_account`, which Tempo ID returns before any write.
         const error = await unlinked.then(
           () => undefined,
           (error: unknown) => error,
@@ -3258,7 +3259,7 @@ export function create<
           error instanceof RequestError &&
           error.status >= 400 &&
           error.status < 500 &&
-          error.field !== 'address'
+          (error.field !== 'address' || error.reason === 'wallet_owns_account')
         )
           throw error
         await session.exclusive(async (hold) => {
