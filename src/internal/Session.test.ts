@@ -2887,6 +2887,20 @@ describe('machines.session', () => {
         expired,
         false,
       ],
+      [
+        'the same tokens after an unlink, after a failed write',
+        true,
+        { ...renewed, unlinks: 1 },
+        renewed,
+        true,
+      ],
+      [
+        'the same tokens before an unlink, after a failed write',
+        true,
+        renewed,
+        { ...renewed, unlinks: 1 },
+        false,
+      ],
       ['an empty store, after a failed write', true, undefined, expired, false],
       [
         'a session where none is held, after a failed write',

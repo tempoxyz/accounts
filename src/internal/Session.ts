@@ -6734,7 +6734,15 @@ export namespace machines {
     if (!failed) return machines.newer(stored, current)
     if (!stored || !current) return false
     if (Session.subject(stored) !== Session.subject(current)) return false
-    return later(stored, { other: current })
+    if (later(stored, { other: current })) return true
+    // The instance's own count only rises, so the same tokens with more unlinks are another
+    // context's unlink, never an earlier copy that the failed write left behind.
+    return (
+      Session.tempoId(stored) &&
+      Session.tempoId(current) &&
+      stored.accessToken === current.accessToken &&
+      unlinks(stored) > unlinks(current)
+    )
   }
 
   export declare namespace replaces {
