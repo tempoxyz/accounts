@@ -3105,8 +3105,28 @@ describe('machines.session', () => {
     const base = { accessToken: 'A0', user: { id: 'a' } }
     const session = { ...base, account }
     const accessKey = { account: account.address, chainId: 1 }
-    const linked = { ...base, account: { ...account, owner: 'linked' } }
-    const passkey = { ...base, account: { ...account, owner: 'webAuthn' } }
+    const wallet = { address: account.address, type: 'linked' }
+    const linked = {
+      ...base,
+      account: { ...account, keys: [wallet], owner: 'linked' },
+    }
+    // The owner names the first owner by address, so a co-owned account can name the linked wallet.
+    const coOwned = {
+      ...base,
+      account: {
+        ...account,
+        keys: [wallet, { address: account.address, type: 'webAuthn' }],
+        owner: 'linked',
+      },
+    }
+    const passkey = {
+      ...base,
+      account: {
+        ...account,
+        keys: [{ address: account.address, type: 'webAuthn' }],
+        owner: 'webAuthn',
+      },
+    }
     const cases = [
       ['no unlink', session, base, base, { account, unlinks: undefined }],
       [
@@ -3160,10 +3180,15 @@ describe('machines.session', () => {
         { ...linked, accessKey },
         { account: linked.account },
       ],
+      [
+        'an account that a passkey co-owns with a linked wallet',
+        coOwned,
+        { account: coOwned.account },
+      ],
       ["a passkey's account", passkey, { account: passkey.account }],
     ] as const)
       test(`commits the account for ${name} after a failed read of the stored session`, () => {
-        const result = machines.authorized(response as Session.Any, {
+        const result = machines.authorized(response as unknown as Session.Any, {
           failed: true,
           held: { ...base, unlinks: 1 } as never,
           latest: undefined,

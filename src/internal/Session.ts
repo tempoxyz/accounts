@@ -18,6 +18,7 @@ import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
 import * as AccessKeyMeta from './AccessKeyMeta.js'
 import * as Api from './Api.js'
+import * as LinkedWallet from './LinkedWallet.js'
 import * as Lock from './Lock.js'
 import * as StoreValue from './StoreValue.js'
 import type * as TempoAccount from './TempoAccount.js'
@@ -7023,7 +7024,7 @@ export namespace machines {
    * The same user's session keeps the stored count of unlinks. An unlink after the authorization
    * began can have removed the wallet that the response lists, so the session takes no account
    * without an access key. A failed read of the stored session cannot rule out such an unlink, so
-   * the session then takes no linked wallet's account without an access key. A later read saves the
+   * the session then takes no account that only linked wallets own without an access key. A later read saves the
    * account.
    */
   export function authorized<session extends Session.Any>(
@@ -7032,7 +7033,9 @@ export namespace machines {
   ): session {
     const { failed, held, latest } = options
     if (failed)
-      return !session.accessKey && session.account?.owner === 'linked'
+      return !session.accessKey &&
+        session.account &&
+        !LinkedWallet.reusable(session.account)
         ? { ...session, account: undefined }
         : session
     // Another user's session, which the authorization replaces, keeps its count to itself.
