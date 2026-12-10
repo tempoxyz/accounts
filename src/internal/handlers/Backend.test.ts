@@ -1870,6 +1870,113 @@ describe('fetch', () => {
     `)
   })
 
+  test('GET and POST /callback answer 503 temporarily_unavailable, and keep the pending cookies, when the store fails, so a retry redeems the callback', async () => {
+    // A store whose calls fail while `failing` is set, as a database that goes down does.
+    const memory = Store.memory()
+    let failing = false
+    const store = Store.from({
+      ...memory,
+      getItem: (key) =>
+        failing
+          ? Promise.reject(new Error('Store unavailable.'))
+          : memory.getItem(key),
+      removeItem: (key) =>
+        failing
+          ? Promise.reject(new Error('Store unavailable.'))
+          : memory.removeItem(key),
+      setItem: (key, value, options) =>
+        failing
+          ? Promise.reject(new Error('Store unavailable.'))
+          : memory.setItem(key, value, options),
+      takeItem: (key) =>
+        failing
+          ? Promise.reject(new Error('Store unavailable.'))
+          : memory.takeItem!(key),
+    })
+    const accounts = instance({ store })
+    const redirect = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
+    )
+    const dialog = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login`, {
+        headers: { cookie: cookies(redirect), origin },
+        method: 'POST',
+      }),
+    )
+    const cookie = cookies(redirect, dialog)
+    const states = {
+      dialog: new URL(
+        ((await dialog.json()) as { url: string }).url,
+      ).searchParams.get('state'),
+      redirect: new URL(redirect.headers.get('location')!).searchParams.get(
+        'state',
+      ),
+    }
+    const callbacks = () =>
+      Promise.all([
+        accounts.handler.fetch(
+          new Request(
+            `${origin}/accounts/auth/callback?error=access_denied&state=${states.redirect}`,
+            { headers: { cookie } },
+          ),
+        ),
+        accounts.handler.fetch(
+          new Request(`${origin}/accounts/auth/callback`, {
+            body: JSON.stringify({
+              url: `${origin}/accounts/auth/callback?error=access_denied&state=${states.dialog}`,
+            }),
+            headers: { cookie, origin },
+            method: 'POST',
+          }),
+        ),
+      ])
+
+    failing = true
+    const failed = await callbacks()
+    failing = false
+    const retried = await callbacks()
+
+    expect(
+      await Promise.all(
+        [...failed, ...retried].map(async (response) => [
+          response.status,
+          response.headers.get('location') ??
+            response.headers.get('cache-control'),
+          ((await response.json().catch(() => ({}))) as { error?: string })
+            .error,
+          response.headers.getSetCookie().length,
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          503,
+          "no-store",
+          "temporarily_unavailable",
+          0,
+        ],
+        [
+          503,
+          "no-store",
+          "temporarily_unavailable",
+          0,
+        ],
+        [
+          302,
+          "/notes?error=access_denied",
+          undefined,
+          5,
+        ],
+        [
+          400,
+          "no-store",
+          "access_denied",
+          4,
+        ],
+      ]
+    `)
+  })
+
   test('POST /logout deletes the cookie with 503 if the store fails', async () => {
     const store = Store.memory()
     const accounts = Accounts.create({
