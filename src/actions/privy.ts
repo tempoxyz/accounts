@@ -141,11 +141,12 @@ export async function signIn(
   const signature = request && sign ? await sign({ hash: digest() }) : undefined
   const base = {
     ...(options.account ? { account: options.account } : {}),
-    // Without an access key, the chain names where the response lists the user's accounts. An
-    // instance with `account: false` reads none, so the request names none.
-    ...(request || auth.account === false
-      ? {}
-      : { chain_id: String(auth.chainId) }),
+    // Without an access key, the chain names where the response lists the user's accounts, and the
+    // chain of the named account that takes the wallet as an owner. An instance with
+    // `account: false` reads none, so only a named account makes the request name the chain.
+    ...(!request && (options.account || auth.account !== false)
+      ? { chain_id: String(auth.chainId) }
+      : {}),
     grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
     ...(request
       ? {
