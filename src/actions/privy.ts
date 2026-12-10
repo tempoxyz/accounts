@@ -30,6 +30,10 @@ import type { User } from '../internal/User.js'
  * the authorized access key as `accessKey` and `signer`. Tempo ID only attaches the wallet's
  * signature, within the headless ceiling.
  *
+ * On a chain with configurable accounts, the wallet's root account upgrades in place, with the
+ * wallet as its only owner. `wallet` signs the upgrade after the page checks its transaction. A
+ * sign-in with `skipUpgrade`, or without `wallet.sign`, skips it. Tempo ID never signs as the wallet.
+ *
  * On a chain with configurable accounts, `account` names a returning user's passkey account, which
  * takes the wallet as an owner. The passkey approves that once, on this page, through `getFn`. The
  * returned `account` is then the passkey account, and the wallet signs its access keys alone. The
@@ -42,7 +46,8 @@ import type { User } from '../internal/User.js'
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the exchange receives no
  *   response, such as offline. Exchange the token again.
  * @throws {Accounts.RequestError} With `unexpected` and status 0, before the wallet or the passkey
- *   signs, when a step of the response names another account than `account`, or an unknown step.
+ *   signs, when a step of the response names another account than `account`, or an unknown step,
+ *   or when an upgrade's transaction does more than upgrade the wallet's own account.
  * @throws {Accounts.RequestError} When Tempo ID refuses the exchange, with one of these `reason`
  *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
  *   - `subject_token_invalid`: The identity token does not verify for the app, such as an expired
@@ -58,6 +63,8 @@ import type { User } from '../internal/User.js'
  *   - `webauthn_required`: The passkey did not approve the wallet as an owner, such as a dismissed
  *     prompt, or `account` cannot take the wallet from this page. Sign in again, or name no account.
  *   - `webauthn_rejected`: The passkey's approval expired or does not verify. Sign in again.
+ *   - `invalid_field` on `upgrade_challenge`: The upgrade expired or another request spent it.
+ *     Sign in again.
  *
  * @example
  * ```ts
@@ -159,6 +166,8 @@ export async function signIn(
         }
       : {}),
     scope: auth.scope,
+    // Only a wallet that signs upgrades its root account, so a sign-in without one skips it.
+    ...(sign && !options.skipUpgrade ? {} : { skip_upgrade: 'true' }),
     subject_token: options.identityToken,
     subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
   }
@@ -174,7 +183,12 @@ export async function signIn(
     if (!next) return first
     // Tempo ID returns a step only for the account that the request names, so the wallet and the
     // passkey sign for no other account, and for no step type that the client does not know.
-    if (!Headless.signsStep(next, { account: options.account }))
+    if (
+      !Headless.signsStep(next, {
+        account: options.account,
+        wallet: wallet?.address,
+      })
+    )
       throw new RequestError({
         code: 'server_error',
         message:
@@ -187,12 +201,37 @@ export async function signIn(
       next.type === 'owner_approval'
         ? await approve({ getFn: options.getFn ?? auth.getFn, step: next })
         : undefined
+    // The wallet signs an upgrade only after the page checks its whole transaction. The check
+    // loads only for a sign-in that receives the step.
+    const upgrade =
+      next.type === 'wallet_upgrade'
+        ? await (async () => {
+            const WalletUpgrade = await import('../internal/WalletUpgrade.js')
+            const hash =
+              wallet && sign
+                ? WalletUpgrade.digest(next, { wallet: wallet.address })
+                : undefined
+            if (!hash || !sign)
+              throw new RequestError({
+                code: 'server_error',
+                message:
+                  "Token exchange refused: the response's upgrade does more than upgrade the wallet's own account. Exchange the token again.",
+                reason: 'unexpected',
+                status: 0,
+              })
+            return {
+              upgrade_challenge: hash,
+              upgrade_signature: await sign({ hash }),
+            }
+          })()
+        : undefined
     return await Api.token(offline, {
       ...base,
       ...(request && sign
         ? { key_authorization_signature: await sign({ hash: digest(next) }) }
         : {}),
       ...(assertion ? { passkey_assertion: JSON.stringify(assertion) } : {}),
+      ...upgrade,
     })
   })()
   // An account that the client cannot rebuild stays out, so the sign-in still sets its session, as
@@ -256,6 +295,11 @@ export declare namespace signIn {
     getFn?: Config['getFn'] | undefined
     /** The user's Privy identity token, such as from Privy's `useIdentityToken`. */
     identityToken: string
+    /**
+     * Whether the sign-in keeps the wallet's root account without its upgrade to a configurable
+     * account. Defaults to `false`. A sign-in without `wallet.sign` always skips the upgrade.
+     */
+    skipUpgrade?: boolean | undefined
     /** The user's embedded wallet, which signs the access key's digest. Needed with `accessKey`. */
     wallet?: Wallet | undefined
   }
@@ -302,6 +346,20 @@ type Step =
       /** The step: the passkey approves the wallet as an owner of its account. */
       type: 'owner_approval'
       /** The account's configuration version after the change, which the access key's digest binds. */
+      version: Hex.Hex
+    }
+  | {
+      /** The wallet's own account, which upgrades in place with the wallet as its only owner. */
+      account: `0x${string}`
+      /** The upgrade transaction's signing digest, which the wallet signs. */
+      challenge: Hex.Hex
+      /** The upgrade's chain ID, as hex. */
+      chainId: Hex.Hex
+      /** The unsigned upgrade transaction, serialized. */
+      transaction: Hex.Hex
+      /** The step: the wallet signs the upgrade of its own account. */
+      type: 'wallet_upgrade'
+      /** The upgraded account's configuration version, which the access key's digest binds. */
       version: Hex.Hex
     }
 

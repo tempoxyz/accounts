@@ -490,27 +490,34 @@ export function steps(
 }
 
 /**
- * Returns whether the wallet or the passkey signs `step`, a step of a token exchange's response. Tempo
- * ID returns a step only for the account that the request names, so a step of another type, or for
- * another account, signs nothing.
+ * Returns whether the wallet or the passkey signs `step`, a step of a token exchange's response.
+ * Tempo ID returns a passkey's `owner_approval` only for the account that the request names. A
+ * wallet's `wallet_signature` names that account, or else the wallet's own. A `wallet_upgrade`
+ * names only the wallet's own account, for a request that names none. Any other step signs nothing.
  */
 export function signsStep(
   step: signsStep.Step,
   options: signsStep.Options,
 ): boolean {
-  const { account } = options
-  if (step.type !== 'owner_approval' && step.type !== 'wallet_signature')
-    return false
+  const { account, wallet } = options
+  const signer = (() => {
+    if (step.type === 'owner_approval') return account
+    if (step.type === 'wallet_signature') return account ?? wallet
+    if (step.type === 'wallet_upgrade') return account ? undefined : wallet
+    return undefined
+  })()
   // A malformed address signs nothing, and throws no error that quotes it.
-  if (!account || !Address.validate(step.account, { strict: false }))
+  if (!signer || !Address.validate(step.account, { strict: false }))
     return false
-  return Address.isEqual(step.account, account)
+  return Address.isEqual(step.account, signer)
 }
 
 export declare namespace signsStep {
   type Options = {
     /** The account that the request names. Absent for a request that names none. */
     account?: Address.Address | undefined
+    /** The address of the wallet that signs. Absent for a request without a wallet. */
+    wallet?: Address.Address | undefined
   }
 
   type Step = {

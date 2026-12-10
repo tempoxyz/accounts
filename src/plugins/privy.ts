@@ -86,6 +86,7 @@ export function privy() {
             ...(parameters.account ? { account: parameters.account } : {}),
             ...(parameters.getFn ? { getFn: parameters.getFn } : {}),
             identityToken: parameters.identityToken,
+            ...(parameters.skipUpgrade ? { skipUpgrade: true } : {}),
             ...(parameters.wallet ? { wallet: parameters.wallet } : {}),
           }).catch(change.fail)
           // An instance without accounts keeps none, as every other sign-in, though Tempo ID linked it.
