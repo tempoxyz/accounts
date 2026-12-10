@@ -1511,6 +1511,23 @@ describe('Actions.guest.account', () => {
   })
 })
 
+test('`disconnect` with a public key removes only that key pair', async () => {
+  const auth = config()
+  const session = await Guest.session(auth)
+
+  await Guest.disconnect(auth, { publicKey: `0x04${'11'.repeat(64)}` })
+  const kept = await Guest.get(auth)
+  await Guest.disconnect(auth, { publicKey: session.publicKey })
+
+  expect([kept === session.address, await Guest.get(auth)])
+    .toMatchInlineSnapshot(`
+    [
+      true,
+      undefined,
+    ]
+  `)
+})
+
 describe('Actions.guest.upgrade', () => {
   /** The passkey's address, the one owner after the save. */
   const passkey = '0x000000000000000000000000000000000000bEEF'
@@ -1562,6 +1579,38 @@ describe('Actions.guest.upgrade', () => {
         calls: [upgrade],
         feePayerSignature: { r: 1n, s: 1n, yParity: 0 },
       }),
+    ],
+    [
+      'an upgrade to two owners',
+      transaction({
+        calls: [
+          AccountActions.upgrade.call({
+            owners: [
+              { owner: passkey, weight: 1 },
+              {
+                owner: '0x000000000000000000000000000000000000dEaD',
+                weight: 1,
+              },
+            ],
+            threshold: 1,
+          }),
+        ],
+      }),
+    ],
+    [
+      'an upgrade at another threshold',
+      transaction({
+        calls: [
+          AccountActions.upgrade.call({
+            owners: [{ owner: passkey, weight: 2 }],
+            threshold: 2,
+          }),
+        ],
+      }),
+    ],
+    [
+      'an upgrade with trailing bytes',
+      transaction({ calls: [{ ...upgrade, data: `${upgrade.data}00` }] }),
     ],
   ] as const)('refuses %s', async ([, value]) => {
     const auth = config()

@@ -3462,17 +3462,20 @@ export function create<
           try {
             const AccountActions = await loadActions()
             handed = true
-            return await AccountActions.pay_guest(
-              config,
-              PopupWindow.attach(
-                {
-                  ...rest,
-                  chainId,
-                  current: () => context.session.get(),
-                  memo,
-                  session: held,
-                },
-                reserved,
+            return await guestSaved((saved) =>
+              AccountActions.pay_guest(
+                config,
+                PopupWindow.attach(
+                  {
+                    ...rest,
+                    chainId,
+                    current: () => context.session.get(),
+                    memo,
+                    saved,
+                    session: held,
+                  },
+                  reserved,
+                ),
               ),
             )
           } finally {
@@ -3490,24 +3493,27 @@ export function create<
           try {
             const AccountActions = await loadActions()
             handed = true
-            return await AccountActions.pay_guest(
-              config,
-              PopupWindow.attach(
-                {
-                  ...rest,
-                  chainId,
-                  current: () => context.session.get(),
-                  memo,
-                  // A close of the page aborts the start, so no guest session commits after the payment.
-                  session: (options) =>
-                    SignIn.guest(context, {
-                      change: offered,
-                      signal: parameters.signal
-                        ? AbortSignal.any([parameters.signal, options.signal])
-                        : options.signal,
-                    }),
-                },
-                reserved,
+            return await guestSaved((saved) =>
+              AccountActions.pay_guest(
+                config,
+                PopupWindow.attach(
+                  {
+                    ...rest,
+                    chainId,
+                    current: () => context.session.get(),
+                    memo,
+                    saved,
+                    // A close of the page aborts the start, so no guest session commits after the payment.
+                    session: (options) =>
+                      SignIn.guest(context, {
+                        change: offered,
+                        signal: parameters.signal
+                          ? AbortSignal.any([parameters.signal, options.signal])
+                          : options.signal,
+                      }),
+                  },
+                  reserved,
+                ),
               ),
             )
           } finally {
@@ -4571,6 +4577,33 @@ export function create<
    * Signs out, as `signOut` does. `options.revoked` names a refresh token that Tempo ID revoked
    * already, which the sign-out sends no revocation of.
    */
+  /**
+   * Runs a guest payment with the `saved` hook of `pay_guest`. Once the payment settles after a save
+   * of the guest account to a passkey, which removed the guest key pair, the instance's session ends
+   * if it still holds that guest session, so no later payment signs with the removed key pair. The
+   * sign-out waits for the payment, since it closes the payment's frame.
+   */
+  async function guestSaved<value>(
+    run: (saved: (session: Session.GuestSession) => void) => Promise<value>,
+  ): Promise<value> {
+    const ended: Session.GuestSession[] = []
+    try {
+      return await run((session) => {
+        ended.push(session)
+      })
+    } finally {
+      const [session] = ended
+      const current = context.session.get()
+      if (
+        session &&
+        current &&
+        Session.guest(current) &&
+        current.address.toLowerCase() === session.address.toLowerCase()
+      )
+        await signOut().catch(() => undefined)
+    }
+  }
+
   async function signOut(
     options: {
       everywhere?: boolean | undefined

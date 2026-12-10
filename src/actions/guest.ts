@@ -21,6 +21,7 @@ import {
   type Chain,
   type Client,
   createClient,
+  decodeFunctionData,
   defineChain,
   http,
   parseUnits,
@@ -28,7 +29,7 @@ import {
   type Transport,
 } from 'viem'
 import { getTransactionReceipt } from 'viem/actions'
-import type { Account } from 'viem/tempo'
+import { type Account, Abis } from 'viem/tempo'
 import {
   accounts as AccountActions,
   token as TokenActions,
@@ -398,11 +399,37 @@ export declare namespace coverage {
  * await Actions.guest.disconnect(accounts.config)
  * ```
  */
-export async function disconnect(auth: Config): Promise<void> {
+export async function disconnect(
+  auth: Config,
+  options: disconnect.Options = {},
+): Promise<void> {
   const store = GuestKey.storeOf(auth)
   const key = GuestKey.keyOf(auth)
+  const { publicKey } = options
   // The removal waits for a creation in progress, which would otherwise save the key pair after it.
-  await exclusive(store, { key }, () => store.removeItem(key))
+  await exclusive(store, { key }, async () => {
+    // With `publicKey`, only that key pair goes, so a guest account that replaced it keeps its own.
+    if (publicKey) {
+      const stored = await GuestKey.read(store, { key }).catch(() => undefined)
+      if (
+        !stored ||
+        PublicKey.toHex(GuestKey.publicKeyOf(stored)).toLowerCase() !==
+          publicKey.toLowerCase()
+      )
+        return
+    }
+    await store.removeItem(key)
+  })
+}
+
+export declare namespace disconnect {
+  type Options = {
+    /**
+     * The public key of the key pair to remove, such as a saved guest session's. Absent, the store's
+     * key pair goes, whichever it is.
+     */
+    publicKey?: `0x${string}` | undefined
+  }
 }
 
 /**
@@ -1699,20 +1726,46 @@ export async function upgrade(
       throw refused('it is no Tempo transaction.')
     }
   })()
-  // Any configuration's call has the upgrade's address and selector.
-  const expected = AccountActions.upgrade.call({
-    owners: [{ owner: session.address, weight: 1 }],
-    threshold: 1,
-  })
   const [call, ...rest] = envelope.calls ?? []
   if (envelope.chainId !== chainId) throw refused('it is for another chain.')
   if (!call || rest.length > 0) throw refused('it makes more than one call.')
+  // The call must be the upgrade to one owner of weight 1 at threshold 1, other than the guest
+  // account itself: the user's passkey. Its calldata must encode exactly those arguments, so no
+  // other owners or threshold, and no trailing bytes, reach the chain.
+  const owner = (() => {
+    try {
+      const { args, functionName } = decodeFunctionData({
+        abi: Abis.configurableAccount,
+        data: call.data ?? '0x',
+      })
+      if (functionName !== 'upgradeAccount') return undefined
+      const [threshold, owners] = args as readonly [
+        number,
+        readonly { owner: `0x${string}`; weight: number }[],
+      ]
+      const [first, ...others] = owners
+      if (threshold !== 1 || !first || others.length > 0 || first.weight !== 1)
+        return undefined
+      return first.owner
+    } catch {
+      return undefined
+    }
+  })()
+  if (
+    !owner ||
+    Address.isEqual(owner, session.address) ||
+    /^0x0{40}$/i.test(owner)
+  )
+    throw refused('it names other owners than one passkey.')
+  const expected = AccountActions.upgrade.call({
+    owners: [{ owner, weight: 1 }],
+    threshold: 1,
+  })
   if (
     !call.to ||
     !Address.isEqual(call.to, expected.to) ||
     (call.value ?? 0n) !== 0n ||
-    call.data?.slice(0, 10).toLowerCase() !==
-      expected.data.slice(0, 10).toLowerCase()
+    call.data?.toLowerCase() !== expected.data.toLowerCase()
   )
     throw refused("its call is not the account's upgrade.")
   if (envelope.keyAuthorization || envelope.authorizationList?.length)

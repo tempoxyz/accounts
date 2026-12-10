@@ -965,7 +965,12 @@ export async function pay_guest(
             session: held,
             transaction,
           }),
-        saved: async () => (await loading).disconnect(auth),
+        // Only the key pair of the guest session that signed the save goes, and the instance's
+        // session then ends the guest session, through `options.saved`.
+        saved: async (held) => {
+          await (await loading).disconnect(auth, { publicKey: held.publicKey })
+          options.saved?.(held)
+        },
         session: options.session,
         // The instance's session must hold the guest session before and after the signature.
         sign: async (transaction, held) =>
@@ -1026,6 +1031,12 @@ export declare namespace pay_guest {
      * request, and the page receives the refusal. Absent, only the stored key pair counts.
      */
     current?: (() => Session.Any | undefined) | undefined
+    /**
+     * Runs once the save of the guest account to a passkey removed the key pair of `session`, the
+     * guest session that signed it. `Accounts.create` ends that guest session once the payment
+     * settles, so no later payment signs with the removed key pair.
+     */
+    saved?: ((session: Session.GuestSession) => void) | undefined
     /**
      * The guest session whose guest account pays, or a function that starts it, for a guest offer
      * on the signed-out payment page. The function runs when the user selects Continue as guest,
@@ -1925,8 +1936,8 @@ async function approve<held = never>(
     // fresh guest request before the last one expires, from Tempo ID's origin, with a guest request of
     // this payment. The check accepts only the requested transfer, and the guest account signs one
     // transaction for each payment, so no second prepared transaction ever lands.
-    // Whether the guest key signed the save of the account, which alone ends the guest key pair.
-    let upgraded = false
+    // The guest session whose key signed the save of the account, which alone ends its key pair.
+    let upgraded: Session.GuestSession | undefined
     const listener = (event: MessageEvent) => {
       // Only this payment's own frame or popups post its messages.
       if (!event.source || !sources.has(event.source as Window)) return
@@ -1978,8 +1989,9 @@ async function approve<held = never>(
         const save = guest.save
         void (async () => {
           if (!save) throw new Error('The app does not save guest accounts.')
-          const transaction = await save(data.transaction, await session())
-          upgraded = true
+          const held = await session()
+          const transaction = await save(data.transaction, held)
+          upgraded = held
           return transaction
         })().then(
           (transaction) =>
@@ -2000,7 +2012,9 @@ async function approve<held = never>(
         return
       }
       if (data.type === 'tempo-id:guest.saved') {
-        if (upgraded) void guest.saved?.().catch(() => {})
+        // The page waits for no answer, so a failed removal leaves the key pair, which signs nothing
+        // for the saved account on this chain.
+        if (upgraded) void guest.saved?.(upgraded).catch(() => {})
         return
       }
       if (data.type !== 'tempo-id:guest.sign') return
@@ -2212,7 +2226,7 @@ declare namespace approve {
            * Ends the guest session's key pair once the chain includes the signed save, which the
            * page posts as `tempo-id:guest.saved`. The passkey signs for the account after it.
            */
-          saved?: (() => Promise<void>) | undefined
+          saved?: ((session: Session.GuestSession) => Promise<void>) | undefined
           /**
            * The `state` of a guest offer, which the signed-out page's URL holds beside
            * `guest=offer`. The page's `tempo-id:guest.request` names it once the user selects
