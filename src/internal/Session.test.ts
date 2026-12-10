@@ -51,9 +51,10 @@ describe('machines.session', () => {
     /** The shortest paths of the machine's graph, which the graph tests share. */
     let shortest: ReturnType<typeof getShortestPaths<typeof machines.session>>
     const paths = () => shortest
+    // The traversal takes about 30 seconds on a CI runner, so the hook allows twice that.
     beforeAll(() => {
       shortest = getShortestPaths(machines.session, traversal)
-    }, 30_000)
+    }, 60_000)
 
     test('reaches every status along its shortest paths', () => {
       const all = paths()
@@ -3028,33 +3029,47 @@ describe('machines.session', () => {
   })
 
   describe('counted', () => {
-    const base = { accessToken: 'A1', user: { id: 'a' } }
+    const account = { address: '0x00000000000000000000000000000000000000Aa' }
+    const accessKey = { account: account.address, chainId: 1 }
+    const base = { accessToken: 'A1', account, user: { id: 'a' } }
     const cases = [
-      ['the same user with more unlinks', base, { ...base, unlinks: 2 }, 2],
+      [
+        'the same user with more unlinks',
+        base,
+        { ...base, accessToken: 'A0', unlinks: 2 },
+        { account: undefined, unlinks: 2 },
+      ],
+      [
+        'the same user with more unlinks, and an access key of the account',
+        { ...base, accessKey },
+        { ...base, unlinks: 2 },
+        { account, unlinks: 2 },
+      ],
       [
         'the same user with fewer unlinks',
         { ...base, unlinks: 3 },
         { ...base, unlinks: 2 },
-        3,
+        { account, unlinks: 3 },
       ],
       [
         'another user with more unlinks',
         base,
         { ...base, unlinks: 2, user: { id: 'b' } },
-        undefined,
+        { account, unlinks: undefined },
       ],
-      ['no stored session', base, undefined, undefined],
+      ['no stored session', base, undefined, { account, unlinks: undefined }],
     ] as const
 
     for (const [name, session, stored, expected] of cases)
-      test(`keeps ${expected ?? 'no'} unlinks for ${name}`, () => {
+      test(`keeps ${expected.account ? 'the' : 'no'} account and ${expected.unlinks ?? 'no'} unlinks for ${name}`, () => {
         const result = machines.counted(session as Session.Any, {
           stored: stored as never,
         })
 
-        expect(result && 'unlinks' in result ? result.unlinks : undefined).toBe(
-          expected,
-        )
+        expect({
+          account: result?.account,
+          unlinks: result && 'unlinks' in result ? result.unlinks : undefined,
+        }).toEqual(expected)
       })
   })
 
@@ -3966,9 +3981,12 @@ describe('machines.session', () => {
             { everywhere: true, type: 'signOut.start' },
           ]
         : [],
-    // A reload raises the count only of a signed-in session, from the store's higher count.
+    // A reload raises the count only of a signed-in session, from the store's higher count. The
+    // event changes no value of `select`, so the traversal sends it only where no change runs.
     'unlinks.read': (snapshot) =>
       snapshot.matches('signedIn') &&
+      snapshot.context.authorizations === 0 &&
+      !snapshot.context.signingOut &&
       snapshot.context.session &&
       machines.unlinks(snapshot.context.session) === 0
         ? [{ type: 'unlinks.read', unlinks: 1 }]

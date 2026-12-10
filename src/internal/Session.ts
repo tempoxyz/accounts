@@ -4672,13 +4672,16 @@ export namespace machines {
       commit: assign({ marked: false }),
       /**
        * Raises the session's count of unlinks to another context's, whose session the instance does
-       * not adopt. It counts no change, so a change in flight, such as a refresh, still commits.
+       * not adopt, as `counted` decides. It counts no change, so a change in flight, such as a
+       * refresh, still commits.
        */
       count: assign((args) => {
         assertEvent(args.event, 'unlinks.read')
         const { context, event } = args
         if (!context.session || !Session.tempoId(context.session)) return {}
-        const session = { ...context.session, unlinks: event.unlinks }
+        const session = machines.counted(context.session, {
+          stored: { ...context.session, unlinks: event.unlinks },
+        })!
         return {
           // The expired session's copy stays the expired session, which `select` compares by identity.
           ...(context.expired === context.session ? { expired: session } : {}),
@@ -7008,7 +7011,8 @@ export namespace machines {
   /**
    * Returns `session` with the count of unlinks of `options.stored`, when the store holds the same
    * user's session with a higher count, such as another context's unlink whose access key expired
-   * since. Returns `session` itself otherwise.
+   * since. Without an access key, the returned session holds no account. Returns `session` itself
+   * otherwise.
    */
   export function counted<session extends Session.Any>(
     session: session | undefined,
@@ -7018,7 +7022,13 @@ export namespace machines {
     if (!session || !stored || !Session.tempoId(session)) return session
     if (Session.subject(stored) !== Session.subject(session)) return session
     if (unlinks(stored) <= unlinks(session)) return session
-    return { ...session, unlinks: unlinks(stored) }
+    // The account can be the wallet that the other context unlinked, so the session keeps none,
+    // as `carried` decides, unless an access key names it. A later read saves it again.
+    return {
+      ...session,
+      ...(session.accessKey ? {} : { account: undefined }),
+      unlinks: unlinks(stored),
+    }
   }
 
   export declare namespace counted {
@@ -7029,8 +7039,8 @@ export namespace machines {
   }
 
   /**
-   * Returns whether `session` is `options.held` with only a higher count of unlinks, as a reload
-   * sets it after another context's unlink. Such a session is no adoption of another context's.
+   * Returns whether `session` is `options.held` with only a higher count of unlinks, and perhaps
+   * no account, as a reload sets it after another context's unlink. Such a session is no adoption of another context's.
    */
   export function recounts(
     session: Session.Any,
@@ -7040,8 +7050,10 @@ export namespace machines {
     if (!held || session === held) return false
     if (!Session.tempoId(session) || !Session.tempoId(held)) return false
     if (unlinks(session) <= unlinks(held)) return false
-    // The count copies the held session, so every other field keeps its value.
+    // The count copies the held session, and can drop its account, so every other field keeps its
+    // value.
     const keys = new Set([...Object.keys(session), ...Object.keys(held)])
+    keys.delete('account')
     keys.delete('unlinks')
     return [...keys].every(
       (key) =>
