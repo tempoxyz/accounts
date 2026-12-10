@@ -956,6 +956,16 @@ export async function pay_guest(
             throw new SignedOutError()
           return value
         },
+        // The guest key signs only the account's upgrade, and the instance's session must hold the
+        // guest session before and after the signature.
+        save: async (transaction, held) =>
+          (await holding(held)).upgrade(auth, {
+            chainId,
+            current: options.current,
+            session: held,
+            transaction,
+          }),
+        saved: async () => (await loading).disconnect(auth),
         session: options.session,
         // The instance's session must hold the guest session before and after the signature.
         sign: async (transaction, held) =>
@@ -1915,6 +1925,8 @@ async function approve<held = never>(
     // fresh guest request before the last one expires, from Tempo ID's origin, with a guest request of
     // this payment. The check accepts only the requested transfer, and the guest account signs one
     // transaction for each payment, so no second prepared transaction ever lands.
+    // Whether the guest key signed the save of the account, which alone ends the guest key pair.
+    let upgraded = false
     const listener = (event: MessageEvent) => {
       // Only this payment's own frame or popups post its messages.
       if (!event.source || !sources.has(event.source as Window)) return
@@ -1957,6 +1969,38 @@ async function approve<held = never>(
               origin,
             ),
         )
+        return
+      }
+      // Save your account? posts the upgrade that makes the user's new passkey the guest account's
+      // owner. It is no payment, so it signs apart from the payment's one transaction. Once the
+      // chain includes it, the page posts `tempo-id:guest.saved`, and the guest key pair goes.
+      if (data.type === 'tempo-id:guest.save') {
+        const save = guest.save
+        void (async () => {
+          if (!save) throw new Error('The app does not save guest accounts.')
+          const transaction = await save(data.transaction, await session())
+          upgraded = true
+          return transaction
+        })().then(
+          (transaction) =>
+            source.postMessage(
+              { id: data.id, transaction, type: 'tempo-id:guest.signature' },
+              origin,
+            ),
+          (error: unknown) =>
+            source.postMessage(
+              {
+                error: fault(error),
+                id: data.id,
+                type: 'tempo-id:guest.signature',
+              },
+              origin,
+            ),
+        )
+        return
+      }
+      if (data.type === 'tempo-id:guest.saved') {
+        if (upgraded) void guest.saved?.().catch(() => {})
         return
       }
       if (data.type !== 'tempo-id:guest.sign') return
@@ -2153,6 +2197,22 @@ declare namespace approve {
             transaction: unknown,
             session: Session.GuestSession,
           ) => Promise<`0x${string}`>
+          /**
+           * Checks and signs the upgrade that saves the guest account to the user's new passkey,
+           * which the page posts as `tempo-id:guest.save`, and returns it serialized. Absent, the
+           * page's save fails, and the guest pays as guest.
+           */
+          save?:
+            | ((
+                transaction: unknown,
+                session: Session.GuestSession,
+              ) => Promise<`0x${string}`>)
+            | undefined
+          /**
+           * Ends the guest session's key pair once the chain includes the signed save, which the
+           * page posts as `tempo-id:guest.saved`. The passkey signs for the account after it.
+           */
+          saved?: (() => Promise<void>) | undefined
           /**
            * The `state` of a guest offer, which the signed-out page's URL holds beside
            * `guest=offer`. The page's `tempo-id:guest.request` names it once the user selects

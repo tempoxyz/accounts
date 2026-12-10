@@ -23,7 +23,10 @@ import {
   WebCryptoP256,
 } from 'ox'
 import { SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
-import { token as TokenActions } from 'viem/tempo/actions'
+import {
+  accounts as AccountActions,
+  token as TokenActions,
+} from 'viem/tempo/actions'
 import {
   describe,
   expect,
@@ -1505,6 +1508,73 @@ describe('Actions.guest.account', () => {
 
     expect(error).toBeInstanceOf(Accounts.SignedOutError)
     expect(await Guest.get(auth)).toMatchInlineSnapshot(`undefined`)
+  })
+})
+
+describe('Actions.guest.upgrade', () => {
+  /** The passkey's address, the one owner after the save. */
+  const passkey = '0x000000000000000000000000000000000000bEEF'
+
+  /** The save's upgrade call. */
+  const upgrade = AccountActions.upgrade.call({
+    owners: [{ owner: passkey, weight: 1 }],
+    threshold: 1,
+  })
+
+  test("signs the account's upgrade with the guest key pair", async () => {
+    const auth = config()
+    const session = await Guest.session(auth)
+    const unsigned = transaction({ calls: [upgrade] })
+
+    const signed = TxEnvelopeTempo.deserialize(
+      (await Guest.upgrade(auth, {
+        chainId,
+        session,
+        transaction: unsigned,
+      })) as TxEnvelopeTempo.Serialized,
+    )
+
+    expect(
+      SignatureEnvelope.verify(signed.signature!, {
+        address: session.address,
+        payload: TxEnvelopeTempo.getSignPayload(
+          TxEnvelopeTempo.deserialize(unsigned as TxEnvelopeTempo.Serialized),
+        ),
+      }),
+    ).toBe(true)
+  })
+
+  test.for([
+    ['a value that is no Tempo transaction', '0x02f8'],
+    ['a transfer', transaction()],
+    [
+      'a transaction on another chain',
+      transaction({ calls: [upgrade], chainId: 4218 }),
+    ],
+    ['a second call', transaction({ calls: [upgrade, transfer] })],
+    [
+      'an upgrade with value',
+      transaction({ calls: [{ ...upgrade, value: 1n }] }),
+    ],
+    [
+      "a fee payer's signature",
+      transaction({
+        calls: [upgrade],
+        feePayerSignature: { r: 1n, s: 1n, yParity: 0 },
+      }),
+    ],
+  ] as const)('refuses %s', async ([, value]) => {
+    const auth = config()
+    const session = await Guest.session(auth)
+
+    const error = await Guest.upgrade(auth, {
+      chainId,
+      session,
+      transaction: value,
+    }).catch((error: unknown) => error)
+
+    expect(error).toBeInstanceOf(Accounts.RequestError)
+    expect((error as Accounts.RequestError).field).toBe('transaction')
   })
 })
 

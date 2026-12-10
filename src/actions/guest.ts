@@ -2,7 +2,8 @@
  * The guest account: a root Tempo Account whose owner is a P256 key pair in the instance's store,
  * with no Tempo ID sign-in. A guest session holds its address and public key, and the store keeps
  * the key pair under its own entry. The key pair signs the guest session's transactions, the guest
- * request that opens Tempo ID's payment page, and the one transaction that the page posts back.
+ * request that opens Tempo ID's payment page, the one transaction that the page posts back, and the
+ * upgrade that saves the guest account to a passkey.
  * @module
  */
 import {
@@ -28,7 +29,10 @@ import {
 } from 'viem'
 import { getTransactionReceipt } from 'viem/actions'
 import type { Account } from 'viem/tempo'
-import { token as TokenActions } from 'viem/tempo/actions'
+import {
+  accounts as AccountActions,
+  token as TokenActions,
+} from 'viem/tempo/actions'
 import { type Config, RequestError, SignedOutError } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
 import * as GuestKey from '../internal/GuestKey.js'
@@ -1635,6 +1639,106 @@ export declare namespace transfer {
     /** The guest session whose guest account signs. */
     session: Session.GuestSession
     /** The transaction that the page posts. */
+    transaction: unknown
+  }
+}
+
+/**
+ * Checks the upgrade that Tempo ID's page posts to save the guest account to a passkey, and returns
+ * it signed by the guest session's account, as {@link sign} does. The upgrade (TIP-1113) makes the
+ * user's passkey the account's owner, so the guest key signs nothing after it, and the account keeps
+ * its address and funds. The check accepts only one call, the account's upgrade, on the guest
+ * session's chain, with no value, access key, authorization, or signature. The instance's session
+ * must hold `session` before the signature and after it, as in {@link transfer}.
+ *
+ * @throws {RequestError} `invalid_request` with the field `transaction` for any other transaction.
+ * @throws {SignedOutError} When the instance's session no longer holds `session`.
+ *
+ * @example
+ * ```ts
+ * import { Actions } from 'accounts/internal'
+ *
+ * const signed = await Actions.guest.upgrade(accounts.config, {
+ *   chainId: 4217,
+ *   current: () => accounts.session.get(),
+ *   session,
+ *   transaction,
+ * })
+ * ```
+ */
+export async function upgrade(
+  auth: Config,
+  options: upgrade.Options,
+): Promise<`0x${string}`> {
+  const { chainId, current, session, transaction } = options
+  const refused = (fault: string) =>
+    new RequestError({
+      code: 'invalid_request',
+      field: 'transaction',
+      message: `Invalid save: ${fault} The guest account signs only the upgrade that saves it to a passkey. Try again.`,
+      status: 0,
+    })
+  const held = () => {
+    if (current && !active({ current: current(), started: session }))
+      throw new SignedOutError()
+  }
+
+  held()
+  if (
+    typeof transaction !== 'string' ||
+    !Hex.validate(transaction) ||
+    !transaction.startsWith('0x76')
+  )
+    throw refused('it is no Tempo transaction.')
+  const envelope = (() => {
+    try {
+      return TxEnvelopeTempo.deserialize(
+        transaction as TxEnvelopeTempo.Serialized,
+      )
+    } catch {
+      throw refused('it is no Tempo transaction.')
+    }
+  })()
+  // Any configuration's call has the upgrade's address and selector.
+  const expected = AccountActions.upgrade.call({
+    owners: [{ owner: session.address, weight: 1 }],
+    threshold: 1,
+  })
+  const [call, ...rest] = envelope.calls ?? []
+  if (envelope.chainId !== chainId) throw refused('it is for another chain.')
+  if (!call || rest.length > 0) throw refused('it makes more than one call.')
+  if (
+    !call.to ||
+    !Address.isEqual(call.to, expected.to) ||
+    (call.value ?? 0n) !== 0n ||
+    call.data?.slice(0, 10).toLowerCase() !==
+      expected.data.slice(0, 10).toLowerCase()
+  )
+    throw refused("its call is not the account's upgrade.")
+  if (envelope.keyAuthorization || envelope.authorizationList?.length)
+    throw refused('it authorizes another key.')
+  if (
+    envelope.feePayerSignature !== null &&
+    envelope.feePayerSignature !== undefined
+  )
+    throw refused('it holds a fee payer signature.')
+  if (envelope.signature) throw refused('it holds a signature.')
+  const signed = await sign(envelope, {
+    account: GuestKey.account(auth, { session }),
+  })
+  held()
+  return signed
+}
+
+export declare namespace upgrade {
+  type Options = {
+    /** The guest session's chain ID. */
+    chainId: number
+    /** Returns the instance's session. Absent, only the stored key pair counts. */
+    current?: (() => Session.Any | undefined) | undefined
+    /** The guest session whose guest account signs. */
+    session: Session.GuestSession
+    /** The upgrade that the page posts. */
     transaction: unknown
   }
 }
