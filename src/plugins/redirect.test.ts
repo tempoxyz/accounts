@@ -289,7 +289,7 @@ describe('redirect', () => {
       url: 'http://127.0.0.1:9',
     })
     const accessKey = () => ({
-      expiry: '1d',
+      expiry: '1d' as const,
       limits: [{ limit: '100', token: 'ousd' }],
     })
 
