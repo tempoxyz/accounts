@@ -4,7 +4,7 @@
  */
 import { Base64, type Hex } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
-import type { Config } from '../Accounts.js'
+import { type Config, RequestError } from '../Accounts.js'
 import type { WithAccount } from '../Permissions.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
@@ -26,9 +26,13 @@ import type { User } from '../internal/User.js'
  * the app signs for that account. Only a first-party app that Tempo registered with a Privy app
  * exchanges a token.
  *
- * With `accessKey`, `wallet` signs the access key's digest on the device, as the wallet's own
- * account, and the exchange returns the authorized access key as `accessKey` and `signer`. Tempo ID
- * only attaches the wallet's signature, within the headless ceiling.
+ * With `accessKey`, `wallet` signs the access key's digest on the device, and the exchange returns
+ * the authorized access key as `accessKey` and `signer`. Tempo ID only attaches the wallet's
+ * signature, within the headless ceiling.
+ *
+ * On a chain with configurable accounts, a returning user's passkey account takes the wallet as an
+ * owner. The passkey approves that once, on this page, through `getFn`. `account` is then the
+ * passkey account, and the wallet signs its access keys alone. The wallet keeps its own account.
  *
  * @throws {TypeError} Before any request, for `accessKey` without a `wallet` that has `sign`.
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the exchange receives no
@@ -44,6 +48,9 @@ import type { User } from '../internal/User.js'
  *   - `rejected`: The wallet links to no account of the user, such as one that another user
  *     holds. Sign in without `accessKey`.
  *   - A refusal of the headless ceiling, such as `expiry_exceeds_maximum`, for `accessKey`.
+ *   - `webauthn_required`: The passkey did not approve the wallet as an owner, such as a dismissed
+ *     prompt. Sign in again.
+ *   - `webauthn_rejected`: The passkey's approval expired or does not verify. Sign in again.
  *
  * @example
  * ```ts
@@ -106,25 +113,47 @@ export async function signIn(
           ),
         })
       : undefined
-  const body = await Api.token(offline, {
+  const base = {
     grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
-    ...(request && signature
+    ...(request
       ? {
           key_authorization: Base64.fromString(JSON.stringify(request), {
             pad: false,
             url: true,
           }),
-          key_authorization_signature: signature,
         }
       : {}),
     scope: auth.scope,
     subject_token: options.identityToken,
     subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
-  })
+  }
+  const first = (await Api.token(offline, {
+    ...base,
+    ...(signature ? { key_authorization_signature: signature } : {}),
+  })) as Api.TokenResponse & { next?: Step | undefined }
+  // A configurable account that the wallet co-owns binds its configuration in the digest, so a step
+  // returns the digest that the wallet signs. A returning user's passkey first approves the wallet as
+  // an owner of the passkey account. A step holds no tokens.
+  const body = await (async () => {
+    const { next } = first
+    if (!next || !sign) return first
+    const assertion =
+      next.type === 'owner_approval'
+        ? await approve({ getFn: options.getFn ?? auth.getFn, step: next })
+        : undefined
+    return await Api.token(offline, {
+      ...base,
+      key_authorization_signature: await sign({ hash: next.accessKeyDigest }),
+      ...(assertion ? { passkey_assertion: JSON.stringify(assertion) } : {}),
+    })
+  })()
   // An account that the client cannot rebuild stays out, so the sign-in still sets its session, as
   // every other sign-in does. The linked wallet signs as an EOA, so it needs no `getFn`.
   const account = (() => {
-    const [linked] = body.tempo ?? []
+    const linked =
+      body.tempo?.find(
+        (entry) => entry.address.toLowerCase() === body.account?.toLowerCase(),
+      ) ?? body.tempo?.[0]
     if (!linked) return undefined
     try {
       return ApiAccount.tempoAccount(linked)
@@ -166,6 +195,11 @@ export declare namespace signIn {
      * defaults to one day. Absent, the exchange authorizes no access key.
      */
     accessKey?: WithAccount | undefined
+    /**
+     * Runs the ceremony of the passkey that approves the wallet as an owner of the user's passkey
+     * account. Defaults to the instance's `getFn`, else `navigator.credentials.get`.
+     */
+    getFn?: Config['getFn'] | undefined
     /** The user's Privy identity token, such as from Privy's `useIdentityToken`. */
     identityToken: string
     /** The user's embedded wallet, which signs the access key's digest. Needed with `accessKey`. */
@@ -190,4 +224,69 @@ export declare namespace signIn {
       /** The signed-in user, from the ID token. */
       user: User
     }
+}
+
+/** A step of the token exchange, which returns no tokens. */
+type Step =
+  | {
+      /** The account whose access key the wallet signs. */
+      account: `0x${string}`
+      /** The access key's digest, which the wallet signs. */
+      accessKeyDigest: Hex.Hex
+      /** The step: the wallet signs the digest of a configurable account that it co-owns. */
+      type: 'wallet_signature'
+    }
+  | {
+      /** The passkey account that the wallet joins as an owner. */
+      account: `0x${string}`
+      /** The access key's digest for the account after the change, which the wallet signs. */
+      accessKeyDigest: Hex.Hex
+      /** The change's digest, which the passkey signs as its WebAuthn challenge. */
+      challenge: Hex.Hex
+      /** The ID of the passkey that approves. */
+      credentialId: string
+      /** The passkey's relying party ID. */
+      rpId: string
+      /** The step: the passkey approves the wallet as an owner of its account. */
+      type: 'owner_approval'
+    }
+
+/**
+ * Signs the passkey step of an `owner_approval` step on the page, and returns the assertion. A
+ * failed ceremony, such as a dismissed prompt, throws `webauthn_required`.
+ */
+async function approve(options: approve.Options) {
+  const { getFn, step } = options
+  const { Authentication } = await import('../internal/WebAuthn.js')
+  const deserialized = Authentication.deserializeOptions({
+    publicKey: {
+      allowCredentials: [{ id: step.credentialId, type: 'public-key' }],
+      challenge: step.challenge,
+      rpId: step.rpId,
+      userVerification: 'required',
+    },
+  } as never)
+  const signed = await Authentication.sign(
+    // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
+    getFn ? ({ ...deserialized, getFn } as never) : deserialized,
+  ).catch((error: unknown) => {
+    throw new RequestError({
+      cause: error,
+      code: 'interaction_required',
+      message:
+        "Passkey ceremony failed: the account's passkey did not approve the wallet as an owner on this page. Sign in again, and approve with the passkey.",
+      reason: 'webauthn_required',
+      status: 0,
+    })
+  })
+  return Authentication.serializeResponse(signed)
+}
+
+declare namespace approve {
+  type Options = {
+    /** Runs the passkey's ceremony. Defaults to `navigator.credentials.get`. */
+    getFn?: Config['getFn'] | undefined
+    /** The `owner_approval` step. */
+    step: Extract<Step, { type: 'owner_approval' }>
+  }
 }
