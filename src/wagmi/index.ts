@@ -2101,10 +2101,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           // another context's session over that sign-out.
           if (!context!.session.get()) throw new Accounts.SupersededError()
           // The stored session can hold another context's later tokens, so the account applies to
-          // those, never to this instance's earlier copy. The read of the stored chain runs beside it.
-          const [, stored] = await Promise.all([
+          // those, never to this instance's earlier copy. The reads of the stored chain, and of the
+          // stored session that holds a shared account, run beside it.
+          const [, stored, saved] = await Promise.all([
             context!.session.reload(),
             context!.chain.stored().catch(() => undefined),
+            options.shared
+              ? context!.session.stored().catch(() => undefined)
+              : undefined,
           ])
           // A sign-out can end the session after the reload, while the stored chain reads, so the
           // checks read the session that the instance holds now, with no await before the change.
@@ -2126,6 +2130,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           // `account.get` saves it. Otherwise only the instance holds the account, and no later write of
           // the session saves it, such as a refresh's.
           const local = stored !== chainId
+          // Another instance's refresh can save new tokens without the account after the shared
+          // read, so the store holds the account only if its record under the lock still has it.
+          const kept =
+            saved?.accessToken === latest.accessToken &&
+            saved.account?.address === account.address
           await context!.session
             // The hold defers the `onSignIn` hooks until the lock releases, so a hook that takes it
             // never waits for itself.
@@ -2134,7 +2143,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
               localAccount: local,
               locked: true,
               // The store holds an account that another instance saved beside the token.
-              stored: local || options.shared,
+              stored: local || kept,
               update: true,
             })
             .commit(next)
