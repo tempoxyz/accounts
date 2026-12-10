@@ -3308,6 +3308,52 @@ describe('tempoId', () => {
       }
     `)
   }, 10_000)
+
+  test('sends one Tempo Account read when several configs on one store reconnect at once', async () => {
+    const requests: string[] = []
+    const server = await serve(async (request, response) => {
+      const pathname = recordRequest(requests, request)
+      // The reads overlap, as those of the tabs that a browser restores at once.
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      if (pathname === '/oauth2/token') return writeTokens(response, requests)
+      return writeTempoAccount(response)
+    })
+    try {
+      const store = Store.memory()
+      await saveSession(store, { url: server.url })
+      const configs = Array.from({ length: 3 }, () =>
+        createConfig({
+          chains: [tempoLocalnet],
+          connectors: [
+            tempoId({ clientId: 'client_1', store, url: server.url }),
+          ],
+          transports: {
+            [tempoLocalnet.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+          },
+        }),
+      )
+
+      await Promise.all(configs.map((config) => reconnect(config)))
+
+      expect({
+        accounts: configs.map((config) => getConnection(config).address),
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "accounts": [
+            "0x000000000000000000000000000000000000dEaD",
+            "0x000000000000000000000000000000000000dEaD",
+            "0x000000000000000000000000000000000000dEaD",
+          ],
+          "requests": [
+            "GET /v1/account Bearer access-token-0",
+          ],
+        }
+      `)
+    } finally {
+      await server.close()
+    }
+  })
 })
 
 describe('wagmi', () => {

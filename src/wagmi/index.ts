@@ -1935,6 +1935,47 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       return joinRead(latest)
     }
 
+    /**
+     * Runs `fn`, the read of the Tempo Account with `accessToken`, after each earlier read with the
+     * token settles, also of other instances on the store: across a browser's tabs through Web
+     * Locks, else through the lock of a `local` store, such as `Store.memory`. A store that
+     * processes share, such as `Store.redis`, holds no such lock, so each instance reads on its own,
+     * and the lock adds no round trip. A read of another token runs beside it.
+     */
+    function readOnce<value>(
+      accessToken: string,
+      fn: () => Promise<value>,
+    ): Promise<value> {
+      const key = `${context!.session.name}:account:${Hash.sha256(Hex.fromString(accessToken))}`
+      const locks = (
+        globalThis.navigator as { locks?: LockManager } | undefined
+      )?.locks
+      if (locks) return locks.request(key, fn)
+      const store = DefaultStore.get(context!.config.store)
+      if (store?.local && store.lock) return store.lock(key, () => fn())
+      return fn()
+    }
+
+    /**
+     * Returns the Tempo Account that the store holds beside `accessToken` on `chainId`, such as the
+     * one that another instance's read saved, or `undefined`. Only a store that `readOnce` locks
+     * is read, since only its reads wait for each other.
+     */
+    async function sharedAccount(accessToken: string, chainId: number) {
+      const locks = (
+        globalThis.navigator as { locks?: LockManager } | undefined
+      )?.locks
+      const store = DefaultStore.get(context!.config.store)
+      if (!locks && !(store?.local && store.lock)) return undefined
+      const [saved, stored] = await Promise.all([
+        context!.session.stored().catch(() => undefined),
+        context!.chain.stored().catch(() => undefined),
+      ])
+      if (!saved || saved.accessToken !== accessToken) return undefined
+      if (stored !== chainId) return undefined
+      return saved.account
+    }
+
     /** Reads the account of `held`, a session without an address, as {@link withAccount} returns it. */
     async function readAccount(held: Session.Any): Promise<Session.Any> {
       // Tempo ID returns the Tempo Account only for a first-party app's access token, and the page of
@@ -1978,63 +2019,84 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (!accessToken) throw new Accounts.SupersededError()
       // The account belongs to the chain of the read, which a switch can leave during it.
       const chainId = getInstance().chain.get()
-      // The window of a recovery's record counts to the start of the read, so a slow refusal never
-      // opens a second refresh.
-      const sentAt = Date.now()
-      const read = await getInstance()
-        .account.get({ accessToken, chainId })
-        .then(
-          (account) => ({ account }),
-          (error: unknown) =>
-            recover(held, { error, sentAt }).then((next) => ({ next })),
-        )
-      if ('next' in read) return read.next
-      const { account } = read
-      if (!account) return held
-      // The account commits under the lock that a refresh takes, onto the session that the
-      // instance holds then, so it never overtakes a refresh's tokens. Another sign-in's session
-      // reads its own account, outside the lock, since a refresh takes the lock.
-      const result = await context!.session.exclusive<Settled>(async () => {
-        // A sign-out in this instance while the read waited ends it, and the reload never takes in
-        // another context's session over that sign-out.
-        if (!context!.session.get()) throw new Accounts.SupersededError()
-        // The stored session can hold another context's later tokens, so the account applies to
-        // those, never to this instance's earlier copy. The read of the stored chain runs beside it.
-        const [, stored] = await Promise.all([
-          context!.session.reload(),
-          context!.chain.stored().catch(() => undefined),
-        ])
-        // A sign-out can end the session after the reload, while the stored chain reads, so the
-        // checks read the session that the instance holds now, with no await before the change.
-        const latest = context!.session.get()
-        if (!latest) throw new Accounts.SupersededError()
-        if (addressOf(latest) || !Session.tempoId(latest))
-          return { session: latest }
-        // A switch during the read reads the account on its own chain.
-        if (getInstance().chain.get() !== chainId) return { session: latest }
-        if (
-          Session.subject(latest) !== Session.subject(held) ||
-          latest.accessKey?.keyAuthorization.keyId !==
-            held.accessKey?.keyAuthorization.keyId
-        )
-          return { other: latest }
-        const next = Session.from({ ...latest, account })
-        // Another context, such as a tab, can select another chain in the store, which a later load
-        // selects, so the account saves only beside a stored selection of the read's chain, as
-        // `account.get` saves it. Otherwise only the instance holds the account, and no later write of
-        // the session saves it, such as a refresh's.
-        const local = stored !== chainId
-        await context!.session
-          .change({
-            localAccount: local,
-            locked: true,
-            stored: local,
-            update: true,
-          })
-          .commit(next)
-        return { session: next }
+      // Instances that share the store, such as the tabs that a browser restores at once, read the
+      // account of one access token one at a time, so a later one takes the account that the first
+      // one saved beside the token, and sends no request.
+      const result = await readOnce(accessToken, async () => {
+        const shared = await sharedAccount(accessToken, chainId)
+        // The window of a recovery's record counts to the start of the read, so a slow refusal
+        // never opens a second refresh.
+        const sentAt = Date.now()
+        const read = shared
+          ? { account: shared }
+          : await getInstance()
+              .account.get({ accessToken, chainId })
+              .then(
+                (account) => ({ account }),
+                (error: unknown) => ({ error, sentAt }),
+              )
+        if ('error' in read) return read
+        const { account } = read
+        if (!account) return { none: true as const }
+        return await commitAccount(account, { shared: !!shared })
       })
+      // A refused read releases the share before its refresh, whose session reads its own account.
+      if ('error' in result)
+        return recover(held, { error: result.error, sentAt: result.sentAt })
+      if ('none' in result) return held
       return 'other' in result ? withAccount(result.other) : result.session
+
+      /**
+       * Commits `account` under the lock that a refresh takes, onto the session that the instance
+       * holds then, so it never overtakes a refresh's tokens. Another sign-in's session reads its own
+       * account, outside the lock, since a refresh takes the lock.
+       */
+      function commitAccount(
+        account: NonNullable<Session.Any['account']>,
+        options: { shared: boolean },
+      ) {
+        return context!.session.exclusive<Settled>(async () => {
+          // A sign-out in this instance while the read waited ends it, and the reload never takes in
+          // another context's session over that sign-out.
+          if (!context!.session.get()) throw new Accounts.SupersededError()
+          // The stored session can hold another context's later tokens, so the account applies to
+          // those, never to this instance's earlier copy. The read of the stored chain runs beside it.
+          const [, stored] = await Promise.all([
+            context!.session.reload(),
+            context!.chain.stored().catch(() => undefined),
+          ])
+          // A sign-out can end the session after the reload, while the stored chain reads, so the
+          // checks read the session that the instance holds now, with no await before the change.
+          const latest = context!.session.get()
+          if (!latest) throw new Accounts.SupersededError()
+          if (addressOf(latest) || !Session.tempoId(latest))
+            return { session: latest }
+          // A switch during the read reads the account on its own chain.
+          if (getInstance().chain.get() !== chainId) return { session: latest }
+          if (
+            Session.subject(latest) !== Session.subject(held) ||
+            latest.accessKey?.keyAuthorization.keyId !==
+              held.accessKey?.keyAuthorization.keyId
+          )
+            return { other: latest }
+          const next = Session.from({ ...latest, account })
+          // Another context, such as a tab, can select another chain in the store, which a later load
+          // selects, so the account saves only beside a stored selection of the read's chain, as
+          // `account.get` saves it. Otherwise only the instance holds the account, and no later write of
+          // the session saves it, such as a refresh's.
+          const local = stored !== chainId
+          await context!.session
+            .change({
+              localAccount: local,
+              locked: true,
+              // The store holds an account that another instance saved beside the token.
+              stored: local || options.shared,
+              update: true,
+            })
+            .commit(next)
+          return { session: next }
+        })
+      }
     }
 
     return {

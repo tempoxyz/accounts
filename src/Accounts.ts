@@ -2484,6 +2484,7 @@ export function create<
       settled: session.settled,
       signedOut: session.signedOut,
       status: session.status,
+      stored: session.stored,
       unmark: session.unmark,
     },
   }
