@@ -15988,6 +15988,90 @@ describe('signOut', () => {
     `)
   })
 
+  test('resolves the sign-in page of the one logout for two calls of `everywhere` with `returnTo` at once, as two clicks of a sign-out button', async () => {
+    const requests: string[] = []
+    // Tempo ID answers the revocation, and the logout with the sign-in page of its handoff.
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      requests.push(`${request.method} ${parsed.pathname}`)
+      response.setHeader('content-type', 'application/json')
+      if (parsed.pathname !== '/v1/auth/logout') return response.end('{}')
+      response.end(
+        JSON.stringify({
+          sign_in_url:
+            'https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F',
+          signed_out: true,
+        }),
+      )
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      store,
+      url,
+    })
+    await store.setItem(`tempo-id:session:["${url}","client_test",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      // Each click passes its result to `redirect.login`, so each one needs the sign-in page. A
+      // call with another `returnTo` gets no page, since the page returns to the first one's.
+      const results = await Promise.all([
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/',
+        }),
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/',
+        }),
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/settings',
+        }),
+      ])
+
+      expect({ requests, results }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "results": [
+            {
+              "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+            },
+            {
+              "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+            },
+            {},
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('reads the revoked digests and the unanswered entry once, beside the session, and writes each once after the revocations', async () => {
     const memory = Store.memory()
     const calls: string[] = []
