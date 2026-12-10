@@ -3239,7 +3239,14 @@ export function create(options: create.Options): create.ReturnType {
     reload,
     async stored() {
       if (!writes) return undefined
-      return (await writes.storage.getItem(name))?.session
+      // A record that the library cannot decode holds no session, as hydration reads it. Only a
+      // failed read of the store rejects.
+      const value = await writes.storage.read(name).catch((error: unknown) => {
+        if (error instanceof StoreValue.InvalidValueError) return undefined
+        throw error
+      })
+      const decoded = await writes.storage.decode(value).catch(() => undefined)
+      return decoded?.session
     },
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
@@ -4102,7 +4109,8 @@ export declare namespace create {
     /**
      * Reads the session that the store holds, without setting it. Unlike `reload`, it returns a copy
      * of the instance's tokens too, such as one that another instance on the store saved with the
-     * Tempo Account that its read returned. Resolves `undefined` without a stored session.
+     * Tempo Account that its read returned. Resolves `undefined` without a stored session, and for
+     * a record that the library cannot decode. Rejects only when the store's read fails.
      */
     stored: () => Promise<Session.Any | undefined>
     /**

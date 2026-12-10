@@ -1940,33 +1940,38 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
      * token settles, also of other instances on the store: across a browser's tabs through Web
      * Locks, else through the lock of a `local` store, such as `Store.memory`. A store that
      * processes share, such as `Store.redis`, holds no such lock, so each instance reads on its own,
-     * and the lock adds no round trip. A read of another token runs beside it.
+     * and the lock adds no round trip. A read of another token runs beside it. `fn` receives whether
+     * another read can have saved the account first: with Web Locks, only after a wait for one.
      */
     function readOnce<value>(
       accessToken: string,
-      fn: () => Promise<value>,
+      fn: (waited: boolean) => Promise<value>,
     ): Promise<value> {
       const key = `${context!.session.name}:account:${Hash.sha256(Hex.fromString(accessToken))}`
       const locks = (
         globalThis.navigator as { locks?: LockManager } | undefined
       )?.locks
-      if (locks) return locks.request(key, fn)
+      // A lone read takes the free lock at once, and reads nothing more from the store.
+      if (locks)
+        return locks.request(key, { ifAvailable: true }, (lock) =>
+          lock ? fn(false) : locks.request(key, () => fn(true)),
+        )
       const store = DefaultStore.get(context!.config.store)
-      if (store?.local && store.lock) return store.lock(key, () => fn())
-      return fn()
+      if (store?.local && store.lock) return store.lock(key, () => fn(true))
+      return fn(false)
     }
 
     /**
      * Returns the Tempo Account that the store holds beside `accessToken` on `chainId`, such as the
-     * one that another instance's read saved, or `undefined`. Only a store that `readOnce` locks
-     * is read, since only its reads wait for each other.
+     * one that another instance's read saved, or `undefined`. The store is read only when
+     * `readOnce` says that another read can have saved it.
      */
-    async function sharedAccount(accessToken: string, chainId: number) {
-      const locks = (
-        globalThis.navigator as { locks?: LockManager } | undefined
-      )?.locks
-      const store = DefaultStore.get(context!.config.store)
-      if (!locks && !(store?.local && store.lock)) return undefined
+    async function sharedAccount(
+      accessToken: string,
+      chainId: number,
+      waited: boolean,
+    ) {
+      if (!waited) return undefined
       const [saved, stored] = await Promise.all([
         context!.session.stored().catch(() => undefined),
         context!.chain.stored().catch(() => undefined),
@@ -2022,8 +2027,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // Instances that share the store, such as the tabs that a browser restores at once, read the
       // account of one access token one at a time, so a later one takes the account that the first
       // one saved beside the token, and sends no request.
-      const result = await readOnce(accessToken, async () => {
-        const shared = await sharedAccount(accessToken, chainId)
+      const result = await readOnce(accessToken, async (waited) => {
+        const shared = await sharedAccount(accessToken, chainId, waited)
         // The window of a recovery's record counts to the start of the read, so a slow refusal
         // never opens a second refresh.
         const sentAt = Date.now()

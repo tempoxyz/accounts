@@ -348,7 +348,8 @@ export type Context = {
     /**
      * Reads the session that the store holds, without setting it. Unlike `reload`, it returns a copy
      * of the instance's tokens too, such as one that another instance on the store saved with the
-     * Tempo Account that its read returned. Resolves `undefined` without a stored session.
+     * Tempo Account that its read returned. Resolves `undefined` without a stored session, and for
+     * a record that the library cannot decode. Rejects only when the store's read fails.
      */
     stored: () => Promise<Session.Any | undefined>
     /**
