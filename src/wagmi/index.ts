@@ -1966,25 +1966,30 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         started = true
         return fn(waited)
       }
+      // React Native has no `AbortSignal.timeout`, so a timer aborts the wait, and the timer stops
+      // once the wait settles, so it never keeps a process alive.
+      const bounded = <result>(
+        wait: (signal: AbortSignal) => Promise<result>,
+      ) => {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), readWait)
+        return waited(wait(controller.signal)).finally(() =>
+          clearTimeout(timer),
+        )
+      }
       // A lone read takes the free lock at once, and reads nothing more from the store.
       if (locks)
         return locks.request(key, { ifAvailable: true }, (lock) =>
           lock
             ? run(false)
-            : waited(
-                locks.request(
-                  key,
-                  { signal: AbortSignal.timeout(readWait) },
-                  () => run(true),
-                ),
+            : bounded((signal) =>
+                locks.request(key, { signal }, () => run(true)),
               ),
         )
       const store = DefaultStore.get(context!.config.store)
       if (store?.local && store.lock)
-        return waited(
-          store.lock(key, () => run(true), {
-            signal: AbortSignal.timeout(readWait),
-          }),
+        return bounded((signal) =>
+          store.lock!(key, () => run(true), { signal }),
         )
       return fn(false)
     }
