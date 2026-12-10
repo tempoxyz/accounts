@@ -154,8 +154,8 @@ const relayScript = `(() => {
  * | `POST /backchannel-logout` | Verifies the logout token that Tempo ID posts at the end of a Tempo ID session, ends each session of its `sid` that Tempo ID issued no later than the token, without a revocation, and answers 200. Answers 413 to a body above 64 KiB |
  * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` query parameter, and `prompt=login`, to `backend.start` |
  * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
- * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one. Answers 503 `temporarily_unavailable`, and keeps the pending cookies, when a store or Durable Object call fails |
- * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails |
+ * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one. Answers 503 `temporarily_unavailable`, and keeps the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
+ * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /logout` | Ends the session and each sign-in in progress, deletes their cookies, and sets `__Host-tempo-id.signed-out`, so `authenticate` signs nobody in again without a new sign-in |
  * | `GET /session` | Returns `{ session: { account, method, user } }`, `{ session: { account, method: 'siwe' } }` for a SIWE session, or `{ session: null }`. Deletes a cookie whose session ended |
  * | `POST /siwe/challenge` | With `siwe`, starts a SIWE sign-in from an optional `{ address }`, sets `__Host-tempo-id.siwe` for 10 minutes, and returns `{ message }` |
@@ -642,10 +642,13 @@ export function create(options: create.Options): create.ReturnType {
                 : ('unknown' as const),
             )
         : undefined,
-      redeem(request, { entries: redirects, url }).catch(() => undefined),
+      redeem(request, { entries: redirects, url }).catch((error: unknown) => {
+        if (BackendSessions.unspent(error)) return undefined
+        throw error
+      }),
     ])
-    // A failed store or Durable Object call answers 503, and keeps the pending cookies, so a reload
-    // of the callback redeems it once the store answers again.
+    // A store or Durable Object call that failed before the sign-in was spent answers 503, and keeps
+    // the pending cookies, so a reload of the callback redeems it once the store answers again.
     if (!redemption) return unavailable()
     const { match, stale } = redemption
     // The newest check after a switch of Tempo ID session, and whether its page requires an access key.
@@ -877,9 +880,12 @@ export function create(options: create.Options): create.ReturnType {
     const redemption = await redeem(request, {
       entries: dialogs,
       url,
-    }).catch(() => undefined)
-    // A failed store or Durable Object call answers 503, and keeps the pending cookies, so the page
-    // can post the callback again.
+    }).catch((error: unknown) => {
+      if (BackendSessions.unspent(error)) return undefined
+      throw error
+    })
+    // A store or Durable Object call that failed before the sign-in was spent answers 503, and keeps
+    // the pending cookies, so the page can post the callback again.
     if (!redemption) return unavailable()
     const { match, refusal: mismatch, stale } = redemption
     // A forged callback ends the dialog's sign-ins, and keeps the redirect sign-ins of other tabs.
@@ -990,6 +996,8 @@ export function create(options: create.Options): create.ReturnType {
       } catch (error) {
         if (error instanceof PendingNotFoundError)
           return { stale: true } as const
+        // A failed store call is no refusal of the sign-in, so it never counts as the match.
+        if (BackendSessions.unspent(error)) throw error
         if (error instanceof RequestError) return { refusal: error }
         throw error
       }

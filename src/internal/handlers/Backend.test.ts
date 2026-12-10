@@ -1965,6 +1965,43 @@ describe('fetch', () => {
     `)
   })
 
+  test('GET /callback throws, and answers no 503, for an error other than a failed store call', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint);',
+    )
+    const accounts = instance({
+      store: Store.postgres({
+        query: (text, values) => database.query(text, [...values]),
+      }),
+    })
+    const redirect = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
+    )
+    const state = new URL(redirect.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    // A pending entry of another release holds no redirect, so its read throws a TypeError.
+    await database.exec(
+      `update tempo_id_store set value = '{"createdAt":${Date.now()}}'`,
+    )
+
+    const result = await accounts.handler
+      .fetch(
+        new Request(
+          `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+          { headers: { cookie: cookies(redirect) } },
+        ),
+      )
+      .then(
+        (response) => response.status,
+        (error: Error) => error.name,
+      )
+
+    expect(result).toMatchInlineSnapshot(`"TypeError"`)
+  })
+
   test('POST /logout deletes the cookie with 503 if the store fails', async () => {
     const store = Store.memory()
     const accounts = Accounts.create({
