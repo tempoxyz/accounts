@@ -232,36 +232,40 @@ describe('prepare', () => {
     const options = Authentication.serializeOptions(
       Authentication.getOptions({ challenge: '0x03', rpId: 'example.com' }),
     )
+    // Answers each request as Tempo ID does, for a configurable account's sign-in.
+    const respond = (pathname: string) => {
+      if (pathname === '/v1/auth/passkey/options')
+        return Response.json({ options })
+      // The sign-in's assertion binds no account, so the response holds the passkey step.
+      if (pathname === '/v1/auth/passkey/verify')
+        return Response.json({
+          result: {
+            authorization: { next: { options, type: 'webAuthn' } },
+            type: 'authorization',
+          },
+          user: { id: 'user_1' },
+        })
+      if (pathname === '/v1/authorize')
+        return Response.json({
+          account: owner.address,
+          key_authorization: keyAuthorization,
+          tokens: {
+            access_token: 'access-token',
+            expires_in: lifetime,
+            id_token: idToken,
+            refresh_token: 'refresh-token',
+          },
+          type: 'tokens',
+        })
+      throw new Error(`Unexpected request to ${pathname}.`)
+    }
     const auth = {
       chainId: 42431,
       clientId: 'example',
-      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
         const { pathname } = new URL(String(input))
         requests.push(`${init?.method ?? 'GET'} ${pathname}`)
-        if (pathname === '/v1/auth/passkey/options')
-          return Response.json({ options })
-        // The sign-in's assertion binds no account, so the response holds the passkey step.
-        if (pathname === '/v1/auth/passkey/verify')
-          return Response.json({
-            result: {
-              authorization: { next: { options, type: 'webAuthn' } },
-              type: 'authorization',
-            },
-            user: { id: 'user_1' },
-          })
-        if (pathname === '/v1/authorize')
-          return Response.json({
-            account: owner.address,
-            key_authorization: keyAuthorization,
-            tokens: {
-              access_token: 'access-token',
-              expires_in: lifetime,
-              id_token: idToken,
-              refresh_token: 'refresh-token',
-            },
-            type: 'tokens',
-          })
-        throw new Error(`Unexpected request to ${pathname}.`)
+        return Promise.resolve().then(() => respond(pathname))
       }) as typeof globalThis.fetch,
       redirectUri: 'https://app.example.com/',
       scope: 'openid email offline_access',
