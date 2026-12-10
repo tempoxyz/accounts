@@ -65,6 +65,17 @@ export type Claim = {
 }
 
 /**
+ * The claim of a grant, as `Actions.device.authorize` returns it: the claim that the code request
+ * sent, with the key authorization of the owner key, which the authorization of an approval keeps. A
+ * program that polls with `Actions.device.poll` keeps it with the device code, and passes it as the
+ * poll's `claim`. It holds no secret.
+ */
+export type Granted = Claim & {
+  /** The owner key's authorization, signed by the account before the claim. */
+  keyAuthorization: KeyAuthorization.Rpc
+}
+
+/**
  * A claim that waits for the signature of its owner key. Tempo ID returns it with `claim_pending`,
  * and `Actions.account.claim` submits the signature.
  */
@@ -202,17 +213,36 @@ export declare namespace from {
   }
 }
 
-/** Returns a pending claim from Tempo ID's response, with its expiry in Unix seconds. */
-export function fromResponse(response: PendingResponse): Pending {
-  const { expires_at } = response
+/**
+ * Returns a pending claim from Tempo ID's response, with its expiry in Unix seconds, or `undefined`
+ * for a claim without an ID, a 32-byte digest, a transaction, or an expiry, which no submission
+ * completes.
+ */
+export function fromResponse(response: unknown): Pending | undefined {
+  if (!response || typeof response !== 'object') return undefined
+  const { digest, expires_at, id, transaction } =
+    response as Partial<PendingResponse>
+  const expiresAt =
+    typeof expires_at === 'number'
+      ? expires_at
+      : typeof expires_at === 'string'
+        ? Math.floor(Date.parse(expires_at) / 1000)
+        : Number.NaN
+  if (
+    typeof id !== 'string' ||
+    !id ||
+    typeof digest !== 'string' ||
+    !/^0x[0-9a-fA-F]{64}$/.test(digest) ||
+    typeof transaction !== 'string' ||
+    !/^0x(?:[0-9a-fA-F]{2})+$/.test(transaction) ||
+    !Number.isSafeInteger(expiresAt)
+  )
+    return undefined
   return {
-    digest: response.digest,
-    expiresAt:
-      typeof expires_at === 'number'
-        ? expires_at
-        : Math.floor(Date.parse(expires_at) / 1000),
-    id: response.id,
-    transaction: response.transaction,
+    digest: digest as Pending['digest'],
+    expiresAt,
+    id,
+    transaction: transaction as Pending['transaction'],
   }
 }
 
@@ -240,6 +270,16 @@ export function toJson(claim: Claim) {
  * and carries no other call, key authorization, authorization list, or signature, on the claim's
  * chain. A program that polls with `Actions.device.poll` checks `claim_pending` with it before it
  * signs.
+ *
+ * The signature cannot outlive the claim or cost the account more than a claim needs:
+ * - `validBefore` is set, and at most 360 seconds from now: the 300 seconds that the chain allows a
+ *   transaction of an expiring nonce, with 60 seconds of clock skew. `validAfter` is absent, or at
+ *   most 60 seconds from now.
+ * - A transaction without a fee payer, whose fee the account pays, names `gas` and `maxFeePerGas`,
+ *   and costs at most 1 USD: `gas` × `maxFeePerGas`, in attodollars, at most 10¹⁸.
+ *   `maxPriorityFeePerGas` is at most `maxFeePerGas`. A sponsored transaction, whose fee payer
+ *   signs after the owner key, carries no fee payer signature yet.
+ * - `feeToken` is absent, or a TIP-20 token, whose address starts with `0x20c0`.
  *
  * @throws {RequestError} With `invalid_claim` and status 0, for any other transaction, or a digest
  *   that another transaction derives. Nothing is signed, and the owner key keeps the account.
@@ -289,6 +329,34 @@ export async function verify(
   if (envelope.keyAuthorization) throw fail('carries a key authorization')
   if (envelope.authorizationList?.length)
     throw fail('carries an authorization list')
+
+  // The validity window and the fee bound what the signature commits the account to.
+  const now = Math.floor(Date.now() / 1000)
+  if (envelope.validBefore === undefined)
+    throw fail('stays valid without an end')
+  if (envelope.validBefore > now + validity)
+    throw fail(`stays valid for more than ${validity} seconds`)
+  if (envelope.validAfter !== undefined && envelope.validAfter > now + skew)
+    throw fail('becomes valid only later')
+  if (envelope.feePayerSignature) throw fail('carries a fee payer signature')
+  if (
+    envelope.maxPriorityFeePerGas !== undefined &&
+    envelope.maxFeePerGas !== undefined &&
+    BigInt(envelope.maxPriorityFeePerGas) > BigInt(envelope.maxFeePerGas)
+  )
+    throw fail('pays a priority fee above its maximum fee')
+  // `null` marks a fee payer that signs after the sender, and pays the fee.
+  if (envelope.feePayerSignature !== null) {
+    if (envelope.gas === undefined || envelope.maxFeePerGas === undefined)
+      throw fail('names no bound of its fee')
+    if (BigInt(envelope.gas) * BigInt(envelope.maxFeePerGas) > maxFee)
+      throw fail('can cost the account more than 1 USD in fees')
+  }
+  if (
+    envelope.feeToken !== undefined &&
+    !/^0x20c0[0-9a-f]{36}$/i.test(String(envelope.feeToken))
+  )
+    throw fail('pays its fee in no TIP-20 token')
   const calls = envelope.calls ?? []
   if (
     calls.some((call) => call.value !== undefined && BigInt(call.value) !== 0n)
@@ -447,6 +515,18 @@ export async function verify(
     throw fail('derives another digest than the one it sent')
   return digest
 }
+
+/**
+ * The latest `validBefore` of a claim transaction, in seconds from now: the 300 seconds that the
+ * chain allows a transaction of an expiring nonce, with {@link skew}.
+ */
+const validity = 360
+
+/** The seconds of clock skew between the program and Tempo ID that a claim transaction tolerates. */
+const skew = 60
+
+/** The most that a claim transaction without a fee payer may cost the account, in attodollars: 1 USD. */
+const maxFee = 10n ** 18n
 
 /**
  * Returns the account's configuration and its owner key: its one owner, as a local secp256k1

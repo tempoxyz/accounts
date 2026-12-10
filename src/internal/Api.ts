@@ -179,7 +179,8 @@ export type ErrorBody = {
 /** Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. */
 export function error(body: Partial<ErrorBody>, options: { status: number }) {
   return new RequestError({
-    ...(body.claim ? { claim: Claim.fromResponse(body.claim) } : {}),
+    // A malformed claim, such as one without an ID, is dropped, so no submission follows it.
+    claim: Claim.fromResponse(body.claim),
     code: body.error ?? 'server_error',
     field: body.field,
     message:
