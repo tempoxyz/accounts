@@ -3,7 +3,7 @@
  * key authorization of another access key or whose key ID is no address.
  * @module
  */
-import { Address, Base64, Secp256k1 } from 'ox'
+import { Address, Base64, P256, PublicKey, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
@@ -158,5 +158,69 @@ describe('authorization', () => {
     expect(
       Address.isEqual(authorization.signer.accessKeyAddress, requested.address),
     ).toMatchInlineSnapshot(`true`)
+  })
+})
+
+describe('tempoAccount', () => {
+  test('names the passkey as the owner before a linked wallet or an earlier kind, whatever their order', () => {
+    const member = (address: string, type: string) => ({
+      owner: `0x${address.repeat(40)}` as const,
+      type,
+      weight: 1,
+    })
+    // A passkey whose credential derives `owner`, unless `foreign`.
+    const passkey = (options: { foreign?: boolean } = {}) => {
+      const publicKey = P256.getPublicKey({
+        privateKey: P256.randomPrivateKey(),
+      })
+      const other = P256.getPublicKey({ privateKey: P256.randomPrivateKey() })
+      return {
+        owner: Address.fromPublicKey(publicKey),
+        type: 'webAuthn',
+        weight: 1,
+        credential: {
+          id: 'credential',
+          publicKey: PublicKey.toHex(options.foreign ? other : publicKey),
+          rpId: 'tempo.xyz',
+        },
+      }
+    }
+    const rows = {
+      earlier: [member('1', 'privy'), passkey()],
+      // A credential that derives another address signs for no owner.
+      foreign: [passkey({ foreign: true }), member('2', 'linked')],
+      linked: [member('1', 'linked')],
+      linkedFirst: [member('1', 'linked'), passkey()],
+      linkedAndEarlier: [member('1', 'secp256k1'), member('2', 'linked')],
+      // A passkey without its credential is no passkey of the user's, so it signs nothing.
+      unavailable: [member('1', 'webAuthn'), member('2', 'linked')],
+    }
+
+    const owners = Object.fromEntries(
+      Object.entries(rows).map(([name, owners]) => [
+        name,
+        ApiAccount.tempoAccount({
+          address: owners[0]!.owner,
+          config: {
+            owners,
+            salt: `0x${'0'.repeat(64)}`,
+            threshold: 1,
+            version: 1,
+          },
+          realm: { id: 'default', name: 'Tempo' },
+        } as never).owner,
+      ]),
+    )
+
+    expect(owners).toMatchInlineSnapshot(`
+      {
+        "earlier": "webAuthn",
+        "foreign": "linked",
+        "linked": "linked",
+        "linkedAndEarlier": "linked",
+        "linkedFirst": "webAuthn",
+        "unavailable": "linked",
+      }
+    `)
   })
 })

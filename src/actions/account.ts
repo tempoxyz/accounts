@@ -383,7 +383,15 @@ export async function get(
         : {}),
     }),
   )
-  const [account] = listed.tempo
+  const at = (address: string) =>
+    listed.tempo.find(
+      (entry) => entry.address.toLowerCase() === address.toLowerCase(),
+    )
+  const account = (() => {
+    if (options.address) return at(options.address)
+    if (options.preferred) return at(options.preferred) ?? listed.tempo[0]
+    return listed.tempo[0]
+  })()
   if (!account) return undefined
   return ApiAccount.tempoAccount(account, { getFn: options.getFn })
 }
@@ -398,6 +406,11 @@ export declare namespace get {
      */
     accessToken?: string | undefined
     /**
+     * The address of the account to return, in place of the selected or oldest one. If the user
+     * holds no listed account at it, such as after an unlink, the read returns `undefined`.
+     */
+    address?: `0x${string}` | undefined
+    /**
      * The chain that the app acts on, by its name in `GET /v1/chains`, such as `testnet`, or its ID.
      * On a chain with configurable accounts, the address is the configuration's. Absent, the owner
      * key's. An unknown chain throws `invalid_field`.
@@ -408,6 +421,11 @@ export declare namespace get {
      * `navigator.credentials.get`.
      */
     getFn?: ApiAccount.tempoAccount.Options['getFn']
+    /**
+     * The address of the account to return if the user holds a listed account at it. Otherwise,
+     * such as after an unlink, the read returns the selected or oldest one. `address` wins over it.
+     */
+    preferred?: `0x${string}` | undefined
   }
 
   /** The account, or `undefined` when the user has none in the app's realms. */
@@ -1316,6 +1334,56 @@ export declare namespace revokeAccessKeys {
       /** The hash of the revoking transaction, or `null` when the chain held the access key revoked already. */
       transaction: `0x${string}` | null
     }[]
+  }
+}
+
+/**
+ * Removes the link of the wallet `address`, which the app linked with {@link link}, from the user
+ * of `accessToken`, at `POST /v1/account/unlink`. The wallet's Tempo Account leaves the user's
+ * accounts. Only the app that linked the wallet unlinks it.
+ *
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the request receives no
+ *   response, such as offline. `cause` holds the platform's error. Unlink again.
+ * @throws {Accounts.RequestError} With `invalid_field` and the field `address`, when the user holds
+ *   no link of the wallet from the app.
+ * @throws {Accounts.RequestError} With `invalid_token`, when the access token is expired or revoked.
+ * @throws {Accounts.RequestError} With `wallet_owns_account`, when the wallet owns another Tempo
+ *   Account of the user on the chain, such as the passkey account that it joined.
+ *
+ * @example
+ * ```ts
+ * await Actions.account.unlink(auth, { accessToken, address: wallet.address })
+ * ```
+ */
+export async function unlink(
+  auth: Config,
+  options: unlink.Options,
+): Promise<void> {
+  const path = '/v1/account/unlink'
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The wallet unlink received no response. Check the connection, and unlink again.',
+  })
+  await Api.json<{ address: string }>(
+    await Api.post(offline, path, {
+      credentials: 'omit',
+      headers: await Api.tokenHeaders(auth, {
+        accessToken: options.accessToken,
+        method: 'POST',
+        url: new URL(path, auth.url),
+      }),
+      json: { address: options.address, client_id: auth.clientId },
+    }),
+  )
+}
+
+export declare namespace unlink {
+  type Options = {
+    /** The app's access token for Tempo ID, from a sign-in or refresh. */
+    accessToken: string
+    /** The linked wallet's address. */
+    address: `0x${string}`
   }
 }
 

@@ -1,7 +1,7 @@
 /**
  * Tests the error of a refused passkey ceremony, and the lifetime of a headless sign-in's access
  * key: its read from the authorization request, and its record on the authorization that the
- * response returns.
+ * response returns. Tests which steps of a token exchange the wallet or the passkey signs.
  * @module
  */
 import { Secp256k1 } from 'ox'
@@ -215,3 +215,126 @@ function thrown(cause: unknown) {
     }
   }
 }
+
+describe('signsStep', () => {
+  const named = '0x00000000000000000000000000000000000000aa'
+  const other = '0x00000000000000000000000000000000000000bb'
+  const wallet = '0x00000000000000000000000000000000000000cc'
+  const cases = [
+    [
+      'a wallet step for the named account',
+      named,
+      'wallet_signature',
+      named,
+      wallet,
+      true,
+    ],
+    [
+      'a passkey step for the named account',
+      named,
+      'owner_approval',
+      named,
+      wallet,
+      true,
+    ],
+    [
+      'a step that names the account in other letter case',
+      '0x00000000000000000000000000000000000000AA',
+      'wallet_signature',
+      named,
+      wallet,
+      true,
+    ],
+    [
+      'a wallet step for another account',
+      other,
+      'wallet_signature',
+      named,
+      wallet,
+      false,
+    ],
+    [
+      'a passkey step for another account',
+      other,
+      'owner_approval',
+      named,
+      wallet,
+      false,
+    ],
+    ['an unknown step type', named, 'transfer', named, wallet, false],
+    [
+      'a malformed step account',
+      '0xzz',
+      'wallet_signature',
+      named,
+      wallet,
+      false,
+    ],
+    [
+      'a wallet step for the wallet, for a request that names no account',
+      wallet,
+      'wallet_signature',
+      undefined,
+      wallet,
+      true,
+    ],
+    [
+      'a wallet step for the wallet, for a request that names another account',
+      wallet,
+      'wallet_signature',
+      named,
+      wallet,
+      false,
+    ],
+    [
+      'a passkey step for the wallet, for a request that names no account',
+      wallet,
+      'owner_approval',
+      undefined,
+      wallet,
+      false,
+    ],
+    [
+      'an upgrade of the wallet, for a request that names no account',
+      wallet,
+      'wallet_upgrade',
+      undefined,
+      wallet,
+      true,
+    ],
+    [
+      'an upgrade of the wallet, for a request that names an account',
+      wallet,
+      'wallet_upgrade',
+      named,
+      wallet,
+      false,
+    ],
+    [
+      'an upgrade of another account',
+      other,
+      'wallet_upgrade',
+      undefined,
+      wallet,
+      false,
+    ],
+    [
+      'a request without an account or a wallet',
+      named,
+      'wallet_signature',
+      undefined,
+      undefined,
+      false,
+    ],
+  ] as const
+
+  for (const [name, account, type, requested, signer, expected] of cases)
+    test(`returns ${expected} for ${name}`, () => {
+      const result = Headless.signsStep(
+        { account, type },
+        { account: requested, wallet: signer },
+      )
+
+      expect(result).toBe(expected)
+    })
+})

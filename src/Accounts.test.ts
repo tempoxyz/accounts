@@ -4825,6 +4825,8 @@ describe('RequestError', () => {
       'sign_not_permitted',
       'sign_out_link_expired',
       'signing_key_in_use',
+      'subject_token_invalid',
+      'token_exchange_not_permitted',
       'too_many_signing_keys',
       'unexpected',
       'unknown_allowance',
@@ -4843,6 +4845,8 @@ describe('RequestError', () => {
       'unsupported_token',
       'upgrade_required',
       'upstream_unavailable',
+      'wallet_owns_account',
+      'wallet_signature_required',
       'webauthn_rejected',
       'webauthn_required',
     ] as const
@@ -11847,6 +11851,61 @@ describe('session.get', () => {
       {
         "held": "later-refresh-token",
         "reloaded": "later-refresh-token",
+      }
+    `)
+  })
+
+  test("keeps the unlinks of another context's expired session of the same user at a reload", async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const memory = Store.memory()
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+            reload: () => context.session.reload(),
+          }),
+          id: 'test',
+        }),
+      ],
+      store: memory,
+      url: 'http://127.0.0.1:9',
+    })
+    const signedIn = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    await accounts.test.commit(signedIn)
+    // Another context unlinked a wallet, and its session's access token expired since.
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          ...signedIn,
+          accessToken: 'other-access-token',
+          expiresAt: Date.now() - 1000,
+          unlinks: 1,
+        }),
+      },
+      version: 0,
+    })
+
+    const reloaded = await accounts.test.reload()
+    const held = await accounts.session.get()
+
+    // The instance's session takes the count, and keeps its own tokens.
+    expect({
+      held: held && 'unlinks' in held ? held.unlinks : undefined,
+      reloaded:
+        reloaded && 'unlinks' in reloaded ? reloaded.unlinks : undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "held": 1,
+        "reloaded": 1,
       }
     `)
   })

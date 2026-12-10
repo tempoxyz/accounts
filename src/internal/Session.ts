@@ -18,6 +18,7 @@ import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
 import * as AccessKeyMeta from './AccessKeyMeta.js'
 import * as Api from './Api.js'
+import * as LinkedWallet from './LinkedWallet.js'
 import * as Lock from './Lock.js'
 import * as StoreValue from './StoreValue.js'
 import type * as TempoAccount from './TempoAccount.js'
@@ -977,7 +978,16 @@ export function create(options: create.Options): create.ReturnType {
     // as a sign-in here does. A session where this instance holds none can be another tab's restore
     // of the same user. The store holds the session already, so the instance writes nothing, which
     // would overwrite a later refresh in another tab with its rotated token.
-    if (!adopt) return current
+    if (!adopt) {
+      // A stored session whose access key expired never replaces the session, but its unlinks ran,
+      // so the session takes their count. A later save or authorization then drops the account.
+      if (machines.refusing({ context: context(), stored })) return current
+      const counted = machines.counted(current, { stored })
+      if (counted === current || !counted || !Session.tempoId(counted))
+        return current
+      actor.send({ type: 'unlinks.read', unlinks: counted.unlinks ?? 0 })
+      return context().session
+    }
     const since = obtained
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
@@ -2607,10 +2617,15 @@ export function create(options: create.Options): create.ReturnType {
           const overwriting = signIn ? read() : undefined
           const readAt = Date.now()
           const since = obtained
-          const kept = moved(session, {
+          const placed = moved(session, {
             chainId: chainId(),
             startedChain,
             update: !!options.update,
+          })
+          const kept = machines.carried(placed, {
+            held: context().session,
+            signIn,
+            started: started.session,
           })
           // An update whose access keys expired while its request ran, such as a refresh, never
           // commits an expired session back to `signedIn` or writes it to the store. It empties
@@ -2792,7 +2807,10 @@ export function create(options: create.Options): create.ReturnType {
           // A sign-in that a switch overtook holds no access key or account on the instance's chain, so
           // the instance reads the account there.
           const unread =
-            !!kept && kept !== session && !kept.account && !kept.accessKey
+            !!placed &&
+            placed !== session &&
+            !placed.account &&
+            !placed.accessKey
           // A restore, such as `authorize`, reads the same Tempo ID session, so it overtakes none.
           // An update of the session that the store holds writes nothing, so the other instances on
           // the store read no message, and take no lock to read the store again.
@@ -4687,6 +4705,24 @@ export namespace machines {
       })),
       /** Clears the signed-out mark after a change committed a session that is no update. */
       commit: assign({ marked: false }),
+      /**
+       * Raises the session's count of unlinks to another context's, whose session the instance does
+       * not adopt, as `counted` decides. It counts no change, so a change in flight, such as a
+       * refresh, still commits.
+       */
+      count: assign((args) => {
+        assertEvent(args.event, 'unlinks.read')
+        const { context, event } = args
+        if (!context.session || !Session.tempoId(context.session)) return {}
+        const session = machines.counted(context.session, {
+          stored: { ...context.session, unlinks: event.unlinks },
+        })!
+        return {
+          // The expired session's copy stays the expired session, which `select` compares by identity.
+          ...(context.expired === context.session ? { expired: session } : {}),
+          session,
+        }
+      }),
       /** Counts an authorization's `before` that started. */
       preflight: assign((args) => ({
         preflights: args.context.preflights + 1,
@@ -5167,6 +5203,7 @@ export namespace machines {
       'signOut.reject': { actions: 'reject', guard: 'sessionless' },
       'signOut.remote': { actions: ['signOut', 'remote'], target: '.settling' },
       'signOut.start': { actions: 'start' },
+      'unlinks.read': { actions: 'count' },
     },
     states: {
       pending: {},
@@ -5563,6 +5600,12 @@ export namespace machines {
           everywhere: boolean
           /** A sign-out run started, which follows the run before it. */
           type: 'signOut.start'
+        }
+      | {
+          /** A reload kept the session, and read the same user's stored session with more unlinks. */
+          type: 'unlinks.read'
+          /** The stored session's count of unlinks. */
+          unlinks: number
         }
 
     /** A running instance of {@link machine}. */
@@ -6380,7 +6423,8 @@ export namespace machines {
   /**
    * Returns whether the stored session is newer than the instance's: another tab's sign-out, another
    * user's session, or the same user's session with later tokens, such as a refresh's, or another
-   * tab's sign-in that received its tokens later.
+   * tab's sign-in that received its tokens later. The same tokens with more unlinks are newer too,
+   * since another context's `account.unlink` saved them.
    */
   export function newer(
     stored: Session.Any | undefined,
@@ -6388,7 +6432,13 @@ export namespace machines {
   ) {
     if (!stored || !current) return stored !== current
     if (Session.subject(stored) !== Session.subject(current)) return true
-    return later(stored, { other: current })
+    if (later(stored, { other: current })) return true
+    return (
+      Session.tempoId(stored) &&
+      Session.tempoId(current) &&
+      stored.accessToken === current.accessToken &&
+      unlinks(stored) > unlinks(current)
+    )
   }
 
   /**
@@ -6722,7 +6772,15 @@ export namespace machines {
     if (!failed) return machines.newer(stored, current)
     if (!stored || !current) return false
     if (Session.subject(stored) !== Session.subject(current)) return false
-    return later(stored, { other: current })
+    if (later(stored, { other: current })) return true
+    // The instance's own count only rises, so the same tokens with more unlinks are another
+    // context's unlink, never an earlier copy that the failed write left behind.
+    return (
+      Session.tempoId(stored) &&
+      Session.tempoId(current) &&
+      stored.accessToken === current.accessToken &&
+      unlinks(stored) > unlinks(current)
+    )
   }
 
   export declare namespace replaces {
@@ -6944,8 +7002,10 @@ export namespace machines {
   export function keepsAccount(
     options: machines.keepsAccount.Options,
   ): machines.keepsAccount.ReturnType {
-    const { accessToken, account, chainId, selected, session } = options
+    const { accessToken, account, chainId, selected, session, unlinks } =
+      options
     if (!session || session.account) return false
+    if (unlinked(session, { unlinks })) return false
     if (session.accessToken !== accessToken) return false
     if (selected !== chainId) return false
     if (!session.accessKey) return true
@@ -6967,9 +7027,207 @@ export namespace machines {
       selected: number
       /** The session that the instance holds now. */
       session: Session.Any | undefined
+      /** The session's count of unlinks when the read began, from {@link machines.unlinks}. */
+      unlinks: number
     }
 
     type ReturnType = boolean
+  }
+
+  /**
+   * Returns the count of wallet unlinks of `session`, which `accounts.account.unlink` raises. A
+   * guest or local session holds no linked wallet, so its count is 0.
+   */
+  export function unlinks(session: Session.Any | undefined): number {
+    if (!session || !Session.tempoId(session)) return 0
+    return session.unlinks ?? 0
+  }
+
+  /**
+   * Returns `session` with the count of unlinks of `options.stored`, when the store holds the same
+   * user's session with a higher count, such as another context's unlink whose access key expired
+   * since. Without an access key, the returned session holds no account. Returns `session` itself
+   * otherwise.
+   */
+  export function counted<session extends Session.Any>(
+    session: session | undefined,
+    options: counted.Options,
+  ): session | undefined {
+    const { stored } = options
+    if (!session || !stored || !Session.tempoId(session)) return session
+    if (Session.subject(stored) !== Session.subject(session)) return session
+    if (unlinks(stored) <= unlinks(session)) return session
+    // The account can be the wallet that the other context unlinked, so the session keeps none,
+    // as `carried` decides, unless an access key names it. A later read saves it again.
+    return {
+      ...session,
+      ...(session.accessKey ? {} : { account: undefined }),
+      unlinks: unlinks(stored),
+    }
+  }
+
+  export declare namespace counted {
+    type Options = {
+      /** The session that the store holds. */
+      stored: Session.Any | undefined
+    }
+  }
+
+  /**
+   * Returns whether `session` is `options.held` with only a higher count of unlinks, and perhaps
+   * no account, as a reload sets it after another context's unlink. Such a session is no adoption of another context's.
+   */
+  export function recounts(
+    session: Session.Any,
+    options: recounts.Options,
+  ): boolean {
+    const { held } = options
+    if (!held || session === held) return false
+    if (!Session.tempoId(session) || !Session.tempoId(held)) return false
+    if (unlinks(session) <= unlinks(held)) return false
+    // The count copies the held session, and can drop its account, so every other field keeps its
+    // value.
+    const keys = new Set([...Object.keys(session), ...Object.keys(held)])
+    keys.delete('account')
+    keys.delete('unlinks')
+    return [...keys].every(
+      (key) =>
+        session[key as keyof typeof session] === held[key as keyof typeof held],
+    )
+  }
+
+  export declare namespace recounts {
+    type Options = {
+      /** The session that the instance held before the reload. */
+      held: Session.Any | undefined
+    }
+  }
+
+  /**
+   * Returns whether `session` unlinked a wallet after a read of the account began at the count
+   * `options.unlinks`. Such a read saves no account, since the account can be the unlinked wallet's.
+   * A later read saves it.
+   */
+  export function unlinked(
+    session: Session.Any | undefined,
+    options: unlinked.Options,
+  ): boolean {
+    return unlinks(session) !== options.unlinks
+  }
+
+  export declare namespace unlinked {
+    type Options = {
+      /** The session's count of unlinks when the read began. */
+      unlinks: number
+    }
+  }
+
+  /**
+   * Returns the session that a commit saves. A sign-in of the user whose session the instance holds
+   * keeps that session's count of unlinks, so an account read that began before an unlink saves no
+   * account into the new session. An unlink after the sign-in began can have removed the wallet
+   * that its response lists, so the session then takes no account without an access key. Any other
+   * commit returns `session` as it is.
+   */
+  export function carried<session extends Session.Any>(
+    session: session | undefined,
+    options: carried.Options,
+  ): session | undefined {
+    const { held, signIn, started } = options
+    if (!session || !signIn || !Session.tempoId(session)) return session
+    if (!held || Session.subject(held) !== Session.subject(session))
+      return session
+    const count = unlinks(held)
+    if (count <= unlinks(session)) return session
+    // Another user's session, or none, at the start counts none of this user's unlinks, so each one
+    // ran after the sign-in began.
+    const before =
+      started && Session.subject(started) === Session.subject(session)
+        ? unlinks(started)
+        : 0
+    const drops = !session.accessKey && count > before
+    return {
+      ...session,
+      ...(drops ? { account: undefined } : {}),
+      unlinks: count,
+    }
+  }
+
+  export declare namespace carried {
+    type Options = {
+      /** The session that the instance holds before the commit. */
+      held: Session.Any | undefined
+      /** Whether the commit is a sign-in, not an update or a restore. */
+      signIn: boolean
+      /** The session that the instance held when the change started. */
+      started: Session.Any | undefined
+    }
+  }
+
+  /**
+   * Returns the session that an authorization commits, from the session that its response returns.
+   * The same user's session keeps the stored count of unlinks. An unlink after the authorization
+   * began can have removed the wallet that the response lists, so the session takes no account
+   * without an access key. A failed read of the stored session cannot rule out such an unlink, so
+   * the session then takes no account that only linked wallets own without an access key. A later read saves the
+   * account.
+   */
+  export function authorized<session extends Session.Any>(
+    session: session,
+    options: authorized.Options,
+  ): session {
+    const { current, failed, held, latest } = options
+    if (failed) {
+      const drops =
+        !session.accessKey &&
+        session.account &&
+        !LinkedWallet.reusable(session.account)
+      // The same user's sessions keep their count of unlinks, the live one's included, so an
+      // unlink during the authorization stands, and an account read that began before it saves no
+      // account later.
+      const count = Math.max(
+        ...[current, held].map((entry) =>
+          entry && Session.subject(entry) === Session.subject(session)
+            ? unlinks(entry)
+            : 0,
+        ),
+      )
+      return {
+        ...session,
+        ...(drops ? { account: undefined } : {}),
+        ...(count > unlinks(session) ? { unlinks: count } : {}),
+      }
+    }
+    // Another user's session, which the authorization replaces, keeps its count to itself.
+    if (!latest || Session.subject(latest) !== Session.subject(session))
+      return session
+    const count = unlinks(latest)
+    if (count === 0) return session
+    // Another user's held session counts none of this user's unlinks, so each one ran after the
+    // authorization began.
+    const before =
+      held && Session.subject(held) === Session.subject(session)
+        ? unlinks(held)
+        : 0
+    const drops = !session.accessKey && unlinked(latest, { unlinks: before })
+    return {
+      ...session,
+      ...(drops ? { account: undefined } : {}),
+      unlinks: count,
+    }
+  }
+
+  export declare namespace authorized {
+    type Options = {
+      /** The session that the instance holds at the commit, whose count of unlinks stands. */
+      current?: Session.Any | undefined
+      /** Whether the read of the stored session after the response failed. Defaults to `false`. */
+      failed?: boolean | undefined
+      /** The stored session when the authorization began. */
+      held: Session.Any | undefined
+      /** The stored session after the response. */
+      latest: Session.Any | undefined
+    }
   }
 
   export function idle(snapshot: machines.session.Snapshot) {

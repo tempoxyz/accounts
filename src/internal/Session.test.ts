@@ -51,9 +51,10 @@ describe('machines.session', () => {
     /** The shortest paths of the machine's graph, which the graph tests share. */
     let shortest: ReturnType<typeof getShortestPaths<typeof machines.session>>
     const paths = () => shortest
+    // The traversal takes about 30 seconds on a CI runner, so the hook allows twice that.
     beforeAll(() => {
       shortest = getShortestPaths(machines.session, traversal)
-    }, 30_000)
+    }, 60_000)
 
     test('reaches every status along its shortest paths', () => {
       const all = paths()
@@ -2860,6 +2861,20 @@ describe('machines.session', () => {
       ['an empty store', false, undefined, expired, true],
       ['earlier tokens of the same user', false, expired, renewed, false],
       [
+        'the same tokens after an unlink',
+        false,
+        { ...renewed, unlinks: 1 },
+        renewed,
+        true,
+      ],
+      [
+        'the same tokens before an unlink',
+        false,
+        renewed,
+        { ...renewed, unlinks: 1 },
+        false,
+      ],
+      [
         'later tokens of the same user, after a failed write',
         true,
         renewed,
@@ -2871,6 +2886,20 @@ describe('machines.session', () => {
         true,
         other,
         expired,
+        false,
+      ],
+      [
+        'the same tokens after an unlink, after a failed write',
+        true,
+        { ...renewed, unlinks: 1 },
+        renewed,
+        true,
+      ],
+      [
+        'the same tokens before an unlink, after a failed write',
+        true,
+        renewed,
+        { ...renewed, unlinks: 1 },
         false,
       ],
       ['an empty store, after a failed write', true, undefined, expired, false],
@@ -2960,27 +2989,31 @@ describe('machines.session', () => {
     const base = { accessToken: 'A0', user: { id: 'a' } }
     const accessKey = { account: address.toLowerCase(), chainId: 1 }
     const cases = [
-      ['a session without an account', base, 1, true],
-      ['no session', undefined, 1, false],
-      ['a session with an account', { ...base, account: {} }, 1, false],
-      ['another access token', { ...base, accessToken: 'A1' }, 1, false],
-      ['another selected chain', base, 2, false],
-      ['the access key of the account', { ...base, accessKey }, 1, true],
+      ['a session without an account', base, 1, 0, true],
+      ['no session', undefined, 1, 0, false],
+      ['a session with an account', { ...base, account: {} }, 1, 0, false],
+      ['another access token', { ...base, accessToken: 'A1' }, 1, 0, false],
+      ['another selected chain', base, 2, 0, false],
+      ['the access key of the account', { ...base, accessKey }, 1, 0, true],
       [
         'an access key on another chain',
         { ...base, accessKey: { ...accessKey, chainId: 2 } },
         1,
+        0,
         false,
       ],
       [
         'an access key of another account',
         { ...base, accessKey: { ...accessKey, account: '0xbb' } },
         1,
+        0,
         false,
       ],
+      ['an unlink after the read began', { ...base, unlinks: 1 }, 1, 0, false],
+      ['an unlink before the read began', { ...base, unlinks: 1 }, 1, 1, true],
     ] as const
 
-    for (const [name, session, selected, expected] of cases)
+    for (const [name, session, selected, unlinks, expected] of cases)
       test(`returns ${expected} for ${name}`, () => {
         const result = machines.keepsAccount({
           accessToken: 'A0',
@@ -2988,9 +3021,320 @@ describe('machines.session', () => {
           chainId: 1,
           selected,
           session: session as never,
+          unlinks,
         })
 
         expect(result).toBe(expected)
+      })
+  })
+
+  describe('counted', () => {
+    const account = { address: '0x00000000000000000000000000000000000000Aa' }
+    const accessKey = { account: account.address, chainId: 1 }
+    const base = { accessToken: 'A1', account, user: { id: 'a' } }
+    const cases = [
+      [
+        'the same user with more unlinks',
+        base,
+        { ...base, accessToken: 'A0', unlinks: 2 },
+        { account: undefined, unlinks: 2 },
+      ],
+      [
+        'the same user with more unlinks, and an access key of the account',
+        { ...base, accessKey },
+        { ...base, unlinks: 2 },
+        { account, unlinks: 2 },
+      ],
+      [
+        'the same user with fewer unlinks',
+        { ...base, unlinks: 3 },
+        { ...base, unlinks: 2 },
+        { account, unlinks: 3 },
+      ],
+      [
+        'another user with more unlinks',
+        base,
+        { ...base, unlinks: 2, user: { id: 'b' } },
+        { account, unlinks: undefined },
+      ],
+      ['no stored session', base, undefined, { account, unlinks: undefined }],
+    ] as const
+
+    for (const [name, session, stored, expected] of cases)
+      test(`keeps ${expected.account ? 'the' : 'no'} account and ${expected.unlinks ?? 'no'} unlinks for ${name}`, () => {
+        const result = machines.counted(session as Session.Any, {
+          stored: stored as never,
+        })
+
+        expect({
+          account: result?.account,
+          unlinks: result && 'unlinks' in result ? result.unlinks : undefined,
+        }).toEqual(expected)
+      })
+  })
+
+  describe('recounts', () => {
+    const held = { accessToken: 'A0', expiresAt: 1, user: { id: 'a' } }
+    const cases = [
+      [
+        'the held session with a higher count',
+        { ...held, unlinks: 1 },
+        held,
+        true,
+      ],
+      ['the held session itself', held, held, false],
+      [
+        'later tokens with a higher count',
+        { ...held, accessToken: 'A1', unlinks: 1 },
+        held,
+        false,
+      ],
+      [
+        'the held session with no higher count',
+        { ...held, unlinks: 0 },
+        held,
+        false,
+      ],
+      ['a session in place of none', { ...held, unlinks: 1 }, undefined, false],
+    ] as const
+
+    for (const [name, session, current, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        const result = machines.recounts(session as Session.Any, {
+          held: current as never,
+        })
+
+        expect(result).toBe(expected)
+      })
+  })
+
+  describe('carried', () => {
+    const account = { address: '0x00000000000000000000000000000000000000Aa' }
+    const accessKey = { account: account.address, chainId: 1 }
+    const base = { accessToken: 'A1', account, user: { id: 'a' } }
+    const held = { ...base, accessToken: 'A0', unlinks: 2 }
+    const cases = [
+      [
+        "a sign-in of the held session's user after its unlinks",
+        base,
+        held,
+        held,
+        true,
+        { account, unlinks: 2 },
+      ],
+      [
+        'a sign-in that an unlink overlapped',
+        base,
+        held,
+        { ...held, unlinks: 1 },
+        true,
+        { account: undefined, unlinks: 2 },
+      ],
+      [
+        'a sign-in with an access key that an unlink overlapped',
+        { ...base, accessKey },
+        held,
+        { ...held, unlinks: 1 },
+        true,
+        { account, unlinks: 2 },
+      ],
+      [
+        "a sign-in that started on another user's session",
+        base,
+        held,
+        { ...held, user: { id: 'b' } },
+        true,
+        { account: undefined, unlinks: 2 },
+      ],
+      [
+        'a sign-in with more unlinks of its own',
+        { ...base, unlinks: 3 },
+        held,
+        { ...held, unlinks: 1 },
+        true,
+        { account, unlinks: 3 },
+      ],
+      [
+        'a sign-in of another user',
+        { ...base, user: { id: 'b' } },
+        held,
+        undefined,
+        true,
+        { account, unlinks: undefined },
+      ],
+      [
+        'an update',
+        base,
+        held,
+        undefined,
+        false,
+        { account, unlinks: undefined },
+      ],
+      [
+        'a sign-in without a held session',
+        base,
+        undefined,
+        undefined,
+        true,
+        { account, unlinks: undefined },
+      ],
+    ] as const
+
+    for (const [name, session, current, started, signIn, expected] of cases)
+      test(`keeps ${expected.account ? 'the' : 'no'} account and ${expected.unlinks ?? 'no'} unlinks for ${name}`, () => {
+        const result = machines.carried(session as Session.Any, {
+          held: current as never,
+          signIn,
+          started: started as never,
+        })
+
+        expect({
+          account: result?.account,
+          unlinks: result && 'unlinks' in result ? result.unlinks : undefined,
+        }).toEqual(expected)
+      })
+  })
+
+  describe('authorized', () => {
+    const account = { address: '0x00000000000000000000000000000000000000Aa' }
+    const base = { accessToken: 'A0', user: { id: 'a' } }
+    const session = { ...base, account }
+    const accessKey = { account: account.address, chainId: 1 }
+    const wallet = { address: account.address, type: 'linked' }
+    const linked = {
+      ...base,
+      account: { ...account, keys: [wallet], owner: 'linked' },
+    }
+    // The owner names the first owner by address, so a co-owned account can name the linked wallet.
+    const coOwned = {
+      ...base,
+      account: {
+        ...account,
+        keys: [wallet, { address: account.address, type: 'webAuthn' }],
+        owner: 'linked',
+      },
+    }
+    const passkey = {
+      ...base,
+      account: {
+        ...account,
+        keys: [{ address: account.address, type: 'webAuthn' }],
+        owner: 'webAuthn',
+      },
+    }
+    const cases = [
+      ['no unlink', session, base, base, { account, unlinks: undefined }],
+      [
+        'an unlink before the authorization began',
+        session,
+        { ...base, unlinks: 1 },
+        { ...base, unlinks: 1 },
+        { account, unlinks: 1 },
+      ],
+      [
+        'an unlink after the authorization began',
+        session,
+        base,
+        { ...base, unlinks: 1 },
+        { account: undefined, unlinks: 1 },
+      ],
+      [
+        'an unlink after an authorization with an access key began',
+        { ...session, accessKey },
+        base,
+        { ...base, unlinks: 1 },
+        { account, unlinks: 1 },
+      ],
+      [
+        "another user's stored session",
+        session,
+        { ...base, unlinks: 1, user: { id: 'b' } },
+        { ...base, unlinks: 1, user: { id: 'b' } },
+        { account, unlinks: undefined },
+      ],
+      [
+        "an unlink after an authorization began over another user's session",
+        session,
+        { ...base, unlinks: 1, user: { id: 'b' } },
+        { ...base, unlinks: 1 },
+        { account: undefined, unlinks: 1 },
+      ],
+      [
+        'no stored session after the response',
+        session,
+        { ...base, unlinks: 1 },
+        undefined,
+        { account, unlinks: undefined },
+      ],
+    ] as const
+
+    for (const [name, response, held, expected] of [
+      [
+        "a linked wallet's account",
+        linked,
+        { ...base, unlinks: 1 },
+        { account: undefined, unlinks: 1 },
+      ],
+      [
+        "a linked wallet's account with an access key",
+        { ...linked, accessKey },
+        { ...base, unlinks: 1 },
+        { account: linked.account, unlinks: 1 },
+      ],
+      [
+        'an account that a passkey co-owns with a linked wallet',
+        coOwned,
+        { ...base, unlinks: 1 },
+        { account: coOwned.account, unlinks: 1 },
+      ],
+      [
+        "a passkey's account",
+        passkey,
+        { ...base, unlinks: 1 },
+        { account: passkey.account, unlinks: 1 },
+      ],
+      [
+        "a passkey's account over another user's session",
+        passkey,
+        { ...base, unlinks: 1, user: { id: 'b' } },
+        { account: passkey.account, unlinks: undefined },
+      ],
+    ] as const)
+      test(`commits the account and keeps the count of unlinks for ${name} after a failed read of the stored session`, () => {
+        const result = machines.authorized(response as unknown as Session.Any, {
+          failed: true,
+          held: held as never,
+          latest: undefined,
+        })
+
+        expect({
+          account: result.account,
+          unlinks: 'unlinks' in result ? result.unlinks : undefined,
+        }).toEqual(expected)
+      })
+
+    test("keeps the live session's count of unlinks after a failed read, when an unlink ran during the authorization", () => {
+      const result = machines.authorized(passkey as unknown as Session.Any, {
+        current: { ...base, unlinks: 2 } as never,
+        failed: true,
+        held: { ...base, unlinks: 1 } as never,
+        latest: undefined,
+      })
+
+      expect('unlinks' in result ? result.unlinks : undefined).toBe(2)
+    })
+
+    for (const [name, response, held, latest, expected] of cases)
+      test(`commits the account and the count of unlinks for ${name}`, () => {
+        const result = machines.authorized(response as Session.Any, {
+          held: held as never,
+          latest: latest as never,
+        })
+
+        expect({
+          account: result.account,
+          unlinks: 'unlinks' in result ? result.unlinks : undefined,
+        }).toEqual(expected)
       })
   })
 
@@ -3637,6 +3981,16 @@ describe('machines.session', () => {
             { everywhere: true, type: 'signOut.start' },
           ]
         : [],
+    // A reload raises the count only of a signed-in session, from the store's higher count. The
+    // event changes no value of `select`, so the traversal sends it only where no change runs.
+    'unlinks.read': (snapshot) =>
+      snapshot.matches('signedIn') &&
+      snapshot.context.authorizations === 0 &&
+      !snapshot.context.signingOut &&
+      snapshot.context.session &&
+      machines.unlinks(snapshot.context.session) === 0
+        ? [{ type: 'unlinks.read', unlinks: 1 }]
+        : [],
   }
 
   /**
@@ -3701,6 +4055,7 @@ describe('machines.session', () => {
             ...events['signOut.reject'](snapshot),
             ...events['signOut.remote'](snapshot),
             ...events['signOut.start'](snapshot),
+            ...events['unlinks.read'](snapshot),
             ...(snapshot.matches('signedIn') ? [expiry] : []),
           ],
     serializeState: (snapshot: machines.session.Snapshot) => {

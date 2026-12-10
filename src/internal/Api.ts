@@ -1391,6 +1391,8 @@ export type TokenResponse = {
   key_authorization?: KeyAuthorization.Rpc | undefined
   /** Exchanges for new tokens through `Actions.refresh`. It rotates on every refresh. */
   refresh_token?: string | undefined
+  /** The Tempo Account of the wallet that a token exchange linked, if any. */
+  tempo?: readonly TempoAccountResponse[] | undefined
 }
 
 /**
@@ -1626,6 +1628,8 @@ export declare namespace unloaded {
 
 /** One owner of a Tempo Account, as the API returns it. */
 type Owner = {
+  /** The app that linked a `linked` owner's wallet. */
+  app?: { clientId: string } | undefined
   /** The passkey that holds a `webAuthn` owner key of the user's. */
   credential?: TempoAccount.TempoAccount.Key.Credential | undefined
   /** The address of the owner key. */

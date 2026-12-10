@@ -122,13 +122,22 @@ export function tempoAccount(
   account: Api.TempoAccountResponse,
   options: tempoAccount.Options = {},
 ): TempoAccount.TempoAccount {
-  // A configuration sorts its owners by address. An owner of another kind than a passkey may sign the
-  // account's access keys whenever it is an owner, so it names the account's owner before a passkey does.
+  // A configuration sorts its owners by address, so the first owner alone does not name the signer.
+  // The user's passkey, which carries its credential, signs the account's access keys, else its
+  // linked wallet. An earlier kind, such
+  // as `privy`, never signs.
   const owner =
-    account.config.owners.find((entry) => entry.type !== 'webAuthn') ??
+    account.config.owners.find(
+      (entry) =>
+        entry.type === 'webAuthn' &&
+        !!entry.credential &&
+        matches(entry.credential, entry.owner),
+    ) ??
+    account.config.owners.find((entry) => entry.type === 'linked') ??
     account.config.owners[0]
   const keys = account.config.owners.map((entry) => ({
     address: entry.owner,
+    ...(entry.app ? { app: { clientId: entry.app.clientId } } : {}),
     // A credential whose key derives another address signs for no owner.
     ...(entry.credential && matches(entry.credential, entry.owner)
       ? { credential: entry.credential }

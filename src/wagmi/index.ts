@@ -2068,6 +2068,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // Instances that share the store, such as the tabs that a browser restores at once, read the
       // account of one access token one at a time, so a later one takes the account that the first
       // one saved beside the token, and sends no request.
+      // A wallet that `account.unlink` unlinks during the read stays out of the session.
+      const unlinks = InternalSession.machines.unlinks(held)
       const result = await readOnce(accessToken, async (waited) => {
         const shared = await sharedAccount(accessToken, chainId, waited)
         // The window of a recovery's record counts to the start of the read, so a slow refusal
@@ -2129,6 +2131,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
               held.accessKey?.keyAuthorization.keyId
           )
             return { other: latest }
+          // The same session's unlink during the read keeps the unlinked wallet out. Another user's
+          // session reads its own account above, whatever its count.
+          if (InternalSession.machines.unlinked(latest, { unlinks }))
+            return { session: latest }
           const next = Session.from({ ...latest, account })
           // Another context, such as a tab, can select another chain in the store, which a later load
           // selects, so the account saves only beside a stored selection of the read's chain, as

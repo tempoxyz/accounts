@@ -41,10 +41,11 @@ export type TempoAccount = Account.ConfigurableAccount & {
   keys: readonly TempoAccount.Key[]
   /**
    * Who signs the account's key authorizations: a passkey (`webAuthn`), which signs only on a
-   * Tempo ID page. Treat another value as an owner that may refuse a key authorization, such as
-   * with `webauthn_required`.
+   * Tempo ID page, or a wallet that a first-party app linked (`linked`), which signs only in that
+   * app. Treat another value as an owner that may refuse a key authorization, such as with
+   * `webauthn_required`.
    */
-  owner: 'webAuthn' | (string & {})
+  owner: 'linked' | 'webAuthn' | (string & {})
   /**
    * The account's [realm](https://github.com/tempoxyz/id/blob/main/docs/realms.md). An app reaches
    * only the accounts of its realms.
@@ -63,12 +64,17 @@ export declare namespace TempoAccount {
     /** The owner key's address. */
     address: `0x${string}`
     /**
+     * The app that linked the wallet, for a `linked` key. Only that app signs for the wallet and
+     * unlinks it.
+     */
+    app?: { clientId: string } | undefined
+    /**
      * The passkey that holds the key, for a `webAuthn` key that is one of the user's passkeys. On a
      * chain with configurable accounts, the account signs with it as an owner.
      */
     credential?: Key.Credential | undefined
     /** Who holds the key, as for `TempoAccount.owner`. */
-    type: 'webAuthn' | (string & {})
+    type: 'linked' | 'webAuthn' | (string & {})
   }
 
   namespace Key {

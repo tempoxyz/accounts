@@ -7,6 +7,7 @@ import * as FundingActions from '../actions/funding.js'
 import { GuestSessionError, LocalSessionError } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
 import * as ClientId from '../internal/ClientId.js'
+import * as LinkedWallet from '../internal/LinkedWallet.js'
 import * as Popup from '../internal/Popup.js'
 import * as Refresh from '../internal/Refresh.js'
 import * as Plugin from '../Plugin.js'
@@ -89,14 +90,17 @@ export function funding(options: funding.Options = {}) {
        */
       const resolve = (chainId: number) => {
         const own = (session: Session.Any | undefined) => {
-          const held =
-            (chainId === context.config.chainId
-              ? session?.account?.address
-              : undefined) ??
-            [session?.accessKey, ...(session?.accessKeys ?? [])].find(
-              (entry) => entry && Number(entry.chainId) === chainId,
-            )?.account
-          if (held) return held
+          // An unlink can remove an account that only linked wallets own, or that an access key
+          // names, so it is read again.
+          const held = LinkedWallet.held(session, {
+            chainId,
+            selected: context.config.chainId,
+          })
+          if (held?.reused) return held.address
+          // Tempo ID refuses a third-party app's account read, and links no wallet for it, so it
+          // keeps the address that it holds.
+          if (held && ClientId.thirdParty(context.config.clientId))
+            return held.address
           if (session && read?.session === session && read.chainId === chainId)
             return read.address
           return undefined
@@ -115,6 +119,8 @@ export function funding(options: funding.Options = {}) {
         // The store loads the session, and a sign-in that read no account, such as through a
         // redirect, reads it with a live access token.
         return async () => {
+          // The instance's chain when the call starts, which a switch during the reads below leaves.
+          const selected = context.config.chainId
           const session =
             context.session.get() ?? (await context.session.load())
           if (!session) throw new SignedOutError()
@@ -128,12 +134,23 @@ export function funding(options: funding.Options = {}) {
           const AccountActions = await import('../actions/account.js').catch(
             (error: unknown) => Api.unloaded(error, { noun: 'funding' }),
           )
+          // An account that the session names but cannot reuse is read at its own address, so the
+          // read confirms it. If the user no longer holds it, such as an unlinked wallet's, the
+          // deposit page opens for the account that the user selected.
+          const named = LinkedWallet.held(session, {
+            chainId,
+            selected,
+          })?.address
           const account = await AccountActions.get(context.config, {
             accessToken: await accessToken(context, { session }),
             chain: chainId,
+            ...(named ? { preferred: named } : {}),
           })
           if (!account) throw new SignedOutError()
-          read = { address: account.address, chainId, session }
+          // Only an account that the app reuses stays for the next call, so an account that only
+          // linked wallets own is read at each call.
+          const address = LinkedWallet.reusable(account)
+          read = address ? { address, chainId, session } : undefined
           return account.address
         }
       }

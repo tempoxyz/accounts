@@ -51,7 +51,9 @@ describe('fromSession', () => {
       ?.signTransaction({ chainId: 4217 } as never)
       .catch((error: unknown) => error)
 
-    expect(account?.address === owner.address).toMatchInlineSnapshot(`true`)
+    expect(account?.address).toMatchInlineSnapshot(
+      `"0x14791697260E4c9A71f18484C9f997B308e59325"`,
+    )
     expect(error).toBeInstanceOf(Accounts.AccessKeyRequiredError)
   })
 
@@ -104,6 +106,33 @@ describe('fromSession', () => {
         [Accounts.RequestError: The account read received no response. Check the connection, and read the account again.],
       ]
     `)
+  })
+  test("keeps a linked wallet's account, whose signatures require an access key", async () => {
+    // A linked wallet signs only in the app that linked it, so without an access key the session's
+    // account signs nothing here, and stays signed in.
+    const session = {
+      account: TempoAccount.deserialize({
+        address: owner.address,
+        keys: [{ address: owner.address, type: 'linked' }],
+        owner: 'linked',
+        realm: { id: 'default', name: 'Tempo' },
+      }),
+    }
+
+    const account = Signer.fromSession(config, session, {
+      chainId: 4217,
+      signer: 'fallback',
+    })
+    const error = await account
+      ?.signMessage({ message: 'hello' })
+      .catch((error: unknown) => error)
+
+    expect(account?.address).toMatchInlineSnapshot(
+      `"0x14791697260E4c9A71f18484C9f997B308e59325"`,
+    )
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.AccessKeyRequiredError: The call needs an access key, but the client's account holds no live access key on the chain. Sign in with an access key on the chain.]`,
+    )
   })
 
   test('signs no message with passkeys for a threshold that only nine passkey approvals reach', async () => {
