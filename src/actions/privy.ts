@@ -153,8 +153,12 @@ export async function signIn(
     ...(options.account ? { account: options.account } : {}),
     // Without an access key, the chain names where the response lists the user's accounts, and the
     // chain of the named account that takes the wallet as an owner. An instance with
-    // `account: false` reads none, so only a named account makes the request name the chain.
-    ...(!request && (options.account || auth.account !== false)
+    // `account: false` reads none, so only a named account or an upgrade makes the request name
+    // the chain.
+    ...(!request &&
+    (options.account ||
+      auth.account !== false ||
+      (sign && !options.skipUpgrade))
       ? { chain_id: String(auth.chainId) }
       : {}),
     grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
@@ -211,7 +215,11 @@ export async function signIn(
             // A sign-in that skips the upgrade signs none, whatever the response asks.
             const hash =
               wallet && sign && !options.skipUpgrade
-                ? WalletUpgrade.digest(next, { wallet: wallet.address })
+                ? WalletUpgrade.digest(next, {
+                    // The upgrade's chain is the one that the request named.
+                    chainId: request ? Number(request.chainId) : auth.chainId,
+                    wallet: wallet.address,
+                  })
                 : undefined
             if (!hash || !sign)
               throw new RequestError({

@@ -27,6 +27,7 @@ function step(
     chainId,
     // A fee payer sponsors the upgrade, so the wallet pays no fee.
     feePayerSignature: null,
+    validBefore: Math.floor(Date.now() / 1000) + 120,
     gas: 100_000n,
     maxFeePerGas: 1n,
     maxPriorityFeePerGas: 1n,
@@ -54,7 +55,7 @@ describe('digest', () => {
     const valid = step()
 
     expect(
-      WalletUpgrade.digest(valid, { wallet }) === valid.challenge,
+      WalletUpgrade.digest(valid, { chainId, wallet }) === valid.challenge,
     ).toMatchInlineSnapshot(`true`)
   })
 
@@ -81,7 +82,27 @@ describe('digest', () => {
       'a call that sends value',
       step({ calls: [{ ...upgrade(wallet), value: 1n }] }),
     ],
-    ['another chain than the step names', step({ chainId: 1 })],
+    [
+      'a transaction without an expiry',
+      step({ fields: { validBefore: undefined } }),
+    ],
+    [
+      'a transaction that expires after the chain limit',
+      step({ fields: { validBefore: Math.floor(Date.now() / 1000) + 3600 } }),
+    ],
+    [
+      'an expired transaction',
+      step({ fields: { validBefore: Math.floor(Date.now() / 1000) - 1 } }),
+    ],
+    [
+      "a step that names another chain than the sign-in's",
+      step({ chainId: 1 }),
+    ],
+    // The step names the same chain, but only the instance's chain counts.
+    [
+      "a transaction on another chain than the sign-in's",
+      step({ chainId: 1, fields: { chainId: 1 } }),
+    ],
     [
       'a transaction that no fee payer sponsors, whose fees the wallet pays',
       step({
@@ -102,8 +123,8 @@ describe('digest', () => {
 
   for (const [name, entry] of refused)
     test(`returns undefined for ${name}`, () => {
-      expect(WalletUpgrade.digest(entry, { wallet })).toMatchInlineSnapshot(
-        `undefined`,
-      )
+      expect(
+        WalletUpgrade.digest(entry, { chainId, wallet }),
+      ).toMatchInlineSnapshot(`undefined`)
     })
 })

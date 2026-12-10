@@ -7,15 +7,19 @@ import { Address, Hex } from 'ox'
 import { TxEnvelopeTempo } from 'ox/tempo'
 import { Actions } from 'viem/tempo'
 
+/** The longest lifetime in seconds of an upgrade that the wallet signs: the chain's limit of an expiring nonce. */
+const maxLifetime = 300
+
 /**
  * Returns the digest that `options.wallet` signs for `step`, or `undefined` if the step's
  * transaction does anything else than upgrade the wallet's own account in place, with the wallet
- * as its only owner, on the step's chain. The transaction registers no access key and authorizes no
- * delegation, a fee payer sponsors it, and its signing digest is the step's `challenge`.
+ * as its only owner, on `options.chainId`. The transaction registers no access key and authorizes no
+ * delegation, a fee payer sponsors it, it expires within 300 seconds, and its signing digest is
+ * the step's `challenge`.
  *
  * @example
  * ```ts
- * const digest = WalletUpgrade.digest(step, { wallet: wallet.address })
+ * const digest = WalletUpgrade.digest(step, { chainId, wallet: wallet.address })
  * if (digest) await wallet.sign({ hash: digest })
  * ```
  */
@@ -52,8 +56,16 @@ export function digest(
   // A fee payer pays the upgrade's fees, so the wallet signs no gas, fee, or fee token of Tempo
   // ID's choice. The signature commits to the fee payer's marker, so no relay can drop it.
   if (envelope.feePayerSignature !== null) return undefined
+  // The upgrade expires within the chain's limit of an expiring nonce, so no one holds the wallet's
+  // signature to send it much later.
+  const now = Math.floor(Date.now() / 1000)
+  if (envelope.validBefore === undefined) return undefined
+  if (envelope.validBefore <= now || envelope.validBefore > now + maxLifetime)
+    return undefined
+  // The instance names the chain, so no value of the response decides it.
+  if (BigInt(envelope.chainId) !== BigInt(options.chainId)) return undefined
   if (!Hex.validate(step.chainId)) return undefined
-  if (BigInt(envelope.chainId) !== Hex.toBigInt(step.chainId)) return undefined
+  if (Hex.toBigInt(step.chainId) !== BigInt(options.chainId)) return undefined
 
   const payload = TxEnvelopeTempo.getSignPayload(envelope)
   if (!Hex.validate(step.challenge) || !Hex.isEqual(payload, step.challenge))
@@ -63,6 +75,8 @@ export function digest(
 
 export declare namespace digest {
   type Options = {
+    /** The chain that the sign-in requested: its access key's, else the instance's. */
+    chainId: number
     /** The linked wallet's address, which the identity token names. */
     wallet: Address.Address
   }
