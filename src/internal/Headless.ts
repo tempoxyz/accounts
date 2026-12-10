@@ -3,6 +3,7 @@
  * `Actions.passkey.signIn`.
  * @module
  */
+import { Address } from 'ox'
 import type { Authentication, Types } from 'ox/webauthn'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
@@ -486,6 +487,36 @@ export function steps(
     options.getFn !== undefined ||
     globalThis.navigator?.credentials !== undefined
   )
+}
+
+/**
+ * Returns whether the wallet or the passkey signs `step`, a step of a token exchange's response. Tempo
+ * ID returns a step only for the account that the request names, so a step of another type, or for
+ * another account, signs nothing.
+ */
+export function signsStep(
+  step: signsStep.Step,
+  options: signsStep.Options,
+): boolean {
+  const { account } = options
+  if (step.type !== 'owner_approval' && step.type !== 'wallet_signature')
+    return false
+  if (!account) return false
+  return Address.isEqual(step.account, account)
+}
+
+export declare namespace signsStep {
+  type Options = {
+    /** The account that the request names. Absent for a request that names none. */
+    account?: Address.Address | undefined
+  }
+
+  type Step = {
+    /** The account that the step names. */
+    account: Address.Address
+    /** The kind of step. */
+    type: string
+  }
 }
 
 /** The passkey step of a headless authorization, which the page signs before it repeats the request. */

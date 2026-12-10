@@ -2,7 +2,7 @@
  * Signs the user in with a Privy identity token, through the token exchange of `/oauth2/token`.
  * @module
  */
-import { Address, Base64, type Hex } from 'ox'
+import { Base64, type Hex } from 'ox'
 import { AccountConfig, KeyAuthorization } from 'ox/tempo'
 import { type Config, RequestError } from '../Accounts.js'
 import type { WithAccount } from '../Permissions.js'
@@ -174,11 +174,7 @@ export async function signIn(
     if (!next) return first
     // Tempo ID returns a step only for the account that the request names, so the wallet and the
     // passkey sign for no other account, and for no step type that the client does not know.
-    if (
-      (next.type !== 'owner_approval' && next.type !== 'wallet_signature') ||
-      !options.account ||
-      !Address.isEqual(next.account, options.account)
-    )
+    if (!Headless.signsStep(next, { account: options.account }))
       throw new RequestError({
         code: 'server_error',
         message:

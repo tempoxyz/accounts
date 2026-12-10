@@ -1,7 +1,7 @@
 /**
  * Tests the error of a refused passkey ceremony, and the lifetime of a headless sign-in's access
  * key: its read from the authorization request, and its record on the authorization that the
- * response returns.
+ * response returns. Tests which steps of a token exchange the wallet or the passkey signs.
  * @module
  */
 import { Secp256k1 } from 'ox'
@@ -215,3 +215,63 @@ function thrown(cause: unknown) {
     }
   }
 }
+
+describe('signsStep', () => {
+  const named = '0x00000000000000000000000000000000000000aa'
+  const other = '0x00000000000000000000000000000000000000bb'
+  const cases = [
+    [
+      'a wallet step for the named account',
+      named,
+      'wallet_signature',
+      named,
+      true,
+    ],
+    [
+      'a passkey step for the named account',
+      named,
+      'owner_approval',
+      named,
+      true,
+    ],
+    [
+      'a step that names the account in other letter case',
+      '0x00000000000000000000000000000000000000AA',
+      'wallet_signature',
+      named,
+      true,
+    ],
+    [
+      'a wallet step for another account',
+      other,
+      'wallet_signature',
+      named,
+      false,
+    ],
+    [
+      'a passkey step for another account',
+      other,
+      'owner_approval',
+      named,
+      false,
+    ],
+    ['an unknown step type', named, 'transfer', named, false],
+    [
+      'a request that names no account',
+      named,
+      'wallet_signature',
+      undefined,
+      false,
+    ],
+  ] as const
+
+  for (const [name, account, type, requested, expected] of cases)
+    test(`returns ${expected} for ${name}`, () => {
+      const result = Headless.signsStep(
+        { account, type },
+        { account: requested },
+      )
+
+      expect(result).toBe(expected)
+    })
+})
