@@ -3,6 +3,7 @@
  * store, at a Tempo ID URL where nothing listens, so a route that sends a request to Tempo ID fails.
  * @module
  */
+import { PGlite } from '@electric-sql/pglite'
 import * as Http from 'node:http'
 import { Base64 } from 'ox'
 import { custom } from 'viem'
@@ -1871,27 +1872,14 @@ describe('fetch', () => {
   })
 
   test('GET and POST /callback answer 503 temporarily_unavailable, and keep the pending cookies, when the store fails, so a retry redeems the callback', async () => {
-    // A store whose calls fail while `failing` is set, as a database that goes down does.
-    const memory = Store.memory()
-    let failing = false
-    const store = Store.from({
-      ...memory,
-      getItem: (key) =>
-        failing
-          ? Promise.reject(new Error('Store unavailable.'))
-          : memory.getItem(key),
-      removeItem: (key) =>
-        failing
-          ? Promise.reject(new Error('Store unavailable.'))
-          : memory.removeItem(key),
-      setItem: (key, value, options) =>
-        failing
-          ? Promise.reject(new Error('Store unavailable.'))
-          : memory.setItem(key, value, options),
-      takeItem: (key) =>
-        failing
-          ? Promise.reject(new Error('Store unavailable.'))
-          : memory.takeItem!(key),
+    // Postgres refuses each write of the store while `refusal` is on, as a database that goes down does.
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) then raise exception 'refused'; end if; return coalesce(new, old); end $$; create trigger refuse before insert or update or delete on tempo_id_store for each row execute function refuse();",
+    )
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
     })
     const accounts = instance({ store })
     const redirect = await accounts.handler.fetch(
@@ -1931,9 +1919,9 @@ describe('fetch', () => {
         ),
       ])
 
-    failing = true
+    await database.exec('update refusal set on_ = true')
     const failed = await callbacks()
-    failing = false
+    await database.exec('update refusal set on_ = false')
     const retried = await callbacks()
 
     expect(
