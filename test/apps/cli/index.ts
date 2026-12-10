@@ -197,7 +197,8 @@ const commands = {
       accessKey: { account: Account.fromSecp256k1(grant.privateKey) },
       deviceCode: grant.deviceCode,
     })
-    if (result.status === 'pending') return result
+    if (result.status === 'pending' || result.status === 'claim_pending')
+      return result
 
     const { authorization } = result
     // The poll sets no session, so the transfer signs with the authorization's own account.
