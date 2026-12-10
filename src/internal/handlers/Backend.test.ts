@@ -1872,11 +1872,12 @@ describe('fetch', () => {
   })
 
   test('GET and POST /callback answer 503 temporarily_unavailable, and keep the pending cookies, when the store fails, so a retry redeems the callback', async () => {
-    // Postgres refuses each write of the store while `refusal` is on, as a database that goes down does.
+    // Postgres refuses each query of the store while its column is renamed, as a database that goes
+    // down does.
     const database = new PGlite()
     onTestFinished(() => database.close())
     await database.exec(
-      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) then raise exception 'refused'; end if; return coalesce(new, old); end $$; create trigger refuse before insert or update or delete on tempo_id_store for each row execute function refuse();",
+      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint);',
     )
     const store = Store.postgres({
       query: (text, values) => database.query(text, [...values]),
@@ -1919,9 +1920,13 @@ describe('fetch', () => {
         ),
       ])
 
-    await database.exec('update refusal set on_ = true')
+    await database.exec(
+      'alter table tempo_id_store rename column value to unavailable',
+    )
     const failed = await callbacks()
-    await database.exec('update refusal set on_ = false')
+    await database.exec(
+      'alter table tempo_id_store rename column unavailable to value',
+    )
     const retried = await callbacks()
 
     expect(

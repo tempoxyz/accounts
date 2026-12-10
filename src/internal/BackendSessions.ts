@@ -650,19 +650,21 @@ export function create(
           pending.createdAt + (pending.lifetime ?? pendingLifetime) <=
             Date.now()
         ) {
-          await spending(store.removeItem(pendingKey(id)))
+          await store.removeItem(pendingKey(id))
           throw new PendingNotFoundError()
         }
 
         check(pending.pending)
         // Consume before any token exchange, including one whose outcome may be unknown. A store
         // with `takeItem` spends it in one step, so of processes that share the store, only one
-        // redeems the code.
-        const taken = (await spending(
-          store.takeItem
-            ? store.takeItem(pendingKey(id))
-            : store.removeItem(pendingKey(id)).then(() => pending),
-        )) as StoredPending | null | undefined
+        // redeems the code. A take can commit before it rejects, so its failure throws, as a
+        // retry could only find the redirect spent.
+        const taken = (await (store.takeItem
+          ? store.takeItem(pendingKey(id))
+          : store.removeItem(pendingKey(id)).then(() => pending))) as
+          | StoredPending
+          | null
+          | undefined
         // A custom store can resolve `null` for a key that another process took.
         if (!taken) throw new PendingNotFoundError()
         // A start under the same ID can replace the entry after the read, so the take spent the new
@@ -1111,9 +1113,10 @@ export declare namespace create {
     /**
      * Redeems the callback of `start` for the session `id`, and stores its tokens and access key. Throws
      * {@link PendingNotFoundError} without a redirect in progress, and `Accounts.RequestError` for a
-     * forged `state` or a refused code. A failed store call before the sign-in is spent throws
+     * forged `state` or a refused code. A failed store read before the sign-in is spent throws
      * `Accounts.RequestError` `temporarily_unavailable` with status 503, and the sign-in stays in
-     * progress. A later failure, such as of the session's write, rethrows the store's error.
+     * progress. A failed write that spends it, which can commit before it rejects, or a later
+     * failure, such as of the session's write, rethrows the store's error.
      */
     complete: (options: complete.Options) => Promise<BackendSession>
     /**
