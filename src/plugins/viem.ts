@@ -3825,6 +3825,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             // The read of the reverted receipt confirmed the spent limit, so the retry reads it no more.
             const spent = accessKeyOn(started, { chainId })?.keyAuthorization
               .keyId
+            // The payment's signal, else the plugin's `retry.signal`, ends the grant, as it ends
+            // the client's own retry.
+            const retries = kinds(
+              resolve(chainId).retry ?? true,
+              signal ? { ...payerRetry, signal } : payerRetry,
+            )
+            const retrySignal = retries === false ? signal : retries.signal
             const held = await fix_joined(
               { kind: 'limit', spent },
               {
@@ -3839,7 +3846,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                   to,
                 }),
                 relayed: false,
-                signal,
+                signal: retrySignal,
                 state: started,
                 transport: own.transport(chainId, { token: true }),
               },
@@ -3850,6 +3857,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             const pinned =
               typeof held === 'function' ? undefined : held?.account
             try {
+              if (retrySignal?.aborted) throw Retry.aborted(retrySignal)
               return await send(payment, {
                 account: pinned as LocalAccount | undefined,
                 transfer,
