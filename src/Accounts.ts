@@ -2506,7 +2506,7 @@ export function create<
     accessKey,
     defaultAccessKey: () =>
       accessKey_option === undefined && merged.account !== false
-        ? defaultAccessKey()
+        ? AccessKey_internal.defaultAccessKey()
         : undefined,
     chain: {
       configured: chain.configured,
@@ -5090,17 +5090,6 @@ export type SessionGet<
   ((
     parameters?: Core.getSession.Parameters,
   ) => Promise<Session.Of<plugins, guest> | undefined>)
-
-/**
- * Returns the access key of each sign-in of an instance without `accessKey`. A function, since a
- * module that imports `AccessKey` first evaluates this module before `AccessKey`'s constants.
- */
-function defaultAccessKey(): Permissions {
-  return {
-    expiry: AccessKey_internal.defaultExpiry,
-    limits: [{ limit: '5', token: 'ousd' }],
-  }
-}
 
 /** Where Tempo ID runs unless `create` receives a `url`. */
 const defaultUrl = 'https://id.tempo.xyz'

@@ -2,13 +2,14 @@
  * The plugin of sign-in with the device grant (RFC 8628), such as for a CLI.
  * @module
  */
+import type { Account } from 'viem/tempo'
 import { type Config, SupersededError } from '../Accounts.js'
 import * as DeviceActions from '../actions/device.js'
 import type * as Funding from '../internal/Funding.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
-import type { WithAccount } from '../Permissions.js'
+import type { Permissions, WithAccount } from '../Permissions.js'
 import type * as Session from '../Session.js'
 
 /**
@@ -133,7 +134,13 @@ export function device(options: device.Options = {}) {
         try {
           const grant = await until(
             DeviceActions.authorize(context.config, {
-              accessKey,
+              // A claim keeps the account's owner key as the access key, with these permissions.
+              ...(parameters.claim
+                ? {
+                    accessKey: accessKey as Permissions | undefined,
+                    claim: parameters.claim,
+                  }
+                : { accessKey }),
               challenge: parameters.challenge,
               funding: parameters.funding,
               resource: parameters.resource,
@@ -184,11 +191,22 @@ export function device(options: device.Options = {}) {
         async authorize(
           parameters: device.authorize.Parameters,
         ): Promise<device.authorize.ReturnType> {
+          // A claim's access key takes the instance's access key, or the default one.
           const grant = await DeviceActions.authorize(
             context.config,
-            parameters,
+            parameters.claim
+              ? {
+                  ...parameters,
+                  accessKey:
+                    parameters.accessKey ??
+                    (SignIn.accessKey(context, undefined) as
+                      | Permissions
+                      | undefined),
+                }
+              : parameters,
           )
           return {
+            claim: grant.claim,
             deviceCode: grant.deviceCode,
             expiresIn: grant.expiresIn,
             interval: grant.interval,
@@ -583,15 +601,32 @@ export declare namespace device {
   }
 
   namespace authorize {
-    type Parameters = Omit<DeviceActions.authorize.Options, 'accessKey'> & {
-      /**
-       * The access key to request: what it may do, and the app's own access key as `account` or
-       * `publicKey`, which `poll` names again, such as a public key whose private key the backend
-       * holds elsewhere. Defaults to a new access key, which `poll` cannot name. `undefined`
-       * requests none, for a grant that signs `challenge` alone.
-       */
-      accessKey: WithAccount | undefined
-    }
+    type Parameters = DeviceActions.authorize.Base &
+      (
+        | {
+            /**
+             * The access key to request: what it may do, and the app's own access key as `account`
+             * or `publicKey`, which `poll` names again, such as a public key whose private key the
+             * backend holds elsewhere. Defaults to a new access key, which `poll` cannot name.
+             * `undefined` requests none, for a grant that signs `challenge` alone.
+             */
+            accessKey: WithAccount | undefined
+            claim?: undefined
+          }
+        | {
+            /**
+             * What the claim's access key, the account's owner key, may do after the claim. Defaults
+             * to the instance's `accessKey`, or its default access key.
+             */
+            accessKey?: Permissions | undefined
+            /**
+             * An account that the program configured for the user, from `Account.fromConfig` with
+             * one local secp256k1 owner, whose owner key becomes the access key, as
+             * `Actions.device.authorize` describes.
+             */
+            claim: Account.ConfigurableAccount
+          }
+      )
 
     type ReturnType = Omit<DeviceActions.authorize.ReturnType, 'wait'>
   }
@@ -656,6 +691,13 @@ export declare namespace device {
        * Tempo ID's page shows the message, from any app, with or without an access key.
        */
       challenge?: string | undefined
+      /**
+       * An account that the program configured for the user, from `Account.fromConfig` with one
+       * local secp256k1 owner. The approval hands it to the user's passkey, and the session keeps
+       * its owner key as the access key, with the permissions of `accessKey`, as
+       * `Actions.device.authorize` describes.
+       */
+      claim?: Account.ConfigurableAccount | undefined
       /**
        * The amount that the app needs in the user's Tempo Account. After the approval, an account
        * that holds less opens Tempo ID's funding page in place of the approved screen, as

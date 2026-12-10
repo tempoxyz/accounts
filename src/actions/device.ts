@@ -4,10 +4,12 @@
  */
 import { Base64 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
+import type { Account } from 'viem/tempo'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from '../internal/Authorization.js'
 import type * as Funding from '../internal/Funding.js'
 import * as AccessKey from '../internal/AccessKey.js'
+import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
 import * as Api from '../internal/Api.js'
 import * as Claim from '../internal/Claim.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
@@ -18,7 +20,12 @@ import {
   keyAuthorization,
   resources,
 } from '../internal/Request.js'
-import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
+import type {
+  ChainId,
+  HasAccessKey,
+  Permissions,
+  WithAccount,
+} from '../Permissions.js'
 
 /**
  * Starts the device grant for a CLI. The user approves `userCode` at `verificationUri`, and `wait`
@@ -28,6 +35,17 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
  * `accessKey` must name the access key's `limits` and `scopes`. Without `accessKey`, the grant
  * signs `challenge` as the user's Tempo Account, which the device page shows, and `wait` resolves
  * with the tokens, the user, and `challengeSignature`.
+ *
+ * With `claim`, a configurable account whose one owner is a local secp256k1 key, the owner key is
+ * the access key: the grant requests it with `accessKey`'s permissions, or the instance's default
+ * access key, and the user's approval hands the account to the user's passkey. `wait` checks the
+ * claim's transaction with `Claim.verify`, signs its digest with the owner key, submits it with
+ * `Actions.account.claim`, and resolves with the authorization of the owner key, as for any access
+ * key.
+ *
+ * @throws {RequestError} With `invalid_claim` and status 0, before any request, for a `claim`
+ *   without exactly one local secp256k1 owner that meets its threshold. `wait` throws it for a
+ *   claim transaction that does more than the claim asks, and signs nothing.
  *
  * @example
  * ```ts
@@ -48,7 +66,16 @@ export async function authorize<
   auth: Config,
   options: authorize.Options<accessKey>,
 ): Promise<authorize.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
-  const { accessKey } = options
+  // A claim's access key is the account's owner key, with the permissions of `accessKey`.
+  const claimed = options.claim
+    ? await Claim.from(auth, {
+        accessKey: options.accessKey ?? AccessKeyMeta.defaultAccessKey(),
+        account: options.claim,
+      })
+    : undefined
+  const accessKey = (claimed?.accessKey ?? options.accessKey) as
+    | WithAccount
+    | undefined
   const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
   const authorization =
     resolved && accessKey
@@ -73,13 +100,14 @@ export async function authorize<
     ...(options.challenge === undefined
       ? {}
       : { challenge: options.challenge }),
-    ...(options.claim ? { claim: Claim.encode(options.claim) } : {}),
+    ...(claimed ? { claim: Claim.encode(claimed.claim) } : {}),
     // The instance's app is the device app that the CLI signs in to, such as `tempo-cli`.
     client_id: auth.clientId,
     device: options.device ?? hostname(),
     ...fundingParameters(options.funding),
     ...guestParameters(auth, { challenge: options.challenge }),
-    ...(authorization
+    // A claim sends its access key in `claim`, since the claim's transaction authorizes it.
+    ...(authorization && !claimed
       ? {
           key_authorization: Base64.fromString(JSON.stringify(authorization), {
             pad: false,
@@ -205,6 +233,10 @@ export async function authorize<
         {
           accessKey: resolved,
           challenged,
+          claim: claimed && {
+            account: claimed.claim.account,
+            keyAuthorization: claimed.keyAuthorization,
+          },
           deviceCode: code.device_code,
           signal: expiry.signal,
         },
@@ -244,22 +276,22 @@ export async function authorize<
   }
 
   /**
-   * Signs a pending claim with the claim's `sign`, and submits it, so the next poll returns the
-   * tokens. An expired claim and a submission without a response leave the next poll to return a
-   * fresh claim. Other refusals end the wait.
+   * Checks a pending claim's transaction, signs its digest with the owner key, and submits it, so
+   * the next poll returns the tokens. An expired claim and a submission without a response leave the
+   * next poll to return a fresh claim. Other refusals end the wait.
    */
   async function submit(pending: Claim.Pending) {
-    const sign = options.claim?.sign
-    if (!sign)
+    if (!claimed)
       throw new RequestError({
         claim: pending,
         code: 'invalid_request',
         message:
-          'The claim waits for the signature of its owner key. Pass `claim.sign`, or submit the signature with `Actions.account.claim`.',
+          'The grant answered `claim_pending`, but it sent no `claim`. Submit the signature with `Actions.account.claim`.',
         reason: 'claim_pending',
         status: 400,
       })
-    const signature = await sign(pending.digest)
+    const digest = await Claim.verify(pending, claimed.claim)
+    const signature = await claimed.owner.sign!({ hash: digest })
     await AccountActions.claim(auth, { id: pending.id, signature }).catch(
       (error: unknown) => {
         if (error instanceof RequestError && error.reason === 'claim_expired')
@@ -293,6 +325,7 @@ export async function authorize<
   }
 
   return {
+    claim: claimed?.claim,
     deviceCode: code.device_code,
     expiresIn: code.expires_in,
     interval: code.interval,
@@ -306,14 +339,36 @@ export async function authorize<
 export declare namespace authorize {
   type Options<
     accessKey extends WithAccount | undefined = WithAccount | undefined,
-  > = {
-    /**
-     * The access key to request: what it may do, and the app's own access key as `account`, which
-     * defaults to a new access key. Its `access` names the Tempo Account, which defaults to the one
-     * the user selects at sign-in, or the user's oldest. The user approves it, so it may exceed the
-     * headless ceiling. `undefined` requests none, for a grant that signs `challenge` alone.
-     */
-    accessKey: accessKey
+  > = Base &
+    (
+      | {
+          /**
+           * The access key to request: what it may do, and the app's own access key as `account`,
+           * which defaults to a new access key. Its `access` names the Tempo Account, which defaults
+           * to the one the user selects at sign-in, or the user's oldest. The user approves it, so it
+           * may exceed the headless ceiling. `undefined` requests none, for a grant that signs
+           * `challenge` alone.
+           */
+          accessKey: accessKey
+          claim?: undefined
+        }
+      | {
+          /**
+           * What the claim's access key, the account's owner key, may do after the claim. Defaults
+           * to the instance's default access key: 5 OUSD for a day. An `expiry` defaults to `'1d'`.
+           */
+          accessKey?: Permissions | undefined
+          /**
+           * An account that the program configured for the user, from `Account.fromConfig` with one
+           * local secp256k1 owner. The approval hands it to the user's passkey, and its owner key
+           * becomes the access key of the authorization. `wait` checks the claim's transaction,
+           * signs its digest with the owner key, and submits it.
+           */
+          claim: Account.ConfigurableAccount
+        }
+    )
+
+  type Base = {
     /**
      * A message, which `challengeSignature` signs as `address`. Without an access key, the
      * signature is over its EIP-191 hash, as `personal_sign` signs it. With one, the key
@@ -321,12 +376,6 @@ export declare namespace authorize {
      * Tempo ID's page shows the message, from any app, with or without an access key.
      */
     challenge?: string | undefined
-    /**
-     * An account that the program configured for the user, which the approval hands to the user's
-     * passkey. Once the user approves, `wait` signs the claim's digest with `sign`, the
-     * program's owner key, submits it, and resolves with the tokens of the claimed account.
-     */
-    claim?: authorize.ClaimOptions | undefined
     /**
      * The name that the approval page shows, up to 64 characters. Defaults to the hostname in Node,
      * Bun, and Deno, or `Unknown device`.
@@ -352,16 +401,6 @@ export declare namespace authorize {
     signal?: AbortSignal | undefined
   }
 
-  /** A claim of an account, with the owner key that signs its handover. */
-  type ClaimOptions = Claim.Claim & {
-    /**
-     * Signs the claim's digest with the program's owner key, and returns the serialized signature.
-     * Absent, `wait` throws the `claim_pending` refusal with its `claim`, and a program that
-     * polls with `poll` submits the signature with `Actions.account.claim`.
-     */
-    sign?: ((digest: `0x${string}`) => Promise<`0x${string}`>) | undefined
-  }
-
   /** The authorization of an approved grant, without an access key for a grant without one. */
   type Authorized<
     chainId extends number = number,
@@ -372,6 +411,11 @@ export declare namespace authorize {
     chainId extends number = number,
     hasAccessKey extends boolean = true,
   > = {
+    /**
+     * The claim that the code request sent, which `Claim.verify` checks a `claim_pending` poll
+     * against, for a program that polls with {@link poll}. Absent without `claim`.
+     */
+    claim: Claim.Claim | undefined
     /**
      * The secret code that {@link poll} sends, for a program that polls across processes or
      * requests, such as a server that waits for the user in later requests. Keep it as secret as a
@@ -500,7 +544,7 @@ export declare namespace fund {
     signal?: AbortSignal | undefined
   }
 
-  type ReturnType = Omit<authorize.ReturnType, 'deviceCode' | 'wait'>
+  type ReturnType = Omit<authorize.ReturnType, 'claim' | 'deviceCode' | 'wait'>
 }
 
 /**
@@ -609,7 +653,7 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
   auth: Config,
   options: request.Options,
 ): Promise<poll.ReturnType<chainId, hasAccessKey>> {
-  const { accessKey: resolved, deviceCode, signal } = options
+  const { accessKey: resolved, claim, deviceCode, signal } = options
   const body = await Api.token(answered(auth, { signal }), {
     device_code: deviceCode,
     grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
@@ -634,16 +678,30 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
     return { slowDown: body === 'slow_down', status: 'pending' }
   if ('status' in body) return body
 
+  // A claim's tokens name the claimed account, and its transaction authorized the owner key, so the
+  // authorization keeps the key authorization that the account signed before the claim.
+  if (
+    claim &&
+    body.account &&
+    body.account.toLowerCase() !== claim.account.toLowerCase()
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        'Invalid account: the response to a claim names another account than the claimed one. Start a new grant.',
+      status: 200,
+    })
   // `accessKey` decides both the type and the runtime value of the authorization.
   const read = () =>
     resolved
       ? ApiAccount.authorization<chainId>(
           {
-            account: body.account,
+            account: body.account ?? claim?.account,
             ...(body.challenge_signature
               ? { challenge_signature: body.challenge_signature }
               : {}),
-            key_authorization: body.key_authorization,
+            key_authorization:
+              body.key_authorization ?? claim?.keyAuthorization,
             tokens: Api.tokens(body),
           },
           { ...resolved, challenged: options.challenged },
@@ -676,6 +734,13 @@ declare namespace request {
     accessKey: AccessKey.resolve.ReturnType | undefined
     /** Whether the grant sent a challenge, whose signature the token response must carry. */
     challenged?: boolean | undefined
+    /** The claimed account, and the key authorization of its owner key. Absent without a claim. */
+    claim?:
+      | {
+          account: `0x${string}`
+          keyAuthorization: KeyAuthorization.Rpc
+        }
+      | undefined
     /** The device code to poll. */
     deviceCode: string
     /** Aborts the wait for the poll's response. Absent, the poll ends only with its response. */
