@@ -2,7 +2,7 @@
  * Signs the user in with a Privy identity token, through the token exchange of `/oauth2/token`.
  * @module
  */
-import { Base64, type Hex } from 'ox'
+import { Address, Base64, type Hex } from 'ox'
 import { AccountConfig, KeyAuthorization } from 'ox/tempo'
 import { type Config, RequestError } from '../Accounts.js'
 import type { WithAccount } from '../Permissions.js'
@@ -41,6 +41,8 @@ import type { User } from '../internal/User.js'
  *   instance signs in with a redirect or the dialog.
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the exchange receives no
  *   response, such as offline. Exchange the token again.
+ * @throws {Accounts.RequestError} With `unexpected` and status 0, before the wallet or the passkey
+ *   signs, when a step of the response names another account than `account`, or an unknown step.
  * @throws {Accounts.RequestError} When Tempo ID refuses the exchange, with one of these `reason`
  *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
  *   - `subject_token_invalid`: The identity token does not verify for the app, such as an expired
@@ -170,6 +172,20 @@ export async function signIn(
   const body = await (async () => {
     const { next } = first
     if (!next) return first
+    // Tempo ID returns a step only for the account that the request names, so the wallet and the
+    // passkey sign for no other account, and for no step type that the client does not know.
+    if (
+      (next.type !== 'owner_approval' && next.type !== 'wallet_signature') ||
+      !options.account ||
+      !Address.isEqual(next.account, options.account)
+    )
+      throw new RequestError({
+        code: 'server_error',
+        message:
+          'Token exchange refused: the response names a step for another account than the request. Exchange the token again.',
+        reason: 'unexpected',
+        status: 0,
+      })
     // A sign-in without an access key needs only the passkey's approval.
     const assertion =
       next.type === 'owner_approval'
