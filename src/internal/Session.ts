@@ -7032,12 +7032,23 @@ export namespace machines {
     options: authorized.Options,
   ): session {
     const { failed, held, latest } = options
-    if (failed)
-      return !session.accessKey &&
+    if (failed) {
+      const drops =
+        !session.accessKey &&
         session.account &&
         !LinkedWallet.reusable(session.account)
-        ? { ...session, account: undefined }
-        : session
+      // The same user's held session keeps its count of unlinks, so an account read that began
+      // before one of them saves no account later.
+      const count =
+        held && Session.subject(held) === Session.subject(session)
+          ? unlinks(held)
+          : 0
+      return {
+        ...session,
+        ...(drops ? { account: undefined } : {}),
+        ...(count > unlinks(session) ? { unlinks: count } : {}),
+      }
+    }
     // Another user's session, which the authorization replaces, keeps its count to itself.
     if (!latest || Session.subject(latest) !== Session.subject(session))
       return session

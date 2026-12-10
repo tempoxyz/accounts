@@ -3173,28 +3173,49 @@ describe('machines.session', () => {
       ],
     ] as const
 
-    for (const [name, response, expected] of [
-      ["a linked wallet's account", linked, { account: undefined }],
+    for (const [name, response, held, expected] of [
+      [
+        "a linked wallet's account",
+        linked,
+        { ...base, unlinks: 1 },
+        { account: undefined, unlinks: 1 },
+      ],
       [
         "a linked wallet's account with an access key",
         { ...linked, accessKey },
-        { account: linked.account },
+        { ...base, unlinks: 1 },
+        { account: linked.account, unlinks: 1 },
       ],
       [
         'an account that a passkey co-owns with a linked wallet',
         coOwned,
-        { account: coOwned.account },
+        { ...base, unlinks: 1 },
+        { account: coOwned.account, unlinks: 1 },
       ],
-      ["a passkey's account", passkey, { account: passkey.account }],
+      [
+        "a passkey's account",
+        passkey,
+        { ...base, unlinks: 1 },
+        { account: passkey.account, unlinks: 1 },
+      ],
+      [
+        "a passkey's account over another user's session",
+        passkey,
+        { ...base, unlinks: 1, user: { id: 'b' } },
+        { account: passkey.account, unlinks: undefined },
+      ],
     ] as const)
-      test(`commits the account for ${name} after a failed read of the stored session`, () => {
+      test(`commits the account and keeps the count of unlinks for ${name} after a failed read of the stored session`, () => {
         const result = machines.authorized(response as unknown as Session.Any, {
           failed: true,
-          held: { ...base, unlinks: 1 } as never,
+          held: held as never,
           latest: undefined,
         })
 
-        expect({ account: result.account }).toEqual(expected)
+        expect({
+          account: result.account,
+          unlinks: 'unlinks' in result ? result.unlinks : undefined,
+        }).toEqual(expected)
       })
 
     for (const [name, response, held, latest, expected] of cases)
