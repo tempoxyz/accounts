@@ -263,7 +263,14 @@ export async function authorize<
           // A failure after an approval keeps its error, so the caller still empties the session.
           if (error instanceof RequestError && error.signedIn) throw error
           if (signal?.aborted) throw aborted()
-          // A refusal keeps its error, also at the code's expiry.
+          // A refusal keeps its error, also at the code's expiry. An expiry after the handover names
+          // its receipt, as the wait's own expiry does.
+          if (
+            handover &&
+            error instanceof RequestError &&
+            error.code === 'expired_token'
+          )
+            throw expired(error)
           if (!transient(error)) throw error
           failure = error
           // The code expired while the poll waited, so the wait ends with `expired_token`.
@@ -287,10 +294,17 @@ export async function authorize<
       }
       if (result.slowDown) interval += 5
     }
-    // A handover that Tempo ID accepted gave the account to the user's passkey, even though the code
-    // expired before a poll returned the tokens.
-    throw new RequestError({
-      cause: failure,
+    throw expired(failure)
+  }
+
+  /**
+   * Returns the `expired_token` refusal of the wait. A handover that Tempo ID accepted gave the
+   * account to the user's passkey, even though the code expired before a poll returned the tokens,
+   * so the refusal names the account and the transaction in its message and `meta`.
+   */
+  function expired(cause: unknown) {
+    return new RequestError({
+      cause,
       code: 'expired_token',
       message: handover
         ? `Device code expired after the claim handed the account ${handover.account} to the user's passkey in transaction ${handover.transactionHash}. The grant issued no tokens. Request a new code.`
@@ -384,10 +398,14 @@ export async function authorize<
   }
 
   return {
-    claim: claimed && {
-      ...claimed.claim,
-      keyAuthorization: claimed.keyAuthorization,
-    },
+    // A copy, so a change to the returned claim leaves the permissions that `wait` checks the claim
+    // transaction against.
+    claim:
+      claimed &&
+      structuredClone({
+        ...claimed.claim,
+        keyAuthorization: claimed.keyAuthorization,
+      }),
     deviceCode: code.device_code,
     expiresIn: code.expires_in,
     interval: code.interval,

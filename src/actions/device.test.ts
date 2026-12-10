@@ -6,8 +6,7 @@
  */
 import { Base64, type Hex } from 'ox'
 import { AccountConfig, TxEnvelopeTempo } from 'ox/tempo'
-import { encodeFunctionData } from 'viem'
-import { Abis, Account, Actions, Addresses } from 'viem/tempo'
+import { Account, Actions, Addresses } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Api from '../internal/Api.js'
@@ -33,38 +32,28 @@ const auth = Accounts.from({
   url: 'http://127.0.0.1:9',
 })
 
+/**
+ * The `authorizeKey` call that Tempo ID sends for the claim of `Claim.verify`'s tests, as recorded
+ * bytes: the owner key, allowed any call without limits until 1767225600. Viem has no action that
+ * builds the call, and precompile calls are never encoded here.
+ */
+const authorizeKey =
+  '0x980a6025000000000000000000000000d73a9a3aacee8df5151f80a5f1d2bf5500191d8e00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000060000000000000000000000000000000000000000000000000000000006955b900000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a0000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000c000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000' as const
+
 /** Returns the transaction of `claim`, as Tempo ID builds it, and the digest that the owner key signs. */
 function transaction(
   claim: Claim.Claim,
   options: {
+    authorization?: Hex.Hex | undefined
     calls?: ((calls: readonly Call[]) => readonly Call[]) | undefined
     digest?: Hex.Hex | undefined
     envelope?: Partial<TxEnvelopeTempo.TxEnvelopeTempo> | undefined
   } = {},
 ) {
-  const { accessKey } = claim
   const config = AccountConfig.from(claim.config)
   const calls: Call[] = [
     {
-      data: encodeFunctionData({
-        abi: Abis.accountKeychain,
-        functionName: 'authorizeKey',
-        args: [
-          accessKey.address,
-          0,
-          {
-            allowAnyCalls: !accessKey.scopes,
-            allowedCalls: allowedCalls(accessKey.scopes ?? []),
-            enforceLimits: !!accessKey.limits,
-            expiry: BigInt(accessKey.expiry),
-            limits: (accessKey.limits ?? []).map((limit) => ({
-              amount: BigInt(limit.limit),
-              period: BigInt(limit.period ?? 0),
-              token: limit.token,
-            })),
-          },
-        ],
-      }),
+      data: options.authorization ?? authorizeKey,
       to: Addresses.accountKeychain,
     },
     Actions.accounts.updateConfig.call({
@@ -92,20 +81,6 @@ function transaction(
     digest: options.digest ?? digest,
     transaction: TxEnvelopeTempo.serialize(envelope),
   }
-}
-
-/** Returns the calls that `scopes` allow, grouped by target, as the keychain takes them. */
-function allowedCalls(scopes: NonNullable<Claim.AccessKey['scopes']>) {
-  const targets = [...new Set(scopes.map((scope) => scope.address))]
-  return targets.map((target) => ({
-    selectorRules: scopes
-      .filter((scope) => scope.address === target)
-      .map((scope) => ({
-        recipients: [...(scope.recipients ?? [])],
-        selector: scope.selector as Hex.Hex,
-      })),
-    target,
-  }))
 }
 
 type Call = { data: Hex.Hex; to: Hex.Hex; value?: bigint | undefined }
@@ -329,9 +304,11 @@ describe('Claim.verify', () => {
     expect(
       await refusals(
         [
-          transaction({
-            ...claim,
-            accessKey: { ...claim.accessKey, address: passkey },
+          transaction(claim, {
+            authorization: authorizeKey.replace(
+              owner.address.slice(2).toLowerCase(),
+              passkey.slice(2),
+            ) as Hex.Hex,
           }),
           transaction(claim, {
             calls: (calls) => calls.map((call) => ({ ...call, value: 1n })),
