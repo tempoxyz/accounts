@@ -26,21 +26,22 @@
  * | `send <to> <amount>` | Sends OUSD with the session's access key                                   |
  * | `whoami`             | Prints the session                                                         |
  *
- * | Flag               | Effect                                                                       |
- * | ------------------ | ---------------------------------------------------------------------------- |
- * | `--abort`          | Aborts the sign-in at the first line of the input, before the sign-out       |
- * | `--challenge`      | A message that the sign-in signs                                             |
- * | `--device`         | The name of the sign-in's access key. Defaults to the hostname               |
- * | `--expiry`         | The expiry of each access key, such as `15s`. Defaults to `1d`               |
- * | `--funding`        | The amount that the sign-in needs in the account, as JSON                    |
- * | `--hooks`          | Prints a line at each `afterSignOut` of an instance of the program           |
- * | `--limit`          | The OUSD that each access key may send. Defaults to `100`                    |
- * | `--max`            | The most that a charge of `mcp` or `pay` may cost, in OUSD. Defaults to none |
- * | `--no-access-key`  | The sign-in requests no access key                                           |
- * | `--polls`          | Prints a line for each poll of the sign-in                                   |
- * | `--resource`       | The registered resource that the sign-in's tokens are for                    |
- * | `--sign-out`       | Signs out at the first line of the input, while the sign-in waits            |
- * | `--sign-out-other` | Signs out in a second instance, which reads the file, as `--sign-out` does   |
+ * | Flag                | Effect                                                                       |
+ * | ------------------- | ---------------------------------------------------------------------------- |
+ * | `--abort`           | Aborts the sign-in at the first line of the input, before the sign-out       |
+ * | `--challenge`       | A message that the sign-in signs                                             |
+ * | `--device`          | The name of the sign-in's access key. Defaults to the hostname               |
+ * | `--expiry`          | The expiry of each access key, such as `15s`. Defaults to `1d`               |
+ * | `--funding`         | The amount that the sign-in needs in the account, as JSON                    |
+ * | `--hooks`           | Prints a line at each `afterSignOut` of an instance of the program           |
+ * | `--instance-device` | The plugin's `device`, which names each access key of the instance           |
+ * | `--limit`           | The OUSD that each access key may send. Defaults to `100`                    |
+ * | `--max`             | The most that a charge of `mcp` or `pay` may cost, in OUSD. Defaults to none |
+ * | `--no-access-key`   | The sign-in requests no access key                                           |
+ * | `--polls`           | Prints a line for each poll of the sign-in                                   |
+ * | `--resource`        | The registered resource that the sign-in's tokens are for                    |
+ * | `--sign-out`        | Signs out at the first line of the input, while the sign-in waits            |
+ * | `--sign-out-other`  | Signs out in a second instance, which reads the file, as `--sign-out` does   |
  *
  * ```sh
  * node --import tsx index.ts login
@@ -316,7 +317,7 @@ function create(flags: Flags, label = 'login') {
         }
       : {}),
     plugins: [
-      device({ onCode: prompt }),
+      device({ device: flags['instance-device'], onCode: prompt }),
       ...(flags.hooks
         ? [
             Plugin.from({
@@ -416,6 +417,7 @@ function parse() {
       expiry: { default: '1d', type: 'string' },
       funding: { type: 'string' },
       hooks: { type: 'boolean' },
+      'instance-device': { type: 'string' },
       limit: { default: '100', type: 'string' },
       max: { type: 'string' },
       'no-access-key': { type: 'boolean' },
