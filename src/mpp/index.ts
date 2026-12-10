@@ -540,14 +540,18 @@ export function mpp(options: mpp.Options = {}) {
             const request = input instanceof Request ? input : undefined
             // An `init` with headers or a body replaces those of the request, so only a request
             // without them goes again.
-            const copy =
+            let copy =
               request && resends.has(request) && !init?.body && !init?.headers
                 ? (request.clone() as Request)
                 : undefined
-            const response = await unwrap(fetch ?? globalThis.fetch)(
-              input,
-              init,
-            )
+            // The clone of whatwg-fetch, React Native's `Request`, reads the body of the request when
+            // it is empty, so the copy goes out instead, and goes out once.
+            let sent: RequestInfo | URL = input
+            if (copy && request!.bodyUsed) {
+              sent = copy
+              copy = undefined
+            }
+            const response = await unwrap(fetch ?? globalThis.fetch)(sent, init)
             const headers = new Headers(init?.headers ?? request?.headers)
             const next = response.headers.get('dpop-nonce')
             if (!next || !proves(headers)) return response

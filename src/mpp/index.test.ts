@@ -16,6 +16,7 @@ import type * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import type * as Stream from 'node:stream'
+import * as Polyfill from 'whatwg-fetch'
 import { Address, Base64, Bytes, Hash, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -4036,6 +4037,44 @@ describe('mpp', () => {
           "nonce-1",
         ],
         "status": 200,
+      }
+    `)
+  })
+
+  test('sends a POST with an empty body to an origin of `identity.scope` with the `Request` of React Native, whose clone reads the body of an empty one', async () => {
+    const { dpop, store } = await dpopSession()
+    vi.stubGlobal('Headers', Polyfill.Headers)
+    vi.stubGlobal('Request', Polyfill.Request)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    const requests: string[] = []
+    const accounts = instance({
+      dpop,
+      // React Native's fetch reads the request again, as whatwg-fetch does, and refuses a read one.
+      fetch: (input, init) => {
+        const request = new Polyfill.Request(input, init)
+        requests.push(
+          `${request.method} ${request.headers.get('authorization')?.split(' ')[0]}`,
+        )
+        return Promise.resolve(Response.json({ ok: true }))
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const response = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes', { body: '', method: 'POST' })
+      .then((response) => response.status)
+      .catch((error: unknown) => error)
+
+    expect({ requests, response }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST DPoP",
+        ],
+        "response": 200,
       }
     `)
   })
