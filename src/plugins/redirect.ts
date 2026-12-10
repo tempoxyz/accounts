@@ -103,13 +103,16 @@ export function redirect(options: redirect.Options = {}) {
   // call receives none. An instance's configuration keys it, so instances that share the plugin keep
   // their own.
   const completing = new WeakMap<Plugin.Context['config'], Promise<void>>()
-  // The pending sign-in with `open` of each instance, and its parameters, which a sign-in of the same
-  // parameters joins.
+  // The pending sign-in with `open` of each instance, which a sign-in of the same parameters, chain
+  // and count of sign-outs joins. It keeps a snapshot of the parameters, so a later change of the
+  // caller's object never matches the pending one.
   const signingIn = new WeakMap<
     Plugin.Context['config'],
     {
-      parameters: redirect.signIn.Parameters
+      chainId: number
+      parameters: Record<string, unknown>
       promise: Promise<Session.GuestSession | Session.Session | undefined>
+      signOuts: number
     }
   >()
   // The flag of each instance that signed out since its last sign-in through `open`, so a sign-in that
@@ -278,7 +281,9 @@ export function redirect(options: redirect.Options = {}) {
          * redeems the callback, sets the instance's session, and returns it. It returns `undefined`
          * when `open` resolves with no URL, such as for a dismissed browser. The session holds no
          * Tempo Account. A sign-in with `open` that starts while another of the same parameters is
-         * pending, such as at a double tap, joins it, so the browser opens once.
+         * pending, such as at a double tap, joins it, so the browser opens once. One after a
+         * sign-out or a `switchChain` joins none, nor does one with other parameters, such as a
+         * new `challenge`.
          *
          * With `guest: true`, the request adds `guest=offer`. A return with `guest=1`, after the
          * user selects "Continue as guest", sets a guest session in place of a redemption: with
@@ -397,18 +402,35 @@ export function redirect(options: redirect.Options = {}) {
           // The system browser shows one sign-in at a time, and `expo-web-browser` rejects a second
           // one while the first shows. So a sign-in with `open` of the same parameters that starts
           // while another of the instance is pending, such as at a double tap, joins it.
-          const joined = open ? signingIn.get(context.config) : undefined
-          if (joined && sameParameters(joined.parameters, parameters))
+          // A sign-out or a `switchChain` since the pending one started needs a sign-in of its own,
+          // with `prompt=login` or on the new chain.
+          const snapshot = open ? snapshotOf(parameters) : undefined
+          const chainId = context.config.chainId
+          const signOuts_ = signOuts.get(context.config) ?? 0
+          const joined = signingIn.get(context.config)
+          if (
+            snapshot &&
+            joined &&
+            joined.chainId === chainId &&
+            joined.signOuts === signOuts_ &&
+            sameSnapshots(joined.parameters, snapshot)
+          )
             return joined.promise
           const promise = signIn_(parameters)
-          if (!open) return promise
-          const entry = { parameters, promise }
+          if (!snapshot) return promise
+          const entry = {
+            chainId,
+            parameters: snapshot,
+            promise,
+            signOuts: signOuts_,
+          }
           signingIn.set(context.config, entry)
           const release = () => {
             if (signingIn.get(context.config) === entry)
               signingIn.delete(context.config)
           }
-          promise.then(release, release)
+          // The cleanup only drops the entry. The caller gets `promise` and handles its rejection.
+          void promise.then(release, release)
           return promise
         },
       }
@@ -907,21 +929,24 @@ const silentInterval = 60 * 60 * 1000
 const silentRetryInterval = 60 * 1000
 
 /**
- * Returns whether two sign-ins name the same parameters: equal values, and the same function of an
- * `accessKey` that returns it.
+ * Returns a snapshot of a sign-in's parameters, which a later change of the object leaves as it is:
+ * each own value as JSON, and a function, such as of an `accessKey`, as itself. Returns
+ * `undefined`, so the sign-in joins none, for an object other than a plain one, whose values
+ * may come from its prototype.
  */
-function sameParameters(
-  a: redirect.signIn.Parameters,
-  b: redirect.signIn.Parameters,
-) {
+function snapshotOf(parameters: redirect.signIn.Parameters) {
+  const prototype = Object.getPrototypeOf(parameters)
+  if (prototype !== Object.prototype && prototype !== null) return undefined
+  const snapshot: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(parameters))
+    snapshot[key] = typeof value === 'function' ? value : Json.stringify(value)
+  return snapshot
+}
+
+/** Returns whether two snapshots of sign-in parameters are the same. */
+function sameSnapshots(a: Record<string, unknown>, b: Record<string, unknown>) {
   const keys = new Set([...Object.keys(a), ...Object.keys(b)])
-  for (const key of keys) {
-    const x = (a as Record<string, unknown>)[key]
-    const y = (b as Record<string, unknown>)[key]
-    if (x === y) continue
-    if (typeof x === 'function' || typeof y === 'function') return false
-    if (Json.stringify(x) !== Json.stringify(y)) return false
-  }
+  for (const key of keys) if (a[key] !== b[key]) return false
   return true
 }
 

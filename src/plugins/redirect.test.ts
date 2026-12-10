@@ -220,23 +220,22 @@ describe('redirect', () => {
   })
 
   test('joins a second sign-in that starts while open shows the first, such as a double tap, so the system browser opens once', async () => {
-    let shown = 0
+    const dismissed = Promise.withResolvers<undefined>()
     let opens = 0
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'example-mobile',
       plugins: [
         redirect({
-          async open() {
+          open() {
             opens++
             // The system browser shows one sign-in at a time: `expo-web-browser` rejects a second
             // one while the first shows.
-            if (shown > 0)
-              throw new Error('Another web browser is already open')
-            shown++
-            await new Promise((resolve) => setTimeout(resolve, 10))
-            shown--
-            return undefined
+            if (opens > 1)
+              return Promise.reject(
+                new Error('Another web browser is already open'),
+              )
+            return dismissed.promise
           },
         }),
       ],
@@ -245,14 +244,67 @@ describe('redirect', () => {
       url: 'http://127.0.0.1:9',
     })
 
-    const results = await Promise.allSettled([
+    const settled = Promise.allSettled([
       accounts.redirect.signIn(),
       accounts.redirect.signIn(),
     ])
+    await expect.poll(() => opens).toBe(1)
+    dismissed.resolve(undefined)
+    const results = await settled
 
     expect({ opens, results }).toMatchInlineSnapshot(`
       {
         "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own, with prompt=login, for a sign-in after a sign-out while open shows an earlier one', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            if (prompts.length > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => prompts.length).toBe(1)
+    await accounts.signOut()
+    const second = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => prompts.length).toBe(2)
+    dismissed.resolve(undefined)
+
+    expect({
+      prompts,
+      results: await Promise.allSettled([first, second]),
+    }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          null,
+          "login",
+        ],
         "results": [
           {
             "status": "fulfilled",
