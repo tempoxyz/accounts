@@ -26,6 +26,18 @@ const lock = Lock.create()
 const connect = Broadcast.create()
 
 /**
+ * Returns the key in the secure store of a store's key. The secure store holds strings under keys
+ * of letters, digits, `.`, `-`, and `_`, so the store encodes the others. The encoding escapes `_`
+ * too, so two keys never share one.
+ */
+export function encode(key: string): string {
+  return key.replace(
+    /[^A-Za-z0-9.-]/g,
+    (character) => `_${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  )
+}
+
+/**
  * Returns a store on the device's secure store, with its keys encoded to the characters that it
  * accepts, and each value as ox's `Json`, which keeps a `bigint`. The store is `json` and `private`,
  * since only the app reads the secure store, so it keeps private keys as JSON. Every store that this function
@@ -51,14 +63,6 @@ const connect = Broadcast.create()
  * ```
  */
 export function create(secureStore: create.SecureStore): Store.Store {
-  // The secure store holds strings under keys of letters, digits, `.`, `-`, and `_`, so the store
-  // encodes both. The key's encoding escapes `_` too, so two keys never share one.
-  const encode = (key: string) =>
-    key.replace(
-      /[^A-Za-z0-9.-]/g,
-      (character) =>
-        `_${character.charCodeAt(0).toString(16).padStart(4, '0')}`,
-    )
   return Store.from({
     // An engine without `WeakRef`, such as JavaScriptCore on Android, holds no listener, so its
     // instances read sign-outs from the store instead.
