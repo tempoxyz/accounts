@@ -47,7 +47,8 @@ import type { User } from '../internal/User.js'
  *   response, such as offline. Exchange the token again.
  * @throws {Accounts.RequestError} With `unexpected` and status 0, before the wallet or the passkey
  *   signs, when a step of the response names another account than `account`, or an unknown step,
- *   or when an upgrade's transaction does more than upgrade the wallet's own account.
+ *   or when an upgrade's transaction does more than a sponsored upgrade of the wallet's own
+ *   account, or for an upgrade after `skipUpgrade`.
  * @throws {Accounts.RequestError} When Tempo ID refuses the exchange, with one of these `reason`
  *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
  *   - `subject_token_invalid`: The identity token does not verify for the app, such as an expired
@@ -207,15 +208,16 @@ export async function signIn(
       next.type === 'wallet_upgrade'
         ? await (async () => {
             const WalletUpgrade = await import('../internal/WalletUpgrade.js')
+            // A sign-in that skips the upgrade signs none, whatever the response asks.
             const hash =
-              wallet && sign
+              wallet && sign && !options.skipUpgrade
                 ? WalletUpgrade.digest(next, { wallet: wallet.address })
                 : undefined
             if (!hash || !sign)
               throw new RequestError({
                 code: 'server_error',
                 message:
-                  "Token exchange refused: the response's upgrade does more than upgrade the wallet's own account. Exchange the token again.",
+                  "Token exchange refused: the response asks for an upgrade that the sign-in skips, or one that does more than a sponsored upgrade of the wallet's own account. Exchange the token again.",
                 reason: 'unexpected',
                 status: 0,
               })

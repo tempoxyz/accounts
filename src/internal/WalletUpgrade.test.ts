@@ -25,6 +25,8 @@ function step(
   const envelope = TxEnvelopeTempo.from({
     calls: options.calls ?? [upgrade(wallet)],
     chainId,
+    // A fee payer sponsors the upgrade, so the wallet pays no fee.
+    feePayerSignature: null,
     gas: 100_000n,
     maxFeePerGas: 1n,
     maxPriorityFeePerGas: 1n,
@@ -80,6 +82,17 @@ describe('digest', () => {
       step({ calls: [{ ...upgrade(wallet), value: 1n }] }),
     ],
     ['another chain than the step names', step({ chainId: 1 })],
+    [
+      'a transaction that no fee payer sponsors, whose fees the wallet pays',
+      step({
+        fields: {
+          feePayerSignature: undefined,
+          gas: 10_000_000n,
+          maxFeePerGas: 10n ** 18n,
+          maxPriorityFeePerGas: 10n ** 18n,
+        },
+      }),
+    ],
     [
       'a challenge that is not the transaction digest',
       step({ challenge: `0x${'11'.repeat(32)}` }),

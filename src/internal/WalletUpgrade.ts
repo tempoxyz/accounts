@@ -11,7 +11,7 @@ import { Actions } from 'viem/tempo'
  * Returns the digest that `options.wallet` signs for `step`, or `undefined` if the step's
  * transaction does anything else than upgrade the wallet's own account in place, with the wallet
  * as its only owner, on the step's chain. The transaction registers no access key and authorizes no
- * delegation, and its signing digest is the step's `challenge`.
+ * delegation, a fee payer sponsors it, and its signing digest is the step's `challenge`.
  *
  * @example
  * ```ts
@@ -49,6 +49,9 @@ export function digest(
   if ((call.value ?? 0n) !== 0n) return undefined
   if (envelope.keyAuthorization) return undefined
   if ((envelope.authorizationList?.length ?? 0) > 0) return undefined
+  // A fee payer pays the upgrade's fees, so the wallet signs no gas, fee, or fee token of Tempo
+  // ID's choice. The signature commits to the fee payer's marker, so no relay can drop it.
+  if (envelope.feePayerSignature !== null) return undefined
   if (!Hex.validate(step.chainId)) return undefined
   if (BigInt(envelope.chainId) !== Hex.toBigInt(step.chainId)) return undefined
 
