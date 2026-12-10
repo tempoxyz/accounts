@@ -648,24 +648,9 @@ export function create(options: create.Options): create.ReturnType {
   let latest: Promise<string | undefined> | undefined
   // The page that the latest sign-out's sign-in page returns to.
   let latestReturnTo: string | undefined
-  // The run of the last sign-out that started, which the next one follows. Unlike `latest`, a
-  // sign-out's start or mark leaves it, so a call that they make still follows the run before.
-  let tail: Promise<string | undefined> | undefined
-  // The tail's logout without its mark, while that mark's write runs. The next sign-out follows
-  // this in its place, since that write can wait for the next sign-out, such as in the store.
-  let tailEnding: Promise<unknown> | undefined
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
-  // The order of the mark writes and clears that started, so a write that ends after a later clear,
-  // such as a sign-out's after a sign-in, deletes its mark again, unless a later mark started since.
-  // A clear waits for no write, which the store can hold until a sign-in that the clear is part of.
-  let markOrder = 0
-  // The order of the latest clear of the mark, and of the latest mark write.
-  let clearedAt = 0
-  let markedAt = 0
-  // The write of the ID of the latest signed-out mark, which the caller of a sign-out waits for.
-  let identifying: Promise<unknown> | undefined
   // The sign-ins in progress, by the check of whether a sign-out overtook each. Another context's
   // sign-out that overtakes one runs the hooks also where the instance holds no session, so a plugin
   // ends its sign-in, such as the polls of a device grant.
@@ -2035,115 +2020,17 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Writes the signed-out mark to the store, or deletes it with the mark of any logout in progress,
    * such as at a sign-in. The caller sets the instance's own copy at once, before the write. A
-   * failed write fails nothing. The mark holds `true`, which every released version reads, and its
-   * ID sits under a key of its own, so the undo of a late write deletes no mark that another context
-   * wrote after it, such as another tab's sign-out.
+   * failed write fails nothing.
    */
-  async function mark(
-    value: boolean,
-    options: {
-      /** Resolves whether the sign-out ends a stored session. */
-      ends?: Promise<boolean> | undefined
-    } = {},
-  ) {
+  async function mark(value: boolean) {
     const key = `${name}:signed-out`
-    const owner = `${name}:signed-out:id`
-    if (value) {
-      // React Native's shim provides `getRandomValues` only, which `Bytes.random` needs, not
-      // `randomUUID`.
-      const id = Bytes.toHex(Bytes.random(16))
-      const order = ++markOrder
-      // The mark starts in the same tick as the sign-out, so a sign-out that the store starts during
-      // the write finds no run to join, since the run waits for the write.
-      const flag = (async () => store?.setItem(key, true))().catch(
+    await Promise.all([
+      (async () =>
+        value ? store?.setItem(key, true) : store?.removeItem(key))().catch(
         () => undefined,
-      )
-      // A mark that a clear followed during its write is obsolete, so its ID replaces no ID of
-      // another context, such as another tab's sign-out during the write, and its undo then keeps
-      // that mark. Any other mark replaces the stored ID, so the undo of an obsolete mark that runs
-      // meanwhile deletes no newer mark. Each mark writes an ID of its own, so the undo of an
-      // earlier mark never matches a later one. The run never waits for the ID, so a sign-out that
-      // the store starts meanwhile can join the run.
-      // An instance without a session that ends no stored session either, such as a CLI's logout
-      // run again, keeps a stored ID as it is, so the second sign-out changes nothing.
-      const sessionless = !actor || !context().session
-      const identify = (async () => {
-        await flag
-        const idle = sessionless && options.ends && !(await options.ends)
-        if (idle || clearedAt > order) {
-          const held = await (async () => store?.getItem(owner))().catch(
-            () => undefined,
-          )
-          if (held !== undefined) return
-        }
-        await store?.setItem(owner, id)
-      })().catch(() => undefined)
-      identifying = identify
-      return trackMark(
-        flag,
-        (later) =>
-          (async () => {
-            // A mark without this ID is another context's, or its ID failed to land, so it stays.
-            const owned = async () => (await store?.getItem(owner)) === id
-            if (!(await owned())) return
-            // A sign-in of this instance that cleared the mark saves its session after its clear, so
-            // the stored session reads empty only once that save ended. A failed read tells nothing,
-            // so the mark goes, as after the instance's own sign-in.
-            await flushed()
-            let failed = false
-            const stored = await read({
-              onError: () => {
-                failed = true
-              },
-            })
-            if (stored === undefined && !failed) return
-            // A later sign-out of this instance that started during the reads keeps its mark, and so
-            // does a sign-out of another context, which replaced the ID meanwhile.
-            if (later()) return
-            if (!(await owned())) return
-            await remove()
-          })().catch(() => undefined),
-        identify,
-        order,
-      )
-    }
-    clearedAt = ++markOrder
-    await Promise.all([remove(), unmark()])
-
-    /**
-     * Deletes the mark and its ID at once, the ID first, so a sign-out that writes its mark during
-     * the clear keeps it. A failed delete of the ID still deletes the mark.
-     */
-    function remove() {
-      return Promise.all(
-        [owner, key].map((entry) =>
-          (async () => store?.removeItem(entry))().catch(() => undefined),
-        ),
-      )
-    }
-  }
-
-  /**
-   * Waits for the write of a mark. A clear that started during the write, such as a sign-in's, ran
-   * before the write ended, so `undo` then deletes the mark again, unless a later mark started
-   * since, such as a later sign-out's, once `rest` ends too. A failed undo fails nothing.
-   */
-  async function trackMark(
-    write: Promise<unknown>,
-    undo: (later: () => boolean) => Promise<unknown>,
-    rest: Promise<unknown> = Promise.resolve(),
-    order = ++markOrder,
-  ) {
-    markedAt = order
-    await write
-    // The undo runs beside the sign-out, which never waits for it or for `rest`, the writes that
-    // follow the mark. The undo waits for a sign-in's session write, and a store can hold that write
-    // until the sign-out ends.
-    void (async () => {
-      await rest
-      if (clearedAt > order && markedAt < clearedAt)
-        await undo(() => markedAt > clearedAt)
-    })()
+      ),
+      value ? undefined : unmark(),
+    ])
   }
 
   /**
@@ -2152,17 +2039,14 @@ export function create(options: create.Options): create.ReturnType {
    * mark, since the logout ends the Tempo ID session. A failed write fails nothing.
    */
   async function markLogout(id: string) {
-    await trackMark(
-      Promise.all([
-        (async () => store?.setItem(`${name}:signed-out:logout`, id))().catch(
-          () => undefined,
-        ),
-        (async () => store?.removeItem(`${name}:signed-out`))().catch(
-          () => undefined,
-        ),
-      ]),
-      () => unmark(id),
-    )
+    await Promise.all([
+      (async () => store?.setItem(`${name}:signed-out:logout`, id))().catch(
+        () => undefined,
+      ),
+      (async () => store?.removeItem(`${name}:signed-out`))().catch(
+        () => undefined,
+      ),
+    ])
   }
 
   /**
@@ -3403,84 +3287,43 @@ export function create(options: create.Options): create.ReturnType {
       // shares one that keeps it.
       // The machine's `joins` guard decides whether the call joins.
       const everywhere = options.everywhere === true
-      // The call reads its options once, so a caller that changes them later changes neither the
-      // logout nor the calls that join it.
-      const { returnTo, revoked } = options
-      // A call joins a run that it can return. Without one, it joins only during a sign-out's start
-      // or mark, and otherwise runs a sign-out of its own, such as after a sign-out that the store
-      // started during another's mark ended while that other still runs.
       if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
         actor.send({ everywhere, type: 'signOut.join' })
-        // A call that the sign-out's start or mark makes, such as from a listener or the store,
-        // finds no run yet, also when an earlier run still finishes. It waits for none, since the
-        // run waits for the mark's write, which can wait for the call.
+        // A call during `signOut.start`, such as from a listener, finds no run yet, so it gets no page.
         if (!latest) return Promise.resolve(undefined)
         // The sign-in page returns to the run's own `returnTo`, so a call with another one gets no page.
-        if (returnTo === latestReturnTo) return latest
+        if (options.returnTo === latestReturnTo) return latest
         return latest.then(() => undefined)
       }
+      const previous = latest
+      latest = undefined
+      latestReturnTo = undefined
+      // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
+      if (actor) actor.send({ everywhere, type: 'signOut.start' })
+      else markedLocal = !everywhere
       // The store holds a mark during a logout too, since the Tempo ID session lasts until the
       // logout's answer. A reload before it, such as of the page, then authorizes nothing. The
       // logout's mark holds its ID under a key of its own, so its answer deletes no mark that
       // another context wrote since. React Native's shim provides `getRandomValues` only, which
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
-      const before = tail
-      // A run whose mark's write still runs can wait for this call, such as in the store, so this run
-      // follows that run's logout only.
-      const previous = tailEnding ?? tail
-      // A call during this run's start or mark joins no earlier run, whose sign-in page belongs
-      // to a session that this run ends no longer.
-      latest = undefined
-      latestReturnTo = undefined
-      // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
-      if (actor) actor.send({ everywhere, type: 'signOut.start' })
-      else markedLocal = !everywhere
-      // Resolves whether the sign-out ends a stored session, once it read the session. A failed run
-      // ends none.
-      let found: ((ends: boolean) => void) | undefined
-      const ends = new Promise<boolean>((resolve) => {
-        found = resolve
-      })
-      const marked = logout ? markLogout(logout) : mark(true, { ends })
-      // The caller waits for the ID of the mark too, such as a CLI before it exits. A call that joins
-      // the run waits for no ID, since the store can wait for that call during the write of the ID.
-      let identified = logout ? undefined : identifying
-      // A sign-out that the start or mark started, such as from the store, follows the run before
-      // this one, and this run follows it too. Neither waits for the other's mark. That sign-out
-      // stays the one that a later call joins.
-      const reentrant = tail === before ? undefined : tail
-      // This run follows that sign-out's ending, not its cleanup, which the store can hold until a
-      // later sign-out that follows this run.
-      const reentrantEnding = reentrant ? tailEnding : undefined
-      // The promise that a call joining this run gets.
-      let handle: Promise<string | undefined> | undefined
-      // The run resolves with the sign-in page, so a call that joins it, such as a second click
-      // of a sign-out button, leaves for the same page.
-      let signInUrl: string | undefined
-      const ending = (async () => {
-        await Promise.all([
-          previous?.catch(() => undefined),
-          reentrantEnding?.catch(() => undefined),
-        ])
-        await end({
-          everywhere,
-          latest: () => latest === handle,
-          logout,
-          onRead: (session) => found?.(!!session),
-          onSignInUrl: (url) => {
-            signInUrl = url
-          },
-          returnTo,
-          revoked,
-        })
-      })().finally(() => found?.(false))
+      const marked = logout ? markLogout(logout) : mark(true)
       const run: Promise<string | undefined> = (async () => {
+        await previous?.catch(() => undefined)
+        // The run resolves with the sign-in page, so a call that joins it, such as a second click
+        // of a sign-out button, leaves for the same page.
+        let signInUrl: string | undefined
         await Promise.all([
-          ending,
-          marked.finally(() => {
-            if (tail === run) tailEnding = undefined
+          end({
+            everywhere,
+            logout,
+            onSignInUrl: (url) => {
+              signInUrl = url
+            },
+            returnTo: options.returnTo,
+            revoked: options.revoked,
           }),
+          marked,
         ]).catch(async (error: unknown) => {
           // A sign-out with `everywhere` that rejects, such as for a logout without a response, can
           // leave the browser's Tempo ID session, so the mark applies as without `everywhere`. The
@@ -3488,11 +3331,7 @@ export function create(options: create.Options): create.ReturnType {
           if (everywhere) {
             if (actor) actor.send({ type: 'signOut.reject' })
             else markedLocal = true
-            if (!actor || context().marked) {
-              const marked = mark(true)
-              identified = identifying
-              await marked
-            }
+            if (!actor || context().marked) await mark(true)
           }
           throw error
         })
@@ -3500,40 +3339,16 @@ export function create(options: create.Options): create.ReturnType {
         // `everywhere` set the instance's own since. A reload during the logout drops this step,
         // so its mark stays until the next sign-in, since no context knows whether the logout ended
         // the Tempo ID session.
-        // The logout's outcome holds from here, so a call that joins during the mark's cleanup, such
-        // as from the store, gets it without waiting for the cleanup, which can wait for the call.
-        if (latest === handle) latest = handle = Promise.resolve(signInUrl)
         if (logout && !holdsMark()) await unmark(logout)
         return signInUrl
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.
-        actor?.send({
-          everywhere,
-          latest: latest === handle,
-          type: 'signOut.finish',
-        })
-        if (latest === handle) latest = undefined
-        if (tail === run) tail = tailEnding = undefined
+        actor?.send({ everywhere, type: 'signOut.finish' })
+        if (latest === run) latest = undefined
       })
-      handle = run
-      // A sign-out that the start or mark started began after this one, so a call joins it, as the
-      // machine's `joins` guard decides from the latest run.
-      if (!reentrant) {
-        latest = run
-        latestReturnTo = returnTo
-      }
-      tail = run
-      tailEnding = ending
-      return run.then(
-        async (url) => {
-          await identified
-          return url
-        },
-        async (error: unknown) => {
-          await identified
-          throw error
-        },
-      )
+      latest = run
+      latestReturnTo = options.returnTo
+      return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },
     subscribe(listener) {
@@ -3576,10 +3391,6 @@ export function create(options: create.Options): create.ReturnType {
   /** Ends the session: at once in this instance, then at Tempo ID under the refresh lock. */
   async function end(options: {
     everywhere: boolean
-    /** Returns whether the run is the latest, which a call joins, as it empties the session. */
-    latest?: (() => boolean) | undefined
-    /** Receives the session that the sign-out ends, or none, once it read the store. */
-    onRead?: ((session: Session.Any | undefined) => void) | undefined
     /** The ID of the logout of a sign-out with `everywhere`, which its messages name. */
     logout?: string | undefined
     onSignInUrl?: ((url: string) => void) | undefined
@@ -3617,7 +3428,6 @@ export function create(options: create.Options): create.ReturnType {
     // sign-out ends the session that it empties.
     const local = actor ? context().session : undefined
     if (unread) before = local
-    options.onRead?.(before)
     // After a failed write, the store can hold an earlier copy of the session, or none, such as after
     // a sign-in whose save the store refused. The instance then holds the latest tokens.
     // Only the session that the failed write held counts, not one that the instance adopted since.
@@ -3629,11 +3439,7 @@ export function create(options: create.Options): create.ReturnType {
     // The time before the logout, which the message of its end names, as the sign-out's own does.
     const at = Date.now()
     // The session empties at once, also while a refresh in another tab holds the lock.
-    actor?.send({
-      latest: options.latest?.(),
-      logout: options.logout,
-      type: 'signOut',
-    })
+    actor?.send({ logout: options.logout, type: 'signOut' })
     const ownSignIns = actor ? context().signIns : 0
     const deferredRotated =
       deferredSuccessors.size > 0 ? new Set(rotated.keys()) : undefined
@@ -4976,17 +4782,10 @@ export namespace machines {
        * change followed.
        */
       advance: assign((args) => {
-        assertEvent(args.event, 'signOut')
         const { signingOut } = args.context
         if (!signingOut || signingOut.pending < 1) return {}
         return {
-          signingOut: {
-            ...signingOut,
-            // The latest run, which a call joins, emptied the session, also while an earlier run
-            // still waits for it, such as one whose mark started it.
-            ...(args.event.latest ? { emptied: true } : {}),
-            pending: signingOut.pending - 1,
-          },
+          signingOut: { ...signingOut, pending: signingOut.pending - 1 },
         }
       }),
       /** Counts a sign-out that shares the one in progress. It ends the expired session too. */
@@ -5011,9 +4810,6 @@ export namespace machines {
             signingOut && runs > 0
               ? {
                   ...signingOut,
-                  // A call joins no run that ended, such as a sign-out that the store started during
-                  // another's mark, which stays the latest while that other still runs.
-                  joinable: signingOut.joinable && !args.event.latest,
                   pending: Math.min(signingOut.pending, runs),
                   runs,
                 }
@@ -5152,11 +4948,8 @@ export namespace machines {
               }
             : logouts,
           marked: !everywhere,
-          // A call joins the run from its start, such as from its mark. No run ends during the start
-          // or mark, which the runner sends at once.
           signingOut: {
             everywhere,
-            joinable: true,
             pending: (signingOut?.pending ?? 0) + 1,
             runs: (signingOut?.runs ?? 0) + 1,
           },
@@ -5224,13 +5017,7 @@ export namespace machines {
         assertEvent(args.event, 'signOut.join')
         const { signedOut, signingOut, version } = args.context
         if (!signingOut) return false
-        // A call joins only a run that it can return.
-        if (!signingOut.joinable) return false
-        if (
-          (signingOut.pending === 0 || signingOut.emptied) &&
-          signedOut !== version
-        )
-          return false
+        if (signingOut.pending === 0 && signedOut !== version) return false
         return signingOut.everywhere || !args.event.everywhere
       },
       /**
@@ -5517,19 +5304,8 @@ export namespace machines {
        */
       signingOut:
         | {
-            /**
-             * Whether the latest run emptied the session. A call then joins it only while no change
-             * followed, also while an earlier run that waits for it has not emptied the session yet.
-             */
-            emptied?: boolean | undefined
             /** Whether the latest run ends the Tempo ID session too. */
             everywhere: boolean
-            /**
-             * Whether a call joins a run in progress. A sign-out that the store started during
-             * another's mark stays the latest, so a call joins none after it ends while that other
-             * still runs, and runs a sign-out of its own.
-             */
-            joinable: boolean
             /** The number of runs that have not emptied the session yet. */
             pending: number
             /** The number of runs in progress. Each run follows the one before it. */
@@ -5719,8 +5495,6 @@ export namespace machines {
           type: 'signInHooks.start'
         }
       | {
-          /** Whether the run that emptied the session is the latest, which a call joins. */
-          latest?: boolean | undefined
           /** The ID of the sign-out's logout, for a sign-out with `everywhere`. */
           logout?: string | undefined
           /** A sign-out emptied the session, and overtakes every change that started before it. */
@@ -5735,8 +5509,6 @@ export namespace machines {
       | {
           /** Whether the run ends the Tempo ID session too. */
           everywhere: boolean
-          /** Whether the run was the latest, which a call joins. */
-          latest?: boolean | undefined
           /** A sign-out run ended, with or without an error. */
           type: 'signOut.finish'
         }
