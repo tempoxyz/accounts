@@ -241,4 +241,61 @@ describe('expo', () => {
       }
     `)
   }, 20_000)
+
+  test('keeps the private keys of the access keys readable only while the device is unlocked, and refreshes the session while locked', async () => {
+    // The private key of an access key signs transactions on the user's Tempo Account, so a locked
+    // device keeps it, while the session's tokens refresh.
+    const output = await run(
+      [
+        "import * as SecureStore from 'expo-secure-store'",
+        "import * as Accounts from './Accounts.ts'",
+        "import * as DeviceStore from './internal/DeviceStore.ts'",
+        "import * as Session from './Session.ts'",
+        "import { expo } from './plugins/expo.ts'",
+        'const name = \'tempo-id:session:["http://127.0.0.1:9","client_1",1337]\'',
+        "const keyId = '0x0000000000000000000000000000000000000001'",
+        "const accessKey = { account: '0x0000000000000000000000000000000000000002', chainId: 1337, keyAuthorization: { chainId: '0x539', expiry: null, keyId, signature: { type: 'secp256k1' } }, privateKey: '0x01' }",
+        "const store = expo({ redirectUri: 'com.example.app:/callback' })[0].config().store",
+        'const accounts = Accounts.create({',
+        '  chain: 1337,',
+        "  clientId: 'client_1',",
+        "  fetch: async (input) => new URL(String(input)).pathname === '/oauth2/token' ? Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'Bearer' }) : Response.json({ ok: true }),",
+        "  plugins: [expo({ redirectUri: 'com.example.app:/callback' })],",
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'await store.setItem(name, {',
+        "  state: { session: { ...Session.from({ accessToken: 'access-token', expiresAt: Date.now() - 1000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }), accessKey } },",
+        '  version: 0,',
+        '})',
+        'const raw = await SecureStore.getItemAsync(DeviceStore.encode(name))',
+        'await accounts.session.get()',
+        'globalThis.locked = true',
+        "const status = await accounts.session.fetch({ url: 'https://api.example/me' }).then((response) => response.status, (error) => error.message)",
+        'const locked = (await store.getItem(name))?.state.session',
+        'globalThis.locked = false',
+        'const unlocked = (await store.getItem(name))?.state.session',
+        'console.log(JSON.stringify({',
+        "  entry: raw.includes('privateKey'),",
+        '  locked: { privateKey: locked?.accessKey?.privateKey ?? null, refreshToken: locked?.refreshToken },',
+        '  status,',
+        '  unlocked: { privateKey: unlocked?.accessKey?.privateKey ?? null, refreshToken: unlocked?.refreshToken },',
+        '}))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "entry": false,
+        "locked": {
+          "privateKey": null,
+          "refreshToken": "refresh-token-1",
+        },
+        "status": 200,
+        "unlocked": {
+          "privateKey": "0x01",
+          "refreshToken": "refresh-token-1",
+        },
+      }
+    `)
+  }, 20_000)
 })
