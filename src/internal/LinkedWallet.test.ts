@@ -9,18 +9,18 @@ import * as TempoAccount from './TempoAccount.js'
 
 const owner = '0x1111111111111111111111111111111111111111'
 
-/** Returns a Tempo Account whose one owner key is `key`. */
-function account(key: TempoAccount.TempoAccount.Key) {
+/** Returns a Tempo Account whose owner keys are `keys`. */
+function account(...keys: readonly TempoAccount.TempoAccount.Key[]) {
   return TempoAccount.from({
     ...Account.fromConfig({ owners: [owner] }),
-    keys: [key],
-    owner: key.type,
+    keys,
+    owner: keys[0]!.type,
     realm: { id: 'default', name: 'Tempo' },
   })
 }
 
 describe('LinkedWallet.reusable', () => {
-  test('reuses a passkey account and a wallet that the app linked, and no other linked wallet', () => {
+  test('reuses an account with a passkey, and no account that only linked wallets own', () => {
     const rows = {
       none: undefined,
       otherApp: account({
@@ -28,6 +28,10 @@ describe('LinkedWallet.reusable', () => {
         app: { clientId: 'other-app' },
         type: 'linked',
       }),
+      coOwned: account(
+        { address: owner, app: { clientId: 'tempo-cash' }, type: 'linked' },
+        { address: owner, type: 'webAuthn' },
+      ),
       passkey: account({ address: owner, type: 'webAuthn' }),
       sameApp: account({
         address: owner,
@@ -40,16 +44,17 @@ describe('LinkedWallet.reusable', () => {
     const reused = Object.fromEntries(
       Object.entries(rows).map(([name, entry]) => [
         name,
-        LinkedWallet.reusable(entry, { clientId: 'tempo-cash' }),
+        LinkedWallet.reusable(entry),
       ]),
     )
 
     expect(reused).toMatchInlineSnapshot(`
       {
+        "coOwned": "0xCbB727E2489C904A905420E794e8275B6150bfE1",
         "none": undefined,
         "otherApp": undefined,
         "passkey": "0xCbB727E2489C904A905420E794e8275B6150bfE1",
-        "sameApp": "0xCbB727E2489C904A905420E794e8275B6150bfE1",
+        "sameApp": undefined,
         "unnamedApp": undefined,
       }
     `)

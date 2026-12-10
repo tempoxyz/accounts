@@ -90,12 +90,11 @@ export function funding(options: funding.Options = {}) {
        */
       const resolve = (chainId: number) => {
         const own = (session: Session.Any | undefined) => {
-          // A wallet that another app linked can leave at that app's unlink, so it is read again.
+          // An unlink in another session can remove an account that only linked wallets own, so it
+          // is read again.
           const held =
             (chainId === context.config.chainId
-              ? LinkedWallet.reusable(session?.account, {
-                  clientId: context.config.clientId,
-                })
+              ? LinkedWallet.reusable(session?.account)
               : undefined) ??
             [session?.accessKey, ...(session?.accessKeys ?? [])].find(
               (entry) => entry && Number(entry.chainId) === chainId,
@@ -137,11 +136,9 @@ export function funding(options: funding.Options = {}) {
             chain: chainId,
           })
           if (!account) throw new SignedOutError()
-          // Only an account that the app reuses stays for the next call, so a wallet that another
-          // app linked is read at each call.
-          const address = LinkedWallet.reusable(account, {
-            clientId: context.config.clientId,
-          })
+          // Only an account that the app reuses stays for the next call, so an account that only
+          // linked wallets own is read at each call.
+          const address = LinkedWallet.reusable(account)
           read = address ? { address, chainId, session } : undefined
           return account.address
         }
