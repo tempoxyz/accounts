@@ -592,6 +592,96 @@ describe('redirect', () => {
     `)
   })
 
+  test('opens a sign-in of its own for a second sign-in whose accessKey holds its permissions only on its prototype', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    // Each object holds no own property, so its permissions come only from its prototype.
+    const grant = (expiry: '1h' | '7d'): Permissions.Permissions =>
+      Object.create({ expiry, limits: [{ limit: '100', token: 'ousd' }] })
+
+    const first = accounts.redirect.signIn({ accessKey: grant('1h') })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey: grant('7d') })
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('joins a second sign-in whose accessKey is undefined, as one without accessKey', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey: undefined })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
   test('joins a second sign-in while open shows the first on the stored chain selection, which differs from the configured chain', async () => {
     const dismissed = Promise.withResolvers<undefined>()
     let opens = 0

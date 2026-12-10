@@ -1005,31 +1005,45 @@ const unreadable = Symbol('unreadable')
 
 /**
  * Returns a snapshot of a sign-in's parameters and the instance's defaults as JSON, with the keys of
- * each plain object in order. A string and a bigint never share a snapshot. Returns `undefined`, so the
- * sign-in joins none, for an object other than a plain one, whose values may come from its
- * prototype, and for a function, such as of an `accessKey`, whose result may change at each call.
+ * each object in order and without its `undefined` values. A string and a bigint never share a
+ * snapshot. Returns `undefined`, so the sign-in joins none, if any value is an object other than a
+ * plain object or an array, whose values may come from its prototype, a function, such as of an
+ * `accessKey`, whose result may change at each call, or a cycle.
  */
 function snapshotOf(parameters: redirect.signIn.Parameters, defaults: unknown) {
-  const prototype = Object.getPrototypeOf(parameters)
-  if (prototype !== Object.prototype && prototype !== null) return undefined
-  const entries = Object.entries(parameters).sort(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  )
-  if (entries.some(([, value]) => typeof value === 'function')) return undefined
-  return JSON.stringify([entries, defaults], (_, value: unknown) => {
+  const opaque = Symbol('opaque')
+  const seen = new Set<object>()
+  const canonical = (value: unknown): unknown => {
     if (typeof value === 'bigint') return `n:${value}`
     if (typeof value === 'string') return `s:${value}`
-    // Keys sort at each level, so objects that differ only in key order compare equal.
+    if (typeof value === 'function' || typeof value === 'symbol') return opaque
+    if (typeof value !== 'object' || value === null) return value
+    const prototype = Object.getPrototypeOf(value)
     if (
-      typeof value === 'object' &&
-      value !== null &&
-      Object.getPrototypeOf(value) === Object.prototype
+      seen.has(value) ||
+      (!Array.isArray(value) &&
+        prototype !== Object.prototype &&
+        prototype !== null)
     )
-      return Object.fromEntries(
-        Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-      )
-    return value
-  })
+      return opaque
+    seen.add(value)
+    if (Array.isArray(value)) {
+      const items = value.map(canonical)
+      seen.delete(value)
+      return items.includes(opaque) ? opaque : items
+    }
+    const entries = Object.entries(value)
+      .filter(([, entry]) => entry !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([key, entry]) => [key, canonical(entry)] as const)
+    seen.delete(value)
+    return entries.some(([, entry]) => entry === opaque)
+      ? opaque
+      : Object.fromEntries(entries)
+  }
+  const snapshot = canonical({ defaults, parameters })
+  if (snapshot === opaque) return undefined
+  return JSON.stringify(snapshot)
 }
 
 /**
