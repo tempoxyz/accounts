@@ -7,15 +7,18 @@ import { Address, Hex } from 'ox'
 import { TxEnvelopeTempo } from 'ox/tempo'
 import { Actions } from 'viem/tempo'
 
-/** The longest lifetime in seconds of an upgrade that the wallet signs: the chain's limit of an expiring nonce. */
-const maxLifetime = 300
+/**
+ * The latest `validBefore` in seconds after the device's clock that the wallet signs: the chain's
+ * 300-second limit of an expiring nonce, plus 300 seconds for a device clock behind Tempo ID's.
+ */
+const maxLifetime = 600
 
 /**
  * Returns the digest that `options.wallet` signs for `step`, or `undefined` if the step's
  * transaction does anything else than upgrade the wallet's own account in place, with the wallet
  * as its only owner, on `options.chainId`. The transaction registers no access key and authorizes no
- * delegation, a fee payer sponsors it, it expires within 300 seconds, and its signing digest is
- * the step's `challenge`.
+ * delegation, a fee payer sponsors it, it expires within 600 seconds of the device's clock, and its
+ * signing digest is the step's `challenge`.
  *
  * @example
  * ```ts
@@ -56,11 +59,11 @@ export function digest(
   // A fee payer pays the upgrade's fees, so the wallet signs no gas, fee, or fee token of Tempo
   // ID's choice. The signature commits to the fee payer's marker, so no relay can drop it.
   if (envelope.feePayerSignature !== null) return undefined
-  // The upgrade expires within the chain's limit of an expiring nonce, so no one holds the wallet's
-  // signature to send it much later.
-  const now = Math.floor(Date.now() / 1000)
+  // The upgrade expires soon, so no one holds the wallet's signature to send it much later. A device
+  // clock can differ from Tempo ID's, so the check allows for it, and an expired upgrade only fails
+  // on the chain.
   if (envelope.validBefore === undefined) return undefined
-  if (envelope.validBefore <= now || envelope.validBefore > now + maxLifetime)
+  if (envelope.validBefore > Math.floor(Date.now() / 1000) + maxLifetime)
     return undefined
   // The instance names the chain, so no value of the response decides it.
   if (BigInt(envelope.chainId) !== BigInt(options.chainId)) return undefined
