@@ -134,16 +134,17 @@ export function funding(options: funding.Options = {}) {
           const AccountActions = await import('../actions/account.js').catch(
             (error: unknown) => Api.unloaded(error, { noun: 'funding' }),
           )
-          // An account that the session names but cannot reuse is read at its own address, so an
-          // unlinked wallet funds no other account of the user.
+          // An account that the session names but cannot reuse is read at its own address, so the
+          // read confirms it. If the user no longer holds it, such as an unlinked wallet's, the
+          // deposit page opens for the account that the user selected.
           const named = LinkedWallet.held(session, {
             chainId,
             selected,
           })?.address
           const account = await AccountActions.get(context.config, {
             accessToken: await accessToken(context, { session }),
-            ...(named ? { address: named } : {}),
             chain: chainId,
+            ...(named ? { preferred: named } : {}),
           })
           if (!account) throw new SignedOutError()
           // Only an account that the app reuses stays for the next call, so an account that only

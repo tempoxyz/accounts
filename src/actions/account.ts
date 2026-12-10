@@ -383,12 +383,15 @@ export async function get(
         : {}),
     }),
   )
-  const account = options.address
-    ? listed.tempo.find(
-        (entry) =>
-          entry.address.toLowerCase() === options.address!.toLowerCase(),
-      )
-    : listed.tempo[0]
+  const at = (address: string) =>
+    listed.tempo.find(
+      (entry) => entry.address.toLowerCase() === address.toLowerCase(),
+    )
+  const account = (() => {
+    if (options.address) return at(options.address)
+    if (options.preferred) return at(options.preferred) ?? listed.tempo[0]
+    return listed.tempo[0]
+  })()
   if (!account) return undefined
   return ApiAccount.tempoAccount(account, { getFn: options.getFn })
 }
@@ -418,6 +421,11 @@ export declare namespace get {
      * `navigator.credentials.get`.
      */
     getFn?: ApiAccount.tempoAccount.Options['getFn']
+    /**
+     * The address of the account to return if the user holds a listed account at it. Otherwise,
+     * such as after an unlink, the read returns the selected or oldest one. `address` wins over it.
+     */
+    preferred?: `0x${string}` | undefined
   }
 
   /** The account, or `undefined` when the user has none in the app's realms. */
