@@ -90,15 +90,12 @@ export function funding(options: funding.Options = {}) {
        */
       const resolve = (chainId: number) => {
         const own = (session: Session.Any | undefined) => {
-          // An unlink in another session can remove an account that only linked wallets own, so it
-          // is read again.
-          const held =
-            (chainId === context.config.chainId
-              ? LinkedWallet.reusable(session?.account)
-              : undefined) ??
-            [session?.accessKey, ...(session?.accessKeys ?? [])].find(
-              (entry) => entry && Number(entry.chainId) === chainId,
-            )?.account
+          // An unlink can remove an account that only linked wallets own, or that an access key
+          // names, so it is read again.
+          const held = LinkedWallet.held(session, {
+            chainId,
+            selected: context.config.chainId,
+          })
           if (held) return held
           if (session && read?.session === session && read.chainId === chainId)
             return read.address

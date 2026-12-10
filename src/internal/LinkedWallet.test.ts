@@ -60,3 +60,42 @@ describe('LinkedWallet.reusable', () => {
     `)
   })
 })
+
+describe('LinkedWallet.held', () => {
+  test("reuses an access key's account on its chain, and none after the session unlinked a wallet", () => {
+    const wallet = '0x2222222222222222222222222222222222222222'
+    const passkey = account({ address: owner, type: 'webAuthn' })
+    const keyed = {
+      accessKey: { account: wallet, chainId: 4217 },
+      accessToken: 'access-token',
+      user: { id: 'user_1' },
+    }
+    const rows = {
+      accessKey: keyed,
+      accessKeyOnAnotherChain: {
+        ...keyed,
+        accessKey: { ...keyed.accessKey, chainId: 42431 },
+      },
+      afterUnlink: { ...keyed, unlinks: 1 },
+      passkeyAfterUnlink: { ...keyed, account: passkey, unlinks: 1 },
+      signedOut: undefined,
+    }
+
+    const held = Object.fromEntries(
+      Object.entries(rows).map(([name, session]) => [
+        name,
+        LinkedWallet.held(session as never, { chainId: 4217, selected: 4217 }),
+      ]),
+    )
+
+    expect(held).toMatchInlineSnapshot(`
+      {
+        "accessKey": "0x2222222222222222222222222222222222222222",
+        "accessKeyOnAnotherChain": undefined,
+        "afterUnlink": undefined,
+        "passkeyAfterUnlink": "0xCbB727E2489C904A905420E794e8275B6150bfE1",
+        "signedOut": undefined,
+      }
+    `)
+  })
+})
