@@ -3691,6 +3691,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
            */
           account?: LocalAccount | undefined
           /**
+           * Whether the transfer sends once again after a retry, so the client retries no refusal,
+           * which rejects as it is. Defaults to `false`.
+           */
+          again?: boolean | undefined
+          /**
            * Whether a spent limit retries through the client's retry, such as a device grant, and
            * the transfer sends once again. Defaults to `false`.
            */
@@ -3701,16 +3706,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           transfer: Token.payable.ReturnType
         },
       ): Promise<{ transaction: `0x${string}` } | undefined> {
-        const { account, raises, sponsored, transfer } = options
+        const { account, again, raises, sponsored, transfer } = options
         const { chainId, memo, session, signal, to } = payment
         signal?.throwIfAborted()
-        // The session that the transfer starts with, whose access key a retry replaces.
-        const started = context.session.get()
-        const before = session ?? started
         // A fixed session's client signs for one request, and a signal ends the deposit page of one
-        // payment, so no cache keeps either client.
+        // payment, so no cache keeps either client. A transfer that sends again after a retry
+        // retries no more, so a refusal holds no grant of its own.
         const client = (() => {
           if (session) return create({ chainId, session })
+          if (again) return create({ chainId, retry: false })
           if (signal && payerRetry)
             return create({ chainId, retry: { ...payerRetry, signal } })
           let cached = payers.get(chainId)
@@ -3782,6 +3786,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           })
           return { transaction: receipt.transactionHash }
         } catch (error) {
+          // The session after the failure, whose access key sent the transfer, such as one that the
+          // client's own retry granted.
+          const live = context.session.get()
+          const after = session ?? live
           // The retry's own error ends the payment, such as a close of the deposit page, or a refusal
           // or a failure of its device grant. Viem's error holds it among its causes, and its own
           // cause can be the node's refusal, which would otherwise show the payment page.
@@ -3813,7 +3821,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             (await reverted_limit(error, {
               chainId,
               client,
-              session: before,
+              session: after,
               transfer,
             }))
           if (!resolvable && !limited) throw error
@@ -3821,10 +3829,10 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // The node's estimate holds a transfer whose fee the limit lacks, so no retry of the
           // client sees a refusal. Outside a page, a client that raises a limit, as with the `device`
           // plugin, retries the reverted transfer once, such as an amount of the whole limit.
-          if (limited && raises && !session) {
+          // Tempo ID grants no access key of a local session, so its spent limit takes the error below.
+          if (limited && raises && !session && live && Session.tempoId(live)) {
             // The read of the reverted receipt confirmed the spent limit, so the retry reads it no more.
-            const spent = accessKeyOn(started, { chainId })?.keyAuthorization
-              .keyId
+            const spent = accessKeyOn(live, { chainId })?.keyAuthorization.keyId
             // The payment's signal, else the plugin's `retry.signal`, ends the grant, as it ends
             // the client's own retry.
             const retries = kinds(
@@ -3832,7 +3840,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               signal ? { ...payerRetry, signal } : payerRetry,
             )
             const retrySignal = retries === false ? signal : retries.signal
-            const held = await fix_joined(
+            // A retry that rejects with the error itself fixes nothing, so the error below takes it.
+            const fixed = await fix_joined(
               { kind: 'limit', spent },
               {
                 address: client.account.address,
@@ -3847,23 +3856,33 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 }),
                 relayed: false,
                 signal: retrySignal,
-                state: started,
+                state: live,
                 transport: own.transport(chainId, { token: true }),
               },
+            ).then(
+              (held) => ({ held }),
+              (reason: unknown) => {
+                if (reason === error) return undefined
+                throw reason
+              },
             )
-            const release = typeof held === 'function' ? held : held?.release
-            // The resend uses the account that the retry pinned, which rejects a change of the
-            // session's user or account since the grant.
-            const pinned =
-              typeof held === 'function' ? undefined : held?.account
-            try {
-              if (retrySignal?.aborted) throw Retry.aborted(retrySignal)
-              return await send(payment, {
-                account: pinned as LocalAccount | undefined,
-                transfer,
-              })
-            } finally {
-              release?.()
+            if (fixed) {
+              const { held } = fixed
+              const release = typeof held === 'function' ? held : held?.release
+              // The resend uses the account that the retry pinned, which rejects a change of the
+              // session's user or account since the grant.
+              const pinned =
+                typeof held === 'function' ? undefined : held?.account
+              try {
+                if (retrySignal?.aborted) throw Retry.aborted(retrySignal)
+                return await send(payment, {
+                  account: pinned as LocalAccount | undefined,
+                  again: true,
+                  transfer,
+                })
+              } finally {
+                release?.()
+              }
             }
           }
           // Outside a page, only the node's refusal of the access key, its limit, or its scopes takes
