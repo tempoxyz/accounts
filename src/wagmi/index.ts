@@ -1935,13 +1935,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       return joinRead(latest)
     }
 
+    /** The longest wait of an account read for another read of the same token, in milliseconds. */
+    const readWait = 10_000
+
     /**
      * Runs `fn`, the read of the Tempo Account with `accessToken`, after each earlier read with the
      * token settles, also of other instances on the store: across a browser's tabs through Web
      * Locks, else through the lock of a `local` store, such as `Store.memory`. A store that
      * processes share, such as `Store.redis`, holds no such lock, so each instance reads on its own,
      * and the lock adds no round trip. A read of another token runs beside it. `fn` receives whether
-     * another read can have saved the account first: with Web Locks, only after a wait for one.
+     * another read can have saved the account first: with Web Locks, only after a wait for one. A
+     * wait longer than `readWait`, such as behind a stalled response, reads on its own.
      */
     function readOnce<value>(
       accessToken: string,
@@ -1951,13 +1955,37 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       const locks = (
         globalThis.navigator as { locks?: LockManager } | undefined
       )?.locks
+      // A wait that ends, such as behind a stalled response, reads on its own, as without the lock.
+      let started = false
+      const waited = <result>(wait: Promise<result>) =>
+        wait.catch((error: unknown) => {
+          if (started) throw error
+          return fn(false)
+        })
+      const run = (waited: boolean) => {
+        started = true
+        return fn(waited)
+      }
       // A lone read takes the free lock at once, and reads nothing more from the store.
       if (locks)
         return locks.request(key, { ifAvailable: true }, (lock) =>
-          lock ? fn(false) : locks.request(key, () => fn(true)),
+          lock
+            ? run(false)
+            : waited(
+                locks.request(
+                  key,
+                  { signal: AbortSignal.timeout(readWait) },
+                  () => run(true),
+                ),
+              ),
         )
       const store = DefaultStore.get(context!.config.store)
-      if (store?.local && store.lock) return store.lock(key, () => fn(true))
+      if (store?.local && store.lock)
+        return waited(
+          store.lock(key, () => run(true), {
+            signal: AbortSignal.timeout(readWait),
+          }),
+        )
       return fn(false)
     }
 
@@ -1972,12 +2000,20 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       waited: boolean,
     ) {
       if (!waited) return undefined
-      const [saved, stored] = await Promise.all([
+      const store = DefaultStore.get(context!.config.store)
+      const [saved, selected] = await Promise.all([
         context!.session.stored().catch(() => undefined),
-        context!.chain.stored().catch(() => undefined),
+        // The stored selection as saved: `chain.stored` reads a selection outside the instance's
+        // chains as the configured chain, of which another instance's read saved no account.
+        Promise.resolve(store?.getItem(`${context!.session.name}:chain`)).catch(
+          () => null,
+        ),
       ])
       if (!saved || saved.accessToken !== accessToken) return undefined
-      if (stored !== chainId) return undefined
+      // An account saves beside the session only on the stored selection, else on the configured
+      // chain, which the session's key names, so every instance on the key shares it.
+      const chain = selected ?? context!.chain.configured
+      if (chain !== chainId) return undefined
       return saved.account
     }
 
@@ -2060,7 +2096,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         account: NonNullable<Session.Any['account']>,
         options: { shared: boolean },
       ) {
-        return context!.session.exclusive<Settled>(async () => {
+        return context!.session.exclusive<Settled>(async (hold) => {
           // A sign-out in this instance while the read waited ends it, and the reload never takes in
           // another context's session over that sign-out.
           if (!context!.session.get()) throw new Accounts.SupersededError()
@@ -2091,7 +2127,10 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           // the session saves it, such as a refresh's.
           const local = stored !== chainId
           await context!.session
+            // The hold defers the `onSignIn` hooks until the lock releases, so a hook that takes it
+            // never waits for itself.
             .change({
+              hold,
               localAccount: local,
               locked: true,
               // The store holds an account that another instance saved beside the token.

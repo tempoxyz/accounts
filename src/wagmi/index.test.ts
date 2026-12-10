@@ -3311,11 +3311,11 @@ describe('tempoId', () => {
 
   test('sends one Tempo Account read when several configs on one store reconnect at once', async () => {
     const requests: string[] = []
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
     const server = await serve(async (request, response) => {
-      const pathname = recordRequest(requests, request)
-      // The reads overlap, as those of the tabs that a browser restores at once.
-      await new Promise((resolve) => setTimeout(resolve, 25))
-      if (pathname === '/oauth2/token') return writeTokens(response, requests)
+      recordRequest(requests, request)
+      await held
       return writeTempoAccount(response)
     })
     try {
@@ -3333,7 +3333,22 @@ describe('tempoId', () => {
         }),
       )
 
-      await Promise.all(configs.map((config) => reconnect(config)))
+      const reconnecting = Promise.all(
+        configs.map((config) => reconnect(config)),
+      )
+      // The first response waits until every config started its read: as a request, or as a wait
+      // for the read of the same token, as those of the tabs that a browser restores at once.
+      await expect
+        .poll(async () => {
+          const { pending = [] } = await navigator.locks.query()
+          const waiting = pending.filter((lock) =>
+            lock.name?.includes(':account:'),
+          )
+          return requests.length + waiting.length
+        })
+        .toBe(3)
+      release()
+      await reconnecting
 
       expect({
         accounts: configs.map((config) => getConnection(config).address),
