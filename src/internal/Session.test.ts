@@ -3218,6 +3218,17 @@ describe('machines.session', () => {
         }).toEqual(expected)
       })
 
+    test("keeps the live session's count of unlinks after a failed read, when an unlink ran during the authorization", () => {
+      const result = machines.authorized(passkey as unknown as Session.Any, {
+        current: { ...base, unlinks: 2 } as never,
+        failed: true,
+        held: { ...base, unlinks: 1 } as never,
+        latest: undefined,
+      })
+
+      expect('unlinks' in result ? result.unlinks : undefined).toBe(2)
+    })
+
     for (const [name, response, held, latest, expected] of cases)
       test(`commits the account and the count of unlinks for ${name}`, () => {
         const result = machines.authorized(response as Session.Any, {

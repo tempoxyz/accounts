@@ -7031,18 +7031,22 @@ export namespace machines {
     session: session,
     options: authorized.Options,
   ): session {
-    const { failed, held, latest } = options
+    const { current, failed, held, latest } = options
     if (failed) {
       const drops =
         !session.accessKey &&
         session.account &&
         !LinkedWallet.reusable(session.account)
-      // The same user's held session keeps its count of unlinks, so an account read that began
-      // before one of them saves no account later.
-      const count =
-        held && Session.subject(held) === Session.subject(session)
-          ? unlinks(held)
-          : 0
+      // The same user's sessions keep their count of unlinks, the live one's included, so an
+      // unlink during the authorization stands, and an account read that began before it saves no
+      // account later.
+      const count = Math.max(
+        ...[current, held].map((entry) =>
+          entry && Session.subject(entry) === Session.subject(session)
+            ? unlinks(entry)
+            : 0,
+        ),
+      )
       return {
         ...session,
         ...(drops ? { account: undefined } : {}),
@@ -7070,6 +7074,8 @@ export namespace machines {
 
   export declare namespace authorized {
     type Options = {
+      /** The session that the instance holds at the commit, whose count of unlinks stands. */
+      current?: Session.Any | undefined
       /** Whether the read of the stored session after the response failed. Defaults to `false`. */
       failed?: boolean | undefined
       /** The stored session when the authorization began. */

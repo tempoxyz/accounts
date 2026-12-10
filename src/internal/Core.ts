@@ -328,6 +328,7 @@ export async function runAuthorize(
       return { ...latest, upgradeAvailable: result.upgradeAvailable }
   }
   const committed = InternalSession.machines.authorized(session, {
+    current: context.session.get(),
     failed: !reloaded,
     held,
     latest,
