@@ -33,12 +33,13 @@ async function run(contents: string) {
                     // One keychain on the device. The bundle holds the module once, so every import shares it.
                     // As iOS does, while `globalThis.locked` holds, the keychain refuses each read and
                     // write of an entry that only an unlocked device reads, its default accessibility.
+                    // As `expo-secure-store` before 58 does, an overwrite keeps the entry's accessibility.
                     'export const AFTER_FIRST_UNLOCK = 0',
                     'export const WHEN_UNLOCKED = 5',
                     'const items = new Map()',
                     'const refuse = (accessible) => { if (globalThis.locked && accessible !== AFTER_FIRST_UNLOCK) throw new Error("User interaction is not allowed.") }',
                     'export async function getItemAsync(key) { const item = items.get(key); if (item) refuse(item.accessible); return item?.value ?? null }',
-                    'export async function setItemAsync(key, value, options) { const item = items.get(key); if (item) refuse(item.accessible); const accessible = options?.keychainAccessible ?? item?.accessible ?? WHEN_UNLOCKED; refuse(accessible); items.set(key, { accessible, value }) }',
+                    'export async function setItemAsync(key, value, options) { const item = items.get(key); if (item) refuse(item.accessible); const accessible = item ? item.accessible : options?.keychainAccessible ?? WHEN_UNLOCKED; refuse(accessible); items.set(key, { accessible, value }) }',
                     'export async function deleteItemAsync(key) { items.delete(key) }',
                   ].join('\n')
                 : 'export async function openAuthSessionAsync() { return { type: "cancel" } }',
@@ -199,6 +200,43 @@ describe('expo', () => {
           "/me Bearer access-token-1",
         ],
         "status": 200,
+        "stored": "refresh-token-1",
+      }
+    `)
+  }, 20_000)
+
+  test('moves a session entry that an earlier version wrote readable after the first unlock, at its next write', async () => {
+    // `expo-secure-store` before 58 keeps an entry's accessibility when it overwrites the entry, so
+    // an entry that an earlier version wrote would stay readable only while the device is unlocked.
+    const output = await run(
+      [
+        "import * as SecureStore from 'expo-secure-store'",
+        "import * as Accounts from './Accounts.ts'",
+        "import * as DeviceStore from './internal/DeviceStore.ts'",
+        "import * as Session from './Session.ts'",
+        "import { expo } from './plugins/expo.ts'",
+        'const name = \'tempo-id:session:["http://127.0.0.1:9","client_1",1337]\'',
+        'await DeviceStore.create(SecureStore).setItem(name, {',
+        "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+        '  version: 0,',
+        '})',
+        'const accounts = Accounts.create({',
+        '  chain: 1337,',
+        "  clientId: 'client_1',",
+        "  fetch: async () => Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-1', token_type: 'Bearer' }),",
+        "  plugins: [expo({ redirectUri: 'com.example.app:/callback' })],",
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'await accounts.session.get()',
+        'await accounts.session.refresh()',
+        'globalThis.locked = true',
+        'const stored = await accounts.config.store.getItem(name).then((value) => value?.state.session.refreshToken, (error) => error.message)',
+        'console.log(JSON.stringify({ stored }))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
         "stored": "refresh-token-1",
       }
     `)

@@ -73,17 +73,26 @@ export function expo(options: expo.Options) {
   // readable after the first unlock, and a refresh while locked saves its rotated refresh token.
   // The entry holds the session's access keys too. Every other entry, such as the guest account's
   // private key, keeps the default.
+  // `expo-secure-store` before 58 keeps an entry's accessibility when it overwrites the entry. So the
+  // first write of each session entry in the process deletes the entry first, under the store's
+  // write lock of the key, and an entry that an earlier version wrote takes the new accessibility.
+  const moved = new Set<string>()
   const store = DeviceStore.create({
     deleteItemAsync: (key) => SecureStore.deleteItemAsync(key),
     getItemAsync: (key) => SecureStore.getItemAsync(key),
-    setItemAsync: (key, value) =>
-      SecureStore.setItemAsync(
-        key,
-        value,
-        key.startsWith(session)
-          ? { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK }
-          : {},
-      ),
+    async setItemAsync(key, value) {
+      if (!key.startsWith(session))
+        return await SecureStore.setItemAsync(key, value)
+
+      if (!moved.has(key)) {
+        await SecureStore.deleteItemAsync(key)
+        moved.add(key)
+      }
+
+      await SecureStore.setItemAsync(key, value, {
+        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK,
+      })
+    },
   })
 
   return [
