@@ -3969,6 +3969,64 @@ describe('mpp', () => {
     `)
   })
 
+  test('throws Accounts.SignedOutError from `fetch` at a `use_dpop_nonce` refusal of an origin of `identity.scope` once the session signed out during the request, and sends no access token again', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const accounts: ReturnType<typeof instance> = instance({
+      dpop,
+      fetch: async (input, init) => {
+        if (api.requests.length === 0) await accounts.signOut()
+        return api.fetch(input, init)
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes')
+      .catch((error: unknown) => error)
+
+    expect({ error, requests: api.requests.length }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "requests": 1,
+      }
+    `)
+  })
+
+  test('sends a request with an x402 payment header to an origin of `identity.scope` once, at a `use_dpop_nonce` refusal, as mppx sends a paid request', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const accounts = instance({
+      dpop,
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const responses = await Promise.all(
+      ['PAYMENT-SIGNATURE', 'X-PAYMENT'].map((header) =>
+        accounts.mpp().fetch('https://api.example.com/notes', {
+          headers: { [header]: 'credential' },
+        }),
+      ),
+    )
+
+    expect({
+      requests: api.requests.length,
+      statuses: responses.map((response) => response.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": 2,
+        "statuses": [
+          401,
+          401,
+        ],
+      }
+    `)
+  })
+
   test('sends the requests of a payer with `identity.scope` through the fetch that an mppx fetch wrapper wraps, as mppx does without `identity.scope`', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()

@@ -520,10 +520,11 @@ export function mpp(options: mpp.Options = {}) {
       // The DPoP nonce of each origin of `identity.scope` that refused a proof with
       // `use_dpop_nonce` (RFC 9449 §9), so each later proof to it holds the current nonce.
       const nonces = new Map<string, string>()
-      // The unpaid DPoP requests of the prover that can go again. mppx resends a refused request once,
-      // so the wrapper below sends one of them again at a `use_dpop_nonce` refusal, as
-      // `session.fetch` does, and the resend of mppx stays for a refusal of the access token.
-      const resends = new WeakSet<Request>()
+      // The unpaid DPoP requests of the prover that can go again, each with the read of the access
+      // token of its resend. mppx resends a refused request once, so the wrapper below sends one of
+      // them again at a `use_dpop_nonce` refusal, as `session.fetch` does, and the resend of mppx
+      // stays for a refusal of the access token.
+      const resends = new WeakMap<Request, () => Promise<string | undefined>>()
       // After a `use_dpop_nonce` refusal, each `DPoP-Nonce` header of the API names the nonce of
       // the next proof (RFC 9449 §8.2), also on a success, as `session.fetch` reads it.
       // mppx unwraps a payment-aware fetch, which would pay a 402 with its own signer, so this
@@ -558,8 +559,11 @@ export function mpp(options: mpp.Options = {}) {
             const nonce = Api.dpopNonce(response)
             if (nonces.has(origin) || nonce !== undefined)
               nonces.set(origin, next)
-            const accessToken = headers.get('Authorization')?.split(' ')[1]
-            if (!copy || nonce === undefined || !accessToken) return response
+            if (!copy || nonce === undefined) return response
+            // The resend reads the session's current token, as the prover does: an ended session
+            // throws, and a session of another user returns the refusal.
+            const accessToken = await resends.get(request!)!()
+            if (!accessToken) return response
             // The resend holds a new proof with the nonce, and goes out once, since the copy is no
             // request that the prover returned.
             await response.body?.cancel()
@@ -955,13 +959,25 @@ export function mpp(options: mpp.Options = {}) {
             }
             const result =
               nonce === undefined ? proved : new Request(proved, { headers })
-            // A paid request never goes again, since its credential can pay once only.
+            const owner = context.session.get()
+            // A paid request never goes again, since its credential can pay once only. mppx also counts
+            // an x402 header as a payment.
             if (
               options.resend !== false &&
               !attempt.challenge &&
-              !paid(request)
-            )
-              resends.add(result)
+              !paid(request) &&
+              !x402(request) &&
+              owner
+            ) {
+              const subject = Session.subject(owner)
+              resends.set(result, async () => {
+                const token = await read()
+                const latest = context.session.get()
+                if (!latest || Session.subject(latest) !== subject)
+                  return undefined
+                return token
+              })
+            }
             return result
           },
           // The endpoint refused a live access token, such as one that expired at the endpoint
@@ -2367,6 +2383,13 @@ function owns(
     return false
   return [current.accessKey, ...(current.accessKeys ?? [])].some(
     (held) => held && Address.isEqual(held.account, account),
+  )
+}
+
+/** Returns whether `request` carries an x402 payment header, which mppx counts as paid. */
+function x402(request: Request) {
+  return (
+    request.headers.has('payment-signature') || request.headers.has('x-payment')
   )
 }
 
