@@ -1,7 +1,9 @@
 import type { RpcRequest } from 'ox'
 import { SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
 import {
+  concat,
   custom,
+  encodeAbiParameters,
   http as viem_http,
   MethodNotFoundRpcError,
   parseUnits,
@@ -743,6 +745,109 @@ describe('behavior: with app-provided feePayer URL + autoSwap', () => {
     expect(capabilities?.autoSwap?.maxIn.symbol).toBe('AlphaUSD')
     expect(capabilities?.autoSwap?.minOut.symbol).toBe('EXTBASE')
     expect(capabilities?.autoSwap?.minOut.formatted).toBe('5')
+  })
+
+  test('behavior: autoSwap reads the shortfall balance from the chain, not the feePayer URL', async () => {
+    // A sponsor service that only fills and signs, without swapping: every other method fails.
+    const sponsor = await createServer(
+      relay({
+        chains: [chain],
+        transports: { [chain.id]: http() },
+        feePayer: {
+          account: feePayerAccount,
+          name: 'Signing Only',
+          url: 'https://app.example.com',
+        },
+      }).listener,
+    )
+    const signingOnly = await createServer(async (request, response) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk as Buffer)
+      const body = Buffer.concat(chunks).toString()
+      const { id, method } = JSON.parse(body) as { id: number; method: string }
+      if (method === 'eth_call') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            error: { code: -32601, message: 'method not found' },
+            id,
+            jsonrpc: '2.0',
+          }),
+        )
+        return
+      }
+      const upstream = await fetch(sponsor.url, {
+        body,
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      })
+      response.writeHead(upstream.status, { 'content-type': 'application/json' })
+      response.end(await upstream.text())
+    })
+
+    try {
+      const sender = accounts[17]!
+      const rpc = getClient({ account: accounts[0]! })
+      const { token: base } = await Actions.token.createSync(rpc, {
+        name: 'Signing Only Base',
+        symbol: 'SIGNBASE',
+        currency: 'USD',
+        quoteToken: addresses.alphaUsd,
+      })
+      await sendTransactionSync(rpc, {
+        calls: [
+          Actions.token.grantRoles.call({ token: base, role: 'issuer', to: rpc.account!.address }),
+          Actions.token.mint.call({
+            token: base,
+            to: rpc.account!.address,
+            amount: parseUnits('10000', 6),
+          }),
+          Actions.token.approve.call({
+            token: base,
+            spender: Addresses.stablecoinDex,
+            amount: parseUnits('10000', 6),
+          }),
+        ],
+      })
+      await Actions.dex.createPairSync(rpc, { base })
+      await Actions.dex.placeSync(rpc, {
+        token: base,
+        amount: parseUnits('500', 6),
+        type: 'sell',
+        tick: Tick.fromPrice('1.001'),
+      })
+      await Actions.token.mintSync(rpc, {
+        token: addresses.alphaUsd,
+        amount: parseUnits('1000', 6),
+        to: sender.address,
+      })
+      await Actions.token.mintSync(rpc, {
+        token: base,
+        amount: parseUnits('2', 6),
+        to: sender.address,
+      })
+      await sendTransactionSync(getClient({ account: sender }), {
+        feeToken: addresses.alphaUsd,
+        calls: [Actions.fee.setUserToken.call({ token: addresses.alphaUsd })],
+        throwOnReceiptRevert: true,
+      })
+
+      const { capabilities, transaction } = await fillTransaction(client, {
+        account: sender.address,
+        ...Actions.token.transfer.call({
+          token: base,
+          to: accounts[7]!.address,
+          amount: parseUnits('7', 6),
+        }),
+        feePayer: signingOnly.url as never,
+      })
+
+      expect(transaction.calls).toHaveLength(3) // approve + swap + transfer
+      expect(capabilities?.autoSwap?.minOut.formatted).toBe('5')
+    } finally {
+      signingOnly.close()
+      sponsor.close()
+    }
   })
 })
 
@@ -1502,6 +1607,158 @@ describe('behavior: AMM resolution', () => {
     	}
     `)
     customServer.close()
+  })
+})
+
+/** Creation code of the balance gate `deployBalanceGate` describes, without its constructor arguments. */
+const balanceGateBytecode =
+  '0x60c060405234801561000f575f5ffd5b506040516101f73803806101f783398101604081905261002e91610044565b6001600160a01b0390911660805260a05261007b565b5f5f60408385031215610055575f5ffd5b82516001600160a01b038116811461006b575f5ffd5b6020939093015192949293505050565b60805160a0516101506100a75f395f8181609c015260d801525f81816027015261010601526101505ff3fe608060405234801561000f575f5ffd5b506040516370a0823160e01b81523360048201525f907f00000000000000000000000000000000000000000000000000000000000000006001600160a01b0316906370a0823190602401602060405180830381865afa158015610074573d5f5f3e3d5ffd5b505050506040513d601f19601f820116820180604052508101906100989190610139565b90507f00000000000000000000000000000000000000000000000000000000000000008110156101375760405163832f98b560e01b8152600481018290527f000000000000000000000000000000000000000000000000000000000000000060248201526001600160a01b037f000000000000000000000000000000000000000000000000000000000000000016604482015260640160405180910390fd5b005b5f60208284031215610149575f5ffd5b505191905056'
+
+describe('behavior: AMM resolution of a reported shortfall', () => {
+  let server: Server
+  let client: ReturnType<typeof getClient<typeof chain>>
+
+  beforeAll(async () => {
+    server = await createServer(
+      relay({
+        chains: [chain],
+        features: 'all',
+        transports: { [chain.id]: http() },
+      }).listener,
+    )
+    client = getClient({ transport: http(server.url) })
+  })
+
+  afterAll(() => {
+    server.close()
+  })
+
+  /** Creates a token the sender can buy with alphaUsd, and gives the sender `balance` of it. */
+  async function setup(options: { balance: bigint; sender: Account.RootAccount; symbol: string }) {
+    const { balance, sender, symbol } = options
+    const rpc = getClient({ account: accounts[0]! })
+    const { token } = await Actions.token.createSync(rpc, {
+      currency: 'USD',
+      name: symbol,
+      quoteToken: addresses.alphaUsd,
+      symbol,
+    })
+    await sendTransactionSync(rpc, {
+      calls: [
+        Actions.token.grantRoles.call({ token, role: 'issuer', to: rpc.account!.address }),
+        Actions.token.mint.call({
+          token,
+          to: rpc.account!.address,
+          amount: parseUnits('10000', 6),
+        }),
+        Actions.token.approve.call({
+          token,
+          spender: Addresses.stablecoinDex,
+          amount: parseUnits('10000', 6),
+        }),
+      ],
+    })
+    await Actions.dex.createPairSync(rpc, { base: token })
+    await Actions.dex.placeSync(rpc, {
+      token,
+      amount: parseUnits('5000', 6),
+      type: 'sell',
+      tick: Tick.fromPrice('1.001'),
+    })
+
+    await Actions.token.mintSync(rpc, {
+      token: addresses.alphaUsd,
+      amount: parseUnits('10000', 6),
+      to: sender.address,
+    })
+    if (balance > 0n)
+      await Actions.token.mintSync(rpc, { token, amount: balance, to: sender.address })
+    await sendTransactionSync(getClient({ account: sender }), {
+      feeToken: addresses.alphaUsd,
+      calls: [Actions.fee.setUserToken.call({ token: addresses.alphaUsd })],
+      throwOnReceiptRevert: true,
+    })
+
+    return token
+  }
+
+  /**
+   * Deploys a contract whose every call reverts with TIP-20's `InsufficientBalance` until the
+   * caller holds `required` of `token`, and then succeeds:
+   *
+   * ```solidity
+   * fallback() external {
+   *     uint256 available = IBalance(token).balanceOf(msg.sender);
+   *     if (available < required) revert InsufficientBalance(available, required, token);
+   * }
+   * ```
+   */
+  async function deployBalanceGate(options: { required: bigint; token: Address }) {
+    const receipt = await sendTransactionSync(getClient({ account: accounts[0]! }), {
+      calls: [
+        {
+          data: concat([
+            balanceGateBytecode,
+            encodeAbiParameters(
+              [{ type: 'address' }, { type: 'uint256' }],
+              [options.token, options.required],
+            ),
+          ]),
+        },
+      ],
+      throwOnReceiptRevert: true,
+    })
+    return receipt.contractAddress!
+  }
+
+  test('behavior: swaps only the missing amount of a partly covered transfer', async () => {
+    const sender = accounts[14]!
+    const token = await setup({ balance: parseUnits('2', 6), sender, symbol: 'PARTBASE' })
+
+    const { capabilities, transaction } = await fillTransaction(client, {
+      account: sender.address,
+      calls: [
+        Actions.token.transfer.call({ token, to: recipient.address, amount: parseUnits('7', 6) }),
+      ],
+    })
+
+    expect(transaction.calls).toHaveLength(3) // approve + swap + transfer
+    expect(capabilities?.autoSwap?.minOut.formatted).toBe('5')
+    expect(capabilities?.autoSwap?.minOut.token.toLowerCase()).toBe(token.toLowerCase())
+  })
+
+  test('behavior: does not swap for an InsufficientBalance revert of another contract', async () => {
+    const sender = accounts[15]!
+    const token = await setup({ balance: 0n, sender, symbol: 'FORGEBASE' })
+    const gate = await deployBalanceGate({ required: parseUnits('1000', 6), token })
+
+    const { capabilities, transaction } = await fillTransaction(client, {
+      account: sender.address,
+      calls: [{ to: gate, data: '0x' }],
+      capabilities: { errors: true },
+    })
+
+    expect(capabilities?.autoSwap).toBeUndefined()
+    expect(capabilities?.error?.errorName).toBe('InsufficientBalance')
+    expect(transaction.calls ?? []).toHaveLength(0)
+  })
+
+  test('behavior: does not swap for a revert beside a transfer it does not match', async () => {
+    const sender = accounts[16]!
+    const token = await setup({ balance: 0n, sender, symbol: 'PAIRBASE' })
+    const gate = await deployBalanceGate({ required: parseUnits('1000', 6), token })
+
+    const { capabilities } = await fillTransaction(client, {
+      account: sender.address,
+      calls: [
+        { to: gate, data: '0x' },
+        Actions.token.transfer.call({ token, to: recipient.address, amount: parseUnits('5', 6) }),
+      ],
+      capabilities: { errors: true },
+    })
+
+    expect(capabilities?.autoSwap).toBeUndefined()
+    expect(capabilities?.error?.errorName).toBe('InsufficientBalance')
   })
 })
 
