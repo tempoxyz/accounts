@@ -289,7 +289,8 @@ export declare namespace RetryClosedError {
  * it is a `USD` stablecoin other than MACH. A sponsoring `transport` counts as
  * no relay. Outside a page, the access key sends any amount below the whole limit, also up to it
  * with `relay`, a `transport`, or a fee token of another limit. With the `device` plugin, it also sends an amount
- * above the limit, and the retry of the spent limit raises it.
+ * above the limit, and the retry of the spent limit raises it. A transfer that the chain reverts
+ * since its fee spent the rest of the limit, such as one of the whole limit, retries in the same way.
  *
  * @example
  * ```ts
@@ -3677,25 +3678,45 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `Actions.account.PageRequiredError`, whose cause is the refusal, except a low balance, which
        * rejects as it is, and a revoked access key, which rejects with
        * `Accounts.AccessKeyRequiredError`, whose cause is the refusal. A transfer that the chain reverts since its fee spent the rest of the
-       * limit counts as a spent limit, once one read of the limit confirms it.
+       * limit counts as a spent limit, once one read of the limit confirms it. With `raises`, outside
+       * a page, such a transfer retries through the client's retry once, such as a device grant.
        * Any other failure rejects, since the node may have taken the transaction.
        */
       async function send(
         payment: Payment,
         options: {
+          /**
+           * The account that a retry pinned, which sends the transfer in place of the client's.
+           * Absent, the client's account sends it.
+           */
+          account?: LocalAccount | undefined
+          /**
+           * Whether the transfer sends once again after a retry, so the client retries no refusal,
+           * which rejects as it is. Defaults to `false`.
+           */
+          again?: boolean | undefined
+          /**
+           * Whether a spent limit retries through the client's retry, such as a device grant, and
+           * the transfer sends once again. Defaults to `false`.
+           */
+          raises?: boolean | undefined
           /** Whether a fee payer must sign the fill before the transfer sends. Defaults to `false`. */
           sponsored?: boolean | undefined
           /** The transfer of `payment` that `Token.payable` returned. */
           transfer: Token.payable.ReturnType
         },
-      ) {
-        const { sponsored, transfer } = options
+      ): Promise<{ transaction: `0x${string}` } | undefined> {
+        const { account, again, raises, sponsored, transfer } = options
         const { chainId, memo, session, signal, to } = payment
         signal?.throwIfAborted()
+        // The session that the transfer starts with, whose user and account send it.
+        const started = context.session.get()
         // A fixed session's client signs for one request, and a signal ends the deposit page of one
-        // payment, so no cache keeps either client.
+        // payment, so no cache keeps either client. A transfer that sends again after a retry
+        // retries no more, so a refusal holds no grant of its own.
         const client = (() => {
           if (session) return create({ chainId, session })
+          if (again) return create({ chainId, retry: false })
           if (signal && payerRetry)
             return create({ chainId, retry: { ...payerRetry, signal } })
           let cached = payers.get(chainId)
@@ -3761,11 +3782,19 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           }
           const { receipt } = await Actions.token.transferSync(client, {
             ...transfer,
+            ...(account ? { account } : {}),
             ...(memo ? { memo } : {}),
             to,
           })
           return { transaction: receipt.transactionHash }
         } catch (error) {
+          // The session after the failure, whose access key sent the transfer, such as one that the
+          // client's own retry granted. A session of another user or account since the start sent
+          // nothing, so the started session's access key names the limit, and no retry follows.
+          const now = context.session.get()
+          const live =
+            started && holds(now, started, { chainId }) ? now : undefined
+          const after = session ?? live ?? started
           // The retry's own error ends the payment, such as a close of the deposit page, or a refusal
           // or a failure of its device grant. Viem's error holds it among its causes, and its own
           // cause can be the node's refusal, which would otherwise show the payment page.
@@ -3797,11 +3826,87 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             (await reverted_limit(error, {
               chainId,
               client,
-              session: session ?? context.session.get(),
+              session: after,
               transfer,
             }))
           if (!resolvable && !limited) throw error
           if (page) return undefined
+          // The node's estimate holds a transfer whose fee the limit lacks, so no retry of the
+          // client sees a refusal. Outside a page, a client that raises a limit, as with the `device`
+          // plugin, retries the reverted transfer once, such as an amount of the whole limit.
+          // Tempo ID grants no access key of a local session, so its spent limit takes the error below.
+          // An access key that the client's own retry granted during the send spent its one retry of
+          // the limit, so its spent limit takes the error below too.
+          const spent = live
+            ? accessKeyOn(live, { chainId })?.keyAuthorization.keyId
+            : undefined
+          const granted =
+            spent !== undefined &&
+            spent !== accessKeyOn(started, { chainId })?.keyAuthorization.keyId
+          if (
+            limited &&
+            raises &&
+            !session &&
+            !granted &&
+            live &&
+            Session.tempoId(live)
+          ) {
+            // The read of the reverted receipt confirmed the spent limit, so the retry reads it no more.
+            // The payment's signal, else the plugin's `retry.signal`, ends the grant, as it ends
+            // the client's own retry.
+            const retries = kinds(
+              resolve(chainId).retry ?? true,
+              signal ? { ...payerRetry, signal } : payerRetry,
+            )
+            const retrySignal = retries === false ? signal : retries.signal
+            // A retry that rejects with the error itself fixes nothing, so the error below takes it.
+            const fixed = await fix_joined(
+              { kind: 'limit', spent },
+              {
+                address: client.account.address,
+                chainId,
+                error,
+                feeToken: feeTokenOf(chainId),
+                // The reverted receipt's fee spent the limit of the transfer's token, so that token
+                // pays the fees, and no read that can fail decides the fee allowance.
+                paying: Promise.resolve(true),
+                // The transfer names the spend, which raises the limit by the fee allowance.
+                parameters: Actions.token.transfer.call(client, {
+                  ...transfer,
+                  ...(memo ? { memo } : {}),
+                  to,
+                }),
+                relayed: false,
+                signal: retrySignal,
+                state: started,
+                transport: own.transport(chainId, { token: true }),
+              },
+            ).then(
+              (held) => ({ held }),
+              (reason: unknown) => {
+                if (reason === error) return undefined
+                throw reason
+              },
+            )
+            if (fixed) {
+              const { held } = fixed
+              const release = typeof held === 'function' ? held : held?.release
+              // The resend uses the account that the retry pinned, which rejects a change of the
+              // session's user or account since the grant.
+              const pinned =
+                typeof held === 'function' ? undefined : held?.account
+              try {
+                if (retrySignal?.aborted) throw Retry.aborted(retrySignal)
+                return await send(payment, {
+                  account: pinned as LocalAccount | undefined,
+                  again: true,
+                  transfer,
+                })
+              } finally {
+                release?.()
+              }
+            }
+          }
           // Outside a page, only the node's refusal of the access key, its limit, or its scopes takes
           // the error of a payment above the access key's known limits, since a sign-in for another
           // access key fixes it. A low balance, and the instance's own errors, reject as they are.
@@ -3864,7 +3969,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             ? Token.payable(session, { ...options, relayed: true })
             : undefined
         if (!chainOf(payment.chainId)) return undefined
-        if (transfer) return send(payment, { transfer })
+        if (transfer) return send(payment, { raises: options.raises, transfer })
         if (sponsors)
           return send(payment, { sponsored: true, transfer: sponsors })
         return undefined
@@ -4997,14 +5102,31 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
 
   const accessKey = accessKeyOn(session, { chainId })
   if (!accessKey?.keyAuthorization.limits) return false
-  const read = await Actions.accessKey
-    .getRemainingLimit(client, {
-      accessKey: accessKey.keyAuthorization.keyId,
-      account: accessKey.account,
-      token: transfer.token,
-    })
-    .catch(() => undefined)
-  return read !== undefined && read.remaining < transfer.amount
+  // A balance short of the amount reverts the transfer too, and a grant of a limit funds no
+  // payment, so only an account that holds the amount reads a spent limit.
+  const [read, balance] = await Promise.all([
+    Actions.accessKey
+      .getRemainingLimit(client, {
+        accessKey: accessKey.keyAuthorization.keyId,
+        account: accessKey.account,
+        token: transfer.token,
+      })
+      .catch(() => undefined),
+    // TIP-20 tokens hold 6 decimals, so the read sends no `decimals` call.
+    Actions.token
+      .getBalance(client, {
+        account: accessKey.account,
+        decimals: 6,
+        token: transfer.token,
+      })
+      .catch(() => undefined),
+  ])
+  return (
+    read !== undefined &&
+    balance !== undefined &&
+    read.remaining < transfer.amount &&
+    balance.amount >= transfer.amount
+  )
 }
 
 declare namespace reverted_limit {
