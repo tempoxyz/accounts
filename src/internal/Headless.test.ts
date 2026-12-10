@@ -256,6 +256,7 @@ describe('signsStep', () => {
       false,
     ],
     ['an unknown step type', named, 'transfer', named, false],
+    ['a malformed step account', '0xzz', 'wallet_signature', named, false],
     [
       'a request that names no account',
       named,

@@ -118,6 +118,8 @@ export function funding(options: funding.Options = {}) {
         // The store loads the session, and a sign-in that read no account, such as through a
         // redirect, reads it with a live access token.
         return async () => {
+          // The instance's chain when the call starts, which a switch during the reads below leaves.
+          const selected = context.config.chainId
           const session =
             context.session.get() ?? (await context.session.load())
           if (!session) throw new SignedOutError()
@@ -134,7 +136,7 @@ export function funding(options: funding.Options = {}) {
           // A session account that only linked wallets own is read at its own address, so an
           // unlinked wallet funds no other account of the user.
           const linked =
-            chainId === context.config.chainId && session.account
+            chainId === selected && session.account
               ? session.account.address
               : undefined
           const account = await AccountActions.get(context.config, {

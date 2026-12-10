@@ -501,7 +501,9 @@ export function signsStep(
   const { account } = options
   if (step.type !== 'owner_approval' && step.type !== 'wallet_signature')
     return false
-  if (!account) return false
+  // A malformed address signs nothing, and throws no error that quotes it.
+  if (!account || !Address.validate(step.account, { strict: false }))
+    return false
   return Address.isEqual(step.account, account)
 }
 
