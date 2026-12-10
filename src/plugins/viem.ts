@@ -289,7 +289,8 @@ export declare namespace RetryClosedError {
  * it is a `USD` stablecoin other than MACH. A sponsoring `transport` counts as
  * no relay. Outside a page, the access key sends any amount below the whole limit, also up to it
  * with `relay`, a `transport`, or a fee token of another limit. With the `device` plugin, it also sends an amount
- * above the limit, and the retry of the spent limit raises it.
+ * above the limit, and the retry of the spent limit raises it. A transfer that the chain reverts
+ * since its fee spent the rest of the limit, such as one of the whole limit, retries in the same way.
  *
  * @example
  * ```ts
@@ -3677,21 +3678,30 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `Actions.account.PageRequiredError`, whose cause is the refusal, except a low balance, which
        * rejects as it is, and a revoked access key, which rejects with
        * `Accounts.AccessKeyRequiredError`, whose cause is the refusal. A transfer that the chain reverts since its fee spent the rest of the
-       * limit counts as a spent limit, once one read of the limit confirms it.
+       * limit counts as a spent limit, once one read of the limit confirms it. With `raises`, outside
+       * a page, such a transfer retries through the client's retry once, such as a device grant.
        * Any other failure rejects, since the node may have taken the transaction.
        */
       async function send(
         payment: Payment,
         options: {
+          /**
+           * Whether a spent limit retries through the client's retry, such as a device grant, and
+           * the transfer sends once again. Defaults to `false`.
+           */
+          raises?: boolean | undefined
           /** Whether a fee payer must sign the fill before the transfer sends. Defaults to `false`. */
           sponsored?: boolean | undefined
           /** The transfer of `payment` that `Token.payable` returned. */
           transfer: Token.payable.ReturnType
         },
-      ) {
-        const { sponsored, transfer } = options
+      ): Promise<{ transaction: `0x${string}` } | undefined> {
+        const { raises, sponsored, transfer } = options
         const { chainId, memo, session, signal, to } = payment
         signal?.throwIfAborted()
+        // The session that the transfer starts with, whose access key a retry replaces.
+        const started = context.session.get()
+        const before = session ?? started
         // A fixed session's client signs for one request, and a signal ends the deposit page of one
         // payment, so no cache keeps either client.
         const client = (() => {
@@ -3797,11 +3807,41 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             (await reverted_limit(error, {
               chainId,
               client,
-              session: session ?? context.session.get(),
+              session: before,
               transfer,
             }))
           if (!resolvable && !limited) throw error
           if (page) return undefined
+          // The node's estimate holds a transfer whose fee the limit lacks, so no retry of the
+          // client sees a refusal. Outside a page, a client that raises a limit, as with the `device`
+          // plugin, retries the reverted transfer once, such as an amount of the whole limit.
+          if (limited && raises && !session) {
+            const held = await fix_joined(
+              { kind: 'limit' },
+              {
+                address: client.account.address,
+                chainId,
+                error,
+                feeToken: feeTokenOf(chainId),
+                // The transfer names the spend, which raises the limit by the fee allowance.
+                parameters: Actions.token.transfer.call(client, {
+                  ...transfer,
+                  ...(memo ? { memo } : {}),
+                  to,
+                }),
+                relayed: false,
+                signal,
+                state: started,
+                transport: own.transport(chainId, { token: true }),
+              },
+            )
+            const release = typeof held === 'function' ? held : held?.release
+            try {
+              return await send(payment, { transfer })
+            } finally {
+              release?.()
+            }
+          }
           // Outside a page, only the node's refusal of the access key, its limit, or its scopes takes
           // the error of a payment above the access key's known limits, since a sign-in for another
           // access key fixes it. A low balance, and the instance's own errors, reject as they are.
@@ -3864,7 +3904,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
             ? Token.payable(session, { ...options, relayed: true })
             : undefined
         if (!chainOf(payment.chainId)) return undefined
-        if (transfer) return send(payment, { transfer })
+        if (transfer) return send(payment, { raises: options.raises, transfer })
         if (sponsors)
           return send(payment, { sponsored: true, transfer: sponsors })
         return undefined
