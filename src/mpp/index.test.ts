@@ -4079,6 +4079,43 @@ describe('mpp', () => {
     `)
   })
 
+  test('cancels the body of a `use_dpop_nonce` refusal of an origin of `identity.scope` when the session signed out during the request', async () => {
+    const { dpop, store } = await dpopSession()
+    let cancelled = false
+    const accounts: ReturnType<typeof instance> = instance({
+      dpop,
+      fetch: async () => {
+        await accounts.signOut()
+        const body = new ReadableStream({
+          cancel() {
+            cancelled = true
+          },
+        })
+        return new Response(body, {
+          headers: {
+            'dpop-nonce': 'nonce-1',
+            'www-authenticate': 'DPoP error="use_dpop_nonce"',
+          },
+          status: 401,
+        })
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes')
+      .catch((error: unknown) => error)
+
+    expect({ cancelled, error }).toMatchInlineSnapshot(`
+      {
+        "cancelled": true,
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
   test('sends a request with an x402 payment header to an origin of `identity.scope` once, at a `use_dpop_nonce` refusal, as mppx sends a paid request', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()

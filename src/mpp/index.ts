@@ -568,8 +568,14 @@ export function mpp(options: mpp.Options = {}) {
               nonces.set(origin, next)
             if (!copy || nonce === undefined) return response
             // The resend reads the session's current token, as the prover does: an ended session
-            // throws, and a session of another user returns the refusal.
-            const accessToken = await resends.get(request!)!()
+            // throws, and a session of another user returns the refusal. A throw cancels the body of
+            // the refusal, which no caller receives.
+            const accessToken = await resends.get(request!)!().catch(
+              (error: unknown) => {
+                response.body?.cancel().catch(() => {})
+                throw error
+              },
+            )
             if (!accessToken) return response
             nonceResent.add(request!)
             // The resend holds a new proof with the nonce, and goes out once, since the copy is no
