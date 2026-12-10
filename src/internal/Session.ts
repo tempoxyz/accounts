@@ -644,8 +644,11 @@ export function create(options: create.Options): create.ReturnType {
   // next `preload` reads again in its place.
   let unclaimed: Promise<Session.Any | undefined> | undefined
   // The run of the latest sign-out, which a call that joins it returns, and the next one follows.
-  // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise.
-  let latest: Promise<void> | undefined
+  // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise, which
+  // resolves with the sign-in page of its logout.
+  let latest: Promise<string | undefined> | undefined
+  // The page that the latest sign-out's sign-in page returns to.
+  let latestReturnTo: string | undefined
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
@@ -3255,6 +3258,17 @@ export function create(options: create.Options): create.ReturnType {
     refreshBlocked: () =>
       actor ? machines.refreshBlocked(actor.getSnapshot()) : false,
     reload,
+    async stored() {
+      if (!writes) return undefined
+      // A record that the library cannot decode holds no session, as hydration reads it. Only a
+      // failed read of the store rejects.
+      const value = await writes.storage.read(name).catch((error: unknown) => {
+        if (error instanceof StoreValue.InvalidValueError) return undefined
+        throw error
+      })
+      const decoded = await writes.storage.decode(value).catch(() => undefined)
+      return decoded?.session
+    },
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
       options.latest ? rotations.latest() : rotations.read(),
@@ -3304,10 +3318,15 @@ export function create(options: create.Options): create.ReturnType {
       const everywhere = options.everywhere === true
       if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
         actor.send({ everywhere, type: 'signOut.join' })
-        // A sign-out runs, so `latest` holds its run, as `signOut.start` and `signOut.finish` show.
-        return latest!
+        // A call during `signOut.start`, such as from a listener, finds no run yet, so it gets no page.
+        if (!latest) return Promise.resolve(undefined)
+        // The sign-in page returns to the run's own `returnTo`, so a call with another one gets no page.
+        if (options.returnTo === latestReturnTo) return latest
+        return latest.then(() => undefined)
       }
       const previous = latest
+      latest = undefined
+      latestReturnTo = undefined
       // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
       if (actor) actor.send({ everywhere, type: 'signOut.start' })
       else markedLocal = !everywhere
@@ -3318,13 +3337,18 @@ export function create(options: create.Options): create.ReturnType {
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
       const marked = logout ? markLogout(logout) : mark(true)
-      const run: Promise<void> = (async () => {
+      const run: Promise<string | undefined> = (async () => {
         await previous?.catch(() => undefined)
+        // The run resolves with the sign-in page, so a call that joins it, such as a second click
+        // of a sign-out button, leaves for the same page.
+        let signInUrl: string | undefined
         await Promise.all([
           end({
             everywhere,
             logout,
-            onSignInUrl: options.onSignInUrl,
+            onSignInUrl: (url) => {
+              signInUrl = url
+            },
             returnTo: options.returnTo,
             revoked: options.revoked,
           }),
@@ -3345,12 +3369,14 @@ export function create(options: create.Options): create.ReturnType {
         // so its mark stays until the next sign-in, since no context knows whether the logout ended
         // the Tempo ID session.
         if (logout && !holdsMark()) await unmark(logout)
+        return signInUrl
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.
         actor?.send({ everywhere, type: 'signOut.finish' })
         if (latest === run) latest = undefined
       })
       latest = run
+      latestReturnTo = options.returnTo
       return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },
@@ -4114,6 +4140,13 @@ export declare namespace create {
      */
     refreshBlocked: () => boolean
     /**
+     * Reads the session that the store holds, without setting it. Unlike `reload`, it returns a copy
+     * of the instance's tokens too, such as one that another instance on the store saved with the
+     * Tempo Account that its read returned. Resolves `undefined` without a stored session, and for
+     * a record that the library cannot decode. Rejects only when the store's read fails.
+     */
+    stored: () => Promise<Session.Any | undefined>
+    /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
      * adoption in place of no session, or another user's, runs the plugins' `afterSignIn` hooks,
@@ -4166,12 +4199,14 @@ export declare namespace create {
      * sign-out, the call reads the store, and sets a stored session of another context.
      */
     signedOut: () => Promise<boolean>
-    /** Empties the session, and revokes its refresh token. */
+    /**
+     * Empties the session, and revokes its refresh token. Resolves with the sign-in page that the
+     * logout started for `returnTo`, also for a call that joins a sign-out in progress, or
+     * `undefined` without one.
+     */
     signOut: (options?: {
       /** Whether the user's Tempo ID session ends too, for every app. Defaults to `false`. */
       everywhere?: boolean | undefined
-      /** Receives the sign-in page that the logout started, with `returnTo`. */
-      onSignInUrl?: ((url: string) => void) | undefined
       /** The page that the next sign-in returns to, whose session handoff the logout starts. */
       returnTo?: string | undefined
       /**
@@ -4179,7 +4214,7 @@ export declare namespace create {
        * no revocation of it. Absent, the sign-out revokes the session's refresh token.
        */
       revoked?: string | undefined
-    }) => Promise<void>
+    }) => Promise<string | undefined>
     /** The status of the session, with the session to show. */
     status: Status
     /** Calls `listener` with each new session and the one before it. Returns the unsubscribe. */

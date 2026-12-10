@@ -1684,8 +1684,9 @@ export type Accounts<
      * With `everywhere` and `returnTo`, the logout also starts the session handoff of the next
      * sign-in, which returns to `returnTo`. The call resolves with its sign-in page as `signInUrl`.
      * A page passes it to `redirect.login`, which then loads the sign-in page with no redirect
-     * through Tempo ID's origin. Only one call of the browser at a time sends `returnTo`, since
-     * each start replaces the handoff cookie of a concurrent one.
+     * through Tempo ID's origin. A call that joins a sign-out in progress, such as a second click of
+     * a sign-out button, resolves with the same sign-in page. Only one call of the browser at a time
+     * sends `returnTo`, since each start replaces the handoff cookie of a concurrent one.
      *
      * Outside a page, the sign-out rejects when Tempo ID does not answer the revocation. It also
      * rejects when a refresh in progress had an attempt that received no answer, since that
@@ -1754,8 +1755,9 @@ export type Accounts<
               | {
                   /**
                    * The sign-in page that the logout started for `returnTo`, which
-                   * `redirect.login` loads at once. Absent for a Tempo ID without a site proxy, for
-                   * a logout that failed, or for a call that joined a sign-out in progress.
+                   * `redirect.login` loads at once. A call that joins a sign-out in progress
+                   * receives the page of that sign-out's logout. Absent for a Tempo ID without a
+                   * site proxy, or for a logout that started no handoff.
                    */
                   signInUrl?: string | undefined
                 }
@@ -2056,15 +2058,14 @@ export function create<
   // A `cli:` client ID names a program of one user, so its instance without a store keeps its
   // session in the file that the user's CLIs share. Every reader of `config.store` then reads it.
   // `false` refuses the file, and a plugin's store with it, for an instance of many users.
-  // A plugin's store, such as the `expo` preset's, is no store that the app can pass to `dpop`.
-  const own = store_option || (store_option === undefined && !merged.store)
   if (store_option === false) delete merged.store
   else if (store_option) merged.store = store_option
   else merged.store ??= CliStore.get(merged.clientId)
-  // A `private` store, such as `Store.file`, keeps the session across runs, and the tokens refresh
-  // only with the DPoP key that bound them. A DPoP key of the process, such as the `dpop` plugin's
-  // without a store outside a browser, would leave the next run a session that it cannot refresh.
-  if (own && merged.store?.private && merged.dpop?.lifetime === 'process')
+  // A `private` store, such as `Store.file` or the `expo` preset's, keeps the session across runs,
+  // and the tokens refresh only with the DPoP key that bound them. A DPoP key of the process, such as
+  // the `dpop` plugin's without a store outside a browser, would leave the next run a session that
+  // it cannot refresh.
+  if (merged.store?.private && merged.dpop?.lifetime === 'process')
     throw new TypeError(
       "Conflicting options: the `dpop` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a `cli:` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as `dpop({ store: Store.file() })` for a `cli:` client ID.",
     )
@@ -2504,6 +2505,7 @@ export function create<
       settled: session.settled,
       signedOut: session.signedOut,
       status: session.status,
+      stored: session.stored,
       unmark: session.unmark,
     },
   }
@@ -4705,21 +4707,15 @@ export function create<
       for (const plugin of plugins) await plugin.hooks?.beforeSignOut?.(context)
     })()
     before.catch(() => undefined)
-    // The hooks settle before `signOut` settles, also when the session's sign-out rejects.
-    // Only the call that starts the logout receives its sign-in page. A call that joins a sign-out
-    // in progress receives none.
-    let signInUrl: string | undefined
-    try {
-      await session.signOut({
-        ...options,
-        onSignInUrl: (url) => {
-          signInUrl = url
-        },
-      })
-    } catch (error) {
-      await before.catch(() => undefined)
-      throw error
-    }
+    // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
+    // that joins a sign-out in progress receives the sign-in page of its logout.
+    // The function catches a synchronous throw too, so the hooks settle before it rejects.
+    const signInUrl = await (async () => session.signOut(options))().catch(
+      async (error: unknown) => {
+        await before.catch(() => undefined)
+        throw error
+      },
+    )
     await before
     for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
     // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no

@@ -2386,6 +2386,17 @@ describe('create', () => {
       { clientId: 'cli:acme-deploy', plugins: [plugin] },
       { clientId: 'cli:acme-deploy', plugins: [plugin], store: Store.file() },
       { clientId: 'cli:acme-deploy', plugins: [memoryPlugin] },
+      // A plugin's store, such as the `expo` preset's, keeps the session across runs too.
+      {
+        clientId: 'cli:acme-deploy',
+        plugins: [
+          Plugin.from({
+            config: () => ({ store: Store.file() }),
+            id: 'platform',
+          }),
+          plugin,
+        ],
+      },
     ].map((options) => {
       try {
         Accounts.create({
@@ -2414,19 +2425,6 @@ describe('create', () => {
       store: false,
       url: 'http://127.0.0.1:9',
     })
-    // A plugin's store, such as the `expo` preset's, is none that the app can pass to `dpop`.
-    const platform = Accounts.create({
-      chain: 42431,
-      clientId: 'cli:acme-deploy',
-      plugins: [
-        Plugin.from({
-          config: () => ({ store: Store.file() }),
-          id: 'platform',
-        }),
-        plugin,
-      ],
-      url: 'http://127.0.0.1:9',
-    })
 
     // With the file passed to the plugin, each run holds the DPoP key that bound the session.
     const runs = await Promise.all(
@@ -2444,7 +2442,6 @@ describe('create', () => {
       errors,
       memory: Boolean(memory.config.dpop),
       none: Boolean(none.config.dpop),
-      platform: Boolean(platform.config.dpop),
       same:
         Dpop.thumbprint(runs[0]!.config.dpop!) ===
         Dpop.thumbprint(runs[1]!.config.dpop!),
@@ -2454,10 +2451,10 @@ describe('create', () => {
           "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
           "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
           "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
         ],
         "memory": true,
         "none": true,
-        "platform": true,
         "same": true,
       }
     `)
@@ -16045,6 +16042,90 @@ describe('signOut', () => {
         "rejected",
       ]
     `)
+  })
+
+  test('resolves the sign-in page of the one logout for two calls of `everywhere` with `returnTo` at once, as two clicks of a sign-out button', async () => {
+    const requests: string[] = []
+    // Tempo ID answers the revocation, and the logout with the sign-in page of its handoff.
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      requests.push(`${request.method} ${parsed.pathname}`)
+      response.setHeader('content-type', 'application/json')
+      if (parsed.pathname !== '/v1/auth/logout') return response.end('{}')
+      response.end(
+        JSON.stringify({
+          sign_in_url:
+            'https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F',
+          signed_out: true,
+        }),
+      )
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      store,
+      url,
+    })
+    await store.setItem(`tempo-id:session:["${url}","client_test",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      // Each click passes its result to `redirect.login`, so each one needs the sign-in page. A
+      // call with another `returnTo` gets no page, since the page returns to the first one's.
+      const results = await Promise.all([
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/',
+        }),
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/',
+        }),
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/settings',
+        }),
+      ])
+
+      expect({ requests, results }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "results": [
+            {
+              "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+            },
+            {
+              "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+            },
+            {},
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 
   test('reads the revoked digests and the unanswered entry once, beside the session, and writes each once after the revocations', async () => {

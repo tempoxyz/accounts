@@ -13,6 +13,7 @@ import { Base64 } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
+import type * as Permissions from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -213,6 +214,669 @@ describe('redirect', () => {
           {
             "limit": "0x1312d00",
             "token": "0x20C0000000000000000000000000000000000000",
+          },
+        ],
+      }
+    `)
+  })
+
+  test('joins a second sign-in that starts while open shows the first, such as a double tap, so the system browser opens once', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            // The system browser shows one sign-in at a time: `expo-web-browser` rejects a second
+            // one while the first shows.
+            if (opens > 1)
+              return Promise.reject(
+                new Error('Another web browser is already open'),
+              )
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const settled = Promise.allSettled([
+      accounts.redirect.signIn(),
+      accounts.redirect.signIn(),
+    ])
+    await expect.poll(() => opens).toBe(1)
+    dismissed.resolve(undefined)
+    const results = await settled
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own for a second sign-in with a function as accessKey, whose result may change at each call', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const accessKey = (): Permissions.Permissions => ({
+      expiry: '1d',
+      limits: [{ limit: '100', token: 'ousd' }],
+    })
+
+    const first = accounts.redirect.signIn({ accessKey })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey })
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+
+    expect(await Promise.allSettled([first, second])).toMatchInlineSnapshot(`
+      [
+        {
+          "status": "fulfilled",
+          "value": undefined,
+        },
+        {
+          "status": "fulfilled",
+          "value": undefined,
+        },
+      ]
+    `)
+  })
+
+  test("opens a sign-in of its own for a second sign-in after the instance's accessKey function returns other permissions", async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let limit: `${number}` = '100'
+    let opens = 0
+    const accounts = Accounts.create({
+      accessKey: (): Permissions.Permissions => ({
+        expiry: '1d',
+        limits: [{ limit, token: 'ousd' }],
+      }),
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    limit = '200'
+    const second = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+
+    expect({
+      opens,
+      results: await Promise.allSettled([first, second]),
+    }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own for a second sign-in whose limit is a string with the text of the first one’s bigint', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({
+      accessKey: { expiry: '1d', limits: [{ limit: 5000000n, token: 'ousd' }] },
+    })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({
+      accessKey: {
+        expiry: '1d',
+        // An app that passes an unchecked string, such as from a form.
+        limits: [{ limit: '5000000#__bigint' as `${number}`, token: 'ousd' }],
+      },
+    })
+    const settled = await Promise.allSettled([second])
+    dismissed.resolve(undefined)
+    await first
+
+    expect({ opens, settled }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "settled": [
+          {
+            "reason": [Permissions.InvalidLimitError: Invalid limit "5000000#__bigint": a decimal limit holds only digits and one ".", such as "10" or "0.5". Pass the limit without an exponent, or in base units as a bigint.],
+            "status": "rejected",
+          },
+        ],
+      }
+    `)
+  })
+
+  test("joins a second sign-in with accessKey false, and reads no default of the instance's accessKey function", async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey: (): Permissions.Permissions => {
+        reads++
+        throw new Error('No default access key.')
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey: false })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, reads, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "reads": 0,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('joins a second sign-in whose accessKey holds the same permissions with its keys in another order', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({
+      accessKey: { expiry: '1d', limits: [{ limit: '100', token: 'ousd' }] },
+    })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({
+      accessKey: { limits: [{ token: 'ousd', limit: '100' }], expiry: '1d' },
+    })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own after a second, for an open that never settles when the user closes the browser', async () => {
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            // An `open` that cannot tell when the user closes the browser.
+            if (opens === 1) return new Promise<undefined>(() => {})
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    void accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const at = Date.now()
+    await expect
+      .poll(() => Date.now() - at, { interval: 100, timeout: 3000 })
+      .toBeGreaterThanOrEqual(1000)
+    const result = await accounts.redirect.signIn()
+
+    expect({ opens, result }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "result": undefined,
+      }
+    `)
+  })
+
+  test('joins the latest sign-in for a repeat of its parameters, while an earlier sign-in of other parameters is pending', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens === 1) return new Promise<undefined>(() => {})
+            if (opens === 2) return dismissed.promise
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    void accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const latest = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => opens).toBe(2)
+    const repeat = accounts.redirect.signIn({ accessKey: false })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([latest, repeat])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own for a second sign-in whose accessKey holds its permissions only on its prototype', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    // Each object holds no own property, so its permissions come only from its prototype.
+    const grant = (expiry: '1h' | '7d'): Permissions.Permissions =>
+      Object.create({ expiry, limits: [{ limit: '100', token: 'ousd' }] })
+
+    const first = accounts.redirect.signIn({ accessKey: grant('1h') })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey: grant('7d') })
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('joins a second sign-in whose accessKey is undefined, as one without accessKey', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey: undefined })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own for a second sign-in after the app changes its redirectUri', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    accounts.config.redirectUri = 'com.example.app:/other'
+    const second = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('reads each value of the parameters once for a sign-in that joins another', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const parameters = (): redirect.signIn.Parameters => ({
+      get accessKey() {
+        reads++
+        return false as const
+      },
+    })
+
+    const first = accounts.redirect.signIn(parameters())
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn(parameters())
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, reads, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "reads": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('joins a second sign-in while open shows the first on the stored chain selection, which differs from the configured chain', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const store = Store.memory()
+    const options = {
+      chain: 4217,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1)
+              return Promise.reject(
+                new Error('Another web browser is already open'),
+              )
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } satisfies Accounts.create.Options
+    await Accounts.create(options).switchChain({ chainId: 42431 })
+    const accounts = Accounts.create(options)
+
+    // The second sign-in starts once the first loads the stored selection and opens.
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn()
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({
+      chainId: accounts.chain.get(),
+      opens,
+      results,
+    }).toMatchInlineSnapshot(`
+      {
+        "chainId": 42431,
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('opens a sign-in of its own, with prompt=login, for a sign-in after a sign-out while open shows an earlier one', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    const prompts: (string | null)[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            prompts.push(new URL(url).searchParams.get('prompt'))
+            if (prompts.length > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => prompts.length).toBe(1)
+    await accounts.signOut()
+    const second = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => prompts.length).toBe(2)
+    dismissed.resolve(undefined)
+
+    expect({
+      prompts,
+      results: await Promise.allSettled([first, second]),
+    }).toMatchInlineSnapshot(`
+      {
+        "prompts": [
+          null,
+          "login",
+        ],
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
           },
         ],
       }
