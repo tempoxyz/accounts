@@ -3,7 +3,7 @@
  * key authorization of another access key or whose key ID is no address.
  * @module
  */
-import { Address, Base64, Secp256k1 } from 'ox'
+import { Address, Base64, P256, PublicKey, Secp256k1 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
@@ -168,11 +168,23 @@ describe('tempoAccount', () => {
       type,
       weight: 1,
     })
+    const passkey = (address: string) => ({
+      ...member(address, 'webAuthn'),
+      credential: {
+        id: 'credential',
+        publicKey: PublicKey.toHex(
+          P256.getPublicKey({ privateKey: P256.randomPrivateKey() }),
+        ),
+        rpId: 'tempo.xyz',
+      },
+    })
     const rows = {
-      earlier: [member('1', 'privy'), member('2', 'webAuthn')],
+      earlier: [member('1', 'privy'), passkey('2')],
       linked: [member('1', 'linked')],
-      linkedFirst: [member('1', 'linked'), member('2', 'webAuthn')],
+      linkedFirst: [member('1', 'linked'), passkey('2')],
       linkedAndEarlier: [member('1', 'secp256k1'), member('2', 'linked')],
+      // A passkey without its credential is no passkey of the user's, so it signs nothing.
+      unavailable: [member('1', 'webAuthn'), member('2', 'linked')],
     }
 
     const owners = Object.fromEntries(
@@ -197,6 +209,7 @@ describe('tempoAccount', () => {
         "linked": "linked",
         "linkedAndEarlier": "linked",
         "linkedFirst": "webAuthn",
+        "unavailable": "linked",
       }
     `)
   })
