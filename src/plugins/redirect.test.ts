@@ -510,6 +510,88 @@ describe('redirect', () => {
     `)
   })
 
+  test('opens a sign-in of its own after a second, for an open that never settles when the user closes the browser', async () => {
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            // An `open` that cannot tell when the user closes the browser.
+            if (opens === 1) return new Promise<undefined>(() => {})
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    void accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const at = Date.now()
+    await expect
+      .poll(() => Date.now() - at, { interval: 100, timeout: 3000 })
+      .toBeGreaterThanOrEqual(1000)
+    const result = await accounts.redirect.signIn()
+
+    expect({ opens, result }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "result": undefined,
+      }
+    `)
+  })
+
+  test('joins the latest sign-in for a repeat of its parameters, while an earlier sign-in of other parameters is pending', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens === 1) return new Promise<undefined>(() => {})
+            if (opens === 2) return dismissed.promise
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    void accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const latest = accounts.redirect.signIn({ accessKey: false })
+    await expect.poll(() => opens).toBe(2)
+    const repeat = accounts.redirect.signIn({ accessKey: false })
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([latest, repeat])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
   test('joins a second sign-in while open shows the first on the stored chain selection, which differs from the configured chain', async () => {
     const dismissed = Promise.withResolvers<undefined>()
     let opens = 0

@@ -107,6 +107,8 @@ export function redirect(options: redirect.Options = {}) {
   // and count of sign-outs joins. It keeps a snapshot of the parameters, so a later change of the
   // caller's object never matches the pending one.
   type Entry = {
+    /** The time of the call, in milliseconds since the epoch. */
+    at: number
     /** Resolves with the chain of the request, once the stored selection loads. */
     chainId: Promise<number>
     /** The instance's default access key and resource at the call. */
@@ -406,7 +408,9 @@ export function redirect(options: redirect.Options = {}) {
           // one while the first shows. So a sign-in with `open` of the same parameters that starts
           // while another of the instance is pending, such as at a double tap, joins it.
           // A sign-out or a `switchChain` since the pending one started needs a sign-in of its own,
-          // with `prompt=login` or on the new chain.
+          // with `prompt=login` or on the new chain. Some `open` functions never settle when the
+          // user closes the browser, so a sign-in joins only within `joinInterval` of the pending
+          // one's call, before the browser covers the app.
           if (!open) return signIn_(parameters)
           // The instance's default access key and resource also shape the request. A function of the
           // default access key returns its permissions at each call, so they compare as returned.
@@ -432,6 +436,7 @@ export function redirect(options: redirect.Options = {}) {
           if (
             !snapshot ||
             !joined ||
+            Date.now() - joined.at >= joinInterval ||
             joined.signOuts !== started ||
             joined.snapshot !== snapshot ||
             snapshotOf(joined.parameters, joined.defaults) !== snapshot
@@ -457,7 +462,8 @@ export function redirect(options: redirect.Options = {}) {
 
       /**
        * Starts a sign-in with `open` and keeps it, while `open` shows, for a sign-in of the same
-       * snapshot to join. Without a snapshot, or while another sign-in is kept, it keeps none.
+       * snapshot to join. It replaces the kept sign-in, so a repeat of the latest call joins the
+       * latest sign-in. Without a snapshot, it keeps none.
        */
       function start(
         parameters: redirect.signIn.Parameters,
@@ -465,8 +471,7 @@ export function redirect(options: redirect.Options = {}) {
         snapshot: string | undefined,
         started: number,
       ) {
-        if (!snapshot || signingIn.has(context.config))
-          return signIn_(parameters)
+        if (!snapshot) return signIn_(parameters)
         const release = () => {
           if (signingIn.get(context.config) === entry)
             signingIn.delete(context.config)
@@ -476,6 +481,7 @@ export function redirect(options: redirect.Options = {}) {
         // a sign-in of its own in place of a wait on itself.
         const promise = signIn_({ ...parameters }, release)
         const entry: Entry = {
+          at: Date.now(),
           chainId: context.chain
             .load()
             .catch(() => undefined)
@@ -987,6 +993,12 @@ const silentInterval = 60 * 60 * 1000
  * milliseconds: a minute.
  */
 const silentRetryInterval = 60 * 1000
+
+/**
+ * How long after a sign-in with `open` a sign-in of the same parameters joins it, in milliseconds:
+ * a second. A double tap lands within it, before the browser covers the app.
+ */
+const joinInterval = 1000
 
 /** Marks a default access key whose read threw, so the sign-in joins none. */
 const unreadable = Symbol('unreadable')
