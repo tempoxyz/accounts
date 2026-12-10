@@ -3,6 +3,7 @@
  * store, at a Tempo ID URL where nothing listens, so a route that sends a request to Tempo ID fails.
  * @module
  */
+import { PGlite } from '@electric-sql/pglite'
 import * as Http from 'node:http'
 import { Base64 } from 'ox'
 import { custom } from 'viem'
@@ -1868,6 +1869,142 @@ describe('fetch', () => {
         "status": 413,
       }
     `)
+  })
+
+  test('GET and POST /callback answer 503 temporarily_unavailable, and keep the pending cookies, when the store fails, so a retry redeems the callback', async () => {
+    // Postgres refuses each query of the store while its column is renamed, as a database that goes
+    // down does.
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint);',
+    )
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const accounts = instance({ store })
+    const redirect = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
+    )
+    const dialog = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login`, {
+        headers: { cookie: cookies(redirect), origin },
+        method: 'POST',
+      }),
+    )
+    const cookie = cookies(redirect, dialog)
+    const states = {
+      dialog: new URL(
+        ((await dialog.json()) as { url: string }).url,
+      ).searchParams.get('state'),
+      redirect: new URL(redirect.headers.get('location')!).searchParams.get(
+        'state',
+      ),
+    }
+    const callbacks = () =>
+      Promise.all([
+        accounts.handler.fetch(
+          new Request(
+            `${origin}/accounts/auth/callback?error=access_denied&state=${states.redirect}`,
+            { headers: { cookie } },
+          ),
+        ),
+        accounts.handler.fetch(
+          new Request(`${origin}/accounts/auth/callback`, {
+            body: JSON.stringify({
+              url: `${origin}/accounts/auth/callback?error=access_denied&state=${states.dialog}`,
+            }),
+            headers: { cookie, origin },
+            method: 'POST',
+          }),
+        ),
+      ])
+
+    await database.exec(
+      'alter table tempo_id_store rename column value to unavailable',
+    )
+    const failed = await callbacks()
+    await database.exec(
+      'alter table tempo_id_store rename column unavailable to value',
+    )
+    const retried = await callbacks()
+
+    expect(
+      await Promise.all(
+        [...failed, ...retried].map(async (response) => [
+          response.status,
+          response.headers.get('location') ??
+            response.headers.get('cache-control'),
+          ((await response.json().catch(() => ({}))) as { error?: string })
+            .error,
+          response.headers.getSetCookie().length,
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          503,
+          "no-store",
+          "temporarily_unavailable",
+          0,
+        ],
+        [
+          503,
+          "no-store",
+          "temporarily_unavailable",
+          0,
+        ],
+        [
+          302,
+          "/notes?error=access_denied",
+          undefined,
+          5,
+        ],
+        [
+          400,
+          "no-store",
+          "access_denied",
+          4,
+        ],
+      ]
+    `)
+  })
+
+  test('GET /callback throws, and answers no 503, for an error other than a failed store call', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      'create table tempo_id_store (key text primary key, value text not null, expires_at bigint);',
+    )
+    const accounts = instance({
+      store: Store.postgres({
+        query: (text, values) => database.query(text, [...values]),
+      }),
+    })
+    const redirect = await accounts.handler.fetch(
+      new Request(`${origin}/accounts/auth/login?returnTo=/notes`),
+    )
+    const state = new URL(redirect.headers.get('location')!).searchParams.get(
+      'state',
+    )
+    // A pending entry of another release holds no redirect, so its read throws a TypeError.
+    await database.exec(
+      `update tempo_id_store set value = '{"createdAt":${Date.now()}}'`,
+    )
+
+    const result = await accounts.handler
+      .fetch(
+        new Request(
+          `${origin}/accounts/auth/callback?error=access_denied&state=${state}`,
+          { headers: { cookie: cookies(redirect) } },
+        ),
+      )
+      .then(
+        (response) => response.status,
+        (error: Error) => error.name,
+      )
+
+    expect(result).toMatchInlineSnapshot(`"TypeError"`)
   })
 
   test('POST /logout deletes the cookie with 503 if the store fails', async () => {
