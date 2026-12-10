@@ -971,7 +971,8 @@ async function verify(auth: Config, options: verify.Options) {
     authorize: prepared.authorize,
     body,
     lifetime: prepared.lifetime,
-    request: prepared.request,
+    // A prepared sign-in takes its ceremony at `signIn`, so the passkey step runs the same one.
+    request: getFn ? { ...prepared.request, getFn } : prepared.request,
     sentAt,
   })
   // A response without the accounts, as from a server that predates them or where
