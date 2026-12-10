@@ -30,9 +30,10 @@ import type { User } from '../internal/User.js'
  * the authorized access key as `accessKey` and `signer`. Tempo ID only attaches the wallet's
  * signature, within the headless ceiling.
  *
- * On a chain with configurable accounts, a returning user's passkey account takes the wallet as an
- * owner. The passkey approves that once, on this page, through `getFn`. `account` is then the
- * passkey account, and the wallet signs its access keys alone. The wallet keeps its own account.
+ * On a chain with configurable accounts, `account` names a returning user's passkey account, which
+ * takes the wallet as an owner. The passkey approves that once, on this page, through `getFn`. The
+ * returned `account` is then the passkey account, and the wallet signs its access keys alone. The
+ * wallet keeps its own account. Without `account`, the user signs in to the wallet's own account.
  *
  * @throws {TypeError} Before any request, for `accessKey` without a `wallet` that has `sign`.
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the exchange receives no
@@ -48,8 +49,9 @@ import type { User } from '../internal/User.js'
  *   - `rejected`: The wallet links to no account of the user, such as one that another user
  *     holds. Sign in without `accessKey`.
  *   - A refusal of the headless ceiling, such as `expiry_exceeds_maximum`, for `accessKey`.
+ *   - `foreign_account`: The user holds no account at `account` in the app's realms.
  *   - `webauthn_required`: The passkey did not approve the wallet as an owner, such as a dismissed
- *     prompt. Sign in again.
+ *     prompt, or `account` cannot take the wallet from this page. Sign in again, or name no account.
  *   - `webauthn_rejected`: The passkey's approval expired or does not verify. Sign in again.
  *
  * @example
@@ -63,6 +65,9 @@ import type { User } from '../internal/User.js'
  *   identityToken,
  *   wallet,
  * })
+ *
+ * // With the wallet added as an owner of the user's passkey account.
+ * await Actions.privy.signIn(auth, { account: passkeyAccount, accessKey, identityToken, wallet })
  * ```
  */
 export async function signIn(
@@ -90,7 +95,7 @@ export async function signIn(
             account: resolved.signer,
             expiry: accessKey.expiry ?? AccessKeyMeta.defaultExpiry,
           },
-          account: wallet.address,
+          account: options.account ?? wallet.address,
         })
       : undefined
   // The wallet signs only digests that the page derives from its own access key. A step names the
@@ -122,6 +127,7 @@ export async function signIn(
   }
   const signature = request && sign ? await sign({ hash: digest() }) : undefined
   const base = {
+    ...(options.account ? { account: options.account } : {}),
     grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
     ...(request
       ? {
@@ -199,6 +205,11 @@ export async function signIn(
 
 export declare namespace signIn {
   type Options = {
+    /**
+     * The user's passkey account, which takes the wallet as an owner once its passkey approves.
+     * Absent, the user signs in to the wallet's own account.
+     */
+    account?: `0x${string}` | undefined
     /**
      * What the app's access key may do, which `wallet` signs as its own account. Its expiry
      * defaults to one day. Absent, the exchange authorizes no access key.
