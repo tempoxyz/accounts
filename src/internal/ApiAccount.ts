@@ -128,7 +128,10 @@ export function tempoAccount(
   // as `privy`, never signs.
   const owner =
     account.config.owners.find(
-      (entry) => entry.type === 'webAuthn' && entry.credential !== undefined,
+      (entry) =>
+        entry.type === 'webAuthn' &&
+        !!entry.credential &&
+        matches(entry.credential, entry.owner),
     ) ??
     account.config.owners.find((entry) => entry.type === 'linked') ??
     account.config.owners[0]

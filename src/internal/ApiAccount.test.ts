@@ -168,20 +168,29 @@ describe('tempoAccount', () => {
       type,
       weight: 1,
     })
-    const passkey = (address: string) => ({
-      ...member(address, 'webAuthn'),
-      credential: {
-        id: 'credential',
-        publicKey: PublicKey.toHex(
-          P256.getPublicKey({ privateKey: P256.randomPrivateKey() }),
-        ),
-        rpId: 'tempo.xyz',
-      },
-    })
+    // A passkey whose credential derives `owner`, unless `foreign`.
+    const passkey = (options: { foreign?: boolean } = {}) => {
+      const publicKey = P256.getPublicKey({
+        privateKey: P256.randomPrivateKey(),
+      })
+      const other = P256.getPublicKey({ privateKey: P256.randomPrivateKey() })
+      return {
+        owner: Address.fromPublicKey(publicKey),
+        type: 'webAuthn',
+        weight: 1,
+        credential: {
+          id: 'credential',
+          publicKey: PublicKey.toHex(options.foreign ? other : publicKey),
+          rpId: 'tempo.xyz',
+        },
+      }
+    }
     const rows = {
-      earlier: [member('1', 'privy'), passkey('2')],
+      earlier: [member('1', 'privy'), passkey()],
+      // A credential that derives another address signs for no owner.
+      foreign: [passkey({ foreign: true }), member('2', 'linked')],
       linked: [member('1', 'linked')],
-      linkedFirst: [member('1', 'linked'), passkey('2')],
+      linkedFirst: [member('1', 'linked'), passkey()],
       linkedAndEarlier: [member('1', 'secp256k1'), member('2', 'linked')],
       // A passkey without its credential is no passkey of the user's, so it signs nothing.
       unavailable: [member('1', 'webAuthn'), member('2', 'linked')],
@@ -206,6 +215,7 @@ describe('tempoAccount', () => {
     expect(owners).toMatchInlineSnapshot(`
       {
         "earlier": "webAuthn",
+        "foreign": "linked",
         "linked": "linked",
         "linkedAndEarlier": "linked",
         "linkedFirst": "webAuthn",
