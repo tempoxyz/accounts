@@ -4032,21 +4032,23 @@ describe('mpp', () => {
     const requests: (string | undefined)[] = []
     const accounts = instance({
       dpop,
-      fetch: async (input, init) => {
+      fetch: (input, init) => {
         const proof = new Request(input, init).headers.get('dpop') ?? ''
         const { nonce } = JSON.parse(
           Base64.toString(proof.split('.')[1] ?? ''),
         ) as { nonce?: string | undefined }
         requests.push(nonce)
-        return Response.json(
-          { error: 'use_dpop_nonce' },
-          {
-            headers: {
-              'dpop-nonce': `nonce-${requests.length}`,
-              'www-authenticate': 'DPoP error="use_dpop_nonce"',
+        return Promise.resolve(
+          Response.json(
+            { error: 'use_dpop_nonce' },
+            {
+              headers: {
+                'dpop-nonce': `nonce-${requests.length}`,
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              },
+              status: 401,
             },
-            status: 401,
-          },
+          ),
         )
       },
       identity: { scope: ['https://api.example.com'] },
