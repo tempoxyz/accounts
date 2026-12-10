@@ -53,6 +53,9 @@ export function privy() {
          *
          * // With an access key that the embedded wallet signs.
          * const keyed = await accounts.privy.signIn({ accessKey, identityToken, wallet })
+         *
+         * // With the wallet added as an owner of the user's passkey account.
+         * await accounts.privy.signIn({ account: passkeyAccount, identityToken, wallet })
          * ```
          */
         async signIn(
@@ -80,6 +83,7 @@ export function privy() {
           ])
           const result = await PrivyActions.signIn(config, {
             ...(accessKey ? { accessKey } : {}),
+            ...(parameters.account ? { account: parameters.account } : {}),
             ...(parameters.getFn ? { getFn: parameters.getFn } : {}),
             identityToken: parameters.identityToken,
             ...(parameters.wallet ? { wallet: parameters.wallet } : {}),
