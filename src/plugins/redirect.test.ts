@@ -219,6 +219,54 @@ describe('redirect', () => {
     `)
   })
 
+  test('joins a second sign-in that starts while open shows the first, such as a double tap, so the system browser opens once', async () => {
+    let shown = 0
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          async open() {
+            opens++
+            // The system browser shows one sign-in at a time: `expo-web-browser` rejects a second
+            // one while the first shows.
+            if (shown > 0)
+              throw new Error('Another web browser is already open')
+            shown++
+            await new Promise((resolve) => setTimeout(resolve, 10))
+            shown--
+            return undefined
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const results = await Promise.allSettled([
+      accounts.redirect.signIn(),
+      accounts.redirect.signIn(),
+    ])
+
+    expect({ opens, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
   test("passes open the redirect URI of the sign-in URL, which an option of Accounts.create sets over a preset's", async () => {
     const opened: Opened[] = []
     const accounts = Accounts.create({
