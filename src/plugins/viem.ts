@@ -3709,6 +3709,8 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         const { account, again, raises, sponsored, transfer } = options
         const { chainId, memo, session, signal, to } = payment
         signal?.throwIfAborted()
+        // The session that the transfer starts with, whose user and account send it.
+        const started = context.session.get()
         // A fixed session's client signs for one request, and a signal ends the deposit page of one
         // payment, so no cache keeps either client. A transfer that sends again after a retry
         // retries no more, so a refusal holds no grant of its own.
@@ -3787,9 +3789,12 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           return { transaction: receipt.transactionHash }
         } catch (error) {
           // The session after the failure, whose access key sent the transfer, such as one that the
-          // client's own retry granted.
-          const live = context.session.get()
-          const after = session ?? live
+          // client's own retry granted. A session of another user or account since the start sent
+          // nothing, so the started session's access key names the limit, and no retry follows.
+          const now = context.session.get()
+          const live =
+            started && holds(now, started, { chainId }) ? now : undefined
+          const after = session ?? live ?? started
           // The retry's own error ends the payment, such as a close of the deposit page, or a refusal
           // or a failure of its device grant. Viem's error holds it among its causes, and its own
           // cause can be the node's refusal, which would otherwise show the payment page.
@@ -3856,7 +3861,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
                 }),
                 relayed: false,
                 signal: retrySignal,
-                state: live,
+                state: started,
                 transport: own.transport(chainId, { token: true }),
               },
             ).then(
