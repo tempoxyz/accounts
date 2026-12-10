@@ -16,7 +16,6 @@ import type * as Net from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import type * as Stream from 'node:stream'
-import * as Polyfill from 'whatwg-fetch'
 import { Address, Base64, Bytes, Hash, type Hex, Secp256k1 } from 'ox'
 import { KeyAuthorization, TempoAddress, TxEnvelopeTempo } from 'ox/tempo'
 import {
@@ -4085,34 +4084,74 @@ describe('mpp', () => {
   })
 
   test('sends a POST with an empty body to an origin of `identity.scope` with the `Request` of React Native, whose clone reads the body of an empty one', async () => {
-    const { dpop, store } = await dpopSession()
-    vi.stubGlobal('Headers', Polyfill.Headers)
-    vi.stubGlobal('Request', Polyfill.Request)
-    onTestFinished(() => {
-      vi.unstubAllGlobals()
-    })
-    const requests: string[] = []
-    const accounts = instance({
-      dpop,
-      // React Native's fetch reads the request again, as whatwg-fetch does, and refuses a read one.
-      fetch: (input, init) => {
-        const request = new Polyfill.Request(input, init)
-        requests.push(
-          `${request.method} ${request.headers.get('authorization')?.split(' ')[0]}`,
-        )
-        return Promise.resolve(Response.json({ ok: true }))
+    // The child process runs with the `Headers` and `Request` of whatwg-fetch, as React Native does.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { Address, Secp256k1 } from 'ox'",
+          "import { KeyAuthorization } from 'ox/tempo'",
+          "import { http } from 'viem'",
+          "import * as Polyfill from 'whatwg-fetch'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Dpop from '../internal/Dpop.ts'",
+          "import { viem } from '../plugins/viem.ts'",
+          "import * as Session from '../Session.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { mpp } from './index.ts'",
+          'globalThis.Headers = Polyfill.Headers',
+          'globalThis.Request = Polyfill.Request',
+          'const dpop = await Dpop.create()',
+          "const encode = (part) => Buffer.from(JSON.stringify(part)).toString('base64url')",
+          "const accessToken = [encode({ alg: 'RS256', typ: 'at+jwt' }), encode({ cnf: { jkt: Dpop.thumbprint(dpop) }, exp: Math.floor(Date.now() / 1000) + 3600, sub: 'user_1' }), 'signature'].join('.')",
+          'const owner = Secp256k1.randomPrivateKey()',
+          'const privateKey = Secp256k1.randomPrivateKey()',
+          "const authorization = KeyAuthorization.from({ address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })), chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600, type: 'secp256k1' })",
+          'const store = Store.memory()',
+          "await store.setItem('tempo-id:session:[\"http://127.0.0.1:9\",\"https://app.example.com\",42431]', {",
+          "  state: { session: Session.from({ accessKey: { account: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: owner })), chainId: 42431, keyAuthorization: KeyAuthorization.toRpc(KeyAuthorization.from(authorization, { signature: Secp256k1.sign({ payload: KeyAuthorization.getSignPayload(authorization), privateKey: owner }) })), privateKey }, accessToken, expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const requests = []',
+          'const accounts = Accounts.create({',
+          '  chain: 42431,',
+          "  clientId: 'https://app.example.com',",
+          '  dpop,',
+          '  plugins: [',
+          "    viem({ transport: http('http://127.0.0.1:9') }),",
+          '    mpp({',
+          "      // React Native's fetch reads the request again, as whatwg-fetch does, and refuses a read one.",
+          '      fetch: (input, init) => {',
+          '        const request = new Polyfill.Request(input, init)',
+          "        requests.push(request.method + ' ' + request.headers.get('authorization')?.split(' ')[0])",
+          '        return Promise.resolve(Response.json({ ok: true }))',
+          '      },',
+          "      identity: { scope: ['https://api.example.com'] },",
+          '    }),',
+          '  ],',
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          "const response = await accounts.mpp().fetch('https://api.example.com/notes', { body: '', method: 'POST' }).then((response) => response.status, (error) => String(error))",
+          'process.stdout.write(JSON.stringify({ requests, response }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
       },
-      identity: { scope: ['https://api.example.com'] },
-      store,
+      write: false,
     })
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+    if (result.status !== 0) throw new Error(result.stderr)
 
-    const response = await accounts
-      .mpp()
-      .fetch('https://api.example.com/notes', { body: '', method: 'POST' })
-      .then((response) => response.status)
-      .catch((error: unknown) => error)
-
-    expect({ requests, response }).toMatchInlineSnapshot(`
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
       {
         "requests": [
           "POST DPoP",
