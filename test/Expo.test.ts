@@ -194,7 +194,7 @@ describe('expo', () => {
     `)
   }, 20_000)
 
-  test('throws for the `dpop` plugin under a WebCrypto polyfill without a global CryptoKey, before any write of the secure store', async () => {
+  test('throws for the `dpop` plugin with the secure store under a WebCrypto polyfill without a global CryptoKey, before any write, and holds a DPoP key of the process without a store', async () => {
     // A WebCrypto polyfill of React Native can define no global `CryptoKey`, so no stored DPoP key
     // would pass as one at the next launch.
     const output = await run(
@@ -204,13 +204,16 @@ describe('expo', () => {
         'delete globalThis.CryptoKey',
         'const store = secureStore()',
         'const error = await dpop({ store }).then(() => null, (error) => error.message)',
-        "console.log(JSON.stringify({ error, stored: await store.getItem('tempo-id:dpop') ?? null }))",
+        // Without a store, the plugin keeps no DPoP key, so it holds one for the process.
+        'const lifetime = await dpop().then((plugin) => plugin.config().dpop.lifetime, (error) => error.message)',
+        "console.log(JSON.stringify({ error, lifetime, stored: await store.getItem('tempo-id:dpop') ?? null }))",
       ].join('\n'),
     )
 
     expect(output).toMatchInlineSnapshot(`
       {
         "error": "Invalid DPoP key: the runtime has no global \`CryptoKey\`, which identifies a stored DPoP key. Install a WebCrypto polyfill that defines it, or create the instance without \`dpop\`.",
+        "lifetime": "process",
         "stored": null,
       }
     `)

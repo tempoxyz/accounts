@@ -54,9 +54,9 @@ const key = 'tempo-id:dpop'
  *
  * @throws {TypeError} In a runtime without `crypto.subtle`, such as React Native, before any read or
  *   write of `store`. Create the instance without the plugin there, so Tempo ID issues Bearer tokens.
- * @throws {TypeError} In a runtime without a global `CryptoKey`, such as under a WebCrypto polyfill
- *   that defines none, before any read or write of `store`. The plugin restores no stored DPoP key
- *   there.
+ * @throws {TypeError} For a `private` `store` in a runtime without a global `CryptoKey`, such as under
+ *   a WebCrypto polyfill that defines none, before any read or write of `store`. The plugin restores
+ *   no stored DPoP key there.
  *
  * @example
  * ```ts
@@ -69,13 +69,14 @@ const key = 'tempo-id:dpop'
  */
 export async function dpop(options: dpop.Options = {}) {
   Dpop.supported()
-  // A stored DPoP key passes only as an instance of `CryptoKey`. Without the global, a store could
-  // write the key as `{}`, and each launch would bind a new key that no restored session refreshes.
-  if (typeof CryptoKey === 'undefined')
+  const store = DefaultStore.get(options.store)
+  // A stored DPoP key passes only as an instance of `CryptoKey`. Without the global, a `private`
+  // store could write the key as `{}`, and each launch would bind a new key that no restored session
+  // refreshes. Another store, or none, keeps no DPoP key, so its DPoP key lasts as long as the process.
+  if (store?.private && typeof CryptoKey === 'undefined')
     throw new TypeError(
       'Invalid DPoP key: the runtime has no global `CryptoKey`, which identifies a stored DPoP key. Install a WebCrypto polyfill that defines it, or create the instance without `dpop`.',
     )
-  const store = DefaultStore.get(options.store)
   const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
     ?.locks
 
