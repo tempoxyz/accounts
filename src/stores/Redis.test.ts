@@ -6,7 +6,7 @@ import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Path from 'node:path'
 import * as Util from 'node:util'
-import { Redis as IORedis } from 'ioredis'
+import { Cluster, Redis as IORedis } from 'ioredis'
 import { GenericContainer, Wait } from 'testcontainers'
 import { describe, expect, test } from 'vite-plus/test'
 import { createActor, initialTransition, transition, waitFor } from 'xstate'
@@ -143,7 +143,9 @@ describe('Store.redis', () => {
     client.disconnect()
     await container.stop()
 
-    // The refresh of the replacement takes the lock (`SET` with `NX`) and releases it (`EVAL`).
+    // The refresh of the replacement takes the lock (`SET` with `NX`), deletes the session only if
+    // it still holds the refresh token that the refresh read (`GET` and `EVAL`), and releases the
+    // lock (`EVAL`).
     expect(commands).toMatchInlineSnapshot(`
       [
         "GET",
@@ -152,7 +154,7 @@ describe('Store.redis', () => {
         "SET",
         "GET",
         "GET",
-        "DEL",
+        "EVAL",
         "EVAL",
       ]
     `)
@@ -449,6 +451,58 @@ describe('Store.redis', () => {
     await container.stop()
 
     expect([...index].sort()).toMatchInlineSnapshot(`
+      [
+        "a",
+        "b",
+      ]
+    `)
+  }, 120_000)
+
+  test('behavior: updates an entry through an `ioredis` Cluster client with auto-pipelining, which refuses a script whose keys occupy two hash slots', async () => {
+    const container = await new GenericContainer('redis:7.4-alpine')
+      .withCommand([
+        'redis-server',
+        '--cluster-enabled',
+        'yes',
+        '--cluster-announce-ip',
+        '127.0.0.1',
+      ])
+      .withExposedPorts(6379)
+      .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
+      .start()
+    const node = {
+      host: container.getHost(),
+      port: container.getMappedPort(6379),
+    }
+    const admin = new IORedis(node)
+    await admin.call('CLUSTER', 'ADDSLOTSRANGE', '0', '16383')
+    await expect
+      .poll(async () => String(await admin.call('CLUSTER', 'INFO')), {
+        timeout: 30_000,
+      })
+      .toContain('cluster_state:ok')
+    // The node announces port 6379 of the container, so each address maps to the exposed port.
+    const client = new Cluster([node], {
+      enableAutoPipelining: true,
+      natMap: () => node,
+    })
+    const store = Redis.create({
+      sendCommand: (args) => client.call(...(args as [string, ...string[]])),
+    })
+    const append = (entry: string) =>
+      store.update!('tempo-id:sid:sid', (value) => ({
+        result: undefined,
+        value: [...((value as string[] | undefined) ?? []), entry],
+      }))
+
+    await append('a')
+    await append('b')
+    const index = await store.getItem('tempo-id:sid:sid')
+    client.disconnect()
+    admin.disconnect()
+    await container.stop()
+
+    expect(index).toMatchInlineSnapshot(`
       [
         "a",
         "b",

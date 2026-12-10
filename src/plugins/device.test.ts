@@ -46,6 +46,47 @@ describe('device', () => {
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
 
+  test('signIn names the access key with `device` in the code request, and with the hostname without it', async () => {
+    // The server records the `device` parameter of each code request, and refuses the request.
+    const devices: (string | null)[] = []
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        devices.push(new URLSearchParams(body).get('device'))
+        response.statusCode = 400
+        response.setHeader('content-type', 'application/json')
+        response.end(
+          JSON.stringify({ error: 'invalid_request', reason: 'rejected' }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} })],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      await accounts.device
+        .signIn({ device: 'laptop' })
+        .catch((error: unknown) => error)
+      await accounts.device.signIn().catch((error: unknown) => error)
+
+      expect(devices[0]).toMatchInlineSnapshot(`"laptop"`)
+      expect(
+        devices[1] === Os.hostname().trim().slice(0, 64),
+      ).toMatchInlineSnapshot(`true`)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('request removes its listener of `signal` once it settles, so a shared signal keeps no listener of each call', async () => {
     const accounts = create()
     const controller = new AbortController()

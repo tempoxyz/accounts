@@ -9,7 +9,7 @@ import { SourceLink } from '../../../components/SourceLink.tsx'
 
 A test in a browser cannot sign in through Tempo ID's dialog. The <SourceLink name="dialog" path="src/test/dialog.ts">`dialog`</SourceLink> plugin of `accounts/test` replaces the `dialog` plugin in a test build. Its sign-in shows no dialog, and sends no request to Tempo ID.
 
-A local Tempo Account signs the key authorization of a new [access key](/docs/guides/access-keys), as Tempo ID's cloud wallet does after a sign-in. The [session](/docs/guides/user-session) then holds the access key, and the app sends transactions on the chain as it does in production.
+A local Tempo Account signs the key authorization of a new [access key](/docs/guides/access-keys), as the user's passkey does at a sign-in. The [session](/docs/guides/user-session) then holds the access key, and the app sends transactions on the chain as it does in production.
 
 The demo signs in with the plugin, funds the new Tempo Account from the testnet faucet, and sends 1 OUSD.
 

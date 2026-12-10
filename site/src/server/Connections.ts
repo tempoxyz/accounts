@@ -98,7 +98,6 @@ type Api = NonNullable<typeof api>
  * | `GET /access-key-requests`  | Returns the access key requests of the access token's connection   |
  * | `POST /pay`                 | Pays 1 OUSD for the user, with the access key of the connection    |
  * | `GET /resource`             | Returns the identifier of the API's registered resource            |
- * | `POST /revoke`              | Revokes the access keys of the connection                          |
  */
 export async function fetch(request: Request): Promise<Response> {
   if (!api)
@@ -119,7 +118,6 @@ export async function fetch(request: Request): Promise<Response> {
     if (route === 'POST /pay') return await pay(api, request)
     if (route === 'GET /resource')
       return Response.json({ resource: api.resource })
-    if (route === 'POST /revoke') return await revoke(api, request)
     return Response.json({ error: 'not_found' }, { status: 404 })
   } catch (error) {
     return refusal(error)
@@ -201,24 +199,6 @@ async function pay(api: Api, request: Request) {
     accessKey: connection.accessKey.keyAuthorization.keyId,
     account,
     transactionHash: transaction,
-  })
-}
-
-/**
- * Revokes each access key that the API holds for the connection of the access token. The token of
- * `connections.connect` names the connection.
- */
-async function revoke(api: Api, request: Request) {
-  const { accounts } = api
-  const { token } = await accounts.connections.connect({
-    accessToken: bearer(request),
-  })
-  const receipts = await accounts.connections.revoke({
-    clientId: token.clientId,
-    userId: token.userId,
-  })
-  return Response.json({
-    transactionHashes: receipts.map((receipt) => receipt.transactionHash),
   })
 }
 

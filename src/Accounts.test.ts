@@ -3053,6 +3053,45 @@ describe('create', () => {
     expect(response.status).toMatchInlineSnapshot(`405`)
   })
 
+  test('throws for a `handler.basePath` without `connections.metadata` that does not start with / or that URL parsing changes, whose routes would match no request', () => {
+    const results = [
+      '',
+      '/accounts/',
+      '//accounts',
+      'accounts',
+      '/api/../accounts',
+      '/api/%2e%2e/accounts',
+      '/./accounts',
+      '/api\\accounts',
+      '/my accounts',
+    ].map((basePath) => {
+      try {
+        Accounts.create({
+          clientId: 'https://app.example',
+          handler: { basePath },
+          store: false,
+        })
+        return 'created'
+      } catch (error) {
+        return (error as Error).message
+      }
+    })
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "created",
+        "created",
+        "created",
+        "Invalid \`handler.basePath\`: accounts does not start with /. Use a \`basePath\` that starts with /, such as /api.",
+        "Invalid \`handler.basePath\`: /api/../accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api/%2e%2e/accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /./accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /api\\accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+        "Invalid \`handler.basePath\`: /my accounts changes when a URL parses it, as with a . or .. segment, an encoded dot, or a backslash. Use a \`basePath\` without them, such as /api.",
+      ]
+    `)
+  })
+
   test('throws ChainNameInvalidError for a `chain` that names no chain, such as an environment variable', () => {
     const errors = ['localnet', '1337', 'Testnet'].map((chain) => {
       try {
@@ -4071,8 +4110,8 @@ describe('pay', () => {
           session: Session.from({
             account: {
               address: owner.address,
-              keys: [{ address: owner.address, type: 'secp256k1' }],
-              owner: 'secp256k1',
+              keys: [{ address: owner.address, type: 'webAuthn' }],
+              owner: 'webAuthn',
               owners: [],
               publicKey: '0x',
               realm: { id: 'default', name: 'Tempo' },
@@ -4709,7 +4748,6 @@ describe('RequestError', () => {
       'access_key_endpoint_failed',
       'access_key_pending',
       'access_key_taken',
-      'allowance_redeemed',
       'already_decided',
       'app_exists',
       'authorization_expired',
@@ -4763,10 +4801,8 @@ describe('RequestError', () => {
       'malformed_body',
       'missing_key',
       'missing_permissions',
-      'not_configurable',
       'origin_required',
       'owner_exists',
-      'owner_unavailable',
       'passkey_limit',
       'passkey_link_expired',
       'passkey_not_permitted',
@@ -16016,6 +16052,1135 @@ describe('signOut', () => {
       ]
     `)
   })
+  test("ends another tab's session on a local store only once its logout with `everywhere` succeeded", async () => {
+    // Each instance stands for a tab with its own `Store.memory`, as on a page, so a tab's sign-out
+    // cannot empty the other's session. A logout that Tempo ID refuses revoked no token, so the
+    // other tab keeps its session, and its own sign-out revokes it.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const run = async (clientId, status) => {',
+          '  const revoked = []',
+          '  const fetch = async (input, init) => {',
+          '    const { pathname } = new URL(String(input))',
+          "    if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "    if (pathname === '/v1/auth/logout') return Response.json({}, { status })",
+          '    return new Response(null, { status: 200 })',
+          '  }',
+          '  const create = async (refreshToken) => {',
+          '    const store = Store.memory()',
+          '    await store.setItem(`tempo-id:session:["http://127.0.0.1:9","${clientId}",1337]`, {',
+          "      state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '      version: 0,',
+          '    })',
+          "    const accounts = Accounts.create({ chain: 1337, clientId, fetch, store, url: 'http://127.0.0.1:9' })",
+          '    await accounts.session.get()',
+          '    return accounts',
+          '  }',
+          "  const a = await create('refresh-a')",
+          "  const b = await create('refresh-b')",
+          // The other tab signs out at the end of a logout that succeeded, and counts one that Tempo
+          // ID refused.
+          "  const received = until(b, (snapshot) => status === 200 ? snapshot.matches('signedOut') : snapshot.context.logouts.refused > 0)",
+          '  await a.signOut({ everywhere: true }).catch(() => undefined)',
+          '  await received',
+          '  const kept = (await b.session.get())?.refreshToken',
+          '  await b.signOut().catch(() => undefined)',
+          '  return { kept, revoked }',
+          '}',
+          "const refused = await run('tempo-wallet', 403)",
+          "const succeeded = await run('tempo-cash', 200)",
+          'console.log(JSON.stringify({ refused, succeeded }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "refused": {
+          "kept": "refresh-b",
+          "revoked": [
+            "refresh-a",
+            "refresh-b",
+          ],
+        },
+        "succeeded": {
+          "revoked": [
+            "refresh-a",
+          ],
+        },
+      }
+    `)
+  }, 20_000)
+  test("ends another tab's session at the end of a logout with `everywhere` that started before a change of that tab", async () => {
+    // The other tab begins a change, such as a refresh, while the logout runs. The end of the logout
+    // still empties its session, and a sign-in that the change then commits stays.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'let b',
+          'let pending',
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') {",
+          // The change starts in a later millisecond than the logout.
+          '    const at = Date.now()',
+          '    while (Date.now() === at) {}',
+          '    pending = b.tab.change()',
+          '    return Response.json({})',
+          '  }',
+          '  return new Response(null, { status: 200 })',
+          '}',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          'const create = async (refreshToken) => {',
+          '  const store = Store.memory()',
+          '  await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\', { state: { session: from(refreshToken) }, version: 0 })',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'tempo-wallet',",
+          '    fetch,',
+          "    plugins: [Plugin.from({ actions: (context) => ({ change: () => context.session.change() }), id: 'tab' })],",
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await accounts.session.get()',
+          '  return accounts',
+          '}',
+          "const a = await create('refresh-a')",
+          "b = await create('refresh-b')",
+          "const signedOut = until(b, (snapshot) => snapshot.matches('signedOut'))",
+          'await a.signOut({ everywhere: true })',
+          'await signedOut',
+          'const overtaken = pending.overtaken()',
+          "await pending.commit(from('refresh-c'))",
+          'const kept = (await b.session.get())?.refreshToken',
+          'await b.signOut()',
+          'console.log(JSON.stringify({ kept, overtaken, revoked }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "kept": "refresh-c",
+        "overtaken": false,
+        "revoked": [
+          "refresh-a",
+          "refresh-b",
+          "refresh-c",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('counts a refused logout with `everywhere` of another tab once when its sign-out empties the store again', async () => {
+    // Another context of the tab saves the session's tokens again right after the sign-out emptied
+    // the store, so the sign-out empties it a second time. The other tab still counts one logout,
+    // which Tempo ID refused, so its own sign-out revokes its tokens.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') return Response.json({}, { status: 403 })",
+          '  return new Response(null, { status: 200 })',
+          '}',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const saved = (refreshToken) => ({ state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } }) }, version: 0 })",
+          'const create = async (store, refreshToken) => {',
+          '  await store.setItem(key, saved(refreshToken))',
+          "  const accounts = Accounts.create({ chain: 1337, clientId: 'tempo-wallet', fetch, store, url: 'http://127.0.0.1:9' })",
+          '  await accounts.session.get()',
+          '  return accounts',
+          '}',
+          'const inner = Store.memory()',
+          'let again = true',
+          'const store = {',
+          '  ...inner,',
+          '  async setItem(name, value, options) {',
+          '    await inner.setItem(name, value, options)',
+          '    if (!again || name !== key || value.state.session) return',
+          '    again = false',
+          "    await inner.setItem(key, saved('refresh-a'))",
+          '  },',
+          '}',
+          "const a = await create(store, 'refresh-a')",
+          "const b = await create(Store.memory(), 'refresh-b')",
+          'const refused = until(b, (snapshot) => snapshot.context.logouts.refused > 0)',
+          'await a.signOut({ everywhere: true }).catch(() => undefined)',
+          'await refused',
+          'const { logouts } = b.session.actor.getSnapshot().context',
+          'const kept = (await b.session.get())?.refreshToken',
+          'await b.signOut()',
+          'console.log(JSON.stringify({ again, kept, logouts, revoked }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "again": false,
+        "kept": "refresh-b",
+        "logouts": {
+          "ended": 0,
+          "refused": 1,
+          "remote": 1,
+          "running": 0,
+          "started": 1,
+          "succeeded": 0,
+          "unknown": 0,
+        },
+        "revoked": [
+          "refresh-a",
+          "refresh-b",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('sends no revocation of a session that a later logout with `everywhere` of another tab ended, after the refusal of one that started before the session', async () => {
+    // A tab obtains a new session during another tab's logout, which Tempo ID then refuses. A third
+    // tab's logout starts later, and the tab signs out while it runs. The sign-out waits for that
+    // logout's outcome, and adopts no end. That logout ended the session's tokens, so the sign-out
+    // sends no revocation of them.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          // Each instance stands for a tab, with its own store and its answer to a logout.
+          'const create = async (options) => {',
+          '  const { logout, refreshToken, store = Store.memory() } = options',
+          '  await store.setItem(key, { state: { session: from(refreshToken) }, version: 0 })',
+          '  const fetch = async (input, init) => {',
+          '    const { pathname } = new URL(String(input))',
+          "    if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "    if (pathname === '/v1/auth/logout') return logout()",
+          '    return new Response(null, { status: 200 })',
+          '  }',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'tempo-wallet',",
+          '    fetch,',
+          "    plugins: [Plugin.from({ actions: (context) => ({ change: () => context.session.change(), discard: (session) => context.session.discard(session) }), id: 'tab' })],",
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await accounts.session.get()',
+          '  return accounts',
+          '}',
+          'let b',
+          'let signedOut',
+          'const c = await create({',
+          '  logout: async () => {',
+          '    await until(b, (snapshot) => snapshot.context.logouts.remote > 0)',
+          "    await b.tab.change().commit(from('refresh-b2'))",
+          '    return Response.json({}, { status: 403 })',
+          '  },',
+          "  refreshToken: 'refresh-c',",
+          '})',
+          "b = await create({ logout: () => Response.json({}), refreshToken: 'refresh-b' })",
+          'const a = await create({',
+          '  logout: async () => {',
+          '    await until(b, (snapshot) => snapshot.context.logouts.remote > 1)',
+          '    signedOut = b.signOut()',
+          '    return Response.json({})',
+          '  },',
+          "  refreshToken: 'refresh-a',",
+          '})',
+          'const refused = until(b, (snapshot) => snapshot.context.logouts.refused > 0)',
+          'await c.signOut({ everywhere: true }).catch(() => undefined)',
+          'await refused',
+          'await a.signOut({ everywhere: true })',
+          'await signedOut',
+          'console.log(JSON.stringify({ revoked }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "revoked": [
+          "refresh-c",
+          "refresh-b",
+          "refresh-a",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('revokes the session at the sign-out after a logout with `everywhere` of a tab of an earlier version that never ended', async () => {
+    // A tab of an earlier version names no ID in its messages, and reports no refusal. Its logout
+    // counts only at its end, so without one the other tab revokes its own tokens.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          // Each instance stands for a tab, with its own store and its answer to a logout.
+          'const create = async (options) => {',
+          '  const { logout, refreshToken, store = Store.memory() } = options',
+          '  await store.setItem(key, { state: { session: from(refreshToken) }, version: 0 })',
+          '  const fetch = async (input, init) => {',
+          '    const { pathname } = new URL(String(input))',
+          "    if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "    if (pathname === '/v1/auth/logout') return logout()",
+          '    return new Response(null, { status: 200 })',
+          '  }',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'tempo-wallet',",
+          '    fetch,',
+          "    plugins: [Plugin.from({ actions: (context) => ({ change: () => context.session.change(), discard: (session) => context.session.discard(session) }), id: 'tab' })],",
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await accounts.session.get()',
+          '  return accounts',
+          '}',
+          "const b = await create({ logout: () => Response.json({}), refreshToken: 'refresh-b' })",
+          'const started = until(b, (snapshot) => snapshot.context.logouts.remote > 0)',
+          // The message that a tab of an earlier version sends once its sign-out saved the empty session.
+          "const channel = new BroadcastChannel(key + ':session')",
+          'channel.postMessage({ at: Date.now(), everywhere: true, signOut: true })',
+          'await started',
+          'channel.close()',
+          'const kept = (await b.session.get())?.refreshToken',
+          'await b.signOut()',
+          'console.log(JSON.stringify({ kept, revoked }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "kept": "refresh-b",
+        "revoked": [
+          "refresh-b",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('revokes at the next sign-out a token that a caller discards while the store holds the mark of a logout that no tab finished', async () => {
+    // A tab that closed during its logout leaves its mark in the store. A discarded token then waits
+    // for the next sign-out, which revokes it.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          // Each instance stands for a tab, with its own store and its answer to a logout.
+          'const create = async (options) => {',
+          '  const { logout, refreshToken, store = Store.memory() } = options',
+          '  await store.setItem(key, { state: { session: from(refreshToken) }, version: 0 })',
+          '  const fetch = async (input, init) => {',
+          '    const { pathname } = new URL(String(input))',
+          "    if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "    if (pathname === '/v1/auth/logout') return logout()",
+          '    return new Response(null, { status: 200 })',
+          '  }',
+          '  const accounts = Accounts.create({',
+          '    chain: 1337,',
+          "    clientId: 'tempo-wallet',",
+          '    fetch,',
+          "    plugins: [Plugin.from({ actions: (context) => ({ change: () => context.session.change(), discard: (session) => context.session.discard(session) }), id: 'tab' })],",
+          '    store,',
+          "    url: 'http://127.0.0.1:9',",
+          '  })',
+          '  await accounts.session.get()',
+          '  return accounts',
+          '}',
+          'const inner = Store.memory()',
+          "await inner.setItem(key + ':signed-out:logout', 'logout')",
+          'let retain',
+          'const retained = new Promise((resolve) => {',
+          '  retain = resolve',
+          '})',
+          'const store = {',
+          '  ...inner,',
+          '  async setItem(name, value, options) {',
+          '    await inner.setItem(name, value, options)',
+          "    if (name === key + ':unanswered') retain(value)",
+          '  },',
+          '}',
+          "const a = await create({ logout: () => Response.json({}), refreshToken: 'refresh-a', store })",
+          "a.tab.discard(from('refresh-x'))",
+          'const unanswered = await retained',
+          'const before = [...revoked]',
+          'await a.signOut()',
+          'console.log(JSON.stringify({ before, revoked, unanswered }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "before": [],
+        "revoked": [
+          "refresh-a",
+          "refresh-x",
+        ],
+        "unanswered": [
+          "refresh-x",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('sends no revocation at the next sign-out of a token that a caller discards while the store holds the mark of a logout that then ends', async () => {
+    // The logout of the mark ran when the token entered the unanswered entry, so its end revoked
+    // the token, and a second revocation counts as a reuse.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          'const inner = Store.memory()',
+          "await inner.setItem(key, { state: { session: from('refresh-b') }, version: 0 })",
+          "await inner.setItem(key + ':signed-out:logout', 'logout')",
+          'let retain',
+          'const retained = new Promise((resolve) => {',
+          '  retain = resolve',
+          '})',
+          'const store = {',
+          '  ...inner,',
+          '  async setItem(name, value, options) {',
+          '    await inner.setItem(name, value, options)',
+          "    if (name === key + ':unanswered') retain(value)",
+          '  },',
+          '}',
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') return Response.json({})",
+          '  return new Response(null, { status: 200 })',
+          '}',
+          'const b = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'tempo-wallet',",
+          '  fetch,',
+          "  plugins: [Plugin.from({ actions: (context) => ({ discard: (session) => context.session.discard(session) }), id: 'tab' })],",
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await b.session.get()',
+          "const channel = new BroadcastChannel(key + ':session')",
+          // Another tab's logout starts, and its tab saves the mark.
+          'const started = until(b, (snapshot) => snapshot.context.logouts.remote > 0)',
+          "channel.postMessage({ at: Date.now(), everywhere: true, id: 'logout', signOut: true })",
+          'await started',
+          "b.tab.discard(from('refresh-x'))",
+          'const unanswered = await retained',
+          // The logout ends, which revokes the token.
+          'const ended = until(b, (snapshot) => snapshot.context.logouts.ended > 0)',
+          "channel.postMessage({ at: Date.now(), id: 'logout', logout: true, signOut: false })",
+          'await ended',
+          'channel.close()',
+          'await b.signOut()',
+          "const after = (await inner.getItem(key + ':unanswered')) ?? []",
+          'console.log(JSON.stringify({ after, revoked, unanswered }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "after": [],
+        "revoked": [],
+        "unanswered": [
+          "refresh-x",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('sends no revocation at a later sign-out of a token that a logout outlived, after the store refused to drop it from the unanswered entry', async () => {
+    // The entry keeps the token after the refused write, so the instance keeps its mark, and its next
+    // sign-out drops the token instead of sending a second revocation.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          'const inner = Store.memory()',
+          "await inner.setItem(key, { state: { session: from('refresh-b') }, version: 0 })",
+          "await inner.setItem(key + ':signed-out:logout', 'logout')",
+          'let retain',
+          'const retained = new Promise((resolve) => {',
+          '  retain = resolve',
+          '})',
+          'let refuse = false',
+          'const store = {',
+          '  ...inner,',
+          '  async removeItem(name) {',
+          "    if (refuse && name === key + ':unanswered') {",
+          '      refuse = false',
+          "      throw new Error('refused')",
+          '    }',
+          '    await inner.removeItem(name)',
+          '  },',
+          '  async setItem(name, value, options) {',
+          '    await inner.setItem(name, value, options)',
+          "    if (name === key + ':unanswered') retain(value)",
+          '  },',
+          '}',
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') return Response.json({})",
+          '  return new Response(null, { status: 200 })',
+          '}',
+          'const b = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'tempo-wallet',",
+          '  fetch,',
+          "  plugins: [Plugin.from({ actions: (context) => ({ discard: (session) => context.session.discard(session) }), id: 'tab' })],",
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await b.session.get()',
+          "const channel = new BroadcastChannel(key + ':session')",
+          // Another tab's logout starts, and its tab saves the mark.
+          'const started = until(b, (snapshot) => snapshot.context.logouts.remote > 0)',
+          "channel.postMessage({ at: Date.now(), everywhere: true, id: 'logout', signOut: true })",
+          'await started',
+          "b.tab.discard(from('refresh-x'))",
+          'const unanswered = await retained',
+          // The logout ends, which revokes the token.
+          'const ended = until(b, (snapshot) => snapshot.context.logouts.ended > 0)',
+          "channel.postMessage({ at: Date.now(), id: 'logout', logout: true, signOut: false })",
+          'await ended',
+          'channel.close()',
+          'refuse = true',
+          "const first = await b.signOut().then(() => 'resolved', () => 'rejected')",
+          "const kept = (await inner.getItem(key + ':unanswered')) ?? []",
+          'await b.signOut()',
+          "const after = (await inner.getItem(key + ':unanswered')) ?? []",
+          'console.log(JSON.stringify({ after, first, kept, revoked, unanswered }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "after": [],
+        "first": "resolved",
+        "kept": [
+          "refresh-x",
+        ],
+        "revoked": [],
+        "unanswered": [
+          "refresh-x",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test("revokes at the next sign-out a token that a caller discards while the store holds the mark of a logout, after another tab's logout that Tempo ID refused", async () => {
+    // A refused logout revoked no token, so the token waits in the unanswered entry for the next
+    // sign-out, which revokes it.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          'const inner = Store.memory()',
+          "await inner.setItem(key, { state: { session: from('refresh-b') }, version: 0 })",
+          "await inner.setItem(key + ':signed-out:logout', 'logout')",
+          'let retain',
+          'const retained = new Promise((resolve) => {',
+          '  retain = resolve',
+          '})',
+          'const store = {',
+          '  ...inner,',
+          '  async setItem(name, value, options) {',
+          '    await inner.setItem(name, value, options)',
+          "    if (name === key + ':unanswered') retain(value)",
+          '  },',
+          '}',
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') return Response.json({})",
+          '  return new Response(null, { status: 200 })',
+          '}',
+          'const b = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'tempo-wallet',",
+          '  fetch,',
+          "  plugins: [Plugin.from({ actions: (context) => ({ discard: (session) => context.session.discard(session) }), id: 'tab' })],",
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await b.session.get()',
+          "const channel = new BroadcastChannel(key + ':session')",
+          "b.tab.discard(from('refresh-x'))",
+          'const unanswered = await retained',
+          // Another tab's logout starts after the token entered, and Tempo ID refuses it.
+          'const refused = until(b, (snapshot) => snapshot.context.logouts.refused > 0)',
+          "channel.postMessage({ at: Date.now(), everywhere: true, id: 'other', signOut: true })",
+          "channel.postMessage({ at: Date.now(), id: 'other', refused: true, signOut: false })",
+          'await refused',
+          'channel.close()',
+          'await b.signOut()',
+          "const after = (await inner.getItem(key + ':unanswered')) ?? []",
+          'console.log(JSON.stringify({ after, revoked, unanswered }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "after": [],
+        "revoked": [
+          "refresh-b",
+          "refresh-x",
+        ],
+        "unanswered": [
+          "refresh-x",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('sends no revocation at a later sign-out of a token that a logout outlived, after a sign-out that could not read the unanswered entry', async () => {
+    // The entry that the first sign-out could not read keeps the token, so the instance keeps its
+    // mark, and its next sign-out drops the token instead of sending a second revocation.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          'const inner = Store.memory()',
+          "await inner.setItem(key, { state: { session: from('refresh-b') }, version: 0 })",
+          "await inner.setItem(key + ':signed-out:logout', 'logout')",
+          'let retain',
+          'const retained = new Promise((resolve) => {',
+          '  retain = resolve',
+          '})',
+          'let unreadable = false',
+          'const store = {',
+          '  ...inner,',
+          '  async getItem(name) {',
+          "    if (unreadable && name === key + ':unanswered') {",
+          '      unreadable = false',
+          "      throw new Error('unreadable')",
+          '    }',
+          '    return inner.getItem(name)',
+          '  },',
+          '  async setItem(name, value, options) {',
+          '    await inner.setItem(name, value, options)',
+          "    if (name === key + ':unanswered') retain(value)",
+          '  },',
+          '}',
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') return Response.json({})",
+          '  return new Response(null, { status: 200 })',
+          '}',
+          'const b = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'tempo-wallet',",
+          '  fetch,',
+          "  plugins: [Plugin.from({ actions: (context) => ({ discard: (session) => context.session.discard(session) }), id: 'tab' })],",
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await b.session.get()',
+          "const channel = new BroadcastChannel(key + ':session')",
+          // Another tab's logout starts, and its tab saves the mark.
+          'const started = until(b, (snapshot) => snapshot.context.logouts.remote > 0)',
+          "channel.postMessage({ at: Date.now(), everywhere: true, id: 'logout', signOut: true })",
+          'await started',
+          "b.tab.discard(from('refresh-x'))",
+          'const unanswered = await retained',
+          // The logout ends, which revokes the token.
+          'const ended = until(b, (snapshot) => snapshot.context.logouts.ended > 0)',
+          "channel.postMessage({ at: Date.now(), id: 'logout', logout: true, signOut: false })",
+          'await ended',
+          'channel.close()',
+          'unreadable = true',
+          "const first = await b.signOut().then(() => 'resolved', () => 'rejected')",
+          "const kept = (await inner.getItem(key + ':unanswered')) ?? []",
+          'await b.signOut()',
+          "const after = (await inner.getItem(key + ':unanswered')) ?? []",
+          'console.log(JSON.stringify({ after, first, kept, revoked, unanswered }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "after": [],
+        "first": "resolved",
+        "kept": [
+          "refresh-x",
+        ],
+        "revoked": [],
+        "unanswered": [
+          "refresh-x",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('keeps the signed-out mark in another tab after a logout with `everywhere` that received no answer, and drops it after one that Tempo ID answered', async () => {
+    // A logout without an answer can leave the Tempo ID session, so the other tab, whose local store
+    // the sign-out cannot mark, holds the mark itself, as after a sign-out without `everywhere`.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const run = async (clientId, logout) => {',
+          '  const fetch = async (input) => {',
+          '    const { pathname } = new URL(String(input))',
+          "    if (pathname === '/v1/auth/logout') return logout()",
+          '    return new Response(null, { status: 200 })',
+          '  }',
+          '  const create = async (refreshToken) => {',
+          '    const store = Store.memory()',
+          '    await store.setItem(`tempo-id:session:["http://127.0.0.1:9","${clientId}",1337]`, {',
+          "      state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '      version: 0,',
+          '    })',
+          "    const accounts = Accounts.create({ chain: 1337, clientId, fetch, store, url: 'http://127.0.0.1:9' })",
+          '    await accounts.session.get()',
+          '    return accounts',
+          '  }',
+          "  const a = await create('refresh-a')",
+          "  const b = await create('refresh-b')",
+          "  const received = until(b, (snapshot) => snapshot.matches('signedOut'))",
+          '  await a.signOut({ everywhere: true }).catch(() => undefined)',
+          '  await received',
+          '  return { marked: b.session.actor.getSnapshot().context.marked }',
+          '}',
+          "const answered = await run('tempo-wallet', () => Response.json({}))",
+          "const unanswered = await run('tempo-cash', () => Promise.reject(new TypeError('offline')))",
+          'console.log(JSON.stringify({ answered, unanswered }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "answered": {
+          "marked": false,
+        },
+        "unanswered": {
+          "marked": true,
+        },
+      }
+    `)
+  }, 20_000)
+
+  test("revokes a token that a caller discards while another tab's logout, which Tempo ID refused, holds the lock", async () => {
+    // A refused logout revoked no token, so the discard revokes the token once the lock frees.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Plugin from './Plugin.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          "globalThis.document = { cookie: '' }",
+          // Resolves once the instance's machine reaches a snapshot that `done` accepts.
+          'const until = (accounts, done) => new Promise((resolve) => {',
+          '  const subscription = accounts.session.actor.subscribe((snapshot) => {',
+          '    if (!done(snapshot)) return',
+          '    subscription.unsubscribe()',
+          '    resolve()',
+          '  })',
+          '  if (done(accounts.session.actor.getSnapshot())) resolve()',
+          '})',
+          'const revoked = []',
+          'const key = \'tempo-id:session:["http://127.0.0.1:9","tempo-wallet",1337]\'',
+          "const from = (refreshToken) => Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken, user: { email: 'user@example.com', id: 'user_1' } })",
+          'const store = Store.memory()',
+          "await store.setItem(key, { state: { session: from('refresh-b') }, version: 0 })",
+          'const fetch = async (input, init) => {',
+          '  const { pathname } = new URL(String(input))',
+          "  if (pathname === '/oauth2/revoke') revoked.push(new URLSearchParams(String(init.body)).get('token'))",
+          "  if (pathname === '/v1/auth/logout') return Response.json({})",
+          '  return new Response(null, { status: 200 })',
+          '}',
+          'const b = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'tempo-wallet',",
+          '  fetch,',
+          "  plugins: [Plugin.from({ actions: (context) => ({ discard: (session) => context.session.discard(session) }), id: 'tab' })],",
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await b.session.get()',
+          // The other tab holds the lock through its logout.
+          'let release',
+          'const held = new Promise((resolve) => {',
+          '  release = resolve',
+          '})',
+          'let locked',
+          'const taken = new Promise((resolve) => {',
+          '  locked = resolve',
+          '})',
+          "void navigator.locks.request(key + ':exclusive', () => {",
+          '  locked()',
+          '  return held',
+          '})',
+          'await taken',
+          "b.tab.discard(from('refresh-x'))",
+          "const channel = new BroadcastChannel(key + ':session')",
+          'const refused = until(b, (snapshot) => snapshot.context.logouts.refused > 0)',
+          "channel.postMessage({ at: Date.now(), everywhere: true, id: 'other', signOut: true })",
+          "channel.postMessage({ at: Date.now(), id: 'other', refused: true, signOut: false })",
+          'await refused',
+          'channel.close()',
+          'release()',
+          // The sign-out takes the lock after the discard, so the discard's revocation ended.
+          'await b.signOut()',
+          'console.log(JSON.stringify({ revoked }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text, timeout: 15_000 },
+    )
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "revoked": [
+          "refresh-x",
+          "refresh-b",
+        ],
+      }
+    `)
+  }, 20_000)
 })
 
 describe('switchChain', () => {
@@ -16495,7 +17660,7 @@ describe('switchChain', () => {
           account: {
             address,
             keys: [],
-            owner: 'secp256k1',
+            owner: 'webAuthn',
             realm: { id: 'default', name: 'Tempo' },
           },
           expiresAt,
@@ -16583,7 +17748,7 @@ describe('switchChain', () => {
             account: {
               address: owner.address,
               keys: [],
-              owner: 'secp256k1',
+              owner: 'webAuthn',
               realm: { id: 'default', name: 'Tempo' },
             },
             expiresAt: Date.now() + 60 * 60 * 1000,
@@ -16959,7 +18124,7 @@ describe('switchChain', () => {
                   config: {
                     chainId: 1337,
                     owners: [
-                      { owner: owner.address, type: 'privy', weight: 1 },
+                      { owner: owner.address, type: 'webAuthn', weight: 1 },
                     ],
                     salt: `0x${'00'.repeat(32)}`,
                     threshold: 1,

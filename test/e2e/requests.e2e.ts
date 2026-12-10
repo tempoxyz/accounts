@@ -258,6 +258,8 @@ test.describe('requests', () => {
         await capture('sign-in form', window)
         const closing = window.waitForEvent('close')
         await Playwright.signIn(window, { code, email })
+        // A new user's approval creates the account.
+        await Playwright.approve(window)
         await closing
 
         expect(
@@ -400,6 +402,8 @@ test.describe('requests', () => {
         await expect(Playwright.grant(page)).toContainText([message])
         await capture('challenge')
         await Playwright.signIn(page, { code, email })
+        // A new user's approval creates the account.
+        await Playwright.approve(page)
         await page.waitForURL(`${Apps.web.url}${Apps.web.paths.redirect}`)
 
         await expect(page.locator('#status')).toHaveText('signedIn')
@@ -514,6 +518,17 @@ test.describe('requests', () => {
       page,
     }) => {
       const { domain, message, nonce } = Messages.from({ shape: 'signIn' })
+      // A sign-in without an access key creates no account, so a sign-in with one creates it first.
+      await Web.enter_dialog(page, {
+        capture,
+        clientId: Apps.web.clientIdSign,
+        code,
+        email,
+        fund: false,
+      })
+      expect((await Playwright.run(page, { name: 'Sign out' })).state).toBe(
+        'fulfilled',
+      )
       await page.goto(
         Web.url({
           accessKey: false,
@@ -576,6 +591,17 @@ test.describe('requests', () => {
       page,
     }) => {
       const { domain, message } = Messages.from({ shape: 'lines' })
+      // A sign-in without an access key creates no account, so a sign-in with one creates it first.
+      await Web.enter_dialog(page, {
+        capture,
+        clientId: Apps.web.clientIdSign,
+        code,
+        email,
+        fund: false,
+      })
+      expect((await Playwright.run(page, { name: 'Sign out' })).state).toBe(
+        'fulfilled',
+      )
       await page.goto(
         Web.url({
           accessKey: false,
@@ -601,7 +627,9 @@ test.describe('requests', () => {
         })
 
       await test.step('returns a session with the signature, with no page of Tempo ID', async () => {
-        const session = await Playwright.run(page, { name: 'Authorize' })
+        const session = await Playwright.run(page, {
+          name: 'Authorize with the passkey',
+        })
 
         expect(session).toMatchObject({
           state: 'fulfilled',
@@ -625,6 +653,17 @@ test.describe('requests', () => {
       page,
     }) => {
       const { message } = Messages.from({ shape: 'signIn' })
+      // A sign-in without an access key creates no account, so a sign-in with one creates it first.
+      await Web.enter_dialog(page, {
+        capture,
+        clientId: Apps.web.clientIdSign,
+        code,
+        email,
+        fund: false,
+      })
+      expect((await Playwright.run(page, { name: 'Sign out' })).state).toBe(
+        'fulfilled',
+      )
       await page.goto(
         Web.url({ challenge: message, clientId: Apps.web.clientIdSign }),
       )
@@ -644,7 +683,9 @@ test.describe('requests', () => {
       })
 
       await test.step('returns a session with an access key that carries the proof', async () => {
-        const session = await Playwright.run(page, { name: 'Authorize' })
+        const session = await Playwright.run(page, {
+          name: 'Authorize with the passkey',
+        })
 
         expect(session).toMatchObject({
           state: 'fulfilled',
@@ -664,15 +705,15 @@ test.describe('requests', () => {
 
   test.describe('with a passkey', () => {
     test('signs a challenge alone with the one assertion of `passkey.signIn`', async ({
+      authenticator,
       capture,
       code,
       email,
       page,
     }) => {
       const { domain, message, nonce } = Messages.from({ shape: 'signIn' })
-      const authenticator = await Playwright.authenticator(page)
+      // A new user's emailed code registers the passkey account only with an access key.
       const passkey = await Web.enroll(page, {
-        accessKey: false,
         authenticator,
         capture,
         challenge: message,
@@ -682,6 +723,13 @@ test.describe('requests', () => {
       })
 
       await test.step('returns the passkey’s account and its signature after one assertion', async () => {
+        await page.goto(
+          Web.url({
+            accessKey: false,
+            challenge: message,
+            clientId: Apps.web.clientIdSign,
+          }),
+        )
         await Playwright.run(page, { name: 'Sign out' })
         await expect(page.locator('#status')).toHaveText('signedOut')
         const [before] = await authenticator.credentials()
@@ -692,7 +740,7 @@ test.describe('requests', () => {
         expect(session).toMatchObject({
           state: 'fulfilled',
           value: {
-            address: passkey.passkeyAccount,
+            address: passkey.account,
             challengeSignature: expect.stringMatching(/^0x/),
             key: null,
           },
@@ -711,19 +759,19 @@ test.describe('requests', () => {
           nonce,
         })
 
-        expect(address).toBe(passkey.passkeyAccount)
+        expect(address).toBe(passkey.account)
         await capture('verified')
       })
     })
 
     test('binds a challenge to the access key of `passkey.signIn`, which sends a transfer', async ({
+      authenticator,
       capture,
       code,
       email,
       page,
     }) => {
       const { message } = Messages.from({ shape: 'text' })
-      const authenticator = await Playwright.authenticator(page)
       const passkey = await Web.enroll(page, {
         authenticator,
         capture,
@@ -744,7 +792,7 @@ test.describe('requests', () => {
         expect(session).toMatchObject({
           state: 'fulfilled',
           value: {
-            key: { account: passkey.passkeyAccount, chainId: Chain.chain.id },
+            key: { account: passkey.account, chainId: Chain.chain.id },
           },
         })
         // The assertion signs the key authorization, whose witness binds the challenge.
@@ -759,7 +807,7 @@ test.describe('requests', () => {
           clientId: Apps.web.clientIdSign,
           message,
         })
-        expect(key.account).toBe(passkey.passkeyAccount)
+        expect(key.account).toBe(passkey.account)
         await Chain.fund({ address: key.account })
 
         await sent(page)

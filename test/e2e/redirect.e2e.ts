@@ -11,6 +11,7 @@ import * as Chain from '../Chain.js'
 import * as Playwright from '../Playwright.js'
 import { expect, test } from '../Playwright.js'
 import * as TempoId from '../TempoId.js'
+import * as Web from '../Web.js'
 
 /** The URL of the redirect page, which is its redirect URI. */
 const url = `${Apps.web.url}${Apps.web.paths.redirect}`
@@ -67,10 +68,11 @@ test.describe('redirect', () => {
     })
   })
 
-  test('renews an access key that only the sign-in named for the lifetime that the sign-in requested', async ({
+  test('requests the renewal of an access key that only the sign-in named for the lifetime that the sign-in requested, and ends the session at its refusal', async ({
     capture,
     code,
     email,
+    errors,
     page,
   }) => {
     // Tempo ID refuses an expiry that passed, so the expiry leaves time for a slow sign-in.
@@ -99,7 +101,7 @@ test.describe('redirect', () => {
       await capture('expired')
     })
 
-    await test.step('renews the access key for 15 seconds at the next page load', async () => {
+    await test.step('requests the access key for 15 seconds at the next page load, and signs out at the refusal', async () => {
       const renewal = page.waitForRequest(
         (request) => request.url() === `${TempoId.url}/v1/authorize`,
       )
@@ -107,15 +109,17 @@ test.describe('redirect', () => {
       const request = await renewal
       await request.response()
 
+      // Only the passkey signs the access key, so Tempo ID refuses the renewal with no page.
       await expect(page.locator('#history')).toHaveText(
-        'pending reauthorizing signedIn',
+        'pending reauthorizing signedOut',
       )
+      expect(errors.splice(0)).toEqual([Web.consoleErrors[403]])
       const { expiry } = request.postDataJSON().key_authorization
       // The page reads its clock in whole seconds before the request starts.
       const lifetime = expiry - Math.floor(request.timing().startTime / 1000)
       expect(lifetime).toBeGreaterThanOrEqual(14)
       expect(lifetime).toBeLessThanOrEqual(15)
-      await capture('renewed')
+      await capture('refused')
     })
   })
 
@@ -744,6 +748,9 @@ test.describe('redirect', () => {
       sessionStorage.setItem('tempo-id-test:store', 'lossy'),
     )
     await page.reload()
+    // The store lost the sign-out, so the page's own restore signs in again through the Tempo ID
+    // session. It settles before the sign-in, so its request is not one of the return.
+    await expect(page.locator('#status')).toHaveText('signedIn')
 
     await test.step('throws access_denied at the return, removes the refusal from the URL, and authorizes no other way', async () => {
       await Playwright.start(page, { name: 'Sign in' })
@@ -1275,64 +1282,6 @@ test.describe('redirect', () => {
       await expect(page.locator('#status')).toHaveText('signedIn')
       const second = (await Playwright.run(page, { name: 'Session' })).value
       expect(second.email).toBe(email)
-      expect(second.key.id).not.toBe(first.key.id)
-      await capture('signed in again')
-    })
-  })
-
-  test('revokes its own access key with no page and no `tempo-id:sign`, then signs out, and signs in with a new access key', async ({
-    capture,
-    code,
-    email,
-    page,
-  }) => {
-    const requests: string[] = []
-    page.on('request', (request) => {
-      const { origin, pathname } = new URL(request.url())
-      if (origin === TempoId.url && pathname.includes('access-keys'))
-        requests.push(`${request.method()} ${pathname}`)
-    })
-    await page.goto(url)
-
-    const first = await test.step('signs in with a code', async () => {
-      await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.signIn(page, { code, email })
-
-      await expect(page.locator('#status')).toHaveText('signedIn')
-      const session = (await Playwright.run(page, { name: 'Session' })).value
-      await Chain.fund({ address: session.key.account })
-      await capture('signed in')
-      return session
-    })
-
-    await test.step('revokes the access key with the session’s access token', async () => {
-      const revocation = await Playwright.run(page, {
-        name: 'Revoke the access key without a dialog',
-      })
-
-      expect(revocation).toMatchObject({
-        state: 'fulfilled',
-        value: { transactionHash: expect.stringMatching(/^0x/) },
-      })
-      expect(requests).toEqual(['POST /v1/access-keys/revoke'])
-      expect(
-        await Chain.accessKey({
-          accessKey: first.key.id,
-          address: first.key.account,
-        }),
-      ).toMatchObject({ isRevoked: true })
-      await capture('revoked')
-    })
-
-    await test.step('signs out, and signs in again with a new access key', async () => {
-      await Playwright.run(page, { name: 'Sign out' })
-      await expect(page.locator('#status')).toHaveText('signedOut')
-      await Playwright.start(page, { name: 'Sign in' })
-      await page.waitForURL(`${TempoId.url}/**`)
-      await Playwright.approve(page)
-
-      await expect(page.locator('#status')).toHaveText('signedIn')
-      const second = (await Playwright.run(page, { name: 'Session' })).value
       expect(second.key.id).not.toBe(first.key.id)
       await capture('signed in again')
     })

@@ -102,6 +102,13 @@ export declare namespace authorize {
      * `account`. `true` on an instance without `accessKey`. Defaults to `false`.
      */
     renew?: boolean | undefined
+    /**
+     * Whether the call restores the session in the background, as `session.get` does, such as with
+     * `reauthorizeOnMount: { accessKey: false }`. A restore keeps the same user's session that another
+     * context saved with an access key during the call also for `accessKey: false`. Defaults to
+     * `false`.
+     */
+    restore?: boolean | undefined
   }
 
   type ReturnType =
@@ -299,13 +306,40 @@ export async function runAuthorize(
   // user overtakes this authorization, as one in this instance does. Another tab's restore of the
   // same user does not.
   if (!change.overtaken()) {
-    const latest = await context.session.reload().catch(() => undefined)
-    if (
-      latest &&
-      latest !== held &&
-      Session.subject(latest) !== Session.subject(session)
-    )
-      throw new SupersededError()
+    // A restore whose result holds no access key, such as for `passkey: 'skip'`, can keep the
+    // session that the reload adopts in place of its result. A call with a challenge always commits
+    // its result, whose `challengeSignature` the app verifies, and a call with `accessKey: false` its
+    // result without an access key, except for a background restore, which never drops another
+    // context's sign-in with an access key.
+    const keeps =
+      !session.accessKey &&
+      parameters.challenge === undefined &&
+      (parameters.accessKey !== false || !!parameters.restore)
+    // The result keeps the same user's session that another context saved with an access key
+    // during the call, such as another tab's sign-in, only for the account that the call names, or
+    // that the result holds.
+    const kept = (latest: Session.Any): latest is Session.TempoIdSession => {
+      if (!keeps || !Session.tempoId(latest) || !latest.accessKey) return false
+      const wanted = parameters.account ?? session.account?.address
+      const account = latest.accessKey.account ?? latest.account?.address
+      return (
+        wanted === undefined || (!!account && Address.isEqual(account, wanted))
+      )
+    }
+    // The adoption runs the plugins' `afterSignIn` hooks where no commit follows it, as the commit would:
+    // for another user's session, which overtakes the call, and for a session that the call keeps.
+    const latest = await context.session
+      .reload({
+        hooks: (latest) =>
+          Session.subject(latest) !== Session.subject(session) || kept(latest),
+      })
+      .catch(() => undefined)
+    if (latest && latest !== held) {
+      if (Session.subject(latest) !== Session.subject(session))
+        throw new SupersededError()
+      if (kept(latest))
+        return { ...latest, upgradeAvailable: result.upgradeAvailable }
+    }
   }
   await change.commit(session)
   return { ...session, upgradeAvailable: result.upgradeAvailable }
@@ -469,7 +503,6 @@ export async function upgradeAccount(
       ? { signer: AccessKey.toAccount(AccessKey.from(accessKey)) }
       : {}),
     accessKey,
-    addOwner: parameters.addOwner,
     chain: chainId,
     getFn: parameters.getFn ?? context.config.getFn,
   })
@@ -497,8 +530,6 @@ export async function upgradeAccount(
 
 export declare namespace upgradeAccount {
   type Parameters = {
-    /** Adds the user's cloud wallet as a second owner in the same transaction. */
-    addOwner?: 'privy' | undefined
     /** Runs the passkey's ceremony in place of `navigator.credentials.get`. */
     getFn?: AccountActions.upgrade.Options['getFn']
   }

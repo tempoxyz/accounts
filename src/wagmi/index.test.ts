@@ -390,6 +390,294 @@ describe('tempoId', () => {
     `)
   })
 
+  test("saves the Tempo Account of a session without an access key only beside a stored selection of the read's chain", async () => {
+    const store = Store.memory()
+    const clientId = 'client_1'
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:${JSON.stringify([url, clientId, tempo.id])}`
+    // The user's Tempo Account has another address on each chain.
+    const addresses: Record<string, Address.Address> = {
+      [tempo.id]: '0x1111111111111111111111111111111111111111',
+      [tempoModerato.id]: '0x2222222222222222222222222222222222222222',
+    }
+    const requests: string[] = []
+    const fetch = ((input: RequestInfo | URL) => {
+      const { pathname, searchParams } = new URL(String(input))
+      if (pathname === '/oauth2/token') {
+        requests.push('POST /oauth2/token')
+        return Promise.resolve(
+          Response.json({
+            access_token: 'access-token-1',
+            expires_in: 3600,
+            refresh_token: 'refresh-token-1',
+            token_type: 'Bearer',
+          }),
+        )
+      }
+      if (pathname !== '/v1/account') return Promise.resolve(Response.json({}))
+      const chain = searchParams.get('chain')!
+      requests.push(`GET /v1/account?chain=${chain}`)
+      const address = addresses[chain]!
+      return Promise.resolve(
+        Response.json({
+          id: 'user_1',
+          tempo: [
+            {
+              address,
+              config: {
+                owners: [{ owner: address, type: 'privy', weight: 1 }],
+                salt: `0x${'00'.repeat(32)}`,
+                threshold: 1,
+                version: '0x0',
+              },
+              realm: { id: 'default', name: 'Tempo' },
+            },
+          ],
+        }),
+      )
+    }) as typeof globalThis.fetch
+    // Holds the instance's context, through which the test commits a sign-in's session.
+    let context: Plugin.Context | undefined
+    const create = () =>
+      createConfig({
+        chains: [tempo, tempoModerato],
+        connectors: [
+          tempoId({
+            clientId,
+            fetch,
+            plugins: [
+              Plugin.from({
+                id: 'context',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store,
+            url,
+          }),
+        ],
+        transports: { [tempo.id]: http(), [tempoModerato.id]: http() },
+      })
+    const connector = create().connectors[0]!
+    const chainId = await connector.getChainId()
+    // Another context on the store, such as a tab that closed since, selects Tempo testnet.
+    await Accounts.create({
+      chain: tempo.id,
+      chains: [tempo.id, tempoModerato.id],
+      clientId,
+      fetch,
+      store,
+      url,
+    }).switchChain({ chainId: tempoModerato.id })
+
+    // A sign-in without an access key, such as through a dialog, sets a session without an account.
+    await context!.session.change().commit(
+      Session.from({
+        accessToken: 'access-token',
+        expiresAt: Date.now() + 60 * 60 * 1000,
+        refreshToken: 'refresh-token',
+        user: { email: 'user@example.com', id: 'user_1' },
+      }),
+    )
+    const connected = await connector.connect()
+    // The connecting instance holds the account in memory.
+    const accounts = await connector.getAccounts()
+    const stored = (await store.getItem(name)) as {
+      state: { session?: { account?: { address: string } } }
+    }
+    // A refresh writes the session with its new tokens, without the account.
+    await context!.session.refresh({ refreshToken: 'refresh-token' })
+    const refreshed = (await store.getItem(name)) as {
+      state: { session?: { account?: unknown; refreshToken: string } }
+    }
+    const refreshedAccounts = await connector.getAccounts()
+    // A later load, such as a reload of the page, selects Tempo testnet and reads its own account.
+    const reloaded = create().connectors[0]!
+    const reloadedChainId = await reloaded.getChainId()
+    const reconnected = await reloaded.connect({ isReconnecting: true })
+
+    expect({
+      accounts,
+      chainId,
+      connected,
+      reconnected,
+      refreshed: {
+        account: refreshed.state.session?.account,
+        accounts: refreshedAccounts,
+        refreshToken: refreshed.state.session?.refreshToken,
+      },
+      reloadedChainId,
+      requests,
+      selection: await store.getItem(`${name}:chain`),
+      stored: stored.state.session?.account?.address,
+    }).toMatchInlineSnapshot(`
+      {
+        "accounts": [
+          "0x1111111111111111111111111111111111111111",
+        ],
+        "chainId": 4217,
+        "connected": {
+          "accounts": [
+            "0x1111111111111111111111111111111111111111",
+          ],
+          "chainId": 4217,
+        },
+        "reconnected": {
+          "accounts": [
+            "0x2222222222222222222222222222222222222222",
+          ],
+          "chainId": 42431,
+        },
+        "refreshed": {
+          "account": undefined,
+          "accounts": [
+            "0x1111111111111111111111111111111111111111",
+          ],
+          "refreshToken": "refresh-token-1",
+        },
+        "reloadedChainId": 42431,
+        "requests": [
+          "GET /v1/account?chain=4217",
+          "POST /oauth2/token",
+          "GET /v1/account?chain=42431",
+        ],
+        "selection": 42431,
+        "stored": undefined,
+      }
+    `)
+  })
+
+  test('keeps a sign-out during the read of the stored chain after the account read of a session without an access key', async () => {
+    const clientId = 'client_1'
+    const url = 'http://127.0.0.1:9'
+    const name = `tempo-id:session:${JSON.stringify([url, clientId, tempo.id])}`
+    const address = '0x1111111111111111111111111111111111111111'
+    const fetch = ((input: RequestInfo | URL) => {
+      const { pathname } = new URL(String(input))
+      if (pathname !== '/v1/account') return Promise.resolve(Response.json({}))
+      return Promise.resolve(
+        Response.json({
+          id: 'user_1',
+          tempo: [
+            {
+              address,
+              config: {
+                owners: [{ owner: address, type: 'privy', weight: 1 }],
+                salt: `0x${'00'.repeat(32)}`,
+                threshold: 1,
+                version: '0x0',
+              },
+              realm: { id: 'default', name: 'Tempo' },
+            },
+          ],
+        }),
+      )
+    }) as typeof globalThis.fetch
+    // After the account read, `account.get` reads the stored chain to save the account, then the
+    // connector reads it. The sign-out runs during the read at `index`.
+    const run = async (options: { index: number; selection: number }) => {
+      const { index, selection } = options
+      const memory = Store.memory()
+      // Holds each read of the stored chain from the sign-in on, up to the read at `index`, until
+      // the test releases it.
+      let gated = false
+      const held: (() => void)[] = []
+      const store = Store.from({
+        ...memory,
+        async getItem(key) {
+          const value = await memory.getItem(key)
+          if (!gated || key !== `${name}:chain` || held.length > index)
+            return value
+          await new Promise<void>((resolve) => held.push(resolve))
+          return value
+        },
+      })
+      // Holds the instance's context, through which the test commits a sign-in's session.
+      let context: Plugin.Context | undefined
+      const connector = createConfig({
+        chains: [tempo, tempoModerato],
+        connectors: [
+          tempoId({
+            clientId,
+            fetch,
+            plugins: [
+              Plugin.from({
+                id: 'context',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store,
+            url,
+          }),
+        ],
+        transports: { [tempo.id]: http(), [tempoModerato.id]: http() },
+      }).connectors[0]!
+      await connector.getChainId()
+      const instance = await connector.getInstance()
+      // Another context on the store, such as a tab that closed since, selects `selection`.
+      await Accounts.create({
+        chain: tempo.id,
+        chains: [tempo.id, tempoModerato.id],
+        clientId,
+        fetch,
+        store: memory,
+        url,
+      }).switchChain({ chainId: selection })
+
+      // A sign-in without an access key sets a session without an account, whose subscriber reads it.
+      gated = true
+      await context!.session.change().commit(
+        Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      )
+      for (let count = 0; count < index; count++) {
+        await expect.poll(() => held.length).toBe(count + 1)
+        held[count]!()
+      }
+      await expect.poll(() => held.length).toBe(index + 1)
+      // The sign-out empties the session at once, and waits for the lock that the read holds.
+      const signedOut = instance.signOut()
+      await expect.poll(() => context!.session.get()).toBeUndefined()
+      held[index]!()
+      await signedOut
+
+      return {
+        accounts: await connector.getAccounts(),
+        session: context!.session.get(),
+        stored: (
+          (await memory.getItem(name)) as { state?: { session?: unknown } }
+        )?.state?.session,
+      }
+    }
+
+    // A stored selection of another chain leaves the save to the connector, which keeps the
+    // account in memory. A stored selection of the read's chain lets `account.get` save it.
+    const other = await run({ index: 1, selection: tempoModerato.id })
+    const same = await run({ index: 0, selection: tempo.id })
+
+    expect({ other, same }).toMatchInlineSnapshot(`
+      {
+        "other": {
+          "accounts": [],
+          "session": undefined,
+          "stored": undefined,
+        },
+        "same": {
+          "accounts": [],
+          "session": undefined,
+          "stored": undefined,
+        },
+      }
+    `)
+  })
+
   test('refuses a connection outside a browser without `store` before it signs in', async () => {
     const config = createConfig({
       chains,
@@ -950,8 +1238,10 @@ describe('tempoId', () => {
         )
         .concat('signature')
         .join('.')
-    const store = await sessionStore({
-      accessToken: token(await Dpop.create()),
+    // A store that processes share, such as `Store.redis`.
+    const store = Store.from({
+      ...(await sessionStore({ accessToken: token(await Dpop.create()) })),
+      local: false,
     })
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
@@ -990,7 +1280,8 @@ describe('tempoId', () => {
   })
 
   test("reconnects to a session that another instance saved to the shared store after the connector's first read", async () => {
-    const store = Store.memory()
+    // A store that processes share, such as `Store.redis`.
+    const store = Store.from({ ...Store.memory(), local: false })
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
     const saved = await (await sessionStore()).getItem(key)
@@ -1237,6 +1528,46 @@ describe('tempoId', () => {
     }).toMatchInlineSnapshot(`
       {
         "reads": 1,
+        "status": "connected",
+      }
+    `)
+  })
+
+  test('reads a `Store.memory` no more at `reconnect` with a held session', async () => {
+    const key =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const memory = Store.memory()
+    await memory.setItem(key, await (await sessionStore()).getItem(key))
+    const reads: string[] = []
+    const store = Store.from({
+      ...memory,
+      async getItem(name) {
+        if (name === key) reads.push(name)
+        return memory.getItem(name)
+      },
+    })
+    const config = createConfig({
+      chains: [tempo],
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store,
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports: { [tempo.id]: http('http://127.0.0.1:9', { retryCount: 0 }) },
+    })
+    await reconnect(config)
+    reads.length = 0
+
+    await reconnect(config)
+
+    expect({
+      reads: reads.length,
+      status: getConnection(config).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "reads": 0,
         "status": "connected",
       }
     `)
@@ -3255,7 +3586,6 @@ describe('wagmi', () => {
       [
         "GET /v1/account",
         "GET /v1/account",
-        "GET /v1/account",
       ]
     `)
   })
@@ -4692,7 +5022,7 @@ function writeTempoAccount(response: Http.ServerResponse) {
       {
         address,
         config: {
-          owners: [{ owner: address, type: 'privy', weight: 1 }],
+          owners: [{ owner: address, type: 'webAuthn', weight: 1 }],
           salt: '0x00',
           threshold: 1,
           version: '0x0',

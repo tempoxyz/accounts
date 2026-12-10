@@ -15,7 +15,7 @@
  * | Command              | Effect                                                                     |
  * | -------------------- | -------------------------------------------------------------------------- |
  * | `authorize`          | Starts a grant for an access key of its own, and saves the device code     |
- * | `connection`         | Prints the device of each access key of the session's connection           |
+ * | `connection`         | Prints the connection's access keys, with each one's device name           |
  * | `login`              | Signs in with `device.signIn`, and saves the session                       |
  * | `logout`             | Signs out                                                                  |
  * | `mcp <url> <tool>`   | Calls a tool of an MCP server, and pays its charge with the access key     |
@@ -28,16 +28,19 @@
  *
  * | Flag               | Effect                                                                       |
  * | ------------------ | ---------------------------------------------------------------------------- |
+ * | `--abort`          | Aborts the sign-in at the first line of the input, before the sign-out       |
  * | `--challenge`      | A message that the sign-in signs                                             |
- * | `--device`         | The name of the device that the sign-in requests                             |
+ * | `--device`         | The name of the sign-in's access key. Defaults to the hostname               |
  * | `--expiry`         | The expiry of each access key, such as `15s`. Defaults to `1d`               |
  * | `--funding`        | The amount that the sign-in needs in the account, as JSON                    |
+ * | `--hooks`          | Prints a line at each `afterSignOut` of an instance of the program           |
  * | `--limit`          | The OUSD that each access key may send. Defaults to `100`                    |
  * | `--max`            | The most that a charge of `mcp` or `pay` may cost, in OUSD. Defaults to none |
  * | `--no-access-key`  | The sign-in requests no access key                                           |
  * | `--polls`          | Prints a line for each poll of the sign-in                                   |
  * | `--resource`       | The registered resource that the sign-in's tokens are for                    |
  * | `--sign-out`       | Signs out at the first line of the input, while the sign-in waits            |
+ * | `--sign-out-other` | Signs out in a second instance, which reads the file, as `--sign-out` does   |
  *
  * ```sh
  * node --import tsx index.ts login
@@ -47,7 +50,7 @@
  */
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
-import { Accounts, type Permissions, type Session } from 'accounts'
+import { Accounts, type Permissions, Plugin, type Session } from 'accounts'
 import { Funding } from 'accounts/internal'
 import { mpp } from 'accounts/mpp'
 import { device, viem } from 'accounts/plugins'
@@ -115,6 +118,13 @@ const commands = {
     prompt(grant)
     return { expiresIn: grant.expiresIn, interval: grant.interval }
   },
+  async connection(context) {
+    const { accessKeys } = await context.accounts.connection.get()
+    return accessKeys.map((accessKey) => ({
+      address: accessKey.address,
+      device: accessKey.device,
+    }))
+  },
   async login(context) {
     const { accounts, flags } = context
     const request = {
@@ -123,32 +133,46 @@ const commands = {
       ...(flags.device === undefined ? {} : { device: flags.device }),
       ...funding(flags),
     }
-    if (!flags['sign-out'])
+    if (!flags['sign-out'] && !flags['sign-out-other'])
       return describe(await accounts.device.signIn(request))
 
-    const lines = Readline.createInterface({ input: process.stdin })
-    const signedOut = new Promise<void>((resolve, reject) =>
-      lines.once('line', () => {
-        // The promise settles through `resolve` and `reject`, which the `finally` below awaits.
-        void accounts.signOut().then(resolve, reject)
-      }),
+    // A second instance of the process reads the session of the file, and signs out in place of the
+    // instance of the sign-in, which reads no session. A third one shows when the sign-out's message
+    // reached the instances of the process.
+    const other = flags['sign-out-other'] ? create(flags, 'other') : undefined
+    const witness = other && flags.hooks ? create(flags, 'witness') : undefined
+    if (other) await signedIn(other)
+    if (witness) await signedIn(witness)
+    const witnessed = new Promise<void>((resolve) =>
+      hooked.set('witness', resolve),
     )
+    const controller = new AbortController()
+    const signIn = accounts.device.signIn({
+      ...request,
+      ...(flags.abort ? { signal: controller.signal } : {}),
+    })
+    const lines = Readline.createInterface({ input: process.stdin })
+    const input = lines[Symbol.asyncIterator]()
+    // The `finally` below awaits the sign-out, and its failure.
+    const signedOut = (async () => {
+      if (flags.abort) {
+        await input.next()
+        controller.abort(new Error('The app aborted the sign-in.'))
+        await signIn.catch(() => {})
+        console.log('Aborted.')
+      }
+      await input.next()
+      await (other ?? accounts).signOut()
+      if (witness) await witnessed
+    })()
     try {
-      return describe(await accounts.device.signIn(request))
+      return describe(await signIn)
     } finally {
       await signedOut
       // The program sets an exit code, and calls no `process.exit`. Node then ends the process once
       // no timer and no request remains, so a sign-in that polls after the sign-out holds it open.
       lines.close()
     }
-  },
-  async connection(context) {
-    const { accounts } = context
-    // A new process reads its session from the file first, and the connection needs one.
-    await signedIn(accounts)
-
-    const connection = await accounts.connection.get()
-    return connection.accessKeys.map((accessKey) => accessKey.device)
   },
   async logout(context) {
     await context.accounts.signOut()
@@ -273,9 +297,9 @@ const commands = {
 /**
  * Returns the program's instance, on the suite's node. Each sign-in requests an access key that
  * sends up to the limit of `flags` in OUSD, since the access key of an app without a registration
- * names its limits.
+ * names its limits. With `--hooks`, it prints a line at each `afterSignOut`, with `label`.
  */
-function create(flags: Flags) {
+function create(flags: Flags, label = 'login') {
   let polls = 0
   return Accounts.create({
     accessKey: () => permissions(flags),
@@ -293,6 +317,19 @@ function create(flags: Flags) {
       : {}),
     plugins: [
       device({ onCode: prompt }),
+      ...(flags.hooks
+        ? [
+            Plugin.from({
+              hooks: {
+                afterSignOut() {
+                  console.log(`Hook afterSignOut of ${label}.`)
+                  hooked.get(label)?.()
+                },
+              },
+              id: 'hooks',
+            }),
+          ]
+        : []),
       viem({ chain: tempoLocalnet, transport: http(rpcUrl) }),
       // The `mpp` plugin reads the chain and the transport of the `viem` plugin before it.
       mpp(),
@@ -365,21 +402,27 @@ function funding(flags: Flags) {
     : {}
 }
 
+/** The callbacks of the instances' `afterSignOut`, by the label of each instance. */
+const hooked = new Map<string, () => void>()
+
 /** Returns the command's name, its arguments, and the flags of the program's arguments. */
 function parse() {
   return parseArgs({
     allowPositionals: true,
     options: {
+      abort: { type: 'boolean' },
       challenge: { type: 'string' },
       device: { type: 'string' },
       expiry: { default: '1d', type: 'string' },
       funding: { type: 'string' },
+      hooks: { type: 'boolean' },
       limit: { default: '100', type: 'string' },
       max: { type: 'string' },
       'no-access-key': { type: 'boolean' },
       polls: { type: 'boolean' },
       resource: { type: 'string' },
       'sign-out': { type: 'boolean' },
+      'sign-out-other': { type: 'boolean' },
     },
   })
 }

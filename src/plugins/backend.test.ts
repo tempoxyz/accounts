@@ -5,7 +5,9 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import * as Esbuild from 'esbuild'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Address, Base64, Secp256k1 } from 'ox'
@@ -115,7 +117,7 @@ describe('backend', () => {
     const account = TempoAccount.deserialize({
       address: signedIn.accessKey!.account,
       keys: [],
-      owner: 'secp256k1',
+      owner: 'webAuthn',
       realm: { id: 'default', name: 'Tempo' },
     })
 
@@ -868,7 +870,7 @@ describe('backend', () => {
     `)
   })
 
-  test("returns the disconnection's revoked and remaining access keys when the write of the index fails after the session is gone", async () => {
+  test("returns the disconnection's remaining access keys when the write of the index fails after the session is gone", async () => {
     const requests: string[] = []
     const server = Http.createServer((request, response) => {
       requests.push(`${request.method} ${request.url}`)
@@ -879,12 +881,6 @@ describe('backend', () => {
             {
               address: '0x0000000000000000000000000000000000000002',
               reason: 'webauthn_required',
-            },
-          ],
-          revoked: [
-            {
-              address: '0x0000000000000000000000000000000000000001',
-              transaction: null,
             },
           ],
         }),
@@ -942,12 +938,6 @@ describe('backend', () => {
             {
               "address": "0x0000000000000000000000000000000000000002",
               "reason": "webauthn_required",
-            },
-          ],
-          "revoked": [
-            {
-              "address": "0x0000000000000000000000000000000000000001",
-              "transaction": null,
             },
           ],
         },
@@ -1517,6 +1507,64 @@ describe('backend', () => {
       `undefined`,
     )
   })
+
+  test('drops the access token at a redirect to another origin in a runtime whose fetch keeps it', async () => {
+    const requests: string[] = []
+    const record = (request: Http.IncomingMessage) =>
+      requests.push(
+        `${request.method} ${request.url} authorization=${request.headers.authorization ?? '-'}`,
+      )
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      record(request)
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      record(request)
+      response.writeHead(302, { location: `${other}/other` })
+      response.end()
+    })
+    // Workers before the compatibility date 2025-09-01 keep `Authorization` at another origin.
+    const miniflare = await worker([
+      "import * as Accounts from '../Accounts.ts'",
+      "import * as Store from '../Store.ts'",
+      "import { backend } from './backend.ts'",
+      'export default {',
+      '  async fetch(request) {',
+      '    const accounts = Accounts.create({',
+      "      clientId: 'https://app.example.com',",
+      '      plugins: [backend({ store: Store.memory() })],',
+      "      url: 'http://127.0.0.1:9',",
+      '    })',
+      '    const { session, url } = await request.json()',
+      '    const { id } = await accounts.backend.save({ session })',
+      '    const response = await accounts.backend.fetch({ id, url })',
+      '    return new Response(`${response.status} ${await response.text()}`)',
+      '  },',
+      '}',
+    ])
+
+    const response = await miniflare.dispatchFetch('http://localhost/', {
+      body: JSON.stringify({
+        session: session({ expiry: 3600 }),
+        url: `${api}/me`,
+      }),
+      method: 'POST',
+    })
+
+    expect({
+      requests,
+      response: await response.text(),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me authorization=Bearer access-token",
+          "GET /other authorization=-",
+        ],
+        "response": "200 other",
+      }
+    `)
+  }, 30_000)
 
   test('rejects with invalid_dpop_proof, and sends no request, for a session whose tokens another DPoP key binds', async () => {
     const accounts = Accounts.create({
@@ -2347,6 +2395,68 @@ describe('backend', () => {
     `)
   })
 
+  test("complete redeems no callback of another app's redirect in a shared store, sends no request, and keeps the redirect for its own instance", async () => {
+    const store = Store.memory()
+    const requests: string[] = []
+    const [own, other] = ['https://a.example.com', 'https://b.example.com'].map(
+      (clientId) =>
+        Accounts.create({
+          clientId,
+          fetch: (input, init) => {
+            requests.push(`${clientId} ${new URL(String(input)).pathname}`)
+            return globalThis.fetch(input, init)
+          },
+          plugins: [backend({ store })],
+          url: 'http://127.0.0.1:9',
+        }),
+    )
+    const { id, url } = await own!.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://a.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    const errors = []
+    for (const query of [
+      `error=access_denied&state=${state}`,
+      `code=1&state=${state}`,
+    ])
+      errors.push(
+        await other!.backend
+          .complete({ id, url: `https://b.example.com/callback?${query}` })
+          .then(
+            () => undefined,
+            (error: Error) => error.name,
+          ),
+      )
+    const kept = (await store.getItem(`tempo-id:pending:${id}`)) !== undefined
+    // Nothing listens at the URL, so the redemption of its own instance rejects without a response.
+    const ownError = await own!.backend
+      .complete({
+        id,
+        url: `https://a.example.com/callback?code=1&state=${state}`,
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect({ errors, kept, ownError, requests }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "Accounts.PendingNotFoundError",
+          "Accounts.PendingNotFoundError",
+        ],
+        "kept": true,
+        "ownError": "Accounts.RequestError",
+        "requests": [
+          "https://a.example.com /oauth2/token",
+        ],
+      }
+    `)
+  })
+
   test('complete redeems the code of a redirect in progress that names no Tempo ID issuer', async () => {
     const store = Store.memory()
     const requests: string[] = []
@@ -2385,6 +2495,130 @@ describe('backend', () => {
         "requests": [
           "/oauth2/token",
         ],
+      }
+    `)
+  })
+
+  test('get reads no session that an instance of another client ID stored in a shared store, and keeps it', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ store })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id } = await own!.backend.save({
+      session: session({ expiry: 60 }),
+    })
+    const request = (origin: string) =>
+      new Request(`${origin}/me`, {
+        headers: { cookie: `__Host-tempo-id.sid=${id}` },
+      })
+
+    const read = await other!.session.get(request('https://other.example.com'))
+    const kept = await own!.session.get(request('https://app.example.com'))
+
+    expect({
+      kept: kept?.method === 'tempo-id' && kept.user.id,
+      read,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "user_1",
+        "read": undefined,
+      }
+    `)
+  })
+
+  test("get sends no refresh of a session that another Tempo ID deployment's instance stored in a shared store, and keeps it", async () => {
+    const store = Store.memory()
+    const requests: string[] = []
+    const own = instance({ store })
+    const other = Accounts.create({
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(new URL(String(input)).origin)
+        return globalThis.fetch(input, init)
+      },
+      plugins: [backend({ store })],
+      url: 'http://127.0.0.2:9',
+    })
+    // The access token expires within the refresh margin, so a read refreshes it.
+    const { id } = await own.backend.save({
+      session: session({
+        expiresAt: Date.now() + 10_000,
+        expiry: 60,
+        refreshToken: 'refresh-token',
+      }),
+    })
+
+    const read = await other.backend.get({ id })
+    const kept = (await store.getItem(`tempo-id:session:${id}`)) as
+      | { refreshToken?: string | undefined }
+      | undefined
+
+    expect({
+      kept: kept?.refreshToken,
+      read,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "refresh-token",
+        "read": undefined,
+        "requests": [],
+      }
+    `)
+  })
+
+  test('get reads a session of an earlier release only at the client ID of its access token, also with a `clientId` that the app added', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ store })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const { id } = await own!.backend.save({
+      session: {
+        ...session({ expiry: 60 }),
+        accessToken: [
+          part({ alg: 'RS256', typ: 'at+jwt' }),
+          part({ client_id: 'https://app.example.com', sub: 'user_1' }),
+          'signature',
+        ].join('.'),
+      },
+    })
+    // An earlier release records no owner beside the session, and keeps each property that the app
+    // added to it, such as its own `clientId`.
+    const { owner: _, ...earlier } = (await store.getItem(
+      `tempo-id:session:${id}`,
+    )) as Record<string, unknown>
+    await store.setItem(`tempo-id:session:${id}`, {
+      ...earlier,
+      clientId: 'tenant_1',
+    })
+
+    const [read, kept] = await Promise.all([
+      other!.backend.get({ id }),
+      own!.backend.get({ id }),
+    ])
+
+    expect({
+      kept: kept?.method === 'tempo-id' && kept.user.id,
+      read,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "user_1",
+        "read": undefined,
       }
     `)
   })
@@ -2709,7 +2943,7 @@ describe('backend', () => {
         })
         .then(() => {
           response.writeHead(200, { 'content-type': 'application/json' })
-          response.end(JSON.stringify({ remaining: [], revoked: [] }))
+          response.end(JSON.stringify({ remaining: [] }))
         })
         .catch(() => {
           response.writeHead(500).end()
@@ -2772,7 +3006,6 @@ describe('backend', () => {
         "keptNewer": true,
         "result": {
           "remaining": [],
-          "revoked": [],
         },
       }
     `)
@@ -2959,4 +3192,45 @@ function session(options: {
     ...(options.refreshToken ? { refreshToken: options.refreshToken } : {}),
     user: { email: 'user@example.com', id: 'user_1' },
   })
+}
+
+/** Starts a server on a free port of `127.0.0.1` until the test ends, and returns its origin. */
+async function listen(handler: Http.RequestListener) {
+  const server = Http.createServer(handler)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+/**
+ * Runs the module of `lines` in Workers at the compatibility date 2025-01-01 until the test ends.
+ * Imports resolve from this folder.
+ */
+async function worker(lines: readonly string[]) {
+  const output = await Esbuild.build({
+    bundle: true,
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:workers'],
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'browser',
+    stdin: {
+      contents: lines.join('\n'),
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+  const miniflare = new Miniflare(
+    convertV4MiniflareOptions({
+      compatibilityDate: '2025-01-01',
+      compatibilityFlags: ['nodejs_compat'],
+      modules: true,
+      script: output.outputFiles[0]!.text,
+    }),
+  )
+  onTestFinished(() => miniflare.dispose())
+  return miniflare
 }

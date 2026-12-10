@@ -330,6 +330,7 @@ export declare namespace authorize {
  * scheme and a new proof of the instance's `dpop` key for the request's method and URL. Any other
  * token goes as a Bearer token. Calls the instance's `fetch`. Throws `invalid_dpop_proof`, and
  * sends no request, for a DPoP token that the instance's key does not bind, or without a key.
+ * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it.
  *
  * If the API refuses a DPoP proof with status 401, `use_dpop_nonce`, and a `DPoP-Nonce` header
  * (RFC 9449 §9), the call sends the request once more with a proof of that nonce. A stream body
@@ -393,10 +394,9 @@ export async function fetch(
       url,
     })
     const headers = Api.requestHeaders(init.headers, { tokenHeaders })
-    const response = await (auth.fetch ?? globalThis.fetch)(url, {
-      ...init,
-      headers,
-      method,
+    const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
+      init: { ...init, headers, method },
+      url,
     })
     const proved = 'dpop' in tokenHeaders
     // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. An API that sends

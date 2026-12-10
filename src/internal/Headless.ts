@@ -28,9 +28,8 @@ export type Result = (Authorization | Api.WithoutAccessKey) & {
 }
 
 /**
- * Sends `POST /v1/account`, which creates the user's first Tempo Account, then
- * `POST /v1/authorize`. A sign-in without an access key skips the account. Each refusal is marked
- * `signedIn`. An authorization for a user other than `userId` throws `session_changed`.
+ * Sends `POST /v1/authorize`. Each refusal is marked `signedIn`. An authorization for a user other
+ * than `userId` throws `session_changed`.
  */
 export async function authorize(
   auth: Config,
@@ -40,12 +39,6 @@ export async function authorize(
   // The user is signed in already, so every failure from here on, access key generation included, is marked.
   try {
     const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
-    if (resolved)
-      await Api.json(
-        await Api.post(auth, '/v1/account', {
-          json: { client_id: auth.clientId },
-        }),
-      )
     const json = request(auth, {
       accessKey: resolved &&
         accessKey && { ...accessKey, account: resolved.signer },

@@ -190,6 +190,22 @@ export async function start() {
         }) as Parameters<typeof accounts.dialog.signIn>[0]
         return App.describe(await accounts.dialog.signIn(parameters))
       },
+      'Sign in with a scope on pathUSD without its limit': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            accessKey: {
+              expiry: '1d',
+              limits: [{ limit: 10n, token: App.limit.token }],
+              scopes: [
+                {
+                  address: '0x20c0000000000000000000000000000000000000',
+                  selector: '0xa9059cbb',
+                },
+              ],
+            },
+            mode: 'popup',
+          }),
+        ),
       'Sign in with signed zero limit': async () =>
         App.describe(
           await accounts.dialog.signIn({

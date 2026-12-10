@@ -12,7 +12,7 @@
 import type { Page } from '@playwright/test'
 import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
-import { parseUnits } from 'viem'
+import { getAddress, parseUnits } from 'viem'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -163,7 +163,7 @@ test.describe('cli', () => {
       page,
       terminal,
     }) => {
-      const login = cli.start({ args: ['login'] })
+      const login = cli.start({ args: ['login', '--device', 'laptop'] })
 
       const printed =
         await test.step('prints the device page’s URL and a code', async () => {
@@ -220,6 +220,19 @@ test.describe('cli', () => {
         await capture('approved')
         await terminal('signed in')
       })
+
+      await test.step('returns the access key with the name that the sign-in passed as `device`', async () => {
+        // The commands run in turn, so the transcript shows each one's output whole.
+        const whoami = await cli.run({ args: ['whoami'] })
+        const connection = await cli.run({ args: ['connection'] })
+        const session = whoami.outcome.value as Session
+
+        expect(connection.outcome).toEqual({
+          state: 'fulfilled',
+          value: [{ address: getAddress(session.key!.id), device: 'laptop' }],
+        })
+        await terminal('connection')
+      })
     })
 
     test('reads the session in a second process, and sends OUSD with the access key of the file', async ({
@@ -264,35 +277,6 @@ test.describe('cli', () => {
         expect(remaining).toBeLessThan(parseUnits('98.5', 6))
         expect(remaining).toBeGreaterThan(parseUnits('98', 6))
         await terminal('sent')
-      })
-    })
-
-    test('names the device of the sign-in in the access key of the connection', async ({
-      capture,
-      cli,
-      code,
-      email,
-      page,
-      terminal,
-    }) => {
-      await enter(page, {
-        args: ['--device', 'Build server'],
-        capture,
-        cli,
-        code,
-        email,
-        terminal,
-      })
-
-      await test.step('lists the device of the sign-in for the access key of the connection', async () => {
-        const connection = await cli.run({ args: ['connection'] })
-
-        // The connection holds the access key of the sign-in beside keys of its own, with no device.
-        expect(connection.outcome).toEqual({
-          state: 'fulfilled',
-          value: expect.arrayContaining(['Build server']),
-        })
-        await terminal('connection')
       })
     })
 
@@ -360,6 +344,82 @@ test.describe('cli', () => {
         expect(polls(login)).toBeLessThanOrEqual(sent + 1)
         const whoami = await cli.run({ args: ['whoami'] })
         expect(whoami.outcome).toMatchObject(signedOut)
+        await terminal('signed out')
+      })
+    })
+
+    test('stops the polls of a sign-in at the sign-out of another instance of the program, which holds the session', async ({
+      capture,
+      cli,
+      code,
+      email,
+      page,
+      terminal,
+    }) => {
+      await enter(page, { capture, cli, code, email, terminal })
+      // The instance of the sign-in reads no session. A second instance reads the one of the file.
+      const login = cli.start({
+        args: ['login', '--polls', '--sign-out-other'],
+      })
+
+      await test.step('polls Tempo ID while no user approves the code', async () => {
+        await login.line({ pattern: /^Poll 2\.$/ })
+
+        await terminal('polls')
+      })
+
+      await test.step('signs out in the other instance, which rejects the sign-in and sends no further poll', async () => {
+        const sent = polls(login)
+        login.write({ text: 'sign out' })
+        // The exit proves the end of the polls, as for a sign-out of the instance of the sign-in.
+        const result = await login.result
+
+        expect(result.outcome).toMatchObject({
+          state: 'rejected',
+          value: { name: 'Accounts.SupersededError' },
+        })
+        expect(polls(login)).toBeLessThanOrEqual(sent + 1)
+        const whoami = await cli.run({ args: ['whoami'] })
+        expect(whoami.outcome).toMatchObject(signedOut)
+        await terminal('signed out')
+      })
+    })
+
+    test('runs no afterSignOut for a sign-in that the app aborted, at a later sign-out of another instance', async ({
+      capture,
+      cli,
+      code,
+      email,
+      page,
+      terminal,
+    }) => {
+      await enter(page, { capture, cli, code, email, terminal })
+      const login = cli.start({
+        args: ['login', '--abort', '--hooks', '--polls', '--sign-out-other'],
+      })
+
+      await test.step('aborts the sign-in while it polls', async () => {
+        await login.line({ pattern: /^Poll 1\.$/ })
+        login.write({ text: 'abort' })
+        await login.line({ pattern: /^Aborted\.$/ })
+
+        await terminal('aborted')
+      })
+
+      await test.step('signs out in the other instance, which runs the hooks of the instances with a session only', async () => {
+        login.write({ text: 'sign out' })
+        const result = await login.result
+
+        expect(result.outcome).toMatchObject({
+          state: 'rejected',
+          value: { message: 'The app aborted the sign-in.' },
+        })
+        expect(
+          login.lines.filter((line) => line.startsWith('Hook ')).toSorted(),
+        ).toEqual([
+          'Hook afterSignOut of other.',
+          'Hook afterSignOut of witness.',
+        ])
         await terminal('signed out')
       })
     })
