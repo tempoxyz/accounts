@@ -618,9 +618,13 @@ export function create(
           // Durable Object. Its lock spans the processes that share it, so of callbacks that
           // arrive at once, only one passes. A store without a lock orders only this instance.
           const key = spentKey(options.pending.state)
+          // A write can commit before it rejects, so once it starts, a failure may have spent the
+          // state, and a retry could only find it spent.
+          let writing = false
           const record = async (check?: () => Promise<void>) => {
             if (await store.getItem(key)) throw new PendingNotFoundError()
             await check?.()
+            writing = true
             await store.setItem(key, 1, {
               expiresAt: now + pendingLifetime + fundingLifetime,
             })
@@ -629,7 +633,8 @@ export function create(
           if (parsed.searchParams.has('code'))
             await (store.lock ? store.lock(key, record) : record()).catch(
               (error: unknown) => {
-                if (error instanceof PendingNotFoundError) throw error
+                if (error instanceof PendingNotFoundError || writing)
+                  throw error
                 // The state stays unspent for a failed store call, so the callback can come again.
                 spent.delete(options.pending!.state)
                 throw unavailable(error)
