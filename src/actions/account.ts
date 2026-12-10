@@ -383,7 +383,12 @@ export async function get(
         : {}),
     }),
   )
-  const [account] = listed.tempo
+  const account = options.address
+    ? listed.tempo.find(
+        (entry) =>
+          entry.address.toLowerCase() === options.address!.toLowerCase(),
+      )
+    : listed.tempo[0]
   if (!account) return undefined
   return ApiAccount.tempoAccount(account, { getFn: options.getFn })
 }
@@ -397,6 +402,11 @@ export declare namespace get {
      * instance's `dpop` key.
      */
     accessToken?: string | undefined
+    /**
+     * The address of the account to return, in place of the selected or oldest one. If the user
+     * holds no listed account at it, such as after an unlink, the read returns `undefined`.
+     */
+    address?: `0x${string}` | undefined
     /**
      * The chain that the app acts on, by its name in `GET /v1/chains`, such as `testnet`, or its ID.
      * On a chain with configurable accounts, the address is the configuration's. Absent, the owner

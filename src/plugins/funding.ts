@@ -131,8 +131,15 @@ export function funding(options: funding.Options = {}) {
           const AccountActions = await import('../actions/account.js').catch(
             (error: unknown) => Api.unloaded(error, { noun: 'funding' }),
           )
+          // A session account that only linked wallets own is read at its own address, so an
+          // unlinked wallet funds no other account of the user.
+          const linked =
+            chainId === context.config.chainId && session.account
+              ? session.account.address
+              : undefined
           const account = await AccountActions.get(context.config, {
             accessToken: await accessToken(context, { session }),
+            ...(linked ? { address: linked } : {}),
             chain: chainId,
           })
           if (!account) throw new SignedOutError()
