@@ -121,7 +121,6 @@ export async function signIn(
     subject_token: options.identityToken,
     subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
   })
-  const tokens = Api.tokens(body)
   // An account that the client cannot rebuild stays out, so the sign-in still sets its session, as
   // every other sign-in does. The linked wallet signs as an EOA, so it needs no `getFn`.
   const account = (() => {
@@ -133,13 +132,15 @@ export async function signIn(
       return undefined
     }
   })()
-  // A refused response's refresh token is revoked, since no session holds it.
-  if (resolved)
-    return {
-      ...(await Headless.revoking(auth, {
-        body: { tokens },
-        fn: () =>
-          ApiAccount.authorization(
+  // A refused response's refresh token is revoked, since no session holds it. The raw response
+  // names it, also when the tokens do not parse.
+  return await Headless.revoking(auth, {
+    body: { tokens: body as Api.Headless['tokens'] },
+    fn: (): signIn.ReturnType => {
+      const tokens = Api.tokens(body)
+      if (resolved)
+        return {
+          ...ApiAccount.authorization(
             {
               account: body.account,
               key_authorization: body.key_authorization,
@@ -147,14 +148,15 @@ export async function signIn(
             },
             resolved,
           ),
-      })),
-      ...(account ? { account } : {}),
-    }
-  return {
-    ...tokens,
-    ...(account ? { account } : {}),
-    user: Api.user(tokens),
-  }
+          ...(account ? { account } : {}),
+        }
+      return {
+        ...tokens,
+        ...(account ? { account } : {}),
+        user: Api.user(tokens),
+      }
+    },
+  })
 }
 
 export declare namespace signIn {
