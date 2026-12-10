@@ -525,6 +525,9 @@ export function mpp(options: mpp.Options = {}) {
       // them again at a `use_dpop_nonce` refusal, as `session.fetch` does, and the resend of mppx
       // stays for a refusal of the access token.
       const resends = new WeakMap<Request, () => Promise<string | undefined>>()
+      // The requests of the prover that the wrapper sent again, so mppx sends none of them again
+      // at another `use_dpop_nonce` refusal.
+      const nonceResent = new WeakSet<Request>()
       // After a `use_dpop_nonce` refusal, each `DPoP-Nonce` header of the API names the nonce of
       // the next proof (RFC 9449 §8.2), also on a success, as `session.fetch` reads it.
       // mppx unwraps a payment-aware fetch, which would pay a 402 with its own signer, so this
@@ -564,9 +567,11 @@ export function mpp(options: mpp.Options = {}) {
             // throws, and a session of another user returns the refusal.
             const accessToken = await resends.get(request!)!()
             if (!accessToken) return response
+            nonceResent.add(request!)
             // The resend holds a new proof with the nonce, and goes out once, since the copy is no
-            // request that the prover returned.
-            await response.body?.cancel()
+            // request that the prover returned. The cancel goes unawaited, since a tee of the body
+            // that the app's fetch keeps unread holds it open.
+            response.body?.cancel().catch(() => {})
             const resent = new Headers(copy.headers)
             const tokenHeaders = await Api.tokenHeaders(instance.config, {
               accessToken,
@@ -991,6 +996,8 @@ export function mpp(options: mpp.Options = {}) {
               : undefined
             if (nonce !== undefined) {
               nonces.set(new URL(request.url).origin, nonce)
+              // The wrapper sent this request again with a nonce already.
+              if (nonceResent.has(request)) return undefined
               if (request.signal.aborted) throw Retry.aborted(request.signal)
               return {}
             }

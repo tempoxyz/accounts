@@ -4027,6 +4027,75 @@ describe('mpp', () => {
     `)
   })
 
+  test('sends a request to an origin of `identity.scope` that refuses each nonce with `use_dpop_nonce` twice from `fetch`, as mppx sends it without the wrapper', async () => {
+    const { dpop, store } = await dpopSession()
+    const requests: (string | undefined)[] = []
+    const accounts = instance({
+      dpop,
+      fetch: async (input, init) => {
+        const proof = new Request(input, init).headers.get('dpop') ?? ''
+        const { nonce } = JSON.parse(
+          Base64.toString(proof.split('.')[1] ?? ''),
+        ) as { nonce?: string | undefined }
+        requests.push(nonce)
+        return Response.json(
+          { error: 'use_dpop_nonce' },
+          {
+            headers: {
+              'dpop-nonce': `nonce-${requests.length}`,
+              'www-authenticate': 'DPoP error="use_dpop_nonce"',
+            },
+            status: 401,
+          },
+        )
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const response = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          undefined,
+          "nonce-1",
+        ],
+        "status": 401,
+      }
+    `)
+  })
+
+  test('returns the response of the resend at a `use_dpop_nonce` refusal of an origin of `identity.scope` while the fetch of the app holds a copy of the refusal unread', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const copies: Response[] = []
+    const accounts = instance({
+      dpop,
+      fetch: async (input, init) => {
+        const response = await api.fetch(input, init)
+        copies.push(response.clone())
+        return response
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const response = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({
+      body: await response.text(),
+      requests: api.requests.length,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": "free",
+        "requests": 2,
+        "status": 200,
+      }
+    `)
+  })
+
   test('sends the requests of a payer with `identity.scope` through the fetch that an mppx fetch wrapper wraps, as mppx does without `identity.scope`', async () => {
     const { dpop, store } = await dpopSession()
     const api = nonceApi()
