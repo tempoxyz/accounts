@@ -1687,6 +1687,49 @@ describe('mpp', () => {
     `)
   })
 
+  test('pays a charge with the session that another instance on the store signs in after a payment found no session', async () => {
+    // Processes share the store, as they share `Store.redis`, without messages between them.
+    const store = Store.memory()
+    const endpoint = server()
+    const accounts = instance({
+      fetch: endpoint.fetch,
+      store: Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    })
+    // The first payment loads the store, which holds no session yet.
+    const refused = await accounts
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    // Another process signs in, which writes its session to the store.
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    // The endpoint reaches no chain, so it refuses each credential. A credential shows the payment.
+    const error = await accounts
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials.slice(0, 2),
+      error: error instanceof Accounts.SignedOutError,
+      refused,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+          true,
+        ],
+        "error": false,
+        "refused": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
   test('pays a charge when a read of the store fails', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const path = Path.join(directory, 'session.json')
