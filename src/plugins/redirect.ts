@@ -111,8 +111,14 @@ export function redirect(options: redirect.Options = {}) {
     at: number
     /** Resolves with the chain of the request, once the stored selection loads. */
     chainId: Promise<number>
-    /** The instance's default access key and resource at the call. */
-    defaults: { accessKey: unknown; resource: unknown }
+    /** The instance's configuration that shapes the request, at the call. */
+    defaults: {
+      accessKey: unknown
+      clientId: unknown
+      redirectUri: unknown
+      resource: unknown
+      url: unknown
+    }
     /** The caller's object, which joins none once it no longer matches `snapshot`. */
     parameters: redirect.signIn.Parameters
     promise: Promise<Session.GuestSession | Session.Session | undefined>
@@ -412,7 +418,8 @@ export function redirect(options: redirect.Options = {}) {
           // user closes the browser, so a sign-in joins only within `joinInterval` of the pending
           // one's call, before the browser covers the app.
           if (!open) return signIn_(parameters)
-          // The instance's default access key and resource also shape the request. A function of the
+          // The instance's default access key, client, redirect URI, resource and URL also shape the
+          // request, and an app may change them while the browser shows. A function of the
           // default access key returns its permissions at each call, so they compare as returned.
           // Only a sign-in that takes the default reads it, and a read that throws joins none, so
           // the request reports the error.
@@ -425,7 +432,10 @@ export function redirect(options: redirect.Options = {}) {
                 return unreadable
               }
             })(),
+            clientId: context.config.clientId,
+            redirectUri: context.config.redirectUri,
             resource: context.config.resource,
+            url: context.config.url,
           }
           const snapshot =
             defaults.accessKey === unreadable
