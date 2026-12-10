@@ -11857,6 +11857,58 @@ describe('session.get', () => {
       }
     `)
   })
+
+  test("keeps the unlinks of another context's expired session of the same user at a reload", async () => {
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const memory = Store.memory()
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          actions: (context) => ({
+            commit: (session: Session.Any) =>
+              context.session.change().commit(session),
+            reload: () => context.session.reload(),
+          }),
+          id: 'test',
+        }),
+      ],
+      store: memory,
+      url: 'http://127.0.0.1:9',
+    })
+    const signedIn = Session.from({
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 60 * 60 * 1000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+    await accounts.test.commit(signedIn)
+    // Another context unlinked a wallet, and its session's access token expired since.
+    await memory.setItem(name, {
+      state: {
+        session: Session.from({
+          ...signedIn,
+          accessToken: 'other-access-token',
+          expiresAt: Date.now() - 1000,
+          unlinks: 1,
+        }),
+      },
+      version: 0,
+    })
+
+    const reloaded = await accounts.test.reload()
+
+    expect({
+      accessToken: reloaded?.accessToken,
+      unlinks: reloaded && 'unlinks' in reloaded ? reloaded.unlinks : undefined,
+    }).toMatchInlineSnapshot(`
+      {
+        "accessToken": "access-token",
+        "unlinks": 1,
+      }
+    `)
+  })
 })
 
 describe('session.status', () => {

@@ -975,7 +975,21 @@ export function create(options: create.Options): create.ReturnType {
     // as a sign-in here does. A session where this instance holds none can be another tab's restore
     // of the same user. The store holds the session already, so the instance writes nothing, which
     // would overwrite a later refresh in another tab with its rotated token.
-    if (!adopt) return current
+    if (!adopt) {
+      // A stored session whose access key expired never replaces the session, but its unlinks ran,
+      // so the session keeps their count. An authorization or an unlink then drops the account.
+      const counted = machines.refusing({ context: context(), stored })
+        ? current
+        : machines.counted(current, { stored })
+      if (counted === current) return current
+      actor.send({
+        renewing: context().renewing,
+        session: counted,
+        signIn: false,
+        type: 'adopt',
+      })
+      return context().session
+    }
     const since = obtained
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
@@ -6964,6 +6978,29 @@ export namespace machines {
   export function unlinks(session: Session.Any | undefined): number {
     if (!session || !Session.tempoId(session)) return 0
     return session.unlinks ?? 0
+  }
+
+  /**
+   * Returns `session` with the count of unlinks of `options.stored`, when the store holds the same
+   * user's session with a higher count, such as another context's unlink whose access key expired
+   * since. Returns `session` itself otherwise.
+   */
+  export function counted<session extends Session.Any>(
+    session: session | undefined,
+    options: counted.Options,
+  ): session | undefined {
+    const { stored } = options
+    if (!session || !stored || !Session.tempoId(session)) return session
+    if (Session.subject(stored) !== Session.subject(session)) return session
+    if (unlinks(stored) <= unlinks(session)) return session
+    return { ...session, unlinks: unlinks(stored) }
+  }
+
+  export declare namespace counted {
+    type Options = {
+      /** The session that the store holds. */
+      stored: Session.Any | undefined
+    }
   }
 
   /**

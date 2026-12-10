@@ -3013,6 +3013,37 @@ describe('machines.session', () => {
       })
   })
 
+  describe('counted', () => {
+    const base = { accessToken: 'A1', user: { id: 'a' } }
+    const cases = [
+      ['the same user with more unlinks', base, { ...base, unlinks: 2 }, 2],
+      [
+        'the same user with fewer unlinks',
+        { ...base, unlinks: 3 },
+        { ...base, unlinks: 2 },
+        3,
+      ],
+      [
+        'another user with more unlinks',
+        base,
+        { ...base, unlinks: 2, user: { id: 'b' } },
+        undefined,
+      ],
+      ['no stored session', base, undefined, undefined],
+    ] as const
+
+    for (const [name, session, stored, expected] of cases)
+      test(`keeps ${expected ?? 'no'} unlinks for ${name}`, () => {
+        const result = machines.counted(session as Session.Any, {
+          stored: stored as never,
+        })
+
+        expect(result && 'unlinks' in result ? result.unlinks : undefined).toBe(
+          expected,
+        )
+      })
+  })
+
   describe('carried', () => {
     const account = { address: '0x00000000000000000000000000000000000000Aa' }
     const accessKey = { account: account.address, chainId: 1 }
