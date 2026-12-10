@@ -12,7 +12,7 @@ import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import type { Authorization } from '../internal/Authorization.js'
 import * as Headless from '../internal/Headless.js'
-import { keyAuthorization } from '../internal/Request.js'
+import { keyAuthorization, resources } from '../internal/Request.js'
 import type { TempoAccount } from '../internal/TempoAccount.js'
 import type { Tokens } from '../internal/Tokens.js'
 import type { User } from '../internal/User.js'
@@ -36,6 +36,9 @@ import type { User } from '../internal/User.js'
  * wallet keeps its own account. Without `account`, the user signs in to the wallet's own account.
  *
  * @throws {TypeError} Before any request, for `accessKey` without a `wallet` that has `sign`.
+ * @throws {Accounts.RequestError} With `interaction_required` on `resource` and status 0, before any
+ *   request, for an instance with `resource`. The exchange issues only Tempo ID's tokens, so that
+ *   instance signs in with a redirect or the dialog.
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the exchange receives no
  *   response, such as offline. Exchange the token again.
  * @throws {Accounts.RequestError} When Tempo ID refuses the exchange, with one of these `reason`
@@ -80,6 +83,16 @@ export async function signIn(
       'The token exchange received no response. Check the connection, and exchange the token again.',
   })
   const { accessKey, wallet } = options
+  // The exchange names no `resource`, so its tokens are for Tempo ID's origin, which the resource's
+  // API refuses.
+  if (resources(auth).length > 0)
+    throw new RequestError({
+      code: 'interaction_required',
+      field: 'resource',
+      message:
+        "Sign-in refused: the token exchange issues only Tempo ID's tokens, and the instance names `resource`. Sign in with a redirect or the dialog.",
+      status: 0,
+    })
   const sign = wallet?.sign
   if (accessKey && (!wallet || !sign))
     throw new TypeError(
@@ -128,6 +141,11 @@ export async function signIn(
   const signature = request && sign ? await sign({ hash: digest() }) : undefined
   const base = {
     ...(options.account ? { account: options.account } : {}),
+    // Without an access key, the chain names where the response lists the user's accounts. An
+    // instance with `account: false` reads none, so the request names none.
+    ...(request || auth.account === false
+      ? {}
+      : { chain_id: String(auth.chainId) }),
     grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
     ...(request
       ? {
@@ -150,14 +168,17 @@ export async function signIn(
   // of the passkey account. A step holds no tokens.
   const body = await (async () => {
     const { next } = first
-    if (!next || !sign) return first
+    if (!next) return first
+    // A sign-in without an access key needs only the passkey's approval.
     const assertion =
       next.type === 'owner_approval'
         ? await approve({ getFn: options.getFn ?? auth.getFn, step: next })
         : undefined
     return await Api.token(offline, {
       ...base,
-      key_authorization_signature: await sign({ hash: digest(next) }),
+      ...(request && sign
+        ? { key_authorization_signature: await sign({ hash: digest(next) }) }
+        : {}),
       ...(assertion ? { passkey_assertion: JSON.stringify(assertion) } : {}),
     })
   })()
