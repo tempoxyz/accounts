@@ -109,10 +109,13 @@ export function redirect(options: redirect.Options = {}) {
   const signingIn = new WeakMap<
     Plugin.Context['config'],
     {
-      chainId: number
-      parameters: Record<string, unknown>
+      /** Resolves with the chain of the request, once the stored selection loads. */
+      chainId: Promise<number>
+      /** The caller's object, which joins none once it no longer matches `snapshot`. */
+      parameters: redirect.signIn.Parameters
       promise: Promise<Session.GuestSession | Session.Session | undefined>
       signOuts: number
+      snapshot: string
     }
   >()
   // The flag of each instance that signed out since its last sign-in through `open`, so a sign-in that
@@ -283,7 +286,7 @@ export function redirect(options: redirect.Options = {}) {
          * Tempo Account. A sign-in with `open` that starts while another of the same parameters is
          * pending, such as at a double tap, joins it, so the browser opens once. One after a
          * sign-out or a `switchChain` joins none, nor does one with other parameters, such as a
-         * new `challenge`.
+         * new `challenge`, or with a function as `accessKey`.
          *
          * With `guest: true`, the request adds `guest=offer`. A return with `guest=1`, after the
          * user selects "Continue as guest", sets a guest session in place of a redemption: with
@@ -404,35 +407,66 @@ export function redirect(options: redirect.Options = {}) {
           // while another of the instance is pending, such as at a double tap, joins it.
           // A sign-out or a `switchChain` since the pending one started needs a sign-in of its own,
           // with `prompt=login` or on the new chain.
-          const snapshot = open ? snapshotOf(parameters) : undefined
-          const chainId = context.config.chainId
-          const signOuts_ = signOuts.get(context.config) ?? 0
+          if (!open) return signIn_(parameters)
+          const snapshot = snapshotOf(parameters)
+          const started = signOuts.get(context.config) ?? 0
           const joined = signingIn.get(context.config)
           if (
-            snapshot &&
-            joined &&
-            joined.chainId === chainId &&
-            joined.signOuts === signOuts_ &&
-            sameSnapshots(joined.parameters, snapshot)
+            !snapshot ||
+            !joined ||
+            joined.signOuts !== started ||
+            joined.snapshot !== snapshot ||
+            snapshotOf(joined.parameters) !== snapshot
           )
-            return joined.promise
-          const promise = signIn_(parameters)
-          if (!snapshot) return promise
-          const entry = {
-            chainId,
-            parameters: snapshot,
-            promise,
-            signOuts: signOuts_,
-          }
-          signingIn.set(context.config, entry)
-          const release = () => {
-            if (signingIn.get(context.config) === entry)
-              signingIn.delete(context.config)
-          }
-          // The cleanup only drops the entry. The caller gets `promise` and handles its rejection.
-          void promise.then(release, release)
-          return promise
+            return start(parameters, snapshot, started)
+          // The pending request takes the stored chain selection, so the chains compare once it
+          // loads. The read is the pending one's, so it adds no round.
+          return (async () => {
+            const [chainId] = await Promise.all([
+              joined.chainId,
+              context.chain.load().catch(() => undefined),
+            ])
+            // The pending one may settle meanwhile. It was pending at the call, so the call joins it.
+            if (
+              chainId === context.config.chainId &&
+              (signOuts.get(context.config) ?? 0) === started
+            )
+              return joined.promise
+            return start(parameters, snapshot, started)
+          })()
         },
+      }
+
+      /**
+       * Starts a sign-in with `open` and keeps it for a sign-in of the same snapshot to join. Without
+       * a snapshot, it keeps none.
+       */
+      function start(
+        parameters: redirect.signIn.Parameters,
+        snapshot: string | undefined,
+        started: number,
+      ) {
+        if (!snapshot) return signIn_(parameters)
+        // A copy, so a later change of the caller's object never changes the joined request.
+        const promise = signIn_({ ...parameters })
+        const entry = {
+          chainId: context.chain
+            .load()
+            .catch(() => undefined)
+            .then(() => context.config.chainId),
+          parameters,
+          promise,
+          signOuts: started,
+          snapshot,
+        }
+        signingIn.set(context.config, entry)
+        const release = () => {
+          if (signingIn.get(context.config) === entry)
+            signingIn.delete(context.config)
+        }
+        // The cleanup only drops the entry. The caller gets `promise` and handles its rejection.
+        void promise.then(release, release)
+        return promise
       }
 
       async function signIn_(
@@ -929,25 +963,18 @@ const silentInterval = 60 * 60 * 1000
 const silentRetryInterval = 60 * 1000
 
 /**
- * Returns a snapshot of a sign-in's parameters, which a later change of the object leaves as it is:
- * each own value as JSON, and a function, such as of an `accessKey`, as itself. Returns
- * `undefined`, so the sign-in joins none, for an object other than a plain one, whose values
- * may come from its prototype.
+ * Returns a snapshot of a sign-in's parameters as JSON, with its keys in order. Returns `undefined`,
+ * so the sign-in joins none, for an object other than a plain one, whose values may come from its
+ * prototype, and for a function, such as of an `accessKey`, whose result may change at each call.
  */
 function snapshotOf(parameters: redirect.signIn.Parameters) {
   const prototype = Object.getPrototypeOf(parameters)
   if (prototype !== Object.prototype && prototype !== null) return undefined
-  const snapshot: Record<string, unknown> = {}
-  for (const [key, value] of Object.entries(parameters))
-    snapshot[key] = typeof value === 'function' ? value : Json.stringify(value)
-  return snapshot
-}
-
-/** Returns whether two snapshots of sign-in parameters are the same. */
-function sameSnapshots(a: Record<string, unknown>, b: Record<string, unknown>) {
-  const keys = new Set([...Object.keys(a), ...Object.keys(b)])
-  for (const key of keys) if (a[key] !== b[key]) return false
-  return true
+  const entries = Object.entries(parameters).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  )
+  if (entries.some(([, value]) => typeof value === 'function')) return undefined
+  return Json.stringify(entries)
 }
 
 /**

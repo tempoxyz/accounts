@@ -269,6 +269,105 @@ describe('redirect', () => {
     `)
   })
 
+  test('opens a sign-in of its own for a second sign-in with a function as accessKey, whose result may change at each call', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const accessKey = () => ({
+      expiry: '1d',
+      limits: [{ limit: '100', token: 'ousd' }],
+    })
+
+    const first = accounts.redirect.signIn({ accessKey })
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn({ accessKey })
+    await expect.poll(() => opens).toBe(2)
+    dismissed.resolve(undefined)
+
+    expect(await Promise.allSettled([first, second])).toMatchInlineSnapshot(`
+      [
+        {
+          "status": "fulfilled",
+          "value": undefined,
+        },
+        {
+          "status": "fulfilled",
+          "value": undefined,
+        },
+      ]
+    `)
+  })
+
+  test('joins a second sign-in while open shows the first on the stored chain selection, which differs from the configured chain', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    const store = Store.memory()
+    const options = {
+      chain: 4217,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1)
+              return Promise.reject(
+                new Error('Another web browser is already open'),
+              )
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store,
+      url: 'http://127.0.0.1:9',
+    } satisfies Accounts.create.Options
+    await Accounts.create(options).switchChain({ chainId: 42431 })
+    const accounts = Accounts.create(options)
+
+    // The second sign-in starts once the first loads the stored selection and opens.
+    const first = accounts.redirect.signIn()
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn()
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({
+      chainId: accounts.chain.get(),
+      opens,
+      results,
+    }).toMatchInlineSnapshot(`
+      {
+        "chainId": 42431,
+        "opens": 1,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
   test('opens a sign-in of its own, with prompt=login, for a sign-in after a sign-out while open shows an earlier one', async () => {
     const dismissed = Promise.withResolvers<undefined>()
     const prompts: (string | null)[] = []
