@@ -4848,6 +4848,7 @@ describe('RequestError', () => {
       'unsupported_token',
       'upgrade_required',
       'upstream_unavailable',
+      'wallet_owns_account',
       'wallet_signature_required',
       'webauthn_rejected',
       'webauthn_required',

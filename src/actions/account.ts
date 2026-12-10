@@ -1339,6 +1339,8 @@ export declare namespace revokeAccessKeys {
  * @throws {Accounts.RequestError} With `invalid_field` and the field `address`, when the user holds
  *   no link of the wallet from the app.
  * @throws {Accounts.RequestError} With `invalid_token`, when the access token is expired or revoked.
+ * @throws {Accounts.RequestError} With `wallet_owns_account`, when the wallet owns another Tempo
+ *   Account of the user on the chain, such as the passkey account that it joined.
  *
  * @example
  * ```ts
