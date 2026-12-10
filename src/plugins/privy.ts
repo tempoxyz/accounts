@@ -54,11 +54,12 @@ export function privy() {
           // The change starts at the call, so a sign-out after it overtakes it.
           const loading = context.chain.load().catch(() => undefined)
           const change = context.session.change({ loading })
-          const [held] = await Promise.all([
+          // The actions' chunk loads beside the store reads, since it needs neither.
+          const [held, , PrivyActions] = await Promise.all([
             context.session.load().catch(() => undefined),
             loading,
+            import('../actions/privy.js'),
           ])
-          const PrivyActions = await import('../actions/privy.js')
           const result = await PrivyActions.signIn(config, {
             identityToken: parameters.identityToken,
           }).catch(change.fail)
@@ -76,14 +77,11 @@ export function privy() {
                 (latest) => ({ latest }),
                 () => undefined,
               )
-          // A failed read cannot rule out an unlink, so the session keeps no account. A later read of
-          // the account restores it.
-          const session = reloaded
-            ? InternalSession.machines.authorized(signedIn, {
-                held,
-                latest: reloaded.latest,
-              })
-            : SignIn.toSession({ ...result, account: undefined })
+          const session = InternalSession.machines.authorized(signedIn, {
+            failed: !reloaded,
+            held,
+            latest: reloaded?.latest,
+          })
           await change.commit(session)
           return session
         },

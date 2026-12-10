@@ -3247,8 +3247,19 @@ export function create<
         // instance that shares the store, saves no account. A session that holds the wallet's
         // account drops it, since a later read replaces only an absent account. A failed unlink
         // does both too: its response can be lost after the unlink, and a later read restores a
-        // wallet that stays linked.
-        await unlinked.catch(() => undefined)
+        // wallet that stays linked. A refusal before Tempo ID reads the wallet's link, such as
+        // `rate_limited`, leaves the wallet linked, so the session keeps it.
+        const error = await unlinked.then(
+          () => undefined,
+          (error: unknown) => error,
+        )
+        if (
+          error instanceof RequestError &&
+          error.status >= 400 &&
+          error.status < 500 &&
+          error.field !== 'address'
+        )
+          throw error
         await session.exclusive(async (hold) => {
           const latest = await session.reload()
           if (!latest || !Session.tempoId(latest)) return

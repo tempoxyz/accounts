@@ -3013,11 +3013,49 @@ describe('machines.session', () => {
       })
   })
 
+  describe('carried', () => {
+    const base = { accessToken: 'A1', user: { id: 'a' } }
+    const held = { ...base, accessToken: 'A0', unlinks: 2 }
+    const cases = [
+      ["a sign-in of the held session's user", base, held, true, 2],
+      [
+        'a sign-in with more unlinks of its own',
+        { ...base, unlinks: 3 },
+        held,
+        true,
+        3,
+      ],
+      [
+        'a sign-in of another user',
+        { ...base, user: { id: 'b' } },
+        held,
+        true,
+        undefined,
+      ],
+      ['an update', base, held, false, undefined],
+      ['a sign-in without a held session', base, undefined, true, undefined],
+    ] as const
+
+    for (const [name, session, before, signIn, expected] of cases)
+      test(`keeps ${expected ?? 'no'} unlinks for ${name}`, () => {
+        const result = machines.carried(session as Session.Any, {
+          held: before as never,
+          signIn,
+        })
+
+        expect(result && 'unlinks' in result ? result.unlinks : undefined).toBe(
+          expected,
+        )
+      })
+  })
+
   describe('authorized', () => {
     const account = { address: '0x00000000000000000000000000000000000000Aa' }
     const base = { accessToken: 'A0', user: { id: 'a' } }
     const session = { ...base, account }
     const accessKey = { account: account.address, chainId: 1 }
+    const linked = { ...base, account: { ...account, owner: 'linked' } }
+    const passkey = { ...base, account: { ...account, owner: 'webAuthn' } }
     const cases = [
       ['no unlink', session, base, base, { account, unlinks: undefined }],
       [
@@ -3063,6 +3101,25 @@ describe('machines.session', () => {
         { account, unlinks: undefined },
       ],
     ] as const
+
+    for (const [name, response, expected] of [
+      ["a linked wallet's account", linked, { account: undefined }],
+      [
+        "a linked wallet's account with an access key",
+        { ...linked, accessKey },
+        { account: linked.account },
+      ],
+      ["a passkey's account", passkey, { account: passkey.account }],
+    ] as const)
+      test(`commits the account for ${name} after a failed read of the stored session`, () => {
+        const result = machines.authorized(response as Session.Any, {
+          failed: true,
+          held: { ...base, unlinks: 1 } as never,
+          latest: undefined,
+        })
+
+        expect({ account: result.account }).toEqual(expected)
+      })
 
     for (const [name, response, held, latest, expected] of cases)
       test(`commits the account and the count of unlinks for ${name}`, () => {

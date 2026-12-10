@@ -304,9 +304,13 @@ export async function runAuthorize(
   // `afterSignIn` hooks, as the commit would. A call with a challenge always commits its result,
   // whose `challengeSignature` the app verifies.
   const keeps = !session.accessKey && parameters.challenge === undefined
-  const latest = change.overtaken()
-    ? undefined
-    : await context.session.reload({ hooks: keeps }).catch(() => undefined)
+  const reloaded = change.overtaken()
+    ? { latest: undefined }
+    : await context.session.reload({ hooks: keeps }).then(
+        (latest) => ({ latest }),
+        () => undefined,
+      )
+  const latest = reloaded?.latest
   if (latest && latest !== held) {
     if (Session.subject(latest) !== Session.subject(session))
       throw new SupersededError()
@@ -324,6 +328,7 @@ export async function runAuthorize(
       return { ...latest, upgradeAvailable: result.upgradeAvailable }
   }
   const committed = InternalSession.machines.authorized(session, {
+    failed: !reloaded,
     held,
     latest,
   })

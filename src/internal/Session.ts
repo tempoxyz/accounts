@@ -2600,10 +2600,14 @@ export function create(options: create.Options): create.ReturnType {
           const overwriting = signIn ? read() : undefined
           const readAt = Date.now()
           const since = obtained
-          const kept = moved(session, {
+          const placed = moved(session, {
             chainId: chainId(),
             startedChain,
             update: !!options.update,
+          })
+          const kept = machines.carried(placed, {
+            held: context().session,
+            signIn,
           })
           // An update whose access keys expired while its request ran, such as a refresh, never
           // commits an expired session back to `signedIn` or writes it to the store. It empties
@@ -2785,7 +2789,10 @@ export function create(options: create.Options): create.ReturnType {
           // A sign-in that a switch overtook holds no access key or account on the instance's chain, so
           // the instance reads the account there.
           const unread =
-            !!kept && kept !== session && !kept.account && !kept.accessKey
+            !!placed &&
+            placed !== session &&
+            !placed.account &&
+            !placed.accessKey
           // A restore, such as `authorize`, reads the same Tempo ID session, so it overtakes none.
           // An update of the session that the store holds writes nothing, so the other instances on
           // the store read no message, and take no lock to read the store again.
@@ -6969,16 +6976,49 @@ export namespace machines {
   }
 
   /**
+   * Returns the session that a commit saves. A sign-in of the user whose session the instance holds
+   * keeps that session's count of unlinks, so an account read that began before an unlink saves no
+   * account into the new session. Any other commit returns `session` as it is.
+   */
+  export function carried<session extends Session.Any>(
+    session: session | undefined,
+    options: carried.Options,
+  ): session | undefined {
+    const { held, signIn } = options
+    if (!session || !signIn || !Session.tempoId(session)) return session
+    if (!held || Session.subject(held) !== Session.subject(session))
+      return session
+    const count = unlinks(held)
+    if (count <= unlinks(session)) return session
+    return { ...session, unlinks: count }
+  }
+
+  export declare namespace carried {
+    type Options = {
+      /** The session that the instance holds before the commit. */
+      held: Session.Any | undefined
+      /** Whether the commit is a sign-in, not an update or a restore. */
+      signIn: boolean
+    }
+  }
+
+  /**
    * Returns the session that an authorization commits, from the session that its response returns.
    * The same user's session keeps the stored count of unlinks. An unlink after the authorization
    * began can have removed the wallet that the response lists, so the session takes no account
-   * without an access key. A later read saves the account.
+   * without an access key. A failed read of the stored session cannot rule out such an unlink, so
+   * the session then takes no linked wallet's account without an access key. A later read saves the
+   * account.
    */
   export function authorized<session extends Session.Any>(
     session: session,
     options: authorized.Options,
   ): session {
-    const { held, latest } = options
+    const { failed, held, latest } = options
+    if (failed)
+      return !session.accessKey && session.account?.owner === 'linked'
+        ? { ...session, account: undefined }
+        : session
     // Another user's session, which the authorization replaces, keeps its count to itself.
     if (!latest || Session.subject(latest) !== Session.subject(session))
       return session
@@ -7000,6 +7040,8 @@ export namespace machines {
 
   export declare namespace authorized {
     type Options = {
+      /** Whether the read of the stored session after the response failed. Defaults to `false`. */
+      failed?: boolean | undefined
       /** The stored session when the authorization began. */
       held: Session.Any | undefined
       /** The stored session after the response. */
