@@ -1392,14 +1392,18 @@ export function mpp(options: mpp.Options = {}) {
        * Loads the instance's stored session. Another instance on the store, such as another process
        * of a server, signs in without a message to this one, so an instance without a session reads
        * the store again before a payment refuses it. The first load reads the store already, so it
-       * reads no more. A failed read keeps the session empty.
+       * reads no more. A failed read keeps the session empty. An abort of `signal` ends the wait
+       * for the second read. A session that the read adopts runs the sign-in hooks of plugins.
        */
-      async function load() {
+      async function load(options: { signal?: AbortSignal | undefined } = {}) {
         const loaded = context.session.status.get().status !== 'pending'
         await context.session.load()
         if (!loaded || context.session.get()) return
         if (messaged(instance.config.store)) return
-        await context.session.reload().catch(() => undefined)
+        await Retry.abortable(
+          context.session.reload({ hooks: true }).catch(() => undefined),
+          { signal: options.signal },
+        )
       }
 
       /** Returns the payer that resolves its access key at each call, as `payer` does. */
@@ -1412,7 +1416,8 @@ export function mpp(options: mpp.Options = {}) {
             // The request sends, and decides whether it can send again, from one read of its
             // `init`, so a getter that answers another body later decides nothing.
             const init = request && membersOf(request)
-            if (!overrides.session && !overrides.account) await load()
+            if (!overrides.session && !overrides.account)
+              await load({ signal: signalOf(input, init) })
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
               return payer(overrides, { resend: copyable(input, init) })
@@ -1466,7 +1471,8 @@ export function mpp(options: mpp.Options = {}) {
           // sign-out pays with the session that holds then.
           mcp: (client) => ({
             async callTool(params, resultSchema, options) {
-              if (!overrides.session && !overrides.account) await load()
+              if (!overrides.session && !overrides.account)
+                await load({ signal: options?.signal })
               return payer(overrides)
                 .mcp(client)
                 .callTool(params, resultSchema, options)
