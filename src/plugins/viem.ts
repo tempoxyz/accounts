@@ -957,9 +957,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         actor.send({ type: 'fill.start' })
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
-        // The hold waits for the store's lock until it holds it, and the wait of the store keeps the
-        // process alive. The store ends the lock of a stopped process, and its wait times out.
-        await waitFor(actor, (snapshot) => !snapshot.matches('locking'))
+        // The hold waits for the store's lock until it holds it. The lock of a `local` store waits in
+        // memory, and the hold's own timer keeps no process alive, so the timeout of the wait does.
+        // The store ends the lock of a stopped process, and its wait times out.
+        while (actor.getSnapshot().matches('locking'))
+          await waitFor(actor, (snapshot) => !snapshot.matches('locking'), {
+            timeout: turnLimit,
+          }).catch(() => undefined)
         return {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>
