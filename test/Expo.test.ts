@@ -23,7 +23,7 @@ async function run(contents: string) {
         name: 'device',
         setup(build) {
           build.onResolve(
-            { filter: /^expo-(secure-store|web-browser)$/ },
+            { filter: /^(expo-(secure-store|web-browser)|react-native)$/ },
             (args) => ({ namespace: 'device', path: args.path }),
           )
           build.onLoad({ filter: /.*/, namespace: 'device' }, (args) => ({
@@ -42,7 +42,14 @@ async function run(contents: string) {
                     'export async function setItemAsync(key, value, options) { const item = items.get(key); if (item) refuse(item.accessible); const accessible = item ? item.accessible : options?.keychainAccessible ?? WHEN_UNLOCKED; refuse(accessible); items.set(key, { accessible, value }) }',
                     'export async function deleteItemAsync(key) { items.delete(key) }',
                   ].join('\n')
-                : 'export async function openAuthSessionAsync() { return { type: "cancel" } }',
+                : args.path === 'react-native'
+                  ? [
+                      // `globalThis.activate()` brings the app to the foreground.
+                      'const listeners = new Set()',
+                      'export const AppState = { addEventListener(type, listener) { listeners.add(listener); return { remove: () => listeners.delete(listener) } } }',
+                      'globalThis.activate = () => { for (const listener of listeners) listener("active") }',
+                    ].join('\n')
+                  : 'export async function openAuthSessionAsync() { return { type: "cancel" } }',
             loader: 'js',
           }))
         },
@@ -295,6 +302,113 @@ describe('expo', () => {
           "privateKey": "0x01",
           "refreshToken": "refresh-token-1",
         },
+      }
+    `)
+  }, 20_000)
+  test('restores the private keys of the access keys when the app comes to the foreground after a locked launch', async () => {
+    // A sync launches the app while the device is locked, so the session loads without the private
+    // keys. The user then unlocks the device and opens the app.
+    const output = await run(
+      [
+        "import * as Session from './Session.ts'",
+        "import { expo } from './plugins/expo.ts'",
+        "import * as Accounts from './Accounts.ts'",
+        'const name = \'tempo-id:session:["http://127.0.0.1:9","client_1",1337]\'',
+        "const keyId = '0x0000000000000000000000000000000000000001'",
+        "const accessKey = { account: '0x0000000000000000000000000000000000000002', chainId: 1337, keyAuthorization: { chainId: '0x539', expiry: null, keyId, signature: { type: 'secp256k1' } }, privateKey: '0x01' }",
+        "const store = expo({ redirectUri: 'com.example.app:/callback' })[0].config().store",
+        'await store.setItem(name, {',
+        "  state: { session: { ...Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3_600_000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }), accessKey } },",
+        '  version: 0,',
+        '})',
+        'const accounts = Accounts.create({',
+        '  chain: 1337,',
+        "  clientId: 'client_1',",
+        "  plugins: [expo({ redirectUri: 'com.example.app:/callback' })],",
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'globalThis.locked = true',
+        'const locked = (await accounts.session.get())?.accessKey?.privateKey ?? null',
+        'const changes = []',
+        'accounts.session.subscribe((session) => changes.push(session?.accessKey?.privateKey ?? null))',
+        'globalThis.activate()',
+        'globalThis.locked = false',
+        'globalThis.activate()',
+        'for (let attempt = 0; attempt < 100 && changes.length === 0; attempt++) await new Promise((resolve) => setTimeout(resolve, 20))',
+        'const unlocked = (await accounts.session.get())?.accessKey?.privateKey ?? null',
+        'console.log(JSON.stringify({ changes, locked, unlocked }))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "changes": [
+          "0x01",
+        ],
+        "locked": null,
+        "unlocked": "0x01",
+      }
+    `)
+  }, 20_000)
+
+  test('removes the private key of a revoked access key from its entry', async () => {
+    // A revocation drops the private key from the session, so a later read never restores it.
+    const output = await run(
+      [
+        "import * as Session from './Session.ts'",
+        "import { expo } from './plugins/expo.ts'",
+        'const name = \'tempo-id:session:["http://127.0.0.1:9","client_1",1337]\'',
+        "const keyId = '0x0000000000000000000000000000000000000001'",
+        "const accessKey = { account: '0x0000000000000000000000000000000000000002', chainId: 1337, keyAuthorization: { chainId: '0x539', expiry: null, keyId, signature: { type: 'secp256k1' } }, privateKey: '0x01' }",
+        "const store = expo({ redirectUri: 'com.example.app:/callback' })[0].config().store",
+        'await store.setItem(name, {',
+        "  state: { session: { ...Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3_600_000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }), accessKey } },",
+        '  version: 0,',
+        '})',
+        "const reader = expo({ redirectUri: 'com.example.app:/callback' })[0].config().store",
+        'const current = (await reader.getItem(name)).state.session',
+        'const before = current.accessKey.privateKey ?? null',
+        'const { privateKey: _, ...revoked } = current.accessKey',
+        'await reader.setItem(name, { state: { session: { ...current, accessKey: revoked } }, version: 0 })',
+        "const after = (await expo({ redirectUri: 'com.example.app:/callback' })[0].config().store.getItem(name))?.state.session?.accessKey?.privateKey ?? null",
+        'console.log(JSON.stringify({ after, before }))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "after": null,
+        "before": "0x01",
+      }
+    `)
+  }, 20_000)
+
+  test('throws Store.InvalidValueError for an entry of private keys that holds no valid JSON, and quotes none of it', async () => {
+    const output = await run(
+      [
+        "import * as Session from './Session.ts'",
+        "import { expo } from './plugins/expo.ts'",
+        "import * as SecureStore from 'expo-secure-store'",
+        "import * as DeviceStore from './internal/DeviceStore.ts'",
+        'const name = \'tempo-id:session:["http://127.0.0.1:9","client_1",1337]\'',
+        "const keyId = '0x0000000000000000000000000000000000000001'",
+        "const accessKey = { account: '0x0000000000000000000000000000000000000002', chainId: 1337, keyAuthorization: { chainId: '0x539', expiry: null, keyId, signature: { type: 'secp256k1' } }, privateKey: '0x01' }",
+        "const store = expo({ redirectUri: 'com.example.app:/callback' })[0].config().store",
+        'await store.setItem(name, {',
+        "  state: { session: { ...Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3_600_000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }), accessKey } },",
+        '  version: 0,',
+        '})',
+        "await SecureStore.setItemAsync(DeviceStore.encode(name) + '.keys', '{\"0x01\": \"0xsecret')",
+        "const error = await expo({ redirectUri: 'com.example.app:/callback' })[0].config().store.getItem(name).catch((error) => error)",
+        "console.log(JSON.stringify({ message: error.message, name: error.name, secret: String(error.message).includes('secret') }))",
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "message": "Invalid value: the stored entry holds no valid JSON. Remove the entry, and sign in again.",
+        "name": "Store.InvalidValueError",
+        "secret": false,
       }
     `)
   }, 20_000)

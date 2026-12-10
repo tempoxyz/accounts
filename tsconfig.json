@@ -18,7 +18,10 @@
     "paths": {
       "accounts": ["./src/index.ts"],
       "accounts/*": ["./src/*/index.ts"],
-      "accounts/test/playwright": ["./src/test/playwright.ts"]
+      "accounts/test/playwright": ["./src/test/playwright.ts"],
+      // The types of `react-native` replace the global `fetch` of the DOM, so the `expo` preset
+      // declares the one member that it uses.
+      "react-native": ["./src/expo/ReactNative.d.ts"]
     },
     "skipLibCheck": true,
     "sourceMap": true,
