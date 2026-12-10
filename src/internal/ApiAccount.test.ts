@@ -160,3 +160,44 @@ describe('authorization', () => {
     ).toMatchInlineSnapshot(`true`)
   })
 })
+
+describe('tempoAccount', () => {
+  test('names the passkey as the owner before a linked wallet or an earlier kind, whatever their order', () => {
+    const member = (address: string, type: string) => ({
+      owner: `0x${address.repeat(40)}` as const,
+      type,
+      weight: 1,
+    })
+    const rows = {
+      earlier: [member('1', 'privy'), member('2', 'webAuthn')],
+      linked: [member('1', 'linked')],
+      linkedFirst: [member('1', 'linked'), member('2', 'webAuthn')],
+      linkedAndEarlier: [member('1', 'secp256k1'), member('2', 'linked')],
+    }
+
+    const owners = Object.fromEntries(
+      Object.entries(rows).map(([name, owners]) => [
+        name,
+        ApiAccount.tempoAccount({
+          address: owners[0]!.owner,
+          config: {
+            owners,
+            salt: `0x${'0'.repeat(64)}`,
+            threshold: 1,
+            version: 1,
+          },
+          realm: { id: 'default', name: 'Tempo' },
+        } as never).owner,
+      ]),
+    )
+
+    expect(owners).toMatchInlineSnapshot(`
+      {
+        "earlier": "webAuthn",
+        "linked": "linked",
+        "linkedAndEarlier": "linked",
+        "linkedFirst": "webAuthn",
+      }
+    `)
+  })
+})
