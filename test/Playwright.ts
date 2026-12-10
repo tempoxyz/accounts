@@ -705,6 +705,19 @@ export declare namespace popup {
 }
 
 /**
+ * Waits, with no user gesture, until the dialog on `page` shows a prompt, and returns its text.
+ * Playwright's own reads hold a gesture, within which an action opens a popup in place of the
+ * prompt. So a spec reads the prompt of an action that decides after a wait with this.
+ */
+export async function offered(page: Page) {
+  const expression = `document.querySelector('dialog[data-tempo-id-dialog][open]:not([data-closing])')?.textContent ?? ''`
+  await expect
+    .poll(() => script(page, expression), { timeout: 10_000 })
+    .not.toBe('')
+  return String(await script(page, expression))
+}
+
+/**
  * Returns the prompt of the dialog on `page`, which the package shows in place of Tempo ID's frame:
  * its text, and its buttons.
  */
