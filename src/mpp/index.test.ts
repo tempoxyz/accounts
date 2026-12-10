@@ -4742,6 +4742,74 @@ describe('mpp', () => {
     `)
   })
 
+  test('attaches the key authorization of an access key that the chain does not hold to one charge at a time across instances on one `Store.memory`', async () => {
+    // The instances of a server's requests share the store of its process.
+    const store = Store.memory()
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const payment = Mppx.create({
+      methods: [
+        tempo.charge({
+          chainId: 42431,
+          currency: '0x20c0000000000000000000000000000000000000',
+          getClient: () =>
+            createClient({
+              transport: http('http://127.0.0.1:9', { retryCount: 0 }),
+            }),
+          recipient: '0x00000000000000000000000000000000000000aa',
+          store: MppxStore.memory(),
+        }),
+      ],
+      realm: 'mpp.test',
+      secretKey: crypto.randomUUID(),
+    })
+    // The most credentials that attach the key authorization which the endpoint handles at once.
+    let carrying = 0
+    let most = 0
+    // The endpoint answers each credential after 100 milliseconds, as a node that lands its
+    // transaction does.
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const header = request.headers.get('authorization')
+      if (!header) {
+        const result = await payment.tempo.charge({ amount: '1' })(request)
+        if (result.status !== 402) throw new Error('Expected a challenge.')
+        return result.challenge
+      }
+      const signed = Credential.deserialize<{ signature: Hex.Hex }>(header)
+        .payload.signature as TxEnvelopeTempo.Serialized
+      const authorizes = !!TxEnvelopeTempo.deserialize(signed).keyAuthorization
+      if (authorizes) most = Math.max(most, ++carrying)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      if (authorizes) carrying--
+      return new Response('paid')
+    }) as typeof globalThis.fetch
+    const instances = [
+      instance({ fetch, store, transport: fill() }),
+      instance({ fetch, store, transport: fill() }),
+    ]
+    await Promise.all(instances.map((accounts) => accounts.session.get()))
+
+    const statuses = await Promise.all(
+      instances.map(async (accounts) => {
+        const response = await accounts.fetch('http://mpp.test/paid')
+        return response.status
+      }),
+    )
+
+    expect({ most, statuses }).toMatchInlineSnapshot(`
+      {
+        "most": 1,
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('sends a charge once more without the key authorization once another transaction registered its access key', async () => {
     const result = await registration({ other: true })
 

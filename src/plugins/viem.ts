@@ -921,13 +921,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
       async function hold(name: string) {
-        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
-        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
-        // authorization before either lands, and drops the second transaction, whose send then
-        // waits until it times out. So the hold of an instance on a shared store also takes the
-        // store's lock of the registration, which ends with the hold.
+        // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
+        // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
+        // actor in common. The node accepts both fills that carry the authorization before either
+        // lands, and drops the second transaction, whose send then waits until it times out. So the
+        // hold of an instance on a store with `lock` also takes the store's lock of the
+        // registration, which ends with the hold. The lock of a `local` store runs in memory, so it
+        // adds no round trip.
         const shared = store()
-        const locks = shared?.lock && !shared.local ? shared : undefined
+        const locks = shared?.lock ? shared : undefined
         const actor =
           filling.get(name) ??
           createActor(
