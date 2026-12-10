@@ -3686,6 +3686,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         payment: Payment,
         options: {
           /**
+           * The account that a retry pinned, which sends the transfer in place of the client's.
+           * Absent, the client's account sends it.
+           */
+          account?: LocalAccount | undefined
+          /**
            * Whether a spent limit retries through the client's retry, such as a device grant, and
            * the transfer sends once again. Defaults to `false`.
            */
@@ -3696,7 +3701,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           transfer: Token.payable.ReturnType
         },
       ): Promise<{ transaction: `0x${string}` } | undefined> {
-        const { raises, sponsored, transfer } = options
+        const { account, raises, sponsored, transfer } = options
         const { chainId, memo, session, signal, to } = payment
         signal?.throwIfAborted()
         // The session that the transfer starts with, whose access key a retry replaces.
@@ -3771,6 +3776,7 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           }
           const { receipt } = await Actions.token.transferSync(client, {
             ...transfer,
+            ...(account ? { account } : {}),
             ...(memo ? { memo } : {}),
             to,
           })
@@ -3816,8 +3822,11 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // client sees a refusal. Outside a page, a client that raises a limit, as with the `device`
           // plugin, retries the reverted transfer once, such as an amount of the whole limit.
           if (limited && raises && !session) {
+            // The read of the reverted receipt confirmed the spent limit, so the retry reads it no more.
+            const spent = accessKeyOn(started, { chainId })?.keyAuthorization
+              .keyId
             const held = await fix_joined(
-              { kind: 'limit' },
+              { kind: 'limit', spent },
               {
                 address: client.account.address,
                 chainId,
@@ -3836,8 +3845,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               },
             )
             const release = typeof held === 'function' ? held : held?.release
+            // The resend uses the account that the retry pinned, which rejects a change of the
+            // session's user or account since the grant.
+            const pinned =
+              typeof held === 'function' ? undefined : held?.account
             try {
-              return await send(payment, { transfer })
+              return await send(payment, {
+                account: pinned as LocalAccount | undefined,
+                transfer,
+              })
             } finally {
               release?.()
             }
