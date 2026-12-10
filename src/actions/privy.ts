@@ -11,6 +11,7 @@ import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import type { Authorization } from '../internal/Authorization.js'
+import * as Headless from '../internal/Headless.js'
 import { keyAuthorization } from '../internal/Request.js'
 import type { TempoAccount } from '../internal/TempoAccount.js'
 import type { Tokens } from '../internal/Tokens.js'
@@ -132,16 +133,21 @@ export async function signIn(
       return undefined
     }
   })()
+  // A refused response's refresh token is revoked, since no session holds it.
   if (resolved)
     return {
-      ...ApiAccount.authorization(
-        {
-          account: body.account,
-          key_authorization: body.key_authorization,
-          tokens,
-        },
-        resolved,
-      ),
+      ...(await Headless.revoking(auth, {
+        body: { tokens },
+        fn: () =>
+          ApiAccount.authorization(
+            {
+              account: body.account,
+              key_authorization: body.key_authorization,
+              tokens,
+            },
+            resolved,
+          ),
+      })),
       ...(account ? { account } : {}),
     }
   return {
