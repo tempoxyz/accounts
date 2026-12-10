@@ -385,6 +385,7 @@ export function relay(options: relay.Options = {}): Handler {
             } else {
               filled = await fill(fillClient, {
                 autoSwap,
+                chainClient: client,
                 feeToken,
                 kv,
                 resolveFeeToken: resolveFeeTokenForSwap,
@@ -428,6 +429,7 @@ export function relay(options: relay.Options = {}): Handler {
             } else {
               const options = {
                 autoSwap,
+                chainClient: client,
                 kv,
                 resolveFeeToken: resolveFeeTokenForSwap,
               }
@@ -1002,7 +1004,7 @@ async function fill(client: Client, options: fill.Options) {
     // Any call can revert with `InsufficientBalance` and arbitrary arguments, so the
     // revert only says a swap may help. Swap only for a single TIP-20 transfer whose
     // token and amount match it, from the sender's balance on the configured chain.
-    const shortfall = await getTransferShortfall(client, {
+    const shortfall = await getTransferShortfall(options.chainClient ?? client, {
       calls: request.calls as readonly Call[] | undefined,
       from: request.from as Address | undefined,
       token: token as Address,
@@ -1062,6 +1064,11 @@ declare namespace getTransferShortfall {
 declare namespace fill {
   type Options = {
     autoSwap?: { slippage: number } | undefined
+    /**
+     * The configured chain's client, when the fill goes through another client (e.g. an
+     * app's own fee payer URL). Balances that gate an automatic swap are read from it.
+     */
+    chainClient?: Client | undefined
     feeToken?: Address | undefined
     /**
      * The sender's balance of a token, when already read (e.g. during fee-token resolution).

@@ -746,6 +746,109 @@ describe('behavior: with app-provided feePayer URL + autoSwap', () => {
     expect(capabilities?.autoSwap?.minOut.symbol).toBe('EXTBASE')
     expect(capabilities?.autoSwap?.minOut.formatted).toBe('5')
   })
+
+  test('behavior: autoSwap reads the shortfall balance from the chain, not the feePayer URL', async () => {
+    // A sponsor service that only fills and signs, without swapping: every other method fails.
+    const sponsor = await createServer(
+      relay({
+        chains: [chain],
+        transports: { [chain.id]: http() },
+        feePayer: {
+          account: feePayerAccount,
+          name: 'Signing Only',
+          url: 'https://app.example.com',
+        },
+      }).listener,
+    )
+    const signingOnly = await createServer(async (request, response) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk as Buffer)
+      const body = Buffer.concat(chunks).toString()
+      const { id, method } = JSON.parse(body) as { id: number; method: string }
+      if (method === 'eth_call') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            error: { code: -32601, message: 'method not found' },
+            id,
+            jsonrpc: '2.0',
+          }),
+        )
+        return
+      }
+      const upstream = await fetch(sponsor.url, {
+        body,
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      })
+      response.writeHead(upstream.status, { 'content-type': 'application/json' })
+      response.end(await upstream.text())
+    })
+
+    try {
+      const sender = accounts[17]!
+      const rpc = getClient({ account: accounts[0]! })
+      const { token: base } = await Actions.token.createSync(rpc, {
+        name: 'Signing Only Base',
+        symbol: 'SIGNBASE',
+        currency: 'USD',
+        quoteToken: addresses.alphaUsd,
+      })
+      await sendTransactionSync(rpc, {
+        calls: [
+          Actions.token.grantRoles.call({ token: base, role: 'issuer', to: rpc.account!.address }),
+          Actions.token.mint.call({
+            token: base,
+            to: rpc.account!.address,
+            amount: parseUnits('10000', 6),
+          }),
+          Actions.token.approve.call({
+            token: base,
+            spender: Addresses.stablecoinDex,
+            amount: parseUnits('10000', 6),
+          }),
+        ],
+      })
+      await Actions.dex.createPairSync(rpc, { base })
+      await Actions.dex.placeSync(rpc, {
+        token: base,
+        amount: parseUnits('500', 6),
+        type: 'sell',
+        tick: Tick.fromPrice('1.001'),
+      })
+      await Actions.token.mintSync(rpc, {
+        token: addresses.alphaUsd,
+        amount: parseUnits('1000', 6),
+        to: sender.address,
+      })
+      await Actions.token.mintSync(rpc, {
+        token: base,
+        amount: parseUnits('2', 6),
+        to: sender.address,
+      })
+      await sendTransactionSync(getClient({ account: sender }), {
+        feeToken: addresses.alphaUsd,
+        calls: [Actions.fee.setUserToken.call({ token: addresses.alphaUsd })],
+        throwOnReceiptRevert: true,
+      })
+
+      const { capabilities, transaction } = await fillTransaction(client, {
+        account: sender.address,
+        ...Actions.token.transfer.call({
+          token: base,
+          to: accounts[7]!.address,
+          amount: parseUnits('7', 6),
+        }),
+        feePayer: signingOnly.url as never,
+      })
+
+      expect(transaction.calls).toHaveLength(3) // approve + swap + transfer
+      expect(capabilities?.autoSwap?.minOut.formatted).toBe('5')
+    } finally {
+      signingOnly.close()
+      sponsor.close()
+    }
+  })
 })
 
 describe('behavior: app-provided feePayer URL bypasses wallet validate', () => {
