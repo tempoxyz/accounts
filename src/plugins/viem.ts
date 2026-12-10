@@ -5102,14 +5102,31 @@ async function reverted_limit(error: unknown, options: reverted_limit.Options) {
 
   const accessKey = accessKeyOn(session, { chainId })
   if (!accessKey?.keyAuthorization.limits) return false
-  const read = await Actions.accessKey
-    .getRemainingLimit(client, {
-      accessKey: accessKey.keyAuthorization.keyId,
-      account: accessKey.account,
-      token: transfer.token,
-    })
-    .catch(() => undefined)
-  return read !== undefined && read.remaining < transfer.amount
+  // A balance short of the amount reverts the transfer too, and a grant of a limit funds no
+  // payment, so only an account that holds the amount reads a spent limit.
+  const [read, balance] = await Promise.all([
+    Actions.accessKey
+      .getRemainingLimit(client, {
+        accessKey: accessKey.keyAuthorization.keyId,
+        account: accessKey.account,
+        token: transfer.token,
+      })
+      .catch(() => undefined),
+    // TIP-20 tokens hold 6 decimals, so the read sends no `decimals` call.
+    Actions.token
+      .getBalance(client, {
+        account: accessKey.account,
+        decimals: 6,
+        token: transfer.token,
+      })
+      .catch(() => undefined),
+  ])
+  return (
+    read !== undefined &&
+    balance !== undefined &&
+    read.remaining < transfer.amount &&
+    balance.amount >= transfer.amount
+  )
 }
 
 declare namespace reverted_limit {
