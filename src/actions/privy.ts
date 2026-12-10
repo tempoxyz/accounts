@@ -3,7 +3,7 @@
  * @module
  */
 import { Base64, type Hex } from 'ox'
-import { KeyAuthorization } from 'ox/tempo'
+import { AccountConfig, KeyAuthorization } from 'ox/tempo'
 import { type Config, RequestError } from '../Accounts.js'
 import type { WithAccount } from '../Permissions.js'
 import * as AccessKey from '../internal/AccessKey.js'
@@ -93,26 +93,34 @@ export async function signIn(
           account: wallet.address,
         })
       : undefined
-  const signature =
-    request && sign
-      ? await sign({
-          hash: KeyAuthorization.getSignPayload(
-            KeyAuthorization.from({
-              address: request.address,
-              chainId: BigInt(request.chainId),
-              expiry: request.expiry,
-              limits: request.limits?.map((entry) => ({
-                limit: BigInt(entry.limit),
-                ...(entry.period ? { period: entry.period } : {}),
-                token: entry.token,
-              })),
-              scopes: request.scopes,
-              type: request.keyType,
-              ...(request.witness ? { witness: request.witness } : {}),
-            } as never),
-          ),
-        })
-      : undefined
+  // The wallet signs only digests that the page derives from its own access key. A step names the
+  // account and its configuration's version, never a digest, so Tempo ID cannot have the wallet sign
+  // another access key.
+  const digest = (step?: { account: Hex.Hex; version: Hex.Hex }) => {
+    const payload = KeyAuthorization.getSignPayload(
+      KeyAuthorization.from({
+        ...(step ? { account: step.account } : {}),
+        address: request!.address,
+        chainId: BigInt(request!.chainId),
+        expiry: request!.expiry,
+        limits: request!.limits?.map((entry) => ({
+          limit: BigInt(entry.limit),
+          ...(entry.period ? { period: entry.period } : {}),
+          token: entry.token,
+        })),
+        scopes: request!.scopes,
+        type: request!.keyType,
+        ...(request!.witness ? { witness: request!.witness } : {}),
+      } as never),
+    )
+    if (!step) return payload
+    return AccountConfig.getSignPayload({
+      account: step.account,
+      config: { version: BigInt(step.version) },
+      payload,
+    })
+  }
+  const signature = request && sign ? await sign({ hash: digest() }) : undefined
   const base = {
     grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
     ...(request
@@ -131,9 +139,9 @@ export async function signIn(
     ...base,
     ...(signature ? { key_authorization_signature: signature } : {}),
   })) as Api.TokenResponse & { next?: Step | undefined }
-  // A configurable account that the wallet co-owns binds its configuration in the digest, so a step
-  // returns the digest that the wallet signs. A returning user's passkey first approves the wallet as
-  // an owner of the passkey account. A step holds no tokens.
+  // A configurable account that the wallet co-owns binds its address and configuration version in
+  // the digest, which a step names. A returning user's passkey first approves the wallet as an owner
+  // of the passkey account. A step holds no tokens.
   const body = await (async () => {
     const { next } = first
     if (!next || !sign) return first
@@ -143,12 +151,12 @@ export async function signIn(
         : undefined
     return await Api.token(offline, {
       ...base,
-      key_authorization_signature: await sign({ hash: next.accessKeyDigest }),
+      key_authorization_signature: await sign({ hash: digest(next) }),
       ...(assertion ? { passkey_assertion: JSON.stringify(assertion) } : {}),
     })
   })()
   // An account that the client cannot rebuild stays out, so the sign-in still sets its session, as
-  // every other sign-in does. The linked wallet signs as an EOA, so it needs no `getFn`.
+  // every other sign-in does. A passkey account that the wallet joined signs through `getFn`.
   const account = (() => {
     const linked =
       body.tempo?.find(
@@ -156,7 +164,8 @@ export async function signIn(
       ) ?? body.tempo?.[0]
     if (!linked) return undefined
     try {
-      return ApiAccount.tempoAccount(linked)
+      const getFn = options.getFn ?? auth.getFn
+      return ApiAccount.tempoAccount(linked, getFn ? { getFn } : {})
     } catch {
       return undefined
     }
@@ -231,16 +240,14 @@ type Step =
   | {
       /** The account whose access key the wallet signs. */
       account: `0x${string}`
-      /** The access key's digest, which the wallet signs. */
-      accessKeyDigest: Hex.Hex
       /** The step: the wallet signs the digest of a configurable account that it co-owns. */
       type: 'wallet_signature'
+      /** The account's configuration version, which the access key's digest binds. */
+      version: Hex.Hex
     }
   | {
       /** The passkey account that the wallet joins as an owner. */
       account: `0x${string}`
-      /** The access key's digest for the account after the change, which the wallet signs. */
-      accessKeyDigest: Hex.Hex
       /** The change's digest, which the passkey signs as its WebAuthn challenge. */
       challenge: Hex.Hex
       /** The ID of the passkey that approves. */
@@ -249,6 +256,8 @@ type Step =
       rpId: string
       /** The step: the passkey approves the wallet as an owner of its account. */
       type: 'owner_approval'
+      /** The account's configuration version after the change, which the access key's digest binds. */
+      version: Hex.Hex
     }
 
 /**
@@ -258,14 +267,12 @@ type Step =
 async function approve(options: approve.Options) {
   const { getFn, step } = options
   const { Authentication } = await import('../internal/WebAuthn.js')
-  const deserialized = Authentication.deserializeOptions({
-    publicKey: {
-      allowCredentials: [{ id: step.credentialId, type: 'public-key' }],
-      challenge: step.challenge,
-      rpId: step.rpId,
-      userVerification: 'required',
-    },
-  } as never)
+  const deserialized = Authentication.getOptions({
+    challenge: step.challenge,
+    credentialId: step.credentialId,
+    rpId: step.rpId,
+    userVerification: 'required',
+  })
   const signed = await Authentication.sign(
     // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
     getFn ? ({ ...deserialized, getFn } as never) : deserialized,

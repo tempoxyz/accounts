@@ -80,6 +80,7 @@ export function privy() {
           ])
           const result = await PrivyActions.signIn(config, {
             ...(accessKey ? { accessKey } : {}),
+            ...(parameters.getFn ? { getFn: parameters.getFn } : {}),
             identityToken: parameters.identityToken,
             ...(parameters.wallet ? { wallet: parameters.wallet } : {}),
           }).catch(change.fail)
