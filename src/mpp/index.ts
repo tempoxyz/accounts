@@ -1388,6 +1388,17 @@ export function mpp(options: mpp.Options = {}) {
         }
       }
 
+      /**
+       * Loads the instance's stored session. Another instance on the store, such as another process
+       * of a server, signs in without a message to this one, so an instance without a session reads
+       * the store again before a payment refuses it. A failed read keeps the session empty.
+       */
+      async function load() {
+        await context.session.load()
+        if (context.session.get() || messaged(instance.config.store)) return
+        await context.session.reload().catch(() => undefined)
+      }
+
       /** Returns the payer that resolves its access key at each call, as `payer` does. */
       function bind(overrides: mpp.Overrides = {}): mpp.Payer {
         return {
@@ -1398,8 +1409,7 @@ export function mpp(options: mpp.Options = {}) {
             // The request sends, and decides whether it can send again, from one read of its
             // `init`, so a getter that answers another body later decides nothing.
             const init = request && membersOf(request)
-            if (!overrides.session && !overrides.account)
-              await context.session.load()
+            if (!overrides.session && !overrides.account) await load()
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
               return payer(overrides, { resend: copyable(input, init) })
@@ -1453,8 +1463,7 @@ export function mpp(options: mpp.Options = {}) {
           // sign-out pays with the session that holds then.
           mcp: (client) => ({
             async callTool(params, resultSchema, options) {
-              if (!overrides.session && !overrides.account)
-                await context.session.load()
+              if (!overrides.session && !overrides.account) await load()
               return payer(overrides)
                 .mcp(client)
                 .callTool(params, resultSchema, options)
@@ -1475,7 +1484,7 @@ export function mpp(options: mpp.Options = {}) {
               // A session in memory before the load, such as after a read of the session since the
               // manager's creation, returns without a store read, so the first request reads it.
               const loaded = !context.session.get()
-              await context.session.load()
+              await load()
               return guarded({ loaded, maxDeposit, overrides, parameters })
             })
           },
@@ -2043,9 +2052,11 @@ export declare namespace mpp {
      * each charge offer on another chain, and pays the first offer on the access key's chain. A 402
      * response without such an offer rejects before the access key signs. Without a fixed
      * `session`, it loads the instance's stored session first, and, outside a browser, reads the
-     * store again before the access key signs a charge. A browser's tabs, and the instances on a
-     * `local` store with `connect`, such as `Store.durableObject`, receive each sign-out as a message, and
-     * read nothing. If the session ends while the request waits for its 402 challenge, the access key
+     * store again before the access key signs a charge. An instance without a session there reads
+     * the store again before it refuses, so it pays with another process's later sign-in. A
+     * browser's tabs, and the instances on a `local` store with `connect`, such as
+     * `Store.durableObject`, receive each sign-out and sign-in as a message, and read nothing. If
+     * the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs
      * out and signs the same user in again before this one reads the store, such as at the message
      * of the sign-out, the change counts as a renewal, as for `session`.
