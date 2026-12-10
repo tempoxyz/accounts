@@ -26,30 +26,35 @@ export function reusable(
 }
 
 /**
- * Returns the address of the session's Tempo Account on `options.chainId` that an app reuses without
- * a read: the session's account on the instance's chain, as {@link reusable} decides, or else the
- * account of an access key on the chain. Returns `undefined` when the account needs a read.
+ * Returns the address of the session's Tempo Account on `options.chainId`, and whether an app
+ * reuses it without a read: the session's account on the instance's chain, or else the account of
+ * an access key on the chain. Returns `undefined` when the session names no account on the chain.
  *
- * An access key can name the account of a wallet that the session unlinked, so after an unlink the
- * session reuses no access key's account, and the app reads the account again.
+ * A read checks that the user still holds the account: one that only linked wallets own, as
+ * {@link reusable} decides, and an access key's account after the session unlinked a wallet, since
+ * an unlink can remove it. The read names the address, so it never returns another account.
  *
  * @example
  * ```ts
- * const address = LinkedWallet.held(session, { chainId: 4217, selected: 4217 })
+ * const held = LinkedWallet.held(session, { chainId: 4217, selected: 4217 })
  * ```
  */
 export function held(
   session: Session.Any | undefined,
   options: held.Options,
-): `0x${string}` | undefined {
+): held.ReturnType {
   const { chainId, selected } = options
   if (!session) return undefined
-  const own = chainId === selected ? reusable(session.account) : undefined
-  if (own) return own
-  if ('unlinks' in session && session.unlinks) return undefined
-  return [session.accessKey, ...(session.accessKeys ?? [])].find(
+  const account = chainId === selected ? session.account : undefined
+  if (account && reusable(account))
+    return { address: account.address, reused: true }
+  const keyed = [session.accessKey, ...(session.accessKeys ?? [])].find(
     (entry) => entry && Number(entry.chainId) === chainId,
   )?.account
+  const address = account?.address ?? keyed
+  if (!address) return undefined
+  const unlinked = 'unlinks' in session && !!session.unlinks
+  return { address, reused: !account && !unlinked }
 }
 
 export declare namespace held {
@@ -59,4 +64,13 @@ export declare namespace held {
     /** The instance's chain, which the session's account belongs to. */
     selected: number
   }
+
+  type ReturnType =
+    | {
+        /** The account's address. */
+        address: `0x${string}`
+        /** Whether an app reuses the address without a read of the account. */
+        reused: boolean
+      }
+    | undefined
 }

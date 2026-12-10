@@ -96,7 +96,11 @@ export function funding(options: funding.Options = {}) {
             chainId,
             selected: context.config.chainId,
           })
-          if (held) return held
+          if (held?.reused) return held.address
+          // Tempo ID refuses a third-party app's account read, and links no wallet for it, so it
+          // keeps the address that it holds.
+          if (held && ClientId.thirdParty(context.config.clientId))
+            return held.address
           if (session && read?.session === session && read.chainId === chainId)
             return read.address
           return undefined
@@ -130,15 +134,15 @@ export function funding(options: funding.Options = {}) {
           const AccountActions = await import('../actions/account.js').catch(
             (error: unknown) => Api.unloaded(error, { noun: 'funding' }),
           )
-          // A session account that only linked wallets own is read at its own address, so an
+          // An account that the session names but cannot reuse is read at its own address, so an
           // unlinked wallet funds no other account of the user.
-          const linked =
-            chainId === selected && session.account
-              ? session.account.address
-              : undefined
+          const named = LinkedWallet.held(session, {
+            chainId,
+            selected,
+          })?.address
           const account = await AccountActions.get(context.config, {
             accessToken: await accessToken(context, { session }),
-            ...(linked ? { address: linked } : {}),
+            ...(named ? { address: named } : {}),
             chain: chainId,
           })
           if (!account) throw new SignedOutError()

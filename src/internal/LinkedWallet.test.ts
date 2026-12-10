@@ -62,9 +62,14 @@ describe('LinkedWallet.reusable', () => {
 })
 
 describe('LinkedWallet.held', () => {
-  test("reuses an access key's account on its chain, and none after the session unlinked a wallet", () => {
+  test("reuses a passkey account, or an access key's account, and reads a linked-only account or one after an unlink at its address", () => {
     const wallet = '0x2222222222222222222222222222222222222222'
     const passkey = account({ address: owner, type: 'webAuthn' })
+    const linked = account({
+      address: owner,
+      app: { clientId: 'tempo-cash' },
+      type: 'linked',
+    })
     const keyed = {
       accessKey: { account: wallet, chainId: 4217 },
       accessToken: 'access-token',
@@ -77,6 +82,7 @@ describe('LinkedWallet.held', () => {
         accessKey: { ...keyed.accessKey, chainId: 42431 },
       },
       afterUnlink: { ...keyed, unlinks: 1 },
+      linkedOnly: { ...keyed, account: linked },
       passkeyAfterUnlink: { ...keyed, account: passkey, unlinks: 1 },
       signedOut: undefined,
     }
@@ -90,10 +96,23 @@ describe('LinkedWallet.held', () => {
 
     expect(held).toMatchInlineSnapshot(`
       {
-        "accessKey": "0x2222222222222222222222222222222222222222",
+        "accessKey": {
+          "address": "0x2222222222222222222222222222222222222222",
+          "reused": true,
+        },
         "accessKeyOnAnotherChain": undefined,
-        "afterUnlink": undefined,
-        "passkeyAfterUnlink": "0xCbB727E2489C904A905420E794e8275B6150bfE1",
+        "afterUnlink": {
+          "address": "0x2222222222222222222222222222222222222222",
+          "reused": false,
+        },
+        "linkedOnly": {
+          "address": "0xCbB727E2489C904A905420E794e8275B6150bfE1",
+          "reused": false,
+        },
+        "passkeyAfterUnlink": {
+          "address": "0xCbB727E2489C904A905420E794e8275B6150bfE1",
+          "reused": true,
+        },
         "signedOut": undefined,
       }
     `)
