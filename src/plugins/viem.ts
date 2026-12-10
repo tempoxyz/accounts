@@ -3835,9 +3835,23 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // client sees a refusal. Outside a page, a client that raises a limit, as with the `device`
           // plugin, retries the reverted transfer once, such as an amount of the whole limit.
           // Tempo ID grants no access key of a local session, so its spent limit takes the error below.
-          if (limited && raises && !session && live && Session.tempoId(live)) {
+          // An access key that the client's own retry granted during the send spent its one retry of
+          // the limit, so its spent limit takes the error below too.
+          const spent = live
+            ? accessKeyOn(live, { chainId })?.keyAuthorization.keyId
+            : undefined
+          const granted =
+            spent !== undefined &&
+            spent !== accessKeyOn(started, { chainId })?.keyAuthorization.keyId
+          if (
+            limited &&
+            raises &&
+            !session &&
+            !granted &&
+            live &&
+            Session.tempoId(live)
+          ) {
             // The read of the reverted receipt confirmed the spent limit, so the retry reads it no more.
-            const spent = accessKeyOn(live, { chainId })?.keyAuthorization.keyId
             // The payment's signal, else the plugin's `retry.signal`, ends the grant, as it ends
             // the client's own retry.
             const retries = kinds(
