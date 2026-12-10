@@ -11,8 +11,8 @@ import type * as Funding from '../internal/Funding.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
 import * as Api from '../internal/Api.js'
-import * as Claim from '../internal/Claim.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
+import * as Claim from '../internal/Claim.js'
 import * as AccountActions from './account.js'
 import {
   fundingParameters,
@@ -41,11 +41,24 @@ import type {
  * access key, and the user's approval hands the account to the user's passkey. `wait` checks the
  * claim's transaction with `Claim.verify`, signs its digest with the owner key, submits it with
  * `Actions.account.claim`, and resolves with the authorization of the owner key, as for any access
- * key.
+ * key. The signature and its submission end at the code's expiry or an abort of `signal`, as a poll
+ * does.
  *
  * @throws {RequestError} With `invalid_claim` and status 0, before any request, for a `claim`
  *   without exactly one local secp256k1 owner that meets its threshold. `wait` throws it for a
- *   claim transaction that does more than the claim asks, and signs nothing.
+ *   claim transaction that does more than the claim asks, or outlives it, and signs nothing.
+ * @throws {RequestError} From `wait` of a grant with `claim`, when Tempo ID refuses the owner
+ *   key's signature, with one of these `reason` values:
+ *   - `claim_conflict`: The chain no longer holds the claimed configuration.
+ *   - `invalid_signature`: The signature is not the owner key's.
+ *
+ *   A `claim_expired` refusal waits for the next poll, which returns a fresh claim.
+ * @throws {RequestError} From `wait` of a grant with `claim`, with `server_error` and status 200,
+ *   for an approval before the owner key signed the claim, or for tokens of another account than
+ *   the claimed one. Their refresh token is revoked. Start a new grant.
+ * @throws {RequestError} From `wait` of a grant with `claim`, with `expired_token` once the code
+ *   expires. When Tempo ID accepted the claim before the expiry, the account belongs to the user's
+ *   passkey, and `meta` holds its `account` and the `transactionHash` of the handover.
  *
  * @example
  * ```ts
@@ -166,6 +179,10 @@ export async function authorize<
 
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
+  // Whether a wait submitted the owner key's signature of a claim, so an approval may follow, and the
+  // receipt of the handover that Tempo ID accepted. Each wait of the grant shares them.
+  let submitted = false
+  let handover: AccountActions.claim.ReturnType | undefined
 
   /** Polls until the user approves or denies the code, or it expires, or `signal` aborts. */
   async function wait(
@@ -238,6 +255,7 @@ export async function authorize<
             keyAuthorization: claimed.keyAuthorization,
           },
           deviceCode: code.device_code,
+          handedOver: claimed ? submitted : undefined,
           signal: expiry.signal,
         },
       )
@@ -262,15 +280,29 @@ export async function authorize<
       if (!result) continue
       backoff = 1
       if (result.status === 'claim_pending') {
-        await submit(result.claim)
+        if (claimed)
+          await submit(claimed, result.claim, { aborted, deadline, signal })
+        if (signal?.aborted) throw aborted()
         continue
       }
       if (result.slowDown) interval += 5
     }
+    // A handover that Tempo ID accepted gave the account to the user's passkey, even though the code
+    // expired before a poll returned the tokens.
     throw new RequestError({
       cause: failure,
       code: 'expired_token',
-      message: 'Device code expired. Request a new code.',
+      message: handover
+        ? `Device code expired after the claim handed the account ${handover.account} to the user's passkey in transaction ${handover.transactionHash}. The grant issued no tokens. Request a new code.`
+        : 'Device code expired. Request a new code.',
+      ...(handover
+        ? {
+            meta: {
+              account: handover.account,
+              transactionHash: handover.transactionHash,
+            },
+          }
+        : {}),
       status: 400,
     })
   }
@@ -278,28 +310,55 @@ export async function authorize<
   /**
    * Checks a pending claim's transaction, signs its digest with the owner key, and submits it, so
    * the next poll returns the tokens. An expired claim and a submission without a response leave the
-   * next poll to return a fresh claim. Other refusals end the wait.
+   * next poll to return a fresh claim. Other refusals end the wait. The check and the signature end
+   * at `deadline`, the code's expiry, and the submission aborts then, so the wait never outlasts
+   * the code. An abort of `signal` rejects at once, and aborts the submission.
    */
-  async function submit(pending: Claim.Pending) {
-    if (!claimed)
-      throw new RequestError({
-        claim: pending,
-        code: 'invalid_request',
-        message:
-          'The grant answered `claim_pending`, but it sent no `claim`. Submit the signature with `Actions.account.claim`.',
-        reason: 'claim_pending',
-        status: 400,
-      })
-    const digest = await Claim.verify(pending, claimed.claim)
-    const signature = await claimed.owner.sign!({ hash: digest })
-    await AccountActions.claim(auth, { id: pending.id, signature }).catch(
-      (error: unknown) => {
-        if (error instanceof RequestError && error.reason === 'claim_expired')
-          return
-        if (transient(error)) return
-        throw error
-      },
+  async function submit(
+    grant: Claim.from.ReturnType,
+    pending: Claim.Pending,
+    options: {
+      aborted: () => unknown
+      deadline: number
+      signal?: AbortSignal | undefined
+    },
+  ) {
+    const { deadline, signal } = options
+    const signature = await bounded(
+      (async () => {
+        const digest = await Claim.verify(pending, grant.claim)
+        return grant.owner.sign!({ hash: digest })
+      })(),
+      options,
     )
+    if (!signature) return
+    const controller = new AbortController()
+    const abort = () => controller.abort()
+    const timer = setTimeout(
+      abort,
+      Math.max(0, Math.min(deadline - Date.now(), 2 ** 31 - 1)),
+    )
+    signal?.addEventListener('abort', abort, { once: true })
+    // A submission without a response may have reached Tempo ID, so an approval may follow it.
+    submitted = true
+    try {
+      const receipt = await AccountActions.claim(auth, {
+        id: pending.id,
+        signal: controller.signal,
+        signature,
+      }).catch((error: unknown) => {
+        // The wait ends at the expiry or the abort, which the loop reads.
+        if (controller.signal.aborted) return undefined
+        if (error instanceof RequestError && error.reason === 'claim_expired')
+          return undefined
+        if (transient(error)) return undefined
+        throw error
+      })
+      if (receipt) handover = receipt
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+    }
   }
 
   /**
@@ -325,7 +384,10 @@ export async function authorize<
   }
 
   return {
-    claim: claimed?.claim,
+    claim: claimed && {
+      ...claimed.claim,
+      keyAuthorization: claimed.keyAuthorization,
+    },
     deviceCode: code.device_code,
     expiresIn: code.expires_in,
     interval: code.interval,
@@ -412,10 +474,11 @@ export declare namespace authorize {
     hasAccessKey extends boolean = true,
   > = {
     /**
-     * The claim that the code request sent, which `Claim.verify` checks a `claim_pending` poll
-     * against, for a program that polls with {@link poll}. Absent without `claim`.
+     * The claim that the code request sent, with the key authorization of the owner key, for a
+     * program that polls with {@link poll}: the poll's `claim`, and what `Claim.verify` checks a
+     * `claim_pending` poll against. It holds no secret. Absent without `claim`.
      */
-    claim: Claim.Claim | undefined
+    claim: Claim.Granted | undefined
     /**
      * The secret code that {@link poll} sends, for a program that polls across processes or
      * requests, such as a server that waits for the user in later requests. Keep it as secret as a
@@ -557,6 +620,19 @@ export declare namespace fund {
  * private key outlives the call that created it. `false` names none, for a grant without an access
  * key, whose authorization holds the tokens, the user, and any `challengeSignature`.
  *
+ * A grant with `claim` passes `authorize`'s `claim` again, and the owner key as `accessKey`. Once
+ * the user approves, the poll returns `claim_pending` with the pending claim, until its signature
+ * is submitted: check it with `Claim.verify`, sign the digest that it returns with the owner key,
+ * and submit the signature with `Actions.account.claim`. A later poll returns the tokens.
+ *
+ * @throws {RequestError} With `access_denied`, `expired_token`, or `invalid_grant` when the token
+ *   endpoint ends the grant, and for a poll without a decision, as `device.poll` lists them.
+ * @throws {RequestError} With `claim_pending`, for a poll without `claim` of an approved grant
+ *   with a claim. `claim` holds the pending claim. Poll with `claim` instead.
+ * @throws {RequestError} With `server_error` and status 200, for a poll with `claim` whose tokens
+ *   name no account, or another account than the claimed one. Their refresh token is revoked.
+ *   Start a new grant.
+ *
  * @example
  * ```ts
  * const result = await Actions.device.poll(auth, {
@@ -569,35 +645,48 @@ export declare namespace fund {
 export async function poll<
   const chainId extends number = number,
   const accessKey extends AccessKey.own.Options | false = AccessKey.own.Options,
+  const claim extends poll.Claimed | undefined = undefined,
 >(
   auth: Config,
-  options: poll.Options<accessKey>,
-): Promise<poll.ReturnType<chainId, accessKey extends false ? false : true>> {
-  const { deviceCode } = options
+  options: poll.Options<accessKey, claim>,
+): Promise<
+  poll.ReturnType<
+    chainId,
+    accessKey extends false ? false : true,
+    claim extends undefined ? false : true
+  >
+> {
+  const { claim, deviceCode } = options
   // A grant without an access key carries a challenge unless the caller says otherwise, so an
   // approval without its signature throws.
   const challenged = options.challenged ?? options.accessKey === false
   if (options.accessKey === false)
-    return request<chainId, accessKey extends false ? false : true>(auth, {
+    return (await request(auth, {
       accessKey: undefined,
       challenged,
+      claim,
       deviceCode,
-    })
+    })) as never
   const signer = AccessKey.own(options.accessKey)
   if (!signer) throw new AccessKey.SignerRequiredError()
 
-  return request<chainId, accessKey extends false ? false : true>(auth, {
+  return (await request(auth, {
     accessKey: { material: {}, signer },
     challenged,
+    claim,
     deviceCode,
-  })
+  })) as never
 }
 
 export declare namespace poll {
+  /** The claim of a grant with `claim`, as `authorize` returns it, of which the poll reads these. */
+  type Claimed = Pick<Claim.Granted, 'account' | 'keyAuthorization'>
+
   type Options<
     accessKey extends AccessKey.own.Options | false =
       | AccessKey.own.Options
       | false,
+    claim extends Claimed | undefined = Claimed | undefined,
   > = {
     /**
      * The app's own access key, which the poll's authorization names: its `account`, or its
@@ -610,6 +699,12 @@ export declare namespace poll {
      * challenge passes `false`.
      */
     challenged?: boolean | undefined
+    /**
+     * The `claim` that {@link authorize} returned, for a grant with `claim`. The poll then returns
+     * `claim_pending`, and its authorization names the claimed account and keeps the claim's key
+     * authorization. Absent, a poll of a pending claim throws `claim_pending`.
+     */
+    claim?: claim
     /** The device code that {@link authorize} returned. */
     deviceCode: string
   }
@@ -617,6 +712,7 @@ export declare namespace poll {
   type ReturnType<
     chainId extends number = number,
     hasAccessKey extends boolean = true,
+    claimed extends boolean = false,
   > =
     | {
         /** The user approved the code. A later poll of it fails with `invalid_grant`. */
@@ -627,15 +723,18 @@ export declare namespace poll {
          */
         authorization: authorize.Authorized<chainId, hasAccessKey>
       }
-    | {
-        /**
-         * The user approved the code of a grant with `claim`, and the claim waits for the owner
-         * key's signature, which `Actions.account.claim` submits. The next poll returns the tokens.
-         */
-        status: 'claim_pending'
-        /** The pending claim. */
-        claim: Claim.Pending
-      }
+    | (claimed extends false
+        ? never
+        : {
+            /**
+             * The user approved the code of a grant with `claim`, and the claim waits for the owner
+             * key's signature, which `Actions.account.claim` submits after `Claim.verify` checks
+             * it. The next poll returns the tokens. Only a poll with `claim` returns it.
+             */
+            status: 'claim_pending'
+            /** The pending claim. */
+            claim: Claim.Pending
+          })
     | {
         /** The user has not decided. */
         status: 'pending'
@@ -652,8 +751,10 @@ export declare namespace poll {
 async function request<chainId extends number, hasAccessKey extends boolean>(
   auth: Config,
   options: request.Options,
-): Promise<poll.ReturnType<chainId, hasAccessKey>> {
+): Promise<poll.ReturnType<chainId, hasAccessKey, true>> {
   const { accessKey: resolved, claim, deviceCode, signal } = options
+  // The pending claim of a `claim_pending` refusal, which only a poll with `claim` returns.
+  let pending: Claim.Pending | undefined
   const body = await Api.token(answered(auth, { signal }), {
     device_code: deviceCode,
     grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
@@ -661,8 +762,12 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
     if (!(error instanceof RequestError) || transient(error)) throw error
     if (error.code === 'authorization_pending' || error.code === 'slow_down')
       return error.code
-    if (error.reason === 'claim_pending' && error.claim)
-      return { claim: error.claim, status: 'claim_pending' as const }
+    // A pending claim without an ID, a digest, or a transaction, which no submission completes,
+    // keeps the refusal.
+    if (error.reason === 'claim_pending' && claim && error.claim) {
+      pending = error.claim
+      return 'claim_pending' as const
+    }
     // A refusal of Tempo ID with a `reason`, such as `foreign_account`, keeps its fields. Only the
     // user's denial, the expiry of the code, and a code that the grant cannot redeem, which carry
     // none, take a CLI's message.
@@ -674,29 +779,39 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
       })
     throw error
   })
+  if (body === 'claim_pending' && pending)
+    return { claim: pending, status: 'claim_pending' }
   if (typeof body === 'string')
     return { slowDown: body === 'slow_down', status: 'pending' }
-  if ('status' in body) return body
 
-  // A claim's tokens name the claimed account, and its transaction authorized the owner key, so the
-  // authorization keeps the key authorization that the account signed before the claim.
-  if (
-    claim &&
-    body.account &&
-    body.account.toLowerCase() !== claim.account.toLowerCase()
-  )
-    throw new RequestError({
-      code: 'server_error',
-      message:
-        'Invalid account: the response to a claim names another account than the claimed one. Start a new grant.',
-      status: 200,
-    })
   // `accessKey` decides both the type and the runtime value of the authorization.
-  const read = () =>
-    resolved
+  const read = () => {
+    if (claim) {
+      // A wait approves a claim only after the owner key signed it.
+      if (options.handedOver === false)
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'Invalid approval: Tempo ID approved the claim before the owner key signed it. Start a new grant.',
+          status: 200,
+        })
+      // A claim's tokens name the claimed account, and its transaction authorized the owner key, so
+      // the authorization keeps the key authorization that the account signed before the claim.
+      if (
+        typeof body.account !== 'string' ||
+        body.account.toLowerCase() !== claim.account.toLowerCase()
+      )
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'Invalid account: the response to a claim names no account, or another account than the claimed one. Start a new grant.',
+          status: 200,
+        })
+    }
+    return resolved
       ? ApiAccount.authorization<chainId>(
           {
-            account: body.account ?? claim?.account,
+            account: body.account,
             ...(body.challenge_signature
               ? { challenge_signature: body.challenge_signature }
               : {}),
@@ -710,6 +825,7 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
           { ...body, tokens: Api.tokens(body) },
           { challenged: options.challenged },
         )
+  }
   const authorization = await (async () => {
     try {
       return read()
@@ -735,17 +851,62 @@ declare namespace request {
     /** Whether the grant sent a challenge, whose signature the token response must carry. */
     challenged?: boolean | undefined
     /** The claimed account, and the key authorization of its owner key. Absent without a claim. */
-    claim?:
-      | {
-          account: `0x${string}`
-          keyAuthorization: KeyAuthorization.Rpc
-        }
-      | undefined
+    claim?: poll.Claimed | undefined
     /** The device code to poll. */
     deviceCode: string
+    /**
+     * Whether the grant's wait submitted the owner key's signature of the claim, so an approval
+     * before it throws. Absent, as for a poll, no approval is refused for it.
+     */
+    handedOver?: boolean | undefined
     /** Aborts the wait for the poll's response. Absent, the poll ends only with its response. */
     signal?: AbortSignal | undefined
   }
+}
+
+/**
+ * Settles with `promise`, or with `undefined` at `deadline`, or rejects with `aborted()` once
+ * `signal` aborts, so a step of the wait, such as the signature of a claim, never outlasts the code.
+ */
+function bounded<value>(
+  promise: Promise<value>,
+  options: {
+    aborted: () => unknown
+    deadline: number
+    signal?: AbortSignal | undefined
+  },
+): Promise<value | undefined> {
+  const { aborted, deadline, signal } = options
+  return new Promise((resolve, reject) => {
+    const settle = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', abort)
+    }
+    const abort = () => {
+      settle()
+      reject(aborted())
+    }
+    const timer = setTimeout(
+      () => {
+        settle()
+        resolve(undefined)
+      },
+      Math.max(0, Math.min(deadline - Date.now(), 2 ** 31 - 1)),
+    )
+    // The promise's rejection is handled also after an abort, so it never goes unhandled.
+    promise.then(
+      (value) => {
+        settle()
+        resolve(value)
+      },
+      (error: unknown) => {
+        settle()
+        reject(error)
+      },
+    )
+    if (signal?.aborted) abort()
+    else signal?.addEventListener('abort', abort, { once: true })
+  })
 }
 
 /**

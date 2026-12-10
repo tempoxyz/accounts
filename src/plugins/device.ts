@@ -134,13 +134,7 @@ export function device(options: device.Options = {}) {
         try {
           const grant = await until(
             DeviceActions.authorize(context.config, {
-              // A claim keeps the account's owner key as the access key, with these permissions.
-              ...(parameters.claim
-                ? {
-                    accessKey: accessKey as Permissions | undefined,
-                    claim: parameters.claim,
-                  }
-                : { accessKey }),
+              accessKey,
               challenge: parameters.challenge,
               funding: parameters.funding,
               resource: parameters.resource,
@@ -176,6 +170,10 @@ export function device(options: device.Options = {}) {
          * @throws {Accounts.RequestError} With `invalid_public_key` and status 0, before any request,
          *   when `accessKey.publicKey` holds no uncompressed public key, such as a private key in its
          *   place. The error quotes none of the value.
+         * @throws {Accounts.RequestError} With `invalid_claim` and status 0, before any request, for a
+         *   `claim` without exactly one local secp256k1 owner that meets its threshold. A grant with
+         *   `claim` returns `claim`, which `poll` passes again, and which `Claim.verify` checks a
+         *   `claim_pending` poll against.
          *
          * @example
          * ```ts
@@ -293,7 +291,10 @@ export function device(options: device.Options = {}) {
         /**
          * Sends one poll of a device code that `authorize` started, as `Actions.device.poll` does.
          * Returns `pending` until the user decides, with `slowDown` when the poll came before the
-         * interval, and `approved` with the authorization once. Sets no session.
+         * interval, and `approved` with the authorization once. Sets no session. For a grant with
+         * `claim`, a poll that passes `authorize`'s `claim` returns `claim_pending` once the user
+         * approves, until the owner key's signature of the claim is submitted, as
+         * `Actions.device.poll` describes.
          *
          * `accessKey` names the same access key as `authorize`, or `false` for a grant that signs a
          * challenge alone. The authorization of such a grant holds the tokens, the user, `address`,
@@ -316,6 +317,9 @@ export function device(options: device.Options = {}) {
          *   `invalid_grant`. The error quotes none of it. Update the package, then start a new grant.
          * @throws {Accounts.RequestError} With `invalid_public_key` and status 0, before any request,
          *   as `device.authorize` throws it.
+         * @throws {Accounts.RequestError} For a grant with `claim`, as `Actions.device.poll` lists:
+         *   `claim_pending` for a poll without `claim`, and `server_error` with status 200 for tokens
+         *   of another account than the claimed one.
          *
          * @example
          * ```ts
@@ -330,10 +334,9 @@ export function device(options: device.Options = {}) {
           const parameters extends device.poll.Parameters =
             device.poll.Parameters,
         >(parameters: parameters): Promise<device.poll.ReturnType<parameters>> {
-          return DeviceActions.poll<number, parameters['accessKey']>(
-            context.config,
-            parameters,
-          )
+          return DeviceActions.poll(context.config, parameters) as Promise<
+            device.poll.ReturnType<parameters>
+          >
         },
         /**
          * Starts the device grant, and passes its code to `onCode`. It then polls until the user
@@ -640,15 +643,24 @@ export declare namespace device {
   namespace poll {
     type Parameters = DeviceActions.poll.Options
 
-    /** The poll's result, keyed unless `accessKey` is `false`. A union of both stays a union. */
+    /**
+     * The poll's result, keyed unless `accessKey` is `false`, with `claim_pending` only for a poll
+     * with `claim`. A union of both stays a union.
+     */
     type ReturnType<parameters extends Parameters = Parameters> =
       DeviceActions.poll.ReturnType<
         number,
-        HasAccessKey<parameters['accessKey']>
+        HasAccessKey<parameters['accessKey']>,
+        'claim' extends keyof parameters
+          ? IsClaimed<parameters['claim']>
+          : false
       >
 
     /** Whether `accessKey` names an access key, distributed over a union. */
     type HasAccessKey<accessKey> = accessKey extends false ? false : true
+
+    /** Whether the poll names a claim, distributed over a union. */
+    type IsClaimed<claim> = claim extends undefined ? false : true
   }
 
   /** A device grant's code. */
@@ -691,13 +703,6 @@ export declare namespace device {
        * Tempo ID's page shows the message, from any app, with or without an access key.
        */
       challenge?: string | undefined
-      /**
-       * An account that the program configured for the user, from `Account.fromConfig` with one
-       * local secp256k1 owner. The approval hands it to the user's passkey, and the session keeps
-       * its owner key as the access key, with the permissions of `accessKey`, as
-       * `Actions.device.authorize` describes.
-       */
-      claim?: Account.ConfigurableAccount | undefined
       /**
        * The amount that the app needs in the user's Tempo Account. After the approval, an account
        * that holds less opens Tempo ID's funding page in place of the approved screen, as

@@ -641,38 +641,86 @@ export const accounts = Accounts.create({
 
 ### Claim a configured account
 
-A program can configure a Tempo Account before the user signs in, such as a bot that holds funds for a user it knows only by a handle. The account's owner key owns it until the user claims it. Pass the account as `claim`, from Viem's `Account.fromConfig` with one owner of weight 1, and the device page shows the claim.
+A program can configure a Tempo Account before the user signs in, such as a bot that holds funds for a user it knows only by a handle. The account's owner key owns it until the user claims it. Pass the account as `claim` to <SourceLink name="authorize" path="src/actions/device.ts">`Actions.device.authorize`</SourceLink>, from Viem's `Account.fromConfig` with one owner of weight 1, and the device page shows the claim.
 
-The owner key becomes the grant's access key. `accessKey` names what it may do after the claim, as for any access key, and defaults to the instance's access key. Once the user approves, `wait` checks that the claim's transaction only authorizes the owner key with these permissions and hands the account to the user's passkey, signs it with the owner key, and submits the signature. `wait` then resolves with the authorization of the owner key on the claimed account.
+The owner key becomes the grant's access key. `accessKey` names what it may do after the claim, as for any access key, and defaults to 5 OUSD for a day. Once the user approves, `wait` checks that the claim's transaction only authorizes the owner key with these permissions and hands the account to the user's passkey, signs it with the owner key, and submits the signature. `wait` then resolves with the authorization of the owner key on the claimed account, whose `signer` signs as it.
+
+:::code-group
 
 ```ts [index.ts]
+import { Actions } from 'accounts/internal'
+import { Account } from 'viem/tempo'
+import { accounts } from './tempo.config.js'
+
+// The owner key and the salt that configured the account.
+const owner = Account.fromSecp256k1(process.env.OWNER_KEY as `0x${string}`)
+const account = Account.fromConfig({
+  owners: [{ owner, weight: 1 }],
+  salt: process.env.ACCOUNT_SALT as `0x${string}`,
+  threshold: 1,
+})
+
+const grant = await Actions.device.authorize(accounts.config, { claim: account }) // [!code hl]
+console.log(
+  `Open ${grant.verificationUriComplete} and confirm the code ${grant.userCode} to claim the account.`,
+)
+const { accessKey, user } = await grant.wait()
+console.log(`${user.email} claimed ${accessKey.account}.`)
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  clientId: 'cli:acme-example',
+})
+```
+
+:::
+
+`wait` signs nothing for a transaction that does more than the claim asks, stays valid for more than 360 seconds, or can cost the account more than 1 USD in fees, and throws `invalid_claim`. The owner key then keeps the account. An account without exactly one local secp256k1 owner throws `invalid_claim` before any request. If the code expires after Tempo ID accepted the claim, `wait` throws `expired_token` with the account and the transaction hash of the handover in `meta`.
+
+A program that polls across requests keeps `grant.claim` with the device code, and passes it to <SourceLink name="poll" path="src/actions/device.ts">`Actions.device.poll`</SourceLink> with the owner key as `accessKey`. On `{ status: 'claim_pending', claim }`, it checks the pending claim with <SourceLink name="verify" path="src/internal/Claim.ts">`Claim.verify`</SourceLink>, signs the digest that it returns, and submits the signature with <SourceLink name="claim" path="src/actions/account.ts">`Actions.account.claim`</SourceLink>. The next poll returns the tokens. A claim that expired fails with `claim_expired`, and the next poll returns a fresh one.
+
+:::code-group
+
+```ts [poll.ts]
+import { Actions, Claim } from 'accounts/internal'
 import { Account } from 'viem/tempo'
 import { accounts } from './tempo.config.js'
 
 const owner = Account.fromSecp256k1(process.env.OWNER_KEY as `0x${string}`)
-const account = Account.fromConfig({ owners: [{ owner, weight: 1 }], salt: '0x…', threshold: 1 })
 
-const grant = await accounts.device.authorize({
-  accessKey: { expiry: '7d', limits: [{ limit: '10', token: 'ousd' }] },
-  claim: account, // [!code hl]
-})
-console.log(`Open ${grant.verificationUriComplete} to claim the account.`)
-const { accessKey, user } = await grant.wait()
-```
+/** What the program keeps of a grant from `Actions.device.authorize` with `claim`. */
+type Grant = { claim: Claim.Granted; deviceCode: string }
 
-`wait` signs nothing for a transaction that does more than the claim asks, and throws `invalid_claim`. The owner key then keeps the account. An account without exactly one local secp256k1 owner throws `invalid_claim` before any request.
-
-A program that polls across requests keeps `grant.claim` with the device code. On `{ status: 'claim_pending', claim }`, it checks the pending claim with <SourceLink name="verify" path="src/internal/Claim.ts">`Claim.verify`</SourceLink>, signs the digest that it returns, and submits the signature with <SourceLink name="claim" path="src/actions/account.ts">`Actions.account.claim`</SourceLink>. The next poll returns the tokens. A claim that expired fails with `claim_expired`, and the next poll returns a fresh one.
-
-```ts [poll.ts]
-import { Actions, Claim } from 'accounts/internal'
-
-if (result.status === 'claim_pending') {
-  const digest = await Claim.verify(result.claim, grant.claim) // [!code hl]
-  const signature = await owner.sign({ hash: digest })
-  await Actions.account.claim(accounts, { id: result.claim.id, signature })
+/** Sends one poll of the grant, and submits the owner key's signature of a pending claim. */
+export async function poll(grant: Grant) {
+  const result = await Actions.device.poll(accounts.config, {
+    accessKey: { account: owner },
+    claim: grant.claim, // [!code hl]
+    deviceCode: grant.deviceCode,
+  })
+  if (result.status === 'claim_pending') {
+    const digest = await Claim.verify(result.claim, grant.claim) // [!code hl]
+    const signature = await owner.sign({ hash: digest })
+    await Actions.account.claim(accounts.config, { id: result.claim.id, signature })
+  }
+  return result
 }
 ```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  clientId: 'cli:acme-example',
+})
+```
+
+:::
 
 ### Poll across requests
 

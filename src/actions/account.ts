@@ -34,7 +34,7 @@ import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Callback from '../internal/Callback.js'
-import * as Claim from '../internal/Claim.js'
+import type * as Claim from '../internal/Claim.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Payment from '../internal/PaymentFields.js'
 import * as Popup from '../internal/Popup.js'
@@ -164,11 +164,14 @@ const payDialog = {
  *   configuration.
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the request receives no
  *   response, such as offline.
+ * @throws {Error} With the reason of `signal` once it aborts, or an `AbortError` where the
+ *   platform's `AbortSignal` has no `reason`.
  *
  * @example
  * ```ts
- * const signature = await owner.sign({ hash: error.claim.digest })
- * const result = await Actions.account.claim(auth, { id: error.claim.id, signature })
+ * const digest = await Claim.verify(result.claim, grant.claim)
+ * const signature = await owner.sign({ hash: digest })
+ * const receipt = await Actions.account.claim(auth, { id: result.claim.id, signature })
  * // { accessKey: { address: '0x…', expiry: 1767225600 }, account: '0x…', chainId: 4217, transactionHash: '0x…' }
  * ```
  */
@@ -181,12 +184,23 @@ export async function claim(
     message:
       'The claim received no response. Check the connection, and submit the claim again.',
   })
+  const { signal } = options
+  // An abort rejects with the signal's reason. React Native's `AbortSignal` has no `reason`.
+  const aborted = (error: unknown) => {
+    if (!signal?.aborted) throw error
+    throw signal.reason !== undefined
+      ? signal.reason
+      : Object.assign(new Error('The claim was aborted.'), {
+          name: 'AbortError',
+        })
+  }
   const body = await Api.json<claim.Response>(
     await Api.post(offline, '/v1/account/claim', {
       credentials: 'omit',
       json: { id: options.id, signature: options.signature },
-    }),
-  )
+      signal,
+    }).catch(aborted),
+  ).catch(aborted)
   return {
     accessKey: body.access_key ?? undefined,
     account: body.account,
@@ -201,6 +215,11 @@ export declare namespace claim {
     id: Claim.Pending['id']
     /** The owner key's signature of the claim's `digest`, serialized. */
     signature: `0x${string}`
+    /**
+     * Aborts the request, and rejects with the signal's reason. Tempo ID may have received the
+     * signature already, so a later poll can still return the tokens.
+     */
+    signal?: AbortSignal | undefined
   }
 
   /** What `POST /v1/account/claim` returns. */
