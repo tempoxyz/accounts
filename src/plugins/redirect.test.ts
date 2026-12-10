@@ -13,6 +13,7 @@ import { Base64 } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
+import type * as Permissions from '../Permissions.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -288,8 +289,8 @@ describe('redirect', () => {
       store: Store.memory(),
       url: 'http://127.0.0.1:9',
     })
-    const accessKey = () => ({
-      expiry: '1d' as const,
+    const accessKey = (): Permissions.Permissions => ({
+      expiry: '1d',
       limits: [{ limit: '100', token: 'ousd' }],
     })
 
