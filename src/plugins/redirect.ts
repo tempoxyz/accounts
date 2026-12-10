@@ -119,7 +119,10 @@ export function redirect(options: redirect.Options = {}) {
       resource: unknown
       url: unknown
     }
-    /** The caller's object, which joins none once it no longer matches `snapshot`. */
+    /**
+     * The copy of the caller's object, which joins none once it no longer matches `snapshot`, such
+     * as after a change of a nested object that the caller shares.
+     */
     parameters: redirect.signIn.Parameters
     promise: Promise<Session.GuestSession | Session.Session | undefined>
     signOuts: number
@@ -418,6 +421,14 @@ export function redirect(options: redirect.Options = {}) {
           // user closes the browser, so a sign-in joins only within `joinInterval` of the pending
           // one's call, before the browser covers the app.
           if (!open) return signIn_(parameters)
+          // One copy, so the snapshot, the request and a later check read each value of the caller's
+          // object once, and a later change of it never changes the request. An object other than a
+          // plain one gets no snapshot, so it stays as it is.
+          const prototype = Object.getPrototypeOf(parameters)
+          const copy =
+            prototype === Object.prototype || prototype === null
+              ? { ...parameters }
+              : parameters
           // The instance's default access key, client, redirect URI, resource and URL also shape the
           // request, and an app may change them while the browser shows. A function of the
           // default access key returns its permissions at each call, so they compare as returned.
@@ -425,7 +436,7 @@ export function redirect(options: redirect.Options = {}) {
           // the request reports the error.
           const defaults = {
             accessKey: (() => {
-              if (parameters.accessKey !== undefined) return undefined
+              if (copy.accessKey !== undefined) return undefined
               try {
                 return context.accessKey()
               } catch {
@@ -440,7 +451,7 @@ export function redirect(options: redirect.Options = {}) {
           const snapshot =
             defaults.accessKey === unreadable
               ? undefined
-              : snapshotOf(parameters, defaults)
+              : snapshotOf(copy, defaults)
           const started = signOuts.get(context.config) ?? 0
           const joined = signingIn.get(context.config)
           if (
@@ -451,7 +462,7 @@ export function redirect(options: redirect.Options = {}) {
             joined.snapshot !== snapshot ||
             snapshotOf(joined.parameters, joined.defaults) !== snapshot
           )
-            return start(parameters, defaults, snapshot, started)
+            return start(copy, defaults, snapshot, started)
           // The pending request takes the stored chain selection, so the chains compare once it
           // loads. The read is the pending one's, so it adds no round.
           return (async () => {
@@ -465,7 +476,7 @@ export function redirect(options: redirect.Options = {}) {
               (signOuts.get(context.config) ?? 0) === started
             )
               return joined.promise
-            return start(parameters, defaults, snapshot, started)
+            return start(copy, defaults, snapshot, started)
           })()
         },
       }
@@ -486,10 +497,9 @@ export function redirect(options: redirect.Options = {}) {
           if (signingIn.get(context.config) === entry)
             signingIn.delete(context.config)
         }
-        // A copy, so a later change of the caller's object never changes the joined request. Once
-        // `open` settles, the sign-in joins none, so a hook of its commit that signs in again starts
-        // a sign-in of its own in place of a wait on itself.
-        const promise = signIn_({ ...parameters }, release)
+        // Once `open` settles, the sign-in joins none, so a hook of its commit that signs in again
+        // starts a sign-in of its own in place of a wait on itself.
+        const promise = signIn_(parameters, release)
         const entry: Entry = {
           at: Date.now(),
           chainId: context.chain

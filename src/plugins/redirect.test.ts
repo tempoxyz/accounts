@@ -727,6 +727,57 @@ describe('redirect', () => {
     `)
   })
 
+  test('reads each value of the parameters once for a sign-in that joins another', async () => {
+    const dismissed = Promise.withResolvers<undefined>()
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            if (opens > 1) return Promise.resolve(undefined)
+            return dismissed.promise
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const parameters = (): redirect.signIn.Parameters => ({
+      get accessKey() {
+        reads++
+        return false as const
+      },
+    })
+
+    const first = accounts.redirect.signIn(parameters())
+    await expect.poll(() => opens).toBe(1)
+    const second = accounts.redirect.signIn(parameters())
+    dismissed.resolve(undefined)
+    const results = await Promise.allSettled([first, second])
+
+    expect({ opens, reads, results }).toMatchInlineSnapshot(`
+      {
+        "opens": 1,
+        "reads": 2,
+        "results": [
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+          {
+            "status": "fulfilled",
+            "value": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
   test('joins a second sign-in while open shows the first on the stored chain selection, which differs from the configured chain', async () => {
     const dismissed = Promise.withResolvers<undefined>()
     let opens = 0
