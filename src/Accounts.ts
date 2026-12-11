@@ -17,6 +17,7 @@
  * ```
  * @module
  */
+import type * as Claim from './internal/Claim.js'
 import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
 import type * as ServerHandler from './internal/handlers/Server.js'
@@ -264,6 +265,11 @@ export class RedirectUriRequiredError extends Error {
 export class RequestError extends Error {
   override readonly name = 'Accounts.RequestError'
   /**
+   * The pending claim of a `claim_pending` refusal, or the fresh one of a `claim_expired` refusal
+   * whose transaction expired. `Actions.account.claim` submits its signature.
+   */
+  readonly claim: Claim.Pending | undefined
+  /**
    * The OAuth error code, such as `invalid_authorization_details`, or `server_error` for a refusal
    * without a JSON body, or for a success response without one. A redirect in place of a response
    * has `redirect_refused`, and a retry meets the same redirect.
@@ -298,6 +304,7 @@ export class RequestError extends Error {
 
   constructor(options: RequestError.Options) {
     super(options.message, { cause: options.cause })
+    this.claim = options.claim
     this.code = options.code
     this.field = options.field
     this.meta = options.meta
@@ -312,6 +319,8 @@ export declare namespace RequestError {
   type Options = {
     /** The error that caused this one. */
     cause?: unknown
+    /** The pending claim that the refusal carries. */
+    claim?: Claim.Pending | undefined
     /** The OAuth `error`. */
     code: string
     /** The request field at fault. */
@@ -343,6 +352,9 @@ export declare namespace RequestError {
     | 'body_too_large'
     | 'challenge_not_permitted'
     | 'checkout_cancelled'
+    | 'claim_conflict'
+    | 'claim_expired'
+    | 'claim_pending'
     | 'config_conflict'
     | 'configurable_accounts_disabled'
     | 'connection_mismatch'
@@ -364,6 +376,7 @@ export declare namespace RequestError {
     | 'invalid_access_key_endpoint'
     | 'invalid_app'
     | 'invalid_chain'
+    | 'invalid_claim'
     | 'invalid_client'
     | 'invalid_client_attestation'
     | 'invalid_client_metadata'
@@ -381,6 +394,7 @@ export declare namespace RequestError {
     | 'invalid_resource'
     | 'invalid_scope'
     | 'invalid_session_grant'
+    | 'invalid_signature'
     | 'invalid_target'
     | 'invalid_token'
     | 'limit_exceeds_maximum'
@@ -2407,7 +2421,7 @@ export function create<
     accessKey,
     defaultAccessKey: () =>
       accessKey_option === undefined && merged.account !== false
-        ? defaultAccessKey()
+        ? AccessKey_internal.defaultAccessKey()
         : undefined,
     chain: {
       configured: chain.configured,
@@ -4989,17 +5003,6 @@ export type SessionGet<
   ((
     parameters?: Core.getSession.Parameters,
   ) => Promise<Session.Of<plugins, guest> | undefined>)
-
-/**
- * Returns the access key of each sign-in of an instance without `accessKey`. A function, since a
- * module that imports `AccessKey` first evaluates this module before `AccessKey`'s constants.
- */
-function defaultAccessKey(): Permissions {
-  return {
-    expiry: AccessKey_internal.defaultExpiry,
-    limits: [{ limit: '5', token: 'ousd' }],
-  }
-}
 
 /** Where Tempo ID runs unless `create` receives a `url`. */
 const defaultUrl = 'https://id.tempo.xyz'
