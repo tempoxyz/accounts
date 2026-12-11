@@ -2372,15 +2372,22 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
           // A sign-out that runs as the renewal arrives would end the session after its commit, whose new
           // change clears the signed-out mark. The decision waits for it, so the renewal yields to it.
           if (renewal) await context.session.ended()
-          // Only the expired access key's user and account keep the renewal, so any other renewal ends.
-          const headless =
-            renewed?.accessKey &&
-            renewed.user.id === Session.subject(before) &&
-            renewed.user.organization?.id === before.user?.organization?.id &&
-            onChain &&
-            Address.isEqual(renewed.accessKey.account, onChain.account)
-              ? renewed
-              : undefined
+          // Only the expired access key's user, organization, and account keep the renewal, so any
+          // other renewal ends.
+          const headless = Retry.keeps({
+            expired: {
+              account: onChain?.account,
+              organization: before.user?.organization?.id,
+              user: Session.subject(before),
+            },
+            renewed: renewed && {
+              account: renewed.accessKey?.account,
+              organization: renewed.user.organization?.id,
+              user: renewed.user.id,
+            },
+          })
+            ? renewed
+            : undefined
           // Another retry's commit on another chain leaves this chain's access key, so only a change that
           // replaced it, such as a sign-in or a sign-out, supersedes the renewal.
           const current = accessKeyOn(context.session.get(), { chainId })
