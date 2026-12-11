@@ -235,9 +235,8 @@ export declare namespace claim {
     /** The chain of the account. */
     chainId: number
     /**
-     * The hash of the transaction that handed over the account, or `undefined` when Tempo ID
-     * recovered a claim that landed before an earlier submission's response, and the chain holds no
-     * transaction of this signature, such as a sponsored one.
+     * The hash of the transaction that handed over the account. `undefined` when the chain holds no
+     * transaction of this signature, such as for a sponsored claim that Tempo ID recovered.
      */
     transactionHash: `0x${string}` | undefined
   }
