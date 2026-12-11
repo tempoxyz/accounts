@@ -11,12 +11,7 @@ import * as ClientId from './ClientId.js'
  * Throws `rejected` with status 400 for a third-party client ID, such as an origin. Tempo ID signs in
  * only a first-party app with an emailed code, so a code request would email a code that no sign-in
  * redeems, and a page receives no CORS grant for the refusal, which reads as a request without a
- * response.
- *
- * @example
- * ```ts
- * EmailCode.firstParty(auth)
- * ```
+ * response. No entry exports it: `Actions.email.sendCode` and `Actions.email.signIn` call it.
  */
 export function firstParty(auth: Config) {
   if (!ClientId.thirdParty(auth.clientId)) return
@@ -46,7 +41,9 @@ export function firstParty(auth: Config) {
  *
  * @example
  * ```ts
- * await Actions.email.sendCode(auth, { email: 'user@example.com' })
+ * import { Actions } from 'accounts/internal'
+ *
+ * await Actions.email.sendCode(accounts.config, { email: 'user@example.com' })
  * ```
  */
 export async function sendCode(
