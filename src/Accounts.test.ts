@@ -4857,7 +4857,10 @@ describe('session.fetch', () => {
   test('loads no chunk at the first call, so the request waits for no download', async () => {
     // The program runs the package split into chunks, as an app's bundler splits it. A resolve hook
     // records each chunk that the program loads, so the program prints the chunks of the first call.
-    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    // The real path, as Node reports the URL of each chunk, such as under `/private` on macOS.
+    const directory = Fs.realpathSync(
+      Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+    )
     const output = await Esbuild.build({
       bundle: true,
       format: 'esm',
@@ -4922,10 +4925,13 @@ describe('session.fetch', () => {
     // The modules of each loaded chunk: the package's own, and the name of each dependency.
     const modules = new Set<string>()
     for (const url of loaded) {
-      const file = Path.relative(process.cwd(), new URL(url).pathname)
-      for (const input of Object.keys(
-        output.metafile.outputs[file]?.inputs ?? {},
-      ))
+      const path = new URL(url).pathname
+      const file = Path.relative(process.cwd(), path)
+      const chunk = output.metafile.outputs[file]
+      // A loaded chunk of the build without an entry would hide its modules, so it fails the test.
+      if (!chunk && path.startsWith(directory))
+        throw new Error(`No metafile entry for ${path}`)
+      for (const input of Object.keys(chunk?.inputs ?? {}))
         modules.add(
           /node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?((?:@[^/]+\/)?[^/]+)\//.exec(
             input,

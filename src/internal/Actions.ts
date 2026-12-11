@@ -11,6 +11,7 @@ import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
+import * as Fetch from './Fetch.js'
 import * as Headless from './Headless.js'
 import * as Login from './Login.js'
 import * as Presence from './Presence.js'
@@ -19,7 +20,13 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
 
-export { fetch } from './Fetch.js'
+/** Sends a request with an access token, such as to the app's API. See `Fetch.fetch`. */
+export const fetch = Fetch.fetch
+
+export declare namespace fetch {
+  type Options = Fetch.fetch.Options
+  type Parameters = Fetch.fetch.Parameters
+}
 
 /**
  * Authorizes a first-party app for a user already signed in to Tempo ID, from a page on a redirect
