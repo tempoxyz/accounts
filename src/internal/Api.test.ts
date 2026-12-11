@@ -579,7 +579,85 @@ describe('audience', () => {
   })
 })
 
+describe('dpopNonce', () => {
+  test('accepts a mixed-case nonce error', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate': 'DPoP error=Use_DPoP_Nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
+
+  for (const challenge of [
+    'DPoP error="use_dpop_nonce_later"',
+    'DPoP error_description="retry error=use_dpop_nonce"',
+    'DPoP x-error=use_dpop_nonce',
+  ]) {
+    test(`ignores ${challenge}`, () => {
+      const response = new Response(null, {
+        headers: { 'dpop-nonce': 'next', 'www-authenticate': challenge },
+        status: 401,
+      })
+
+      expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`undefined`)
+    })
+  }
+
+  test('reads the nonce after a quoted parameter with a comma', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate': 'DPoP realm="one, two", error=use_dpop_nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
+})
+
 describe('refusesToken', () => {
+  test('accepts a mixed-case token error', async () => {
+    const response = new Response(null, {
+      headers: { 'www-authenticate': 'Bearer error="Invalid_Token"' },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
+  for (const challenge of [
+    'Bearer error=invalid_token_format',
+    'DPoP error="invalid_token_type"',
+    'DPoP error_description="error=invalid_token, try again"',
+    'DPoP x-error=invalid_token',
+  ]) {
+    test(`keeps the access token for ${challenge}`, async () => {
+      const response = new Response(null, {
+        headers: { 'www-authenticate': challenge },
+        status: 401,
+      })
+
+      expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+    })
+  }
+
+  test('reads the error of a second challenge', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate':
+          'Bearer error="insufficient_scope", DPoP error=invalid_token',
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
   test('refuses for a 401 whose challenge names invalid_token', async () => {
     const response = Response.json(
       { error: 'invalid_token' },

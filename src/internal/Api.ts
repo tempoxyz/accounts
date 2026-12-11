@@ -421,14 +421,29 @@ export async function tokenHeaders(
 }
 
 /**
+ * Reads each error parameter of the challenges (RFC 9110 §11.2). Consume quoted strings whole:
+ * a description can itself hold a comma or text such as `error=invalid_token`.
+ */
+function challengeErrors(response: Response) {
+  const challenge = response.headers.get('www-authenticate') ?? ''
+  const errors: string[] = []
+  const parameters =
+    /"(?:[^"\\]|\\.)*"|(?:^|[ \t,])error[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^ \t,"]+))/gi
+  for (const match of challenge.matchAll(parameters)) {
+    const value = match[1] ?? match[2]
+    if (value !== undefined) errors.push(value.toLowerCase())
+  }
+  return errors
+}
+
+/**
  * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
  * a status 401 with a `WWW-Authenticate` challenge that names `use_dpop_nonce` (RFC 9449 §9).
  * Returns `undefined` for any other response.
  */
 export function dpopNonce(response: Response) {
   if (response.status !== 401) return undefined
-  const challenge = response.headers.get('www-authenticate') ?? ''
-  if (!/\berror="?use_dpop_nonce"?/i.test(challenge)) return undefined
+  if (!challengeErrors(response).includes('use_dpop_nonce')) return undefined
   return response.headers.get('dpop-nonce') || undefined
 }
 
@@ -1002,9 +1017,8 @@ export async function refusesToken(response: Response) {
   // A page reads no header of a cross-origin response that the API does not expose, but it reads
   // the body. A challenge without `error`, such as `Bearer resource_metadata="…"`, leaves the
   // decision to the body.
-  const challenge = response.headers.get('www-authenticate') ?? ''
-  if (/\berror=/i.test(challenge))
-    return /\berror="?invalid_token"?/i.test(challenge)
+  const errors = challengeErrors(response)
+  if (errors.length) return errors.includes('invalid_token')
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
   const body = await readBody(response)
