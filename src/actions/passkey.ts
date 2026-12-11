@@ -843,10 +843,14 @@ declare namespace excluded {
   }
 }
 
-/** The error message of a registration request without a response, before Tempo ID stores the passkey. */
+/**
+ * The error message of a registration request without a response, before Tempo ID stores the passkey.
+ * The browser also reads a refused CORS preflight as no response, such as on a page of no first-party
+ * app, so the message names that cause too.
+ */
 const unregistered = {
   message:
-    'The registration received no response. Check the connection, and register the passkey again.',
+    'The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.',
 }
 
 /**
@@ -857,6 +861,19 @@ function offline(auth: Config) {
   return Api.answered(auth, {
     message:
       'The sign-in received no response. Check the connection, and sign in again.',
+  })
+}
+
+/**
+ * Returns `auth` whose options request throws `RequestError` with status 0 when it receives no
+ * response. The browser also reads a refused CORS preflight as no response, such as on a page of no
+ * first-party app, so the message names that cause too. The verify request follows a granted options
+ * request, so {@link offline} names the connection alone.
+ */
+function unprepared(auth: Config) {
+  return Api.answered(auth, {
+    message:
+      'The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.',
   })
 }
 
@@ -927,7 +944,7 @@ async function requestOptions(
   const requested = await Api.json<{
     options: Types.CredentialRequestOptions<true>
   }>(
-    await Api.post(offline(auth), '/v1/auth/passkey/options', {
+    await Api.post(unprepared(auth), '/v1/auth/passkey/options', {
       json: {
         ...(allow ? { allow } : {}),
         // The realms of the request's app decide the relying party, which must cover the page's origin.
