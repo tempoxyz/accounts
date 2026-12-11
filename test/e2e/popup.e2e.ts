@@ -4,6 +4,7 @@
  * popup blocker, and a page whose `Cross-Origin-Opener-Policy` severs the popup's handle to it.
  * @module
  */
+import { Json } from 'ox'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -537,6 +538,54 @@ test.describe('popup', () => {
       })
     } finally {
       release()
+    }
+  })
+
+  test('refuses a limit above 256 bits without a second popup while the default dialog loads', async ({
+    capture,
+    page,
+  }) => {
+    const query = new URLSearchParams({
+      accessKey: Json.stringify({
+        limits: [{ limit: 2n ** 256n, token: Chain.ousd }],
+      }),
+      default: '1',
+      reauthorize: '0',
+    })
+    const popups: string[] = []
+    page.on('popup', (popup) => popups.push(popup.url()))
+    const { promise, resolve } = Promise.withResolvers<void>()
+    await page.route('**/assets/DefaultDialogLoader-*.js', async (route) => {
+      await promise
+      await route.continue()
+    })
+
+    try {
+      await page.goto(`${urls.dialog}?${query}`)
+
+      await test.step('keeps the first popup and opens no second popup', async () => {
+        await Playwright.popup(page, {
+          open: () =>
+            Playwright.start(page, {
+              name: 'Sign in in a popup without an access key',
+            }),
+        })
+        await Playwright.start(page, { name: 'Sign in in a popup' })
+        await Playwright.start(page, { name: 'Sign out' })
+
+        expect(popups).toEqual(['about:blank'])
+        expect(
+          await Playwright.outcome(page, {
+            name: 'Sign in in a popup without an access key',
+          }),
+        ).toMatchObject({
+          state: 'rejected',
+          value: { name: 'Accounts.SupersededError' },
+        })
+        await capture('invalid limit')
+      })
+    } finally {
+      resolve()
     }
   })
 

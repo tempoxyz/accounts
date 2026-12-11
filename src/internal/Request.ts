@@ -2,8 +2,8 @@
  * Builds the requests that the actions send, in Tempo ID's wire format.
  * @module
  */
-import { AbiFunction, Address, Base64, Bytes, Hash, Hex } from 'ox'
-import { maxUint256, zeroAddress } from 'viem'
+import { AbiFunction, Address, Base64, Bytes, Hash, Hex, Solidity } from 'ox'
+import { zeroAddress } from 'viem'
 import type { Account } from 'viem/tempo'
 import {
   type Config,
@@ -378,7 +378,7 @@ export function permissions(
   // Tempo ID accepts a hex quantity of at most 64 digits for each limit.
   const { limits = [] } = resolved
   const invalid = limits.findIndex(
-    (entry) => entry.limit < 0n || entry.limit > maxUint256,
+    (entry) => entry.limit < 0n || entry.limit > Solidity.maxUint256,
   )
   if (invalid !== -1) {
     const { limit, token } = limits[invalid]!

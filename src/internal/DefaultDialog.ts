@@ -3,7 +3,7 @@
  * chunk, so an app that names its sign-in plugins bundles none of the dialog's code.
  * @module
  */
-import { Address } from 'ox'
+import { Address, Solidity } from 'ox'
 import {
   assertEvent,
   assign,
@@ -924,7 +924,7 @@ function validPermissions(accessKey: Permissions) {
     const seen = new Set<string>()
     for (const entry of accessKey.limits) {
       if (typeof entry.limit === 'bigint') {
-        if (entry.limit < 0n) return false
+        if (entry.limit < 0n || entry.limit > Solidity.maxUint256) return false
       } else if (typeof entry.limit === 'string') {
         if (!/^(\d+\.?\d*|\.\d+)$/.test(entry.limit)) return false
       } else {
