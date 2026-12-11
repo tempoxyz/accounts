@@ -424,7 +424,7 @@ export function create(options: create.Options): create.ReturnType {
   const connection = channel && { channel, receive }
   if (connection) {
     if (typeof WeakRef === 'function')
-      listen(connection.channel, new WeakRef(connection))
+      listen(connection.channel, { ref: new WeakRef(connection) })
     else
       connection.channel.onmessage = (event: MessageEvent<Message>) =>
         receive(event.data)
@@ -4461,10 +4461,8 @@ async function fromSaved(
  * Listens outside the instance's scope, so the callback holds only a weak reference to it.
  * A message can arrive after collection but before the finalizer runs.
  */
-function listen(
-  channel: BroadcastChannel,
-  ref: WeakRef<{ receive: (data: unknown) => void }>,
-) {
+function listen(channel: BroadcastChannel, options: listen.Options) {
+  const { ref } = options
   const registry =
     typeof FinalizationRegistry === 'function'
       ? new FinalizationRegistry<BroadcastChannel>((channel) => channel.close())
@@ -4476,6 +4474,13 @@ function listen(
     if (connection) return connection.receive(event.data)
     registry?.unregister(channel)
     channel.close()
+  }
+}
+
+declare namespace listen {
+  type Options = {
+    /** The connection that the instance keeps alive while it can receive messages. */
+    ref: WeakRef<{ receive: (data: unknown) => void }>
   }
 }
 
