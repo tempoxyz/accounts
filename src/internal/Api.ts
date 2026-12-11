@@ -431,7 +431,7 @@ function challengeErrors(response: Response) {
     /"(?:[^"\\]|\\.)*"|(?:^|[ \t,])error[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^ \t,"]+))/gi
   for (const match of challenge.matchAll(parameters)) {
     const value = match[1] ?? match[2]
-    if (value !== undefined) errors.push(value)
+    if (value !== undefined) errors.push(value.toLowerCase())
   }
   return errors
 }

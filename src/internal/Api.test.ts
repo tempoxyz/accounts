@@ -580,6 +580,18 @@ describe('audience', () => {
 })
 
 describe('dpopNonce', () => {
+  test('accepts a mixed-case nonce error', () => {
+    const response = new Response(null, {
+      headers: {
+        'dpop-nonce': 'next',
+        'www-authenticate': 'DPoP error=Use_DPoP_Nonce',
+      },
+      status: 401,
+    })
+
+    expect(Api.dpopNonce(response)).toMatchInlineSnapshot(`"next"`)
+  })
+
   for (const challenge of [
     'DPoP error="use_dpop_nonce_later"',
     'DPoP error_description="retry error=use_dpop_nonce"',
@@ -609,6 +621,15 @@ describe('dpopNonce', () => {
 })
 
 describe('refusesToken', () => {
+  test('accepts a mixed-case token error', async () => {
+    const response = new Response(null, {
+      headers: { 'www-authenticate': 'Bearer error="Invalid_Token"' },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
   for (const challenge of [
     'Bearer error=invalid_token_format',
     'DPoP error="invalid_token_type"',
