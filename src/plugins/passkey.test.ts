@@ -1639,11 +1639,14 @@ describe('passkey', () => {
         accounts.passkey.prepare({ accessKey: false }).signIn(),
         accounts.passkey.register(),
       ].map((call) =>
-        call.catch((error: unknown) => error as Accounts.RequestError),
+        call.then(
+          () => undefined,
+          (error: unknown) => error as Accounts.RequestError,
+        ),
       ),
     )
 
-    expect(errors.map((error) => [error.status, error.message]))
+    expect(errors.map((error) => [error?.status, error?.message]))
       .toMatchInlineSnapshot(`
         [
           [
