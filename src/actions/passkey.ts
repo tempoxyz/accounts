@@ -215,12 +215,12 @@ export declare namespace prepare {
      */
     select?: boolean | Promise<boolean | undefined> | undefined
     /**
-     * The ID of the user of the app's session. If the user closes the prompt of the passkey step
-     * for the passkey that signed in, the call throws an `AbortError`. If the sign-in verified
-     * another user, it throws `webauthn_required` with `signedIn` instead, since the browser's
-     * Tempo ID session changed. Absent for an app without a session.
+     * The ID of the user of the app's session, or `null` for an app without a session. If the user
+     * closes the prompt of the passkey step for the passkey that signed in, the call throws an
+     * `AbortError` for this user or `null`. For another user, or without `user`, it throws
+     * `webauthn_required` with `signedIn`, since the browser's Tempo ID session changed.
      */
-    user?: string | undefined
+    user?: string | null | undefined
   }
 
   /** The prepared sign-in's handle. */
@@ -240,8 +240,8 @@ export declare namespace prepare {
   }
 
   /**
-   * The options of the handle's `signIn`. `user`, if present, replaces the handle's `user`, also
-   * as `undefined` for an app whose session ended.
+   * The options of the handle's `signIn`. `user`, if present, replaces the handle's `user`, since
+   * the session's user can change after the handle prepared.
    */
   type SignInOptions = Pick<signIn.Options, 'getFn' | 'user'>
 }
@@ -695,8 +695,8 @@ export declare namespace register {
  * relying party does not cover throws `passkey_not_permitted`. A refusal after the passkey verified
  * has `signedIn: true`. An account that another passkey owns throws `webauthn_required`, so
  * authorize through `Actions.redirect.start`. If the user closes the prompt that signs the access
- * key with the passkey of the sign-in, the call throws an `AbortError`, unless the sign-in verified
- * a user other than `user`.
+ * key with the passkey of the sign-in, the call throws an `AbortError` if `user` names the
+ * verified user, or is `null`.
  *
  * A wallet.tempo passkey's account that waits for its upgrade signs the access key as the passkey's own
  * account, and `upgradeAvailable` is `true`. `Actions.account.upgrade` with the access key then upgrades
@@ -1017,7 +1017,7 @@ declare namespace verify {
     getFn?: Authentication.sign.Options['getFn'] | undefined
     /** The options that the assertion signed. */
     prepared: Prepared
-    /** The user of the app's session at the sign-in. Absent for an app without a session. */
-    user?: string | undefined
+    /** The user of the app's session at the sign-in, as `prepare.Options` describes it. */
+    user?: string | null | undefined
   }
 }

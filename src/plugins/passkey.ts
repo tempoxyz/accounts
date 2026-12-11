@@ -496,7 +496,7 @@ export function passkey(options: passkey.Options = {}) {
                   credentialId: parameters.credentialId,
                   mediation: parameters.mediation,
                   select: selecting,
-                  user: requested,
+                  user: requested ?? null,
                 },
               ),
             )
@@ -570,7 +570,7 @@ export function passkey(options: passkey.Options = {}) {
                         if (running === current) running = undefined
                       }
                     },
-                    user: subject(),
+                    user: subject() ?? null,
                   })
                   .catch(change.fail)
                 return finish(change, result, resolved.account)
@@ -782,7 +782,7 @@ export function passkey(options: passkey.Options = {}) {
             getFn: ceremony(change, signal),
             mediation: parameters.mediation,
             select: selecting,
-            user: current ? Session.subject(current) : undefined,
+            user: current ? Session.subject(current) : null,
           }).catch((error: unknown) =>
             // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
             // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.

@@ -101,7 +101,7 @@ export declare namespace authorize {
  * Returns the authorization that a sign-in returned in its own response. For a response whose
  * `result` holds none, such as a sign-in that creates the account's passkey first, it calls
  * {@link authorize}. Each refusal is marked `signedIn`. A closed prompt of the passkey step for
- * `options.credential` throws an `AbortError` instead, if the sign-in verified `options.user`.
+ * `options.credential` throws an `AbortError` instead, if `options.user` permits it.
  */
 export async function complete(
   auth: Config,
@@ -112,20 +112,43 @@ export async function complete(
     // The request's own `accessKey.account`, so an access key that the library generates keeps its
     // material.
     return await authorize(auth, { ...options.request, userId: body.user.id })
-  // A closed step of the session's user leaves the session, since Tempo ID issued no tokens, and
-  // signed in no other user. A sign-in of another user still ends the session.
-  const closable = options.user === undefined || options.user === body.user.id
+  // A closed step of the session's user, or with no session, keeps the session, since Tempo ID
+  // issued no tokens and signed in no other user. Any other sign-in ends the session.
+  const closable =
+    options.credential !== undefined &&
+    (options.user === null || options.user === body.user.id)
+  // The `AbortError` of a closed step, which alone skips the `signedIn` refusal.
+  let aborted: unknown
   try {
     const pending = body.result.authorization
     // A passkey step's tokens come from its own request, which starts after the ceremony.
     const { sentAt, signed } = await (async () => {
       if (!('next' in pending))
         return { sentAt: options.sentAt, signed: pending }
+      const held =
+        closable &&
+        (pending.next.options.publicKey?.allowCredentials ?? []).some(
+          (entry) => entry.id === options.credential,
+        )
       const { response, sentAt } = await sign(auth, {
-        credential: closable ? options.credential : undefined,
         getFn: options.request.getFn,
         json: options.authorize,
         step: pending,
+      }).catch((error: unknown) => {
+        // `webauthn_required` of `sign` is only its failed ceremony, before any request. The
+        // device holds the step's passkey, so a closed or pending prompt is the user's choice.
+        if (
+          !held ||
+          !(error instanceof RequestError) ||
+          error.reason !== 'webauthn_required'
+        )
+          throw error
+        try {
+          closed(error.cause)
+        } catch (thrown) {
+          if (thrown !== error.cause) aborted = thrown
+        }
+        throw aborted ?? error
       })
       return { sentAt, signed: await Api.json<Api.Headless>(response) }
     })()
@@ -151,8 +174,7 @@ export async function complete(
       upgradeAvailable: signed.upgrade_available === true,
     }
   } catch (error) {
-    // Only `sign` throws an `AbortError`, before any token, for a step that `credential` names.
-    if (error instanceof Error && error.name === 'AbortError') throw error
+    if (aborted !== undefined && error === aborted) throw error
     return Api.signedIn(error)
   }
 }
@@ -187,8 +209,12 @@ export declare namespace complete {
      * response counts from then.
      */
     sentAt: number
-    /** The user of the instance's session. Absent for an instance without a session. */
-    user?: string | undefined
+    /**
+     * The user of the instance's session, or `null` for an instance without a session. A closed
+     * passkey step throws an `AbortError` only for this user, or for `null`. Absent, every closed
+     * step throws `webauthn_required` with `signedIn`.
+     */
+    user?: string | null | undefined
   }
 }
 
@@ -421,37 +447,19 @@ export function closed(error: unknown): never {
  * `POST /v1/authorize` with the assertion and the step's expiry. Returns that response, and the
  * start of its request, after the ceremony, as `sentAt`. A failed
  * ceremony, such as a dismissed prompt or a passkey that this device does not hold, throws
- * `webauthn_required`, so the app can authorize through a redirect. If the step names
- * `options.credential`, the device holds the passkey, so a closed or pending prompt throws an
- * `AbortError`, as at the sign-in.
+ * `webauthn_required`, so the app can authorize through a redirect.
  */
 export async function sign(
   auth: Config,
   options: sign.Options,
 ): Promise<sign.ReturnType> {
-  const { credential, getFn, json, step } = options
+  const { getFn, json, step } = options
   const { Authentication } = await import('./WebAuthn.js')
   const deserialized = Authentication.deserializeOptions(step.next.options)
-  const held =
-    credential !== undefined &&
-    (step.next.options.publicKey?.allowCredentials ?? []).some(
-      (entry) => entry.id === credential,
-    )
   const signed = await Authentication.sign(
     // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.
     getFn ? ({ ...deserialized, getFn } as never) : deserialized,
   ).catch((error: unknown) => {
-    if (held) {
-      // `closed` rethrows a ceremony error that is no closed or pending prompt.
-      const aborted = (() => {
-        try {
-          closed(error)
-        } catch (thrown) {
-          return thrown
-        }
-      })()
-      if (aborted !== error) throw aborted
-    }
     throw new RequestError({
       cause: error,
       code: 'interaction_required',
@@ -486,12 +494,6 @@ export async function sign(
 
 export declare namespace sign {
   type Options = {
-    /**
-     * The ID of the passkey whose assertion verified the sign-in. If the step names it, a closed or
-     * pending prompt throws an `AbortError`. Absent, every failed ceremony throws
-     * `webauthn_required`.
-     */
-    credential?: string | undefined
     /** Runs the passkey's ceremony. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
     /** The authorization request that returned the step. */
