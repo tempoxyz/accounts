@@ -3308,6 +3308,67 @@ describe('tempoId', () => {
       }
     `)
   }, 10_000)
+
+  test('sends one Tempo Account read when several configs on one store reconnect at once', async () => {
+    const requests: string[] = []
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    const server = await serve(async (request, response) => {
+      recordRequest(requests, request)
+      await held
+      return writeTempoAccount(response)
+    })
+    try {
+      const store = Store.memory()
+      await saveSession(store, { url: server.url })
+      const configs = Array.from({ length: 3 }, () =>
+        createConfig({
+          chains: [tempoLocalnet],
+          connectors: [
+            tempoId({ clientId: 'client_1', store, url: server.url }),
+          ],
+          transports: {
+            [tempoLocalnet.id]: http('http://127.0.0.1:9', { retryCount: 0 }),
+          },
+        }),
+      )
+
+      const reconnecting = Promise.all(
+        configs.map((config) => reconnect(config)),
+      )
+      // The first response waits until every config started its read: as a request, or as a wait
+      // for the read of the same token, as those of the tabs that a browser restores at once.
+      await expect
+        .poll(async () => {
+          const { pending = [] } = await navigator.locks.query()
+          const waiting = pending.filter((lock) =>
+            lock.name?.includes(':account:'),
+          )
+          return requests.length + waiting.length
+        })
+        .toBe(3)
+      release()
+      await reconnecting
+
+      expect({
+        accounts: configs.map((config) => getConnection(config).address),
+        requests,
+      }).toMatchInlineSnapshot(`
+        {
+          "accounts": [
+            "0x000000000000000000000000000000000000dEaD",
+            "0x000000000000000000000000000000000000dEaD",
+            "0x000000000000000000000000000000000000dEaD",
+          ],
+          "requests": [
+            "GET /v1/account Bearer access-token-0",
+          ],
+        }
+      `)
+    } finally {
+      await server.close()
+    }
+  })
 })
 
 describe('wagmi', () => {

@@ -618,19 +618,31 @@ export function create(
           // Durable Object. Its lock spans the processes that share it, so of callbacks that
           // arrive at once, only one passes. A store without a lock orders only this instance.
           const key = spentKey(options.pending.state)
+          // A write can commit before it rejects, so once it starts, a failure may have spent the
+          // state, and a retry could only find it spent.
+          let writing = false
           const record = async (check?: () => Promise<void>) => {
             if (await store.getItem(key)) throw new PendingNotFoundError()
             await check?.()
+            writing = true
             await store.setItem(key, 1, {
               expiresAt: now + pendingLifetime + fundingLifetime,
             })
           }
           // A refusal, such as `login_required`, holds no code to send again, so it writes nothing.
           if (parsed.searchParams.has('code'))
-            await (store.lock ? store.lock(key, record) : record())
+            await (store.lock ? store.lock(key, record) : record()).catch(
+              (error: unknown) => {
+                if (error instanceof PendingNotFoundError || writing)
+                  throw error
+                // The state stays unspent for a failed store call, so the callback can come again.
+                spent.delete(options.pending!.state)
+                throw unavailable(error)
+              },
+            )
           return redeem(options.pending)
         }
-        const pending = (await store.getItem(pendingKey(id))) as
+        const pending = (await spending(store.getItem(pendingKey(id)))) as
           | StoredPending
           | undefined
         if (
@@ -645,12 +657,14 @@ export function create(
         check(pending.pending)
         // Consume before any token exchange, including one whose outcome may be unknown. A store
         // with `takeItem` spends it in one step, so of processes that share the store, only one
-        // redeems the code.
-        const taken = (
-          store.takeItem
-            ? await store.takeItem(pendingKey(id))
-            : await store.removeItem(pendingKey(id)).then(() => pending)
-        ) as StoredPending | null | undefined
+        // redeems the code. A take can commit before it rejects, so its failure throws, as a
+        // retry could only find the redirect spent.
+        const taken = (await (store.takeItem
+          ? store.takeItem(pendingKey(id))
+          : store.removeItem(pendingKey(id)).then(() => pending))) as
+          | StoredPending
+          | null
+          | undefined
         // A custom store can resolve `null` for a key that another process took.
         if (!taken) throw new PendingNotFoundError()
         // A start under the same ID can replace the entry after the read, so the take spent the new
@@ -1099,7 +1113,10 @@ export declare namespace create {
     /**
      * Redeems the callback of `start` for the session `id`, and stores its tokens and access key. Throws
      * {@link PendingNotFoundError} without a redirect in progress, and `Accounts.RequestError` for a
-     * forged `state` or a refused code.
+     * forged `state` or a refused code. A failed store read before the sign-in is spent throws
+     * `Accounts.RequestError` `temporarily_unavailable` with status 503, and the sign-in stays in
+     * progress. A failed write that spends it, which can commit before it rejects, or a later
+     * failure, such as of the session's write, rethrows the store's error.
      */
     complete: (options: complete.Options) => Promise<BackendSession>
     /**
@@ -1255,6 +1272,49 @@ export declare namespace unlink {
      */
     tag?: string | undefined
   }
+}
+
+/**
+ * Returns whether `error` is the refusal of `complete` for a failed store call before the sign-in
+ * is spent, which keeps the sign-in in progress.
+ *
+ * @example
+ * ```ts
+ * BackendSessions.unspent(error) // true for a store that failed before the sign-in was spent
+ * ```
+ */
+export function unspent(error: unknown): error is RequestError {
+  return (
+    error instanceof RequestError &&
+    error.code === 'temporarily_unavailable' &&
+    error.status === 503 &&
+    !error.signedIn
+  )
+}
+
+/**
+ * Returns `promise`, whose rejection, of a store call before a sign-in is spent, becomes the
+ * refusal that {@link unspent} reads.
+ */
+function spending<value>(promise: Promise<value>): Promise<value> {
+  return promise.catch((error: unknown) => {
+    throw unavailable(error)
+  })
+}
+
+/**
+ * Returns the refusal of a failed store call before a sign-in is spent: `temporarily_unavailable`
+ * with status 503. Tempo ID's refusals of a callback have status 0, and those of its code exchange
+ * sign in, so the status and `signedIn` set it apart.
+ */
+function unavailable(error: unknown) {
+  return new RequestError({
+    cause: error,
+    code: 'temporarily_unavailable',
+    message:
+      'Store unavailable: the store failed before the sign-in was spent. Retry the callback.',
+    status: 503,
+  })
 }
 
 export declare namespace complete {

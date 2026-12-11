@@ -235,6 +235,36 @@ test.describe('cli', () => {
       })
     })
 
+    test("names the access key of the sign-in with the plugin's `device`", async ({
+      capture,
+      cli,
+      code,
+      email,
+      page,
+      terminal,
+    }) => {
+      const session = await enter(page, {
+        args: ['--instance-device', 'Build server'],
+        capture,
+        cli,
+        code,
+        email,
+        terminal,
+      })
+
+      await test.step("returns the access key with the name of the plugin's `device`", async () => {
+        const connection = await cli.run({ args: ['connection'] })
+
+        expect(connection.outcome).toEqual({
+          state: 'fulfilled',
+          value: [
+            { address: getAddress(session.key!.id), device: 'Build server' },
+          ],
+        })
+        await terminal('connection')
+      })
+    })
+
     test('reads the session in a second process, and sends OUSD with the access key of the file', async ({
       capture,
       cli,
