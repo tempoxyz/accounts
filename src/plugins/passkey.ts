@@ -619,7 +619,7 @@ export function passkey(options: passkey.Options = {}) {
          *     carries the access key.
          *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
          *     33658.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits. The call
          *     throws before the request that carries the access key.
          *   - `duplicate_scope` or `invalid_recipients` with status 0: Two `accessKey.scopes`
          *     name one call on a target, or `spenders` or a scope's `recipients` hold the zero

@@ -714,7 +714,7 @@ export function create<const options extends dialog.Options = {}>(
          *     for an `accessKey.limits` `period` that is fractional, negative, or above
          *     `Number.MAX_SAFE_INTEGER` seconds,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field)
-         *     for a negative `accessKey.limits` entry, or for a `funding` amount, currency, or token
+         *     for an `accessKey.limits` entry outside the uint256 range, or for a `funding` amount, currency, or token
          *     that Tempo ID refuses, with the `field`, such as `funding.amount`,
          *     [`duplicate_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_limit)
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,

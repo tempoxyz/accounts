@@ -356,6 +356,44 @@ describe('email', () => {
     `)
   })
 
+  test('signIn refuses a limit above 256 bits before it sends the code', async () => {
+    const paths: string[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'tempo-example-web',
+      fetch(input, init) {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [email()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.email
+      .signIn({
+        accessKey: { limits: [{ limit: 2n ** 256n, token: 'ousd' }] },
+        code: '123456',
+        email: 'user@example.com',
+      })
+      .catch((error: Accounts.RequestError) => ({
+        field: error.field,
+        reason: error.reason,
+        status: error.status,
+      }))
+
+    expect(paths).toMatchInlineSnapshot('[]')
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "field": "accessKey.limits.0.limit",
+        "reason": "invalid_field",
+        "status": 0,
+      }
+    `)
+  })
+
   test('signIn refuses a code without exactly 6 digits with invalid_field and status 0, on a page and on a backend, before any request or prompt', async () => {
     const paths: string[] = []
     // Records the path of each request, which then fails with a network error.

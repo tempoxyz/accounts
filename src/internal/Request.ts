@@ -2,7 +2,7 @@
  * Builds the requests that the actions send, in Tempo ID's wire format.
  * @module
  */
-import { AbiFunction, Address, Base64, Bytes, Hash, Hex } from 'ox'
+import { AbiFunction, Address, Base64, Bytes, Hash, Hex, Solidity } from 'ox'
 import { zeroAddress } from 'viem'
 import type { Account } from 'viem/tempo'
 import {
@@ -300,7 +300,7 @@ export function request(
  * passed as Unix seconds, as Tempo ID refuses them, or would read as thousands of years away. It also
  * throws `invalid_expiry` for a duration that ends after the year 33658, such as `'99999999w'`. An
  * expiry of 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
- * `invalid_field` for a negative limit, `invalid_period` for a period, as a number or a duration,
+ * `invalid_field` for a limit outside the uint256 range, `invalid_period` for a period, as a number or a duration,
  * that is not a whole number of seconds from 0 to `Number.MAX_SAFE_INTEGER`, `duplicate_limit` for
  * two limits on one token, `duplicate_scope` for two scopes of one call on a target,
  * `invalid_recipients` for the zero address or a repeated address in `spenders` or a scope's
@@ -375,20 +375,24 @@ export function permissions(
       reason: 'empty_scopes',
       status: 0,
     })
-  // A negative limit has no hex quantity, so it is refused before any request, as Tempo ID refuses
-  // a limit that is not one.
+  // Tempo ID accepts a hex quantity of at most 64 digits for each limit.
   const { limits = [] } = resolved
-  const negative = limits
-    .map((entry, index) => ({ entry, index }))
-    .find((item) => item.entry.limit < 0n)
-  if (negative)
+  const invalid = limits.findIndex(
+    (entry) => entry.limit < 0n || entry.limit > Solidity.maxUint256,
+  )
+  if (invalid !== -1) {
+    const { limit, token } = limits[invalid]!
     throw new RequestError({
       code: 'invalid_request',
-      field: `accessKey.limits.${negative.index}.limit`,
-      message: `Invalid limit on ${negative.entry.token}: the limit is negative. Use a limit of 0 or more.`,
+      field: `accessKey.limits.${invalid}.limit`,
+      message:
+        limit < 0n
+          ? `Invalid limit on ${token}: the limit is negative. Use a limit of 0 or more.`
+          : `Invalid limit on ${token}: the limit exceeds 256 bits. Use at most 2^256 - 1 base units.`,
       reason: 'invalid_field',
       status: 0,
     })
+  }
   // Tempo ID refuses a period that is fractional or negative, so it is refused before any request.
   // The check reads a requested number, since `Permissions.resolve` drops a period of `NaN`, which
   // would sign a one-time total in place of a resetting limit. It reads the resolved seconds of a
