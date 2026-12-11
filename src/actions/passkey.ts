@@ -212,6 +212,13 @@ export declare namespace prepare {
      * options request awaits it.
      */
     select?: boolean | Promise<boolean | undefined> | undefined
+    /**
+     * The ID of the user of the app's session. If the user closes the prompt of the passkey step
+     * for the passkey that signed in, the call throws an `AbortError`. If the sign-in verified
+     * another user, it throws `webauthn_required` with `signedIn` instead, since the browser's
+     * Tempo ID session changed. Absent for an app without a session.
+     */
+    user?: string | undefined
   }
 
   /** The prepared sign-in's handle. */
@@ -682,7 +689,9 @@ export declare namespace register {
  * A page off the app's redirect URI origins throws `invalid_origin`, and one that the realms'
  * relying party does not cover throws `passkey_not_permitted`. A refusal after the passkey verified
  * has `signedIn: true`. An account that another passkey owns throws `webauthn_required`, so
- * authorize through `Actions.redirect.start`.
+ * authorize through `Actions.redirect.start`. If the user closes the prompt that signs the access
+ * key with the passkey of the sign-in, the call throws an `AbortError`, unless the sign-in verified
+ * a user other than `user`.
  *
  * A wallet.tempo passkey's account that waits for its upgrade signs the access key as the passkey's own
  * account, and `upgradeAvailable` is `true`. `Actions.account.upgrade` with the access key then upgrades
@@ -970,10 +979,13 @@ async function verify(auth: Config, options: verify.Options) {
     accessKey: prepared.accessKey,
     authorize: prepared.authorize,
     body,
+    // The device holds the passkey of the assertion, so a closed step of it is the user's choice.
+    credential: assertion.id,
     lifetime: prepared.lifetime,
     // A prepared sign-in takes its ceremony at `signIn`, so the passkey step runs the same one.
     request: getFn ? { ...prepared.request, getFn } : prepared.request,
     sentAt,
+    user: prepared.request.user,
   })
   // A response without the accounts, as from a server that predates them or where
   // `GET /v1/account` refuses them, leaves `account` out. Tempo ID lists the authorization's
