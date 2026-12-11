@@ -12,6 +12,40 @@ import * as Session from '../Session.js'
 import * as AccountActions from './account.js'
 import { machines } from './account.js'
 
+describe('Actions.account.claim', () => {
+  test('returns an undefined `transactionHash` for a recovered claim whose transaction the chain does not hold', async () => {
+    // Tempo ID answers `transaction_hash: null` for a claim that landed before an earlier
+    // submission's response, such as a sponsored one.
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      fetch: () =>
+        Promise.resolve(
+          Response.json({
+            access_key: null,
+            account: '0x7a3f9c2b1e5d8a4f6c0b3e7d9a2f5c8b1e4d7a0f',
+            chain_id: 42431,
+            transaction_hash: null,
+          }),
+        ),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const receipt = await AccountActions.claim(auth, {
+      id: 'claim_test',
+      signature: '0x00',
+    })
+
+    expect(receipt).toMatchInlineSnapshot(`
+      {
+        "accessKey": undefined,
+        "account": "0x7a3f9c2b1e5d8a4f6c0b3e7d9a2f5c8b1e4d7a0f",
+        "chainId": 42431,
+        "transactionHash": undefined,
+      }
+    `)
+  })
+})
+
 describe('Actions.account.connection', () => {
   test('throws `server_error` with status 0 for a read without a response', async () => {
     // Nothing listens on port 9, so the request receives no response.

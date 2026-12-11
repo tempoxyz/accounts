@@ -202,7 +202,7 @@ export async function claim(
     accessKey: body.access_key ?? undefined,
     account: body.account,
     chainId: body.chain_id,
-    transactionHash: body.transaction_hash,
+    transactionHash: body.transaction_hash ?? undefined,
   }
 }
 
@@ -224,7 +224,7 @@ export declare namespace claim {
     access_key: { address: `0x${string}`; expiry: number } | null
     account: `0x${string}`
     chain_id: number
-    transaction_hash: `0x${string}`
+    transaction_hash: `0x${string}` | null
   }
 
   type ReturnType = {
@@ -234,8 +234,11 @@ export declare namespace claim {
     account: `0x${string}`
     /** The chain of the account. */
     chainId: number
-    /** The hash of the transaction that handed over the account. */
-    transactionHash: `0x${string}`
+    /**
+     * The hash of the transaction that handed over the account. `undefined` when the chain holds no
+     * transaction of this signature, such as for a sponsored claim that Tempo ID recovered.
+     */
+    transactionHash: `0x${string}` | undefined
   }
 }
 

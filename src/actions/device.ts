@@ -66,7 +66,8 @@ import type {
  *   the claimed one. Their refresh token is revoked. Start a new grant.
  * @throws {RequestError} From `wait` of a grant with `claim`, with `expired_token` once the code
  *   expires. When Tempo ID accepted the claim before the expiry, the account belongs to the user's
- *   passkey, and `meta` holds its `account` and the `transactionHash` of the handover.
+ *   passkey, and `meta` holds its `account` and the `transactionHash` of the handover. `meta` has
+ *   no `transactionHash` when Tempo ID recovered a claim whose transaction the chain does not hold.
  *
  * @example
  * ```ts
@@ -308,21 +309,27 @@ export async function authorize<
   /**
    * Returns the `expired_token` refusal of the wait. A handover that Tempo ID accepted gave the
    * account to the user's passkey, even though the code expired before a poll returned the tokens,
-   * so the refusal names the account and the transaction in its message and `meta`.
+   * so the refusal names the account, and its transaction if any, in its message and `meta`.
    */
   function expired(cause: unknown) {
     const handover = machines.handover(lifecycle.getSnapshot())
+    // A claim that Tempo ID recovered without a transaction of its signature has no hash to name.
+    const transaction = handover?.transactionHash
+      ? ` in transaction ${handover.transactionHash}`
+      : ''
     return new RequestError({
       cause,
       code: 'expired_token',
       message: handover
-        ? `Device code expired after the claim handed the account ${handover.account} to the user's passkey in transaction ${handover.transactionHash}. The grant issued no tokens. Request a new code.`
+        ? `Device code expired after the claim handed the account ${handover.account} to the user's passkey${transaction}. The grant issued no tokens. Request a new code.`
         : 'Device code expired. Request a new code.',
       ...(handover
         ? {
             meta: {
               account: handover.account,
-              transactionHash: handover.transactionHash,
+              ...(handover.transactionHash
+                ? { transactionHash: handover.transactionHash }
+                : {}),
             },
           }
         : {}),
