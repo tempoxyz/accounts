@@ -14,6 +14,7 @@ import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Url from 'node:url'
 import * as Util from 'node:util'
 import {
   afterEach,
@@ -4925,11 +4926,12 @@ describe('session.fetch', () => {
     // The modules of each loaded chunk: the package's own, and the name of each dependency.
     const modules = new Set<string>()
     for (const url of loaded) {
-      const path = new URL(url).pathname
+      // A file path, so a directory with a space, such as `%20` in the URL, still matches.
+      const path = Url.fileURLToPath(url)
       const file = Path.relative(process.cwd(), path)
       const chunk = output.metafile.outputs[file]
       // A loaded chunk of the build without an entry would hide its modules, so it fails the test.
-      if (!chunk && path.startsWith(directory))
+      if (!chunk && path.startsWith(directory + Path.sep))
         throw new Error(`No metafile entry for ${path}`)
       for (const input of Object.keys(chunk?.inputs ?? {}))
         modules.add(
