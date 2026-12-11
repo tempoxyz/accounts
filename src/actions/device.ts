@@ -5,6 +5,14 @@
 import { Base64 } from 'ox'
 import { KeyAuthorization } from 'ox/tempo'
 import type { Account } from 'viem/tempo'
+import {
+  type ActorRefFrom,
+  assertEvent,
+  assign,
+  createActor,
+  setup,
+  type SnapshotFrom,
+} from 'xstate'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from '../internal/Authorization.js'
 import type * as Funding from '../internal/Funding.js'
@@ -179,10 +187,8 @@ export async function authorize<
 
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
-  // Whether a wait submitted the owner key's signature of a claim, so an approval may follow, and the
-  // receipt of the handover that Tempo ID accepted. Each wait of the grant shares them.
-  let submitted = false
-  let handover: AccountActions.claim.ReturnType | undefined
+  // The claim's submission and handover, which each wait of the grant shares.
+  const lifecycle = createActor(machines.claim).start()
 
   /** Polls until the user approves or denies the code, or it expires, or `signal` aborts. */
   async function wait(
@@ -255,7 +261,9 @@ export async function authorize<
             keyAuthorization: claimed.keyAuthorization,
           },
           deviceCode: code.device_code,
-          handedOver: claimed ? submitted : undefined,
+          handedOver: claimed
+            ? machines.submitted(lifecycle.getSnapshot())
+            : undefined,
           signal: expiry.signal,
         },
       )
@@ -266,7 +274,7 @@ export async function authorize<
           // A refusal keeps its error, also at the code's expiry. An expiry after the handover names
           // its receipt, as the wait's own expiry does.
           if (
-            handover &&
+            machines.handover(lifecycle.getSnapshot()) &&
             error instanceof RequestError &&
             error.code === 'expired_token'
           )
@@ -303,6 +311,7 @@ export async function authorize<
    * so the refusal names the account and the transaction in its message and `meta`.
    */
   function expired(cause: unknown) {
+    const handover = machines.handover(lifecycle.getSnapshot())
     return new RequestError({
       cause,
       code: 'expired_token',
@@ -354,7 +363,7 @@ export async function authorize<
     )
     signal?.addEventListener('abort', abort, { once: true })
     // A submission without a response may have reached Tempo ID, so an approval may follow it.
-    submitted = true
+    lifecycle.send({ type: 'claim.submit' })
     try {
       const receipt = await AccountActions.claim(auth, {
         id: pending.id,
@@ -368,7 +377,7 @@ export async function authorize<
         if (transient(error)) return undefined
         throw error
       })
-      if (receipt) handover = receipt
+      if (receipt) lifecycle.send({ receipt, type: 'claim.accept' })
     } finally {
       clearTimeout(timer)
       signal?.removeEventListener('abort', abort)
@@ -1020,4 +1029,83 @@ function hostname() {
   const process = Reflect.get(globalThis, 'process') as Process | undefined
   const name = process?.getBuiltinModule?.('node:os')?.hostname().trim()
   return name ? name.slice(0, 64) : 'Unknown device'
+}
+
+export namespace machines {
+  /**
+   * The claim's submission and handover, which each wait of one grant shares.
+   *
+   * | State        | Meaning                                                                         |
+   * | ------------ | ------------------------------------------------------------------------------- |
+   * | `idle`       | No wait submitted the owner key's signature, so no poll accepts an approval.    |
+   * | `submitted`  | A submission may have reached Tempo ID, so a poll accepts an approval.           |
+   * | `handedOver` | Tempo ID accepted a submission. `handover` holds the receipt that its expiry names. |
+   */
+  export const claim = setup({
+    actions: {
+      /** Holds the receipt of the handover that Tempo ID accepted. */
+      setHandover: assign({
+        handover: (args) => {
+          assertEvent(args.event, 'claim.accept')
+          return args.event.receipt
+        },
+      }),
+    },
+    types: {
+      context: {} as claim.Context,
+      events: {} as claim.Event,
+    },
+  }).createMachine({
+    context: { handover: undefined },
+    id: 'claim',
+    initial: 'idle',
+    states: {
+      handedOver: {
+        on: { 'claim.accept': { actions: 'setHandover' } },
+      },
+      idle: {
+        on: { 'claim.submit': 'submitted' },
+      },
+      submitted: {
+        on: {
+          'claim.accept': { actions: 'setHandover', target: 'handedOver' },
+        },
+      },
+    },
+  })
+
+  export declare namespace claim {
+    /** The values that the states cannot express. */
+    type Context = {
+      /** The receipt of the handover that Tempo ID accepted. Absent before `handedOver`. */
+      handover: AccountActions.claim.ReturnType | undefined
+    }
+
+    /** The events of the claim's submission. */
+    type Event =
+      | {
+          /** The receipt that Tempo ID returned for the submission. */
+          receipt: AccountActions.claim.ReturnType
+          type: 'claim.accept'
+        }
+      | {
+          type: 'claim.submit'
+        }
+
+    /** A running claim machine. */
+    type Actor = ActorRefFrom<typeof claim>
+
+    /** A snapshot of the claim machine. */
+    type Snapshot = SnapshotFrom<typeof claim>
+  }
+
+  /** Returns the receipt of the handover that Tempo ID accepted, or `undefined` before it. */
+  export function handover(snapshot: claim.Snapshot) {
+    return snapshot.context.handover
+  }
+
+  /** Returns whether a wait submitted the owner key's signature, so a poll accepts an approval. */
+  export function submitted(snapshot: claim.Snapshot) {
+    return !snapshot.matches('idle')
+  }
 }

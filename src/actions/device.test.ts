@@ -1,17 +1,20 @@
 /**
  * Tests the parts of a claim through the device grant that run without Tempo ID: the claim that the
  * code request sends, the decoding of a pending claim, and the check of its transaction before the
- * owner key signs it. The grant against Tempo ID runs in Tempo ID's integration tests.
+ * owner key signs it, and the machine of the claim's submission. The grant against Tempo ID runs in Tempo ID's integration tests.
  * @module
  */
 import { Base64, type Hex } from 'ox'
 import { AccountConfig, TxEnvelopeTempo } from 'ox/tempo'
 import { Account, Actions, Addresses } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
+import { createActor } from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
 import * as Api from '../internal/Api.js'
 import * as Claim from '../internal/Claim.js'
 import * as DeviceActions from './device.js'
+import { machines } from './device.js'
 
 const owner = Account.fromSecp256k1(
   '0x5c6c8a8c1e1bf2d6f9c6f0e1d9a7b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4',
@@ -395,6 +398,126 @@ describe('Claim.verify', () => {
           "reason": "invalid_claim",
         },
       ]
+    `)
+  })
+})
+
+describe('machines.claim', () => {
+  /** The receipt of a handover that Tempo ID accepted. */
+  const receipt = {
+    accessKey: undefined,
+    account: account.address,
+    chainId: 42431,
+    transactionHash:
+      '0x1111111111111111111111111111111111111111111111111111111111111111',
+  } as const
+
+  /** Returns the events that the runner sends from `snapshot`, keyed by every event type. */
+  function events(snapshot: machines.claim.Snapshot) {
+    const all: Record<
+      machines.claim.Event['type'],
+      machines.claim.Event | undefined
+    > = {
+      // Only a submission's response carries the receipt.
+      'claim.accept': snapshot.matches('idle')
+        ? undefined
+        : { receipt, type: 'claim.accept' },
+      'claim.submit': { type: 'claim.submit' },
+    }
+    return Object.values(all).filter((event) => event !== undefined)
+  }
+
+  test('accepts an approval only after a submission, and holds the receipt of the handover', () => {
+    const actor = createActor(machines.claim).start()
+    const before = machines.submitted(actor.getSnapshot())
+
+    actor.send({ receipt, type: 'claim.accept' })
+    const early = actor.getSnapshot().value
+    actor.send({ type: 'claim.submit' })
+    const submitted = actor.getSnapshot()
+    actor.send({ receipt, type: 'claim.accept' })
+    actor.send({ type: 'claim.submit' })
+    const handedOver = actor.getSnapshot()
+
+    expect({
+      before,
+      early,
+      handedOver: [
+        handedOver.value,
+        machines.submitted(handedOver),
+        machines.handover(handedOver),
+      ],
+      submitted: [
+        submitted.value,
+        machines.submitted(submitted),
+        machines.handover(submitted),
+      ],
+    }).toMatchInlineSnapshot(`
+      {
+        "before": false,
+        "early": "idle",
+        "handedOver": [
+          "handedOver",
+          true,
+          {
+            "accessKey": undefined,
+            "account": "0x5B281df0DB7d8b032038C9946c150dAa3dEC2BC8",
+            "chainId": 42431,
+            "transactionHash": "0x1111111111111111111111111111111111111111111111111111111111111111",
+          },
+        ],
+        "submitted": [
+          "submitted",
+          true,
+          undefined,
+        ],
+      }
+    `)
+  })
+
+  test('reaches each state on its shortest path, with a receipt only in handedOver', () => {
+    const initial = createActor(machines.claim).getSnapshot()
+    const types = new Set<machines.claim.Event['type']>()
+
+    const ends = getShortestPaths(machines.claim, {
+      events: (snapshot) => {
+        const offered = events(snapshot)
+        for (const event of offered)
+          if (snapshot.can(event)) types.add(event.type)
+        return offered
+      },
+      serializeState: (snapshot) => JSON.stringify(snapshot.value),
+    }).map((path) => path.state)
+
+    expect({
+      ends: ends.map((state) => [
+        state.value,
+        state.context.handover !== undefined,
+      ]),
+      handled: [...types].sort(),
+      initial: initial.value,
+    }).toMatchInlineSnapshot(`
+      {
+        "ends": [
+          [
+            "idle",
+            false,
+          ],
+          [
+            "submitted",
+            false,
+          ],
+          [
+            "handedOver",
+            true,
+          ],
+        ],
+        "handled": [
+          "claim.accept",
+          "claim.submit",
+        ],
+        "initial": "idle",
+      }
     `)
   })
 })
