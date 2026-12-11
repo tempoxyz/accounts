@@ -23,7 +23,7 @@ import * as User from './User.js'
 /**
  * Authorizes a first-party app for a user already signed in to Tempo ID, from a page on a redirect
  * URI's origin. Returns `undefined` without a session. The access key must fit the headless ceiling.
- * An access key with empty limits or scopes, a passed expiry, a negative limit, or a malformed
+ * An access key with empty limits or scopes, a passed expiry, a limit outside the uint256 range, or a malformed
  * `publicKey` throws before any request, also without a session.
  *
  * With an access key, a user without a Tempo Account in the app's realms receives a first one in the app's
