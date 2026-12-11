@@ -795,6 +795,55 @@ describe('rest', () => {
   })
 })
 
+describe('keeps', () => {
+  const account = '0x14791697260E4c9A71f18484C9f997B308e59325'
+  const expired = { account, organization: 'org_A', user: 'user_1' } as const
+
+  test.each([
+    ['the same holder', { ...expired }, true],
+    [
+      'the same account in lowercase',
+      { ...expired, account: account.toLowerCase() as typeof account },
+      true,
+    ],
+    ['another user', { ...expired, user: 'user_2' }, false],
+    ['another organization', { ...expired, organization: 'org_B' }, false],
+    ['no organization', { ...expired, organization: undefined }, false],
+    [
+      'another account',
+      {
+        ...expired,
+        account: '0x0000000000000000000000000000000000000001' as const,
+      },
+      false,
+    ],
+    ['no access key', { ...expired, account: undefined }, false],
+    ['no renewal', undefined, false],
+  ] as const)('%s returns %o', (_, renewed, kept) => {
+    expect(Retry.keeps({ expired, renewed }) === kept).toMatchInlineSnapshot(
+      `true`,
+    )
+  })
+
+  test('keeps no renewal of an expired access key without an account on chain', () => {
+    expect(
+      Retry.keeps({
+        expired: { ...expired, account: undefined },
+        renewed: expired,
+      }),
+    ).toMatchInlineSnapshot(`false`)
+  })
+
+  test('keeps a renewal of no organization for an expired access key of no organization', () => {
+    expect(
+      Retry.keeps({
+        expired: { ...expired, organization: undefined },
+        renewed: { ...expired, organization: undefined },
+      }),
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
+
 describe('renewal', () => {
   test('commits a kept renewal', () => {
     expect(
