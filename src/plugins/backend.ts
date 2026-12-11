@@ -704,6 +704,7 @@ export function backend(options: backend.Options) {
                 // No backend sign-in starts a guest session, so none offers one.
                 guest: false,
                 loginHint: parameters.loginHint,
+                organization: parameters.organization,
                 par: parameters.par,
                 prompt: parameters.prompt,
                 redirectUri: parameters.redirectUri ?? config.redirectUri,
