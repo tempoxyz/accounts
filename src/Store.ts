@@ -51,15 +51,20 @@ export type Store = {
    * so concurrent sign-ins of one `sid` keep each session. Every instance on the store refreshes
    * its session through it, so two instances send one refresh: without Web Locks, such as in React
    * Native, and for a store that is not `local`, such as `Store.redis` that processes share, whose
-   * Web Locks span one process only. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, and the store of `accounts/expo` set it. Absent, each instance
+   * Web Locks span one process only. The `viem` plugin holds it while a transaction carries an
+   * access key's key authorization, so one process registers the access key at a time. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, `Store.durableObject` of `accounts/cloudflare`, and the store of `accounts/expo` set it. Absent, each instance
    * orders only its own writes and refreshes. A lock that a stale holder can lose, such as the lock
-   * file of `Store.file`, passes `fn` a `check`, which throws once another process took the lock
-   * over, so the holder writes nothing after it.
+   * file of `Store.file` or the lease of `Store.postgres`, passes `fn` a `check`, which throws once
+   * another process took the lock over, so the holder writes nothing after it. The lock then runs
+   * `fn` again under a new hold. An aborted `options.signal` ends the wait for the lock, which then
+   * rejects with the signal's reason and runs no `fn`, so a waiter that gave up polls no store and
+   * keeps no process alive. `Store.file`, `Store.memory`, `Store.postgres`, and `Store.redis` end their waits at it.
    */
   lock?:
     | (<result>(
         key: string,
         fn: (check?: () => Promise<void>) => Promise<result>,
+        options?: lock.Options,
       ) => Promise<result>)
     | undefined
   /**
@@ -97,7 +102,9 @@ export type Store = {
    * deletes the entry. The `backend` plugin writes the logout index of each `sid` with it, so
    * concurrent sign-ins of one `sid` on different processes keep each session, in the round trips
    * of a read and a write. The `redirect` plugin removes its sign-out flag with it, so where `update`
-   * is one conditional write, a newer flag of another instance stays. The guest account's first key pair lands with it, so a stale holder of the lock never replaces a saved one, as does each guest session's revision, so each start ranks later. `Store.file`, `Store.postgres`, `Store.redis`, and the store of `accounts/expo` set it.
+   * is one conditional write, a newer flag of another instance stays. Absent, the plugin keeps the
+   * flag, except in IndexedDB, the default store in a browser, and stores the flag that the sign-in
+   * answered, so a later sign-in through `open` asks for a new login only for a newer flag. The guest account's first key pair lands with it, so a stale holder of the lock never replaces a saved one, as does each guest session's revision, so each start ranks later. `Store.file`, `Store.memory`, `Store.postgres`, `Store.redis`, and the store of `accounts/expo` set it.
    */
   update?:
     | (<result>(
@@ -105,6 +112,16 @@ export type Store = {
         fn: (value: unknown) => update.Return<result>,
       ) => Promise<result>)
     | undefined
+}
+
+export declare namespace lock {
+  type Options = {
+    /**
+     * Ends the wait for the lock once it aborts. The `viem` plugin aborts its wait for the lock of a
+     * registration once the chain registered its access key.
+     */
+    signal?: AbortSignal | undefined
+  }
 }
 
 export declare namespace setItem {
@@ -148,6 +165,7 @@ export {
   create as file,
   InvalidFileError,
   NodeRequiredError,
+  WorkingDirectoryError,
 } from './stores/File.js'
 export { InvalidValueError } from './internal/StoreValue.js'
 export { create as memory } from './stores/Memory.js'

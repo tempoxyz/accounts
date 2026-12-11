@@ -1,14 +1,13 @@
 /**
  * What the specs of the web test app share: the URL of a page with the query that sets its options,
  * the first step of a test that signs in on the custom page or through the dialog, or that registers
- * a passkey, and the console error of a response that Tempo ID refused.
+ * a passkey account, and the console error of a response that Tempo ID refused.
  * @module
  */
 import type { Page } from '@playwright/test'
 import type { Permissions } from 'accounts'
 import type { Funding } from 'accounts/internal'
 import { Json } from 'ox'
-import type { TypedDataDefinition } from 'viem'
 import * as Apps from './Apps.js'
 import * as Chain from './Chain.js'
 import * as Playwright from './Playwright.js'
@@ -42,23 +41,40 @@ export type Key = {
   id: `0x${string}`
 }
 
+/** The options that the dialog page passes to `pay.preload` at its start. */
+export type Payment = {
+  /** The Tempo Account that the payment pays from. Defaults to the session's. */
+  account?: `0x${string}` | undefined
+  /** The chain of the payment. Defaults to the instance's. */
+  chainId?: number | undefined
+}
+
 /** The console error that the browser logs for a response with each failure status. */
 export const consoleErrors = {
   400: 'Failed to load resource: the server responded with a status of 400 (Bad Request)',
   401: 'Failed to load resource: the server responded with a status of 401 (Unauthorized)',
   403: 'Failed to load resource: the server responded with a status of 403 (Forbidden)',
   404: 'Failed to load resource: the server responded with a status of 404 (Not Found)',
+  503: 'Failed to load resource: the server responded with a status of 503 (Service Unavailable)',
 } as const
 
 /**
  * Signs `email` in with the app's own form on the custom page of the web test app, with the options
  * of the page's query, and funds its Tempo Account, as the first step of a test. Returns the
- * session's access key.
+ * session's access key. The page signs in for the app that holds `tempo-id:sign` unless the query
+ * names another, since only such an app's own form creates the passkey account of a new user, whose
+ * proof signs the access key.
  */
 export function enter(page: Page, options: enter.Options) {
-  const { capture, code, email, ...query } = options
+  const {
+    capture,
+    clientId = Apps.web.clientIdSign,
+    code,
+    email,
+    ...query
+  } = options
   return test.step('signs in with the app’s own form, and funds the account', async () => {
-    await page.goto(url(query))
+    await page.goto(url({ ...query, clientId }))
     const session = await Playwright.signIn_custom(page, { code, email })
     expect(session.state).toBe('fulfilled')
     const key: Key = session.value.key
@@ -121,43 +137,33 @@ export declare namespace enter_dialog {
 }
 
 /**
- * Signs `email` in with the app's own form on the custom page of the web test app, with the options
- * of the page's query, and registers a passkey for the user on `authenticator`, as the first step of
- * a test. The passkey owns a Tempo Account of its own, and the session stays the email's. Returns
- * the passkey, and the Tempo Account of each.
+ * Signs `email` in as a new user with the app's own form on the custom page of the web test app, for
+ * the app that holds `tempo-id:sign` unless the query names another, as the first step of a test.
+ * The sign-in registers a passkey on `authenticator`, which owns the user's Tempo Account and signs
+ * the access key, if the query requests one. Returns the Tempo Account.
  */
 export function enroll(
   page: Page,
   options: enroll.Options,
 ): Promise<enroll.ReturnType> {
-  const { authenticator, capture, code, email, ...query } = options
+  const {
+    authenticator,
+    capture,
+    clientId = Apps.web.clientIdSign,
+    code,
+    email,
+    ...query
+  } = options
   return test.step('signs in with the app’s own form, and registers a passkey', async () => {
-    await page.goto(url(query))
-    const session = await Playwright.signIn_custom(page, {
-      code,
-      email,
-      name: 'Sign in for a passkey registration',
-    })
-    expect(session).toMatchObject({
-      state: 'fulfilled',
-      value: { registration: true },
-    })
-    const passkey = await Playwright.run(page, { name: 'Register a passkey' })
-    expect(passkey).toMatchObject({
-      state: 'fulfilled',
-      value: {
-        address: expect.stringMatching(/^0x/),
-        id: expect.any(String),
-      },
-    })
+    await page.goto(url({ ...query, clientId }))
+    const session = await Playwright.signIn_custom(page, { code, email })
+    // The session names its address only with a challenge's signature, and its access key always.
+    const account = session.value?.key?.account ?? session.value?.address
+    expect(account).toMatch(/^0x/)
     expect(await authenticator.credentials()).toHaveLength(1)
 
     await capture('registered a passkey')
-    return {
-      account: session.value.key.account,
-      id: passkey.value.id,
-      passkeyAccount: passkey.value.address,
-    }
+    return { account }
   })
 }
 
@@ -168,12 +174,8 @@ export declare namespace enroll {
   }
 
   type ReturnType = {
-    /** The Tempo Account of the email's sign-in. */
-    account: `0x${string}`
-    /** The credential ID of the passkey, as base64url. */
-    id: string
     /** The Tempo Account that the passkey owns. */
-    passkeyAccount: `0x${string}`
+    account: `0x${string}`
   }
 }
 
@@ -188,7 +190,7 @@ export function url(options: url.Options = {}) {
     funding,
     origin = Apps.web.url,
     path = Apps.web.paths.custom,
-    typedData,
+    payment,
     ...query
   } = options
   const params = new URLSearchParams(query)
@@ -196,7 +198,11 @@ export function url(options: url.Options = {}) {
     params.set('accessKey', accessKey ? Json.stringify(accessKey) : 'false')
   if (deposit) params.set('deposit', JSON.stringify(deposit))
   if (funding) params.set('funding', JSON.stringify(funding))
-  if (typedData) params.set('typedData', Json.stringify(typedData))
+  if (payment)
+    params.set(
+      'payment',
+      typeof payment === 'string' ? payment : JSON.stringify(payment),
+    )
   return `${origin}${path}?${params}`
 }
 
@@ -231,6 +237,11 @@ export declare namespace url {
     origin?: string
     /** The dialog page's plugin option `par`: `1` pushes each request, and `0` sets `par: false`. */
     par?: '0' | '1'
+    /**
+     * `preload` for the dialog page's `pay.preload` of 150 OUSD right after `Accounts.create`, or
+     * options added to that call.
+     */
+    payment?: 'preload' | Payment
     /** The page's path. Defaults to the custom page. */
     path?: string
     /** `1` for the wagmi page's config of the `wagmi` plugin, in place of the connector's. */
@@ -243,7 +254,5 @@ export declare namespace url {
     scope?: string
     /** `1` for a config of the wagmi page's connector that also holds the second node's chain. */
     second?: '1'
-    /** The typed data that the page's "Sign typed data as the owner" control signs. */
-    typedData?: TypedDataDefinition
   }
 }

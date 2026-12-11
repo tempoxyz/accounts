@@ -13,7 +13,8 @@ import * as DefaultStore from './DefaultStore.js'
 /**
  * The guest account's key pair, as the store keeps it: a non-extractable WebCrypto key pair in a
  * store that keeps values as they are, such as IndexedDB, or a P256 private key in a private store
- * of JSON, such as `Store.file`. No store of JSON holds a `CryptoKey`.
+ * of JSON, such as `Store.file`. No store of JSON holds a `CryptoKey`. A store that refuses a
+ * `CryptoKey` with a `DataCloneError`, such as `Store.durableObject`, holds a P256 private key too.
  */
 export type Key =
   | { keyPair: WebCryptoP256.createKeyPair.ReturnType; type: 'webCrypto' }

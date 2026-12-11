@@ -50,7 +50,7 @@ async function verify(request: Request): Promise<Response> {
   if (typeof body?.idToken !== 'string')
     return Response.json({ error: 'invalid_request' }, { status: 400 })
 
-  const clientId = origin(request)
+  const clientId = new URL(request.url).origin
   const accounts = instances.get(clientId) ?? create(clientId)
   instances.set(clientId, accounts)
 
@@ -68,16 +68,4 @@ async function verify(request: Request): Promise<Response> {
       )
     throw error
   }
-}
-
-/**
- * Returns the origin of the page that sent `request`, which is the origin of the route. A proxy
- * that ends TLS before the Worker, such as that of a local run, names the page's protocol in
- * `x-forwarded-proto`.
- */
-function origin(request: Request) {
-  const url = new URL(request.url)
-  const protocol = request.headers.get('x-forwarded-proto')
-  if (protocol) url.protocol = protocol
-  return url.origin
 }

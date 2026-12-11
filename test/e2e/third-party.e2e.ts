@@ -123,7 +123,12 @@ test.describe('third-party app', () => {
         await expect(Playwright.form(frame)).toBeVisible()
         await expect(Playwright.grant(frame)).toContainText(['Spend $100'])
         await capture('grant on the sign-in form')
-        await Playwright.signIn(frame, { code, email, held: true })
+        await Playwright.signIn(frame, {
+          approval: false,
+          code,
+          email,
+          held: true,
+        })
 
         const session = await Playwright.outcome(page, { name: 'Sign in' })
         expect(session).toMatchObject({
@@ -175,25 +180,30 @@ test.describe('third-party app', () => {
     page,
   }) => {
     await page.goto(urls.dialog)
+    // The cover shows once the frame requests the code. The email's submit passed the frame's check
+    // by then, since the frame requests a popup for an action that it finds covered. The cover stays
+    // past the code's arrival, so `signIn` fills the code only once it goes.
+    const covered = new Promise<void>((resolve) => {
+      void page.route(`${TempoId.url}/v1/auth/code`, async (route) => {
+        await page.evaluate(() => {
+          const cover = document.createElement('div')
+          cover.popover = 'manual'
+          cover.style.cssText =
+            'background: white; border: 0; height: 100vh; inset: 0; margin: 0; opacity: 0.5; pointer-events: none; width: 100vw;'
+          document.body.append(cover)
+          cover.showPopover()
+          setTimeout(() => cover.remove(), 3_000)
+        })
+        resolve()
+        await route.continue()
+      })
+    })
 
     await test.step('signs in while a cover hides the content of the frame', async () => {
       await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.signIn(await Playwright.dialog(page), {
-        code,
-        email,
-        // The cover lets clicks through, and stays past the code's arrival, so the frame holds the
-        // email's submit and the code until it goes.
-        filled: () =>
-          page.evaluate(() => {
-            const cover = document.createElement('div')
-            cover.popover = 'manual'
-            cover.style.cssText =
-              'background: white; border: 0; height: 100vh; inset: 0; margin: 0; opacity: 0.5; pointer-events: none; width: 100vw;'
-            document.body.append(cover)
-            cover.showPopover()
-            setTimeout(() => cover.remove(), 3_000)
-          }),
-      })
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      // A sign-in that never showed the cover would not check the wait of `signIn`.
+      await covered
       const session = await Playwright.outcome(page, { name: 'Sign in' })
 
       expect(session).toMatchObject({ state: 'fulfilled', value: { email } })
@@ -402,6 +412,7 @@ test.describe('third-party app', () => {
       expect(session).toEqual({ state: 'rejected', value: rejected })
       expect(sent).toEqual([])
       await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(page.locator('#history')).toHaveText('pending signedOut')
       await capture('no authorization')
     })
   })
@@ -426,6 +437,7 @@ test.describe('third-party app', () => {
       expect(before.value.key).toEqual(key)
       expect(await Playwright.run(page, { name: 'Session' })).toEqual(before)
       await expect(page.locator('#status')).toHaveText('signedIn')
+      await expect(page.locator('#history')).toHaveText('pending signedIn')
       await capture('session stays')
     })
 
@@ -437,7 +449,7 @@ test.describe('third-party app', () => {
     })
   })
 
-  test('reads no account of the user, so it requests no signature of the owner', async ({
+  test('reads no account of the user', async ({
     capture,
     code,
     email,
@@ -447,11 +459,9 @@ test.describe('third-party app', () => {
     await enter(page, { capture, code, email })
 
     await test.step('rejects `account.get`, whose response the browser blocks', async () => {
-      const signature = await Playwright.run(page, {
-        name: 'Sign a message as the owner',
-      })
+      const account = await Playwright.run(page, { name: 'Account' })
 
-      expect(signature).toMatchObject({
+      expect(account).toMatchObject({
         state: 'rejected',
         value: {
           message:

@@ -49,6 +49,12 @@ export type Dpop = {
    * `x`, and `y`, so a JWK that also holds the private key sends no private member.
    */
   jwk: Dpop.Jwk
+  /**
+   * `process` if no store keeps the DPoP key across runs, such as the `dpop` plugin's without a store,
+   * or with `Store.memory`, outside a browser, so it lasts as long as the process. `Accounts.create` throws for it beside a store
+   * that keeps the session across runs, such as `Store.file`. Absent, the app keeps the DPoP key.
+   */
+  lifetime?: 'process' | undefined
   /** The private key, which signs each proof with ES256. */
   privateKey: CryptoKey
 }
@@ -166,6 +172,58 @@ export function fromKeyPair(
     },
     privateKey,
   })
+}
+
+/**
+ * Imports a DPoP key from the private JWK of a P-256 key pair, such as one that a server keeps in a
+ * secret, so the server binds its tokens to the same DPoP key after each restart. The private key
+ * is non-extractable, and the DPoP key holds only the public members of the JWK.
+ *
+ * @throws {TypeError} When `jwk` is no P-256 private key, or its public members belong to another key
+ * pair. The message names no member of `jwk`.
+ *
+ * @example
+ * ```ts
+ * import { Dpop } from 'accounts/internal'
+ *
+ * const dpop = await Dpop.fromJwk(JSON.parse(env.DPOP_KEY))
+ * ```
+ */
+export async function fromJwk(jwk: JsonWebKey): Promise<Dpop> {
+  const { crv, d, kty, x, y } = jwk
+  const error = new TypeError(
+    'Invalid DPoP key: the JWK is no P-256 private key. Pass the private JWK of an ECDSA P-256 key pair.',
+  )
+  if (
+    kty !== 'EC' ||
+    crv !== 'P-256' ||
+    typeof d !== 'string' ||
+    typeof x !== 'string' ||
+    typeof y !== 'string'
+  )
+    throw error
+
+  const algorithm = { hash: 'SHA-256', name: 'ECDSA', namedCurve: 'P-256' }
+  const data = crypto.getRandomValues(new Uint8Array(32))
+  const verified = await (async () => {
+    // An import of only these members drops any other member, such as `key_ops`, that refuses `sign`.
+    const [privateKey, publicKey] = await Promise.all([
+      crypto.subtle.importKey('jwk', { crv, d, kty, x, y }, algorithm, false, [
+        'sign',
+      ]),
+      crypto.subtle.importKey('jwk', { crv, kty, x, y }, algorithm, false, [
+        'verify',
+      ]),
+    ])
+    // A runtime can import a `d` beside the `x` and `y` of another key pair, whose proofs then fail.
+    const signature = await crypto.subtle.sign(algorithm, privateKey, data)
+    if (!(await crypto.subtle.verify(algorithm, publicKey, signature, data)))
+      return undefined
+    return privateKey
+  })().catch(() => undefined)
+  if (!verified) throw error
+
+  return from({ jwk: { crv, kty, x, y }, privateKey: verified })
 }
 
 /**

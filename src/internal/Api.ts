@@ -2,81 +2,26 @@
  * Calls Tempo ID's API, and reads its responses into what the actions return.
  * @module
  */
-import { Address, Base64, PublicKey } from 'ox'
+import { Base64, Bytes, Hash } from 'ox'
+import {
+  type ActorRefFrom,
+  assertEvent,
+  assign,
+  createActor,
+  not,
+  type SnapshotFrom,
+  setup,
+} from 'xstate'
 import type { KeyAuthorization } from 'ox/tempo'
-import { Account } from 'viem/tempo'
 import type * as Accounts from '../Accounts.js'
 import { RequestError } from '../Accounts.js'
+import type * as AccessKey from './AccessKey.js'
 import type { Authorization } from './Authorization.js'
 import * as Dpop from './Dpop.js'
-import * as AccessKey from './AccessKey.js'
-import * as TempoAccount from './TempoAccount.js'
+import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
 import type { User } from './User.js'
 import * as User_ from './User.js'
-
-/**
- * Builds an authorization from Tempo ID's response and the sign-in's access key: generated material, or
- * the app's `accessKey`. Throws `server_error` with status 200 for a response without the key
- * authorization, with one that does not parse, or with an account that is no address.
- */
-export function authorization<chainId extends number = number>(
-  body: Omit<Headless, 'type'>,
-  options: {
-    /** Whether the request sent a challenge, whose signature the response then carries. */
-    challenged?: boolean | undefined
-    material: AccessKey.Material
-    /** When the request that issued the tokens started, in milliseconds, as for {@link tokens}. */
-    sentAt?: number | undefined
-    signer?: Account.Account | undefined
-  },
-): Authorization<chainId> {
-  const { material, sentAt, signer } = options
-  // A response to a request with an access key always carries one, so its absence is a fault.
-  if (!body.account || !body.key_authorization)
-    throw new RequestError({
-      code: 'server_error',
-      message:
-        'Missing key authorization in the response to a request with an access key. Sign in again.',
-      status: 200,
-    })
-  // The access key's account binds `account`, whose parser's error quotes it. The refusal has no
-  // `cause`, and keeps the status of the response that arrived.
-  if (!Address.validate(body.account, { strict: false }))
-    throw new RequestError({
-      code: 'server_error',
-      message:
-        'Invalid account: the response to a request with an access key holds an account that is no address. Sign in again.',
-      status: 200,
-    })
-  // A key authorization that does not parse, such as one of a newer signature type, is a fault of
-  // the response. The parser's error quotes the key authorization, so the refusal has no `cause`.
-  const accessKey = (() => {
-    try {
-      return AccessKey.from<chainId>({
-        ...material,
-        account: body.account,
-        keyAuthorization: body.key_authorization,
-      })
-    } catch {
-      throw new RequestError({
-        code: 'server_error',
-        message:
-          'Invalid key authorization: the response holds a key authorization that does not parse, such as of a newer signature type. Update the package, then sign in again.',
-        status: 200,
-      })
-    }
-  })()
-  const tokens_ =
-    'accessToken' in body.tokens ? body.tokens : tokens(body.tokens, { sentAt })
-  return {
-    ...tokens_,
-    signer: AccessKey.toAccount(accessKey, { signer }),
-    ...challengeSignature(body, { challenged: options.challenged }),
-    accessKey,
-    user: user(tokens_),
-  }
-}
 
 /**
  * Returns the account's signature of the request's challenge from Tempo ID's response, as
@@ -323,6 +268,14 @@ export async function clientAuthentication(
   return {}
 }
 
+/**
+ * Milliseconds after its fetch that a code exchange waits for its response and body, so a stalled
+ * request settles, and the callback's page leaves `pending`. The code is single-use, so an exchange
+ * that ends after Tempo ID redeemed the code cannot be retried. The deadline is as long as
+ * {@link refreshTimeout}, so a slow answer still arrives.
+ */
+export const exchangeTimeout = 25_000
+
 /** Milliseconds that a sign-out's logout waits for its response, so a stalled request settles. */
 export const logoutTimeout = 10_000
 
@@ -347,10 +300,20 @@ export const sessionTimeout = 10_000
  * Revokes a refresh token at `/oauth2/revoke` (RFC 7009), with the app's client authentication. A
  * revocation without a response, such as offline, throws `Accounts.RequestError` with status 0. One
  * still without a response after {@link revokeTimeout} resolves, since it can have reached Tempo ID.
+ * On a page, the request outlives the page's unload when `keepalive` is `true`.
  */
 export async function revoke(
   auth: Accounts.Config,
-  options: { refreshToken: string },
+  options: {
+    /**
+     * Whether the request outlives the page's unload. Defaults to `false`. Only a token that no
+     * store keeps, nor sends again, sets `true`, since the unload skips the store's update after the
+     * answer, and a second revocation counts as a reuse. The page's keepalive quota, which other
+     * uploads can fill, can reject such a request before it is sent.
+     */
+    keepalive?: boolean | undefined
+    refreshToken: string
+  },
 ): Promise<void> {
   const body = new URLSearchParams({
     client_id: auth.clientId,
@@ -366,18 +329,25 @@ export async function revoke(
   try {
     // Only a fetch that rejects is a revocation without a response. A fault before it, such as in
     // the client assertion, keeps its own error.
-    const response = await (auth.fetch ?? fetch)(
-      new URL('/oauth2/revoke', auth.url),
-      {
+    const send = (keepalive: boolean) =>
+      (auth.fetch ?? fetch)(new URL('/oauth2/revoke', auth.url), {
         body,
         // A session cookie fails the issuer's origin check, and the revocation needs none.
         credentials: 'omit',
+        ...(keepalive ? { keepalive: true } : {}),
         method: 'POST',
         // A redirect would send the refresh token and the client authentication to another origin.
         redirect: 'manual',
         signal: controller.signal,
-      },
-    ).catch((error: unknown) => {
+      })
+    // A page that unloads, such as at a redirect sign-in after the sign-out, cancels its other
+    // requests. The browser still sends this one, so Tempo ID revokes the refresh token that the
+    // store no longer holds.
+    const keepalive = options.keepalive === true && !!page()
+    // The page's keepalive quota, which other uploads can fill, can reject the request before it is
+    // sent. It is never sent again here, since a rejection can also follow a revocation that reached
+    // Tempo ID, so it counts as one without an answer, which a later sign-out sends again.
+    const response = await send(keepalive).catch((error: unknown) => {
       // A revocation that the timer aborts can have reached Tempo ID, and a second revocation counts
       // as a reuse, which revokes the app's tokens on the user's other devices. It counts as
       // answered, as one that a page's unload aborts does.
@@ -480,6 +450,334 @@ export declare namespace requestHeaders {
   }
 }
 
+/** The statuses of a redirect that `fetch` follows (Fetch standard, "redirect status"). */
+const redirectStatuses = new Set([301, 302, 303, 307, 308])
+
+/** The redirects that {@link tokenFetch} follows before it throws, as `fetch` does. */
+const redirectsLimit = 20
+
+/** The values of `Referrer-Policy` (Referrer Policy, "referrer policy"). */
+const referrerPolicies = new Set<string>([
+  'no-referrer',
+  'no-referrer-when-downgrade',
+  'origin',
+  'origin-when-cross-origin',
+  'same-origin',
+  'strict-origin',
+  'strict-origin-when-cross-origin',
+  'unsafe-url',
+])
+
+/**
+ * The hash algorithms of integrity metadata, from the weakest to the strongest, with their names in
+ * Web Crypto (Subresource Integrity, "get the strongest metadata from set").
+ */
+const integrityAlgorithms = [
+  ['sha256', 'SHA-256'],
+  ['sha384', 'SHA-384'],
+  ['sha512', 'SHA-512'],
+] as const
+
+/**
+ * Sends a request that holds the headers of an access token, which {@link requestHeaders} returns,
+ * and follows its redirects as `fetch` does (Fetch standard, "HTTP-redirect fetch"). A redirect to
+ * another origin drops the `Authorization`, `Cookie`, `DPoP`, and `Proxy-Authorization` headers.
+ * Some runtimes keep them, such as Workers before the compatibility date 2025-09-01.
+ *
+ * If the caller sets `init.referrer` or `init.referrerPolicy`, the `Referrer-Policy` of a redirect
+ * applies to the requests after it. Each request keeps the referrer that the request before it sent.
+ * The `init.integrity` metadata applies only to the final response. After a redirect, the final
+ * response has `redirected` set.
+ *
+ * In a page, the browser follows the redirects, since `manual` hides `Location`. An
+ * `init.redirect` other than `follow` goes to `fn` as it is.
+ *
+ * @throws {TypeError} For a redirect to a URL other than `http:` or `https:`, to a URL with a
+ * username or password, to another origin with `init.mode` `same-origin`, or after 20 redirects.
+ * Also for a final response whose body matches no hash of `init.integrity`.
+ */
+export async function tokenFetch(
+  fn: typeof globalThis.fetch,
+  options: tokenFetch.Options,
+): Promise<Response> {
+  const { init, url } = options
+  if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
+    return fn(url, init)
+
+  // A redirect response never matches the metadata of the final response.
+  const { integrity, ...rest } = init
+  // Workers refuse a `referrerPolicy`, so a request sends one only if the caller did.
+  const referring =
+    init.referrer !== undefined || init.referrerPolicy !== undefined
+  const headers = new Headers(init.headers)
+  let body = init.body ?? null
+  let method = init.method
+  let referrer = init.referrer
+  let referrerPolicy = init.referrerPolicy
+  let current = url
+  for (let redirects = 0; ; redirects++) {
+    const response = await fn(current, {
+      ...rest,
+      body,
+      headers,
+      method,
+      redirect: 'manual',
+      ...(referrer !== undefined ? { referrer } : {}),
+      ...(referrerPolicy !== undefined ? { referrerPolicy } : {}),
+    })
+    const location = response.headers.get('location')
+    const changes =
+      (response.status === 303 && method !== 'GET' && method !== 'HEAD') ||
+      ((response.status === 301 || response.status === 302) &&
+        method === 'POST')
+    // A stream body reads once, so the call returns the redirect that would send it again.
+    if (
+      !redirectStatuses.has(response.status) ||
+      location === null ||
+      (!changes && !resendable(body))
+    )
+      return final(response, { integrity, redirected: redirects > 0 })
+    await response.body?.cancel()
+    // The message never names the URL: its userinfo, query, or fragment can hold a token.
+    const next = (() => {
+      try {
+        return new URL(location, current)
+      } catch {
+        throw new TypeError(
+          'Invalid redirect: the location is malformed. Send the request to the final URL.',
+        )
+      }
+    })()
+    if (next.protocol !== 'http:' && next.protocol !== 'https:')
+      throw new TypeError(
+        'Invalid redirect: the location is not an http or https URL. Send the request to the final URL.',
+      )
+    if (redirects === redirectsLimit)
+      throw new TypeError(
+        'Too many redirects: the request stopped after 20. Send the request to the final URL.',
+      )
+    // A URL with a username or password fails to construct a request.
+    if (next.username !== '' || next.password !== '')
+      throw new TypeError(
+        'Invalid redirect: the location holds a username or password. Send the request to the final URL without them.',
+      )
+    if (init.mode === 'same-origin' && next.origin !== url.origin)
+      throw new TypeError(
+        'Invalid redirect: the location is at another origin, and the mode is same-origin. Send the request to the final URL, or set `mode` to `cors`.',
+      )
+
+    if (changes) {
+      body = null
+      method = 'GET'
+      for (const name of [
+        'content-encoding',
+        'content-language',
+        'content-location',
+        'content-type',
+      ])
+        headers.delete(name)
+    }
+    if (next.origin !== current.origin)
+      for (const name of [
+        'authorization',
+        'cookie',
+        'dpop',
+        'proxy-authorization',
+      ])
+        headers.delete(name)
+    if (referring) {
+      // The referrer that a request sends is the referrer of the next (Fetch standard, "main
+      // fetch"), so a later policy never restores what an earlier policy removed.
+      if (referrer !== undefined)
+        referrer = sentReferrer(referrer, {
+          policy: referrerPolicy ?? '',
+          url: current,
+        })
+      // The last known value of the header applies (Referrer Policy, "parse a referrer policy").
+      referrerPolicy =
+        response.headers
+          .get('referrer-policy')
+          ?.split(',')
+          .map((token) => token.trim())
+          .reverse()
+          .find((token): token is ReferrerPolicy =>
+            referrerPolicies.has(token),
+          ) ?? referrerPolicy
+    }
+    current = next
+  }
+}
+
+export declare namespace tokenFetch {
+  type Init = RequestInit & {
+    /** The request's headers, with the access token, as {@link requestHeaders} returns them. */
+    headers: Headers
+    /** The request's method, in upper case. */
+    method: string
+  }
+
+  type Options = {
+    /** The request's options, with the headers of the access token. */
+    init: Init
+    /** The URL of the request. */
+    url: URL
+  }
+}
+
+/**
+ * Returns the final response of {@link tokenFetch}, with `redirected` set after a redirect. With
+ * `integrity`, reads the body, and returns a copy with the same body, URL, and status
+ * (Subresource Integrity, "do bytes match metadataList").
+ *
+ * @throws {TypeError} If the body matches no hash of the strongest algorithm in `integrity`.
+ */
+async function final(
+  response: Response,
+  options: final.Options,
+): Promise<Response> {
+  const { integrity, redirected } = options
+
+  const hashes = (integrity ?? '').split(/\s+/).flatMap((token) => {
+    // An option follows `?`, and the algorithm ends at the first `-`.
+    const [value = ''] = token.split('?')
+    const index = value.indexOf('-')
+    const strength = integrityAlgorithms.findIndex(
+      ([name]) => name === value.slice(0, index).toLowerCase(),
+    )
+    if (index < 0 || strength < 0) return []
+    // The digest can be in Base64 or URL-safe Base64.
+    const digest = value
+      .slice(index + 1)
+      .replace(/-/g, '+')
+      .replace(/_/g, '/')
+      .replace(/=+$/, '')
+    return [{ digest, strength }]
+  })
+  // Metadata without a known algorithm matches any body.
+  const strength = Math.max(-1, ...hashes.map((hash) => hash.strength))
+  const algorithm = integrityAlgorithms[strength]
+  if (algorithm === undefined) {
+    if (!redirected) return response
+    return keep(response, { redirected: true })
+  }
+
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  const digest = Base64.fromBytes(
+    new Uint8Array(await crypto.subtle.digest(algorithm[1], bytes)),
+    { pad: false },
+  )
+  if (
+    !hashes.some((hash) => hash.strength === strength && hash.digest === digest)
+  )
+    throw new TypeError(
+      'Integrity mismatch: the response body matches no hash of `integrity`. Set `integrity` to a hash of the final response body.',
+    )
+
+  const copy = new Response(response.body === null ? null : bytes, response)
+  return keep(copy, {
+    redirected: redirected || response.redirected,
+    type: response.type,
+    url: response.url,
+  })
+}
+
+/**
+ * Sets `properties` on `response`, and on every response its `clone()` returns, since a clone
+ * copies only the response's internal state.
+ */
+function keep(
+  response: Response,
+  properties: Partial<Pick<Response, 'redirected' | 'type' | 'url'>>,
+): Response {
+  const clone = response.clone.bind(response)
+  for (const [name, value] of Object.entries(properties))
+    Object.defineProperty(response, name, { configurable: true, value })
+  Object.defineProperty(response, 'clone', {
+    configurable: true,
+    value: () => keep(clone(), properties),
+  })
+  return response
+}
+
+declare namespace final {
+  type Options = {
+    /** The integrity metadata of the request, such as `sha256-…`. Absent, no hash applies. */
+    integrity: string | undefined
+    /** Whether the request followed a redirect. */
+    redirected: boolean
+  }
+}
+
+/**
+ * Returns the referrer that a request to `options.url` sends under `options.policy`, or `''` for
+ * none (Referrer Policy, "determine request's referrer"). An empty policy is
+ * `strict-origin-when-cross-origin`. A `referrer` that is not an `http:` or `https:` URL returns
+ * as it is.
+ */
+function sentReferrer(referrer: string, options: sentReferrer.Options): string {
+  const { policy, url } = options
+
+  const source = (() => {
+    try {
+      return new URL(referrer)
+    } catch {
+      return undefined
+    }
+  })()
+  if (source?.protocol !== 'http:' && source?.protocol !== 'https:')
+    return referrer
+  source.username = ''
+  source.password = ''
+  source.hash = ''
+  const origin = `${source.origin}/`
+  const full = source.href.length > 4096 ? origin : source.href
+  const same = source.origin === url.origin
+  const downgrade = trustworthy(source) && !trustworthy(url)
+
+  switch (policy) {
+    case 'no-referrer':
+      return ''
+    case 'no-referrer-when-downgrade':
+      return downgrade ? '' : full
+    case 'origin':
+      return origin
+    case 'origin-when-cross-origin':
+      return same ? full : origin
+    case 'same-origin':
+      return same ? full : ''
+    case 'strict-origin':
+      return downgrade ? '' : origin
+    case 'unsafe-url':
+      return full
+    default:
+      if (same) return full
+      return downgrade ? '' : origin
+  }
+}
+
+declare namespace sentReferrer {
+  type Options = {
+    /** The referrer policy of the request. */
+    policy: ReferrerPolicy
+    /** The URL of the request. */
+    url: URL
+  }
+}
+
+/**
+ * Returns whether `url` is potentially trustworthy (Secure Contexts): an `https:` URL, or a URL of
+ * a loopback host.
+ */
+function trustworthy(url: URL) {
+  if (url.protocol === 'https:') return true
+  return (
+    url.hostname === 'localhost' ||
+    url.hostname.endsWith('.localhost') ||
+    url.hostname === '[::1]' ||
+    /^127\.\d+\.\d+\.\d+$/.test(url.hostname)
+  )
+}
+
 /**
  * Returns the URL of the page or the worker that runs the instance, or `undefined` outside a
  * browser, such as in Node or React Native. A `location` getter that throws, as in Deno without
@@ -559,6 +857,48 @@ export function jkt(token: string) {
 }
 
 /**
+ * Returns the sorted unique string `aud` entries of a JWT access token, or `undefined` when the
+ * token does not decode as a JWT or carries no string `aud` claim.
+ */
+export function audience(token: string): readonly string[] | undefined {
+  try {
+    const payload = token.split('.')[1] ?? ''
+    if (!segment.test(payload)) return undefined
+    const claims = JSON.parse(Base64.toString(payload)) as { aud?: unknown }
+    const entries = [claims.aud]
+      .flat()
+      .filter((entry): entry is string => typeof entry === 'string')
+    if (entries.length === 0) return undefined
+    return [...new Set(entries)].sort()
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Returns whether two access tokens name the same `aud` entries. Two tokens that neither decode
+ * with a string `aud` claim match.
+ */
+export function sameAudience(
+  token: string,
+  options: sameAudience.Options,
+): boolean {
+  const left = audience(token)
+  const right = audience(options.other)
+  if (left === undefined && right === undefined) return true
+  if (left === undefined || right === undefined) return false
+  if (left.length !== right.length) return false
+  return left.every((entry, index) => entry === right[index])
+}
+
+export declare namespace sameAudience {
+  type Options = {
+    /** The other access token to compare against. */
+    other: string
+  }
+}
+
+/**
  * Returns the audiences outside Tempo ID of an access token as `resource`, so a new grant requests
  * them again. Adds the token's `scope` if it holds scopes beyond the instance's, such as an API's
  * own. Returns `{}` for a token of Tempo ID alone, or one that does not decode.
@@ -618,6 +958,15 @@ export declare namespace grant {
  */
 const expirySkew = 60_000
 
+/** The most bytes of a refused response's body that `refusesToken` reads. */
+/** The most APIs that one {@link refusals} record holds, so a page that calls many paths keeps a bounded record. */
+const refusalsLimit = 32
+
+const refusalBodyLimit = 64 * 1_024
+
+/** The most milliseconds that `refusesToken` waits for a refused response's body. */
+const refusalBodyTimeout = 2_000
+
 /**
  * Returns whether the JWT `token` names an `exp` that passed more than `expirySkew` ago. A token
  * without one that decodes returns `false`, so the caller still sends it, and the issuer or API
@@ -638,8 +987,10 @@ export function expired(token: string) {
  * Returns whether the response refuses its request's access token: status 401, with a
  * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1). Without a readable
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
- * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`. The read takes a clone, so
- * the caller still reads the body.
+ * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`, and so does a JSON-RPC
+ * error whose `data.reason` is `invalid_token`, as the relay route answers. The read takes a clone, so
+ * the caller still reads the body. A body larger than 64 KiB, or one that does not end in 2 seconds,
+ * does not refuse the access token, so a slow body never holds the caller.
  */
 export async function refusesToken(response: Response) {
   if (response.status !== 401) return false
@@ -651,15 +1002,81 @@ export async function refusesToken(response: Response) {
     return /\berror="?invalid_token"?/i.test(challenge)
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
-  const body: unknown = await response
-    .clone()
-    .json()
-    .catch(() => undefined)
+  const body = await readBody(response)
+  if (typeof body !== 'object' || body === null) return false
+  const { error } = body as { error?: unknown }
+  if (error === 'invalid_token') return true
+  // The relay route answers a JSON-RPC error, which names the refusal in `data.reason`.
   return (
-    typeof body === 'object' &&
-    body !== null &&
-    (body as { error?: unknown }).error === 'invalid_token'
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { data?: { reason?: unknown } | null }).data?.reason ===
+      'invalid_token'
   )
+}
+
+/**
+ * Reads the JSON body of a clone of `response`, up to `refusalBodyLimit` bytes and for `refusalBodyTimeout`
+ * milliseconds. Returns `undefined` for a body that is larger, slower, or not JSON. The cancel of
+ * the reader is not awaited, since the cancel of a clone settles only with its other branch.
+ */
+async function readBody(response: Response): Promise<unknown> {
+  // A fetch without streams, such as the polyfill of React Native, holds the whole body already.
+  if (!response.body) {
+    // React Native's AbortSignal has no `timeout`, so a timer bounds the wait.
+    const text = await new Promise<string | undefined>((resolve) => {
+      const timer = setTimeout(() => resolve(undefined), refusalBodyTimeout)
+      // The executor settles the outer promise, so it awaits none.
+      void response
+        .clone()
+        .text()
+        .then(resolve, () => resolve(undefined))
+        .finally(() => clearTimeout(timer))
+    })
+    if (text === undefined) return undefined
+    if (new TextEncoder().encode(text).byteLength > refusalBodyLimit)
+      return undefined
+    try {
+      return JSON.parse(text) as unknown
+    } catch {
+      return undefined
+    }
+  }
+
+  // Reading a clone pulls the shared source, so the caller still reads the body.
+  const reader = response.clone().body?.getReader()
+  if (!reader) return undefined
+
+  let cut = false
+  const cancel = () => {
+    cut = true
+    // The cancel settles only with the other branch of the clone. Its result does not matter.
+    void reader.cancel().catch(() => {})
+  }
+  const timer = setTimeout(cancel, refusalBodyTimeout)
+  const decoder = new TextDecoder()
+  let size = 0
+  let text = ''
+  try {
+    while (!cut) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > refusalBodyLimit) cancel()
+      else text += decoder.decode(value, { stream: true })
+    }
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+  if (cut) return undefined
+
+  try {
+    return JSON.parse(text + decoder.decode())
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -762,7 +1179,8 @@ export async function par(auth: Accounts.Config, parameters: URLSearchParams) {
 
 /**
  * Posts a form to the token endpoint, with the client ID, any client authentication, and a DPoP proof
- * when the instance holds a key. A redirect in place of a response throws `server_error`. The returned
+ * when the instance holds a key. A redirect in place of a response throws `server_error`, and so does
+ * a success response that is no object, such as `null` from a proxy, with status 200. The returned
  * `expires_in` counts from the request's start, not from its response.
  */
 export async function token(
@@ -789,11 +1207,48 @@ export async function token(
       redirect: 'manual',
     }),
   )
+  // A success response that is no object holds no tokens. Its read would throw a `TypeError`, which
+  // a caller reports as a fault before the request. The refusal quotes none of the response.
+  if (typeof response !== 'object' || response === null)
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        "Invalid response: the token response holds no access token or no lifetime. Check the instance's `url`, then retry the request.",
+      status: 200,
+    })
   if (typeof response.expires_in !== 'number') return response
   return {
     ...response,
     // A wall clock that steps back during the request never lengthens the lifetime.
     expires_in: response.expires_in - Math.max(0, Date.now() - sentAt) / 1000,
+  }
+}
+
+/**
+ * The longest wait in `refresh`'s `prepare` callback, in milliseconds, before `refresh` re-signs
+ * its client assertion and DPoP proof, so a slow store write never sends aged credentials.
+ */
+const refreshCredentialWindow = 1_000
+
+/**
+ * Returns whether the client assertion JWT `assertion` expires within `options.waited` (capped at
+ * 5 seconds) of `options.now`, so a wait in `prepare` never sends an expired or near-expiry
+ * assertion.
+ */
+function assertionStale(
+  assertion: string | undefined,
+  options: { now: number; waited: number },
+) {
+  if (!assertion) return false
+  try {
+    const payload = assertion.split('.')[1] ?? ''
+    if (!segment.test(payload)) return false
+    const claims = JSON.parse(Base64.toString(payload)) as { exp?: unknown }
+    if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp))
+      return false
+    return claims.exp * 1000 <= options.now + Math.min(5_000, options.waited)
+  } catch {
+    return false
   }
 }
 
@@ -806,25 +1261,58 @@ export async function refresh(
   auth: Accounts.Config,
   options: refresh.Options,
 ): Promise<Tokens> {
-  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
-  // at the fetch, after the client assertion and the DPoP proof, so a slow signer never aborts the
-  // request before it is sent. It covers the response's body too, so a response whose body stalls
-  // settles. An aborted attempt has no response, as one that rejects.
-  const { sent } = options
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer
+  // starts at the fetch, after the client assertion, the DPoP proof, and `prepare`, so a slow
+  // signer or store write never aborts the request before it is sent. It covers the response's body
+  // too, so a response whose body stalls settles. An aborted attempt has no response, as one that
+  // rejects.
+  const { prepare, sent } = options
+  let form = await clientAuthentication(auth)
+  // The proof is signed after the client assertion, so a slow signer never ages its `iat`.
+  let headers = await dpop(auth, { method: 'POST', path: '/oauth2/token' })
+  if (prepare) {
+    const beforePrepare = Date.now()
+    await prepare()
+    const now = Date.now()
+    const waited = Math.max(0, now - beforePrepare)
+    // A slow prepare, such as a stalled store write, can age the client assertion or DPoP proof
+    // before dispatch. Re-sign them when the wait is long or the assertion is near expiry.
+    if (
+      (auth.clientAssertion || auth.dpop) &&
+      (waited >= refreshCredentialWindow ||
+        assertionStale(form.client_assertion, { now, waited }))
+    ) {
+      form = await clientAuthentication(auth)
+      headers = await dpop(auth, { method: 'POST', path: '/oauth2/token' })
+    }
+  }
+  const timeout = sent?.()
   const controller = new AbortController()
   let timer: ReturnType<typeof setTimeout> | undefined
-  // Only a fetch that rejects is a refresh without a response. A fault before it, such as in the
-  // client assertion or the DPoP proof, keeps its own error.
-  const config = {
-    ...auth,
-    fetch: ((input, init) => {
-      const timeout = sent?.()
-      if (timeout !== undefined)
-        timer = setTimeout(() => controller.abort(), timeout)
-      return (auth.fetch ?? globalThis.fetch)(input, {
-        ...init,
-        signal: controller.signal,
-      }).catch((error: unknown) => {
+  if (timeout !== undefined)
+    timer = setTimeout(() => controller.abort(), Math.max(0, timeout))
+  try {
+    // Tempo ID issues the token after the request dispatches, so its lifetime counts from
+    // immediately before fetch, not from before `prepare` or signing.
+    const dispatchedAt = Date.now()
+    const response = await json<TokenResponse>(
+      await (auth.fetch ?? globalThis.fetch)(
+        new URL('/oauth2/token', auth.url),
+        {
+          body: new URLSearchParams({
+            grant_type: 'refresh_token',
+            refresh_token: options.refreshToken,
+            client_id: auth.clientId,
+            ...form,
+          }),
+          headers,
+          method: 'POST',
+          // A redirect would send the refresh token and the client authentication to another
+          // origin.
+          redirect: 'manual',
+          signal: controller.signal,
+        },
+      ).catch((error: unknown) => {
         throw new RequestError({
           cause: error,
           code: 'server_error',
@@ -832,16 +1320,9 @@ export async function refresh(
             'The refresh received no response. Check the connection, and refresh again.',
           status: 0,
         })
-      })
-    }) satisfies typeof globalThis.fetch,
-  }
-  try {
-    return tokens(
-      await token(config, {
-        grant_type: 'refresh_token',
-        refresh_token: options.refreshToken,
       }),
     )
+    return tokens(response, { sentAt: dispatchedAt })
   } finally {
     clearTimeout(timer)
   }
@@ -849,92 +1330,21 @@ export async function refresh(
 
 export declare namespace refresh {
   type Options = {
+    /**
+     * Called after the client assertion and the DPoP proof, before `sent` and the fetch. If it
+     * rejects, the refresh sends no request, and rejects with its error.
+     */
+    prepare?: (() => Promise<void>) | undefined
     /** The latest refresh token. */
     refreshToken: string
     /**
-     * Called when the fetch starts, after the client assertion and the DPoP proof. Returns the
+     * Called immediately before the fetch starts, after `prepare` and any re-signing. Returns the
      * milliseconds that the attempt waits for its response, or `undefined` for no deadline. If it
-     * throws, the refresh sends no request, and rejects with its error. Only a caller that resends an
-     * unanswered attempt sets a deadline, such as a refresh of the instance's session.
+     * throws, the refresh sends no request, and rejects with its error. Only a caller that resends
+     * an unanswered attempt sets a deadline, such as a refresh of the instance's session.
      */
     sent?: (() => number | undefined) | undefined
   }
-}
-
-/**
- * Builds the Viem account of a Tempo Account from Tempo ID's response, with its keys, the type of
- * the owner that signs its access keys, and its realm. On a chain with configurable accounts, a passkey of
- * the user's signs as an owner, through `getFn`. Elsewhere, the account holds its address alone.
- * Throws `server_error` for a configuration that does not derive the account's address.
- */
-export function tempoAccount(
-  account: TempoAccountResponse,
-  options: tempoAccount.Options = {},
-): TempoAccount.TempoAccount {
-  // A configuration sorts its owners by address. A cloud wallet signs the account's access keys whenever it
-  // is an owner, so it names the account's owner before a passkey does.
-  const owner =
-    account.config.owners.find((entry) => entry.type !== 'webAuthn') ??
-    account.config.owners[0]
-  const keys = account.config.owners.map((entry) => ({
-    address: entry.owner,
-    // A credential whose key derives another address signs for no owner.
-    ...(entry.credential && matches(entry.credential, entry.owner)
-      ? { credential: entry.credential }
-      : {}),
-    type: entry.type,
-  }))
-  const { chainId, owners, salt, threshold, version } = account.config
-  try {
-    return TempoAccount.deserialize(
-      {
-        address: account.address,
-        // The configuration applies only on a chain with configurable accounts.
-        ...(chainId !== undefined
-          ? {
-              config: {
-                owners: owners.map((entry) => ({
-                  owner: entry.owner,
-                  weight: entry.weight,
-                })),
-                salt,
-                threshold,
-                version,
-              },
-            }
-          : {}),
-        keys,
-        owner: owner.type,
-        realm: { id: account.realm.id, name: account.realm.name },
-      },
-      { getFn: options.getFn },
-    )
-  } catch (error) {
-    if (!(error instanceof TempoAccount.AddressMismatchError)) throw error
-    throw new RequestError({
-      code: 'server_error',
-      message: `Invalid account configuration: it derives ${error.derived}, not ${account.address}. Retry the request.`,
-      status: 0,
-    })
-  }
-}
-
-export declare namespace tempoAccount {
-  type Options = {
-    /** Runs the ceremony of a passkey owner in place of `navigator.credentials.get`. */
-    getFn?: Account.fromWebAuthnP256.Options['getFn'] | undefined
-  }
-}
-
-/** Returns whether the public key of `credential` derives `owner`. */
-function matches(
-  credential: TempoAccount.TempoAccount.Key.Credential,
-  owner: `0x${string}`,
-) {
-  return Address.isEqual(
-    Address.fromPublicKey(PublicKey.fromHex(credential.publicKey)),
-    owner,
-  )
 }
 
 /** A Tempo Account as the API returns it, with the fields that the package reads. */
@@ -945,7 +1355,7 @@ export type TempoAccountResponse = {
   config: {
     /** The chain where the configuration applies. Absent where the account is not configurable. */
     chainId?: number | undefined
-    /** The owners in the API's order, each with its address and owner type, such as `privy`. */
+    /** The owners in the API's order, each with its address and owner type, such as `webAuthn`. */
     owners: readonly [Owner, ...Owner[]]
     /** The 32-byte salt, hex. */
     salt: `0x${string}`
@@ -985,10 +1395,12 @@ export type TokenResponse = {
 }
 
 /**
- * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse
- * throws `server_error` with status 200, since the response arrived.
+ * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
+ * `exp` passed more than `expirySkew` ago, or whose `aud` names an app other than
+ * `options.clientId` throws `server_error` with status 200, since the response arrived.
  */
-export function user(tokens: Tokens): User {
+export function user(tokens: Tokens, options: user.Options = {}): User {
+  const { clientId } = options
   // The parser's error quotes the claims, which are part of the token, so the refusal quotes none
   // of them and has no `cause`.
   const claims = (() => {
@@ -1015,8 +1427,41 @@ export function user(tokens: Tokens): User {
       typeof (parsed as { sub?: unknown }).sub !== 'string'
     )
       throw refusal()
-    return parsed as Record<string, unknown> & { email: string; sub: string }
+    return parsed as Record<string, unknown> & {
+      aud?: unknown
+      email: string
+      exp?: unknown
+      sub: string
+    }
   })()
+
+  // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
+  // expired, names no user of this sign-in. A device clock that runs fast keeps a fresh token
+  // for `expirySkew`, as in `expired`.
+  if (
+    claims.exp !== undefined &&
+    (typeof claims.exp !== 'number' ||
+      claims.exp * 1_000 + expirySkew <= Date.now())
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        'Expired ID token: the response holds an ID token whose `exp` has passed. Check the device clock, then sign in again.',
+      status: 200,
+    })
+  const audiences = [claims.aud].flat()
+  if (
+    clientId !== undefined &&
+    claims.aud !== undefined &&
+    (audiences.length === 0 || audiences.some((entry) => entry !== clientId))
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message:
+        "Invalid ID token: the response holds an ID token for another app than the instance's `clientId`. Check the `clientId`, then sign in again.",
+      status: 200,
+    })
+
   const organization = User_.organization(claims)
   return {
     email: claims.email,
@@ -1046,19 +1491,31 @@ export function refreshed(current: User, tokens: Tokens): User {
   return { ...current, organization }
 }
 
+export declare namespace user {
+  type Options = {
+    /**
+     * The app that the ID token names in `aud`, such as the `clientId` of the redirect that issued it.
+     * Absent, `user` reads an ID token of any `aud`.
+     */
+    clientId?: string | undefined
+  }
+}
+
 /**
  * Reads a token response into `Tokens`. Its `expires_in` counts from `options.sentAt`, the start of
- * the request that issued the tokens, or from the read without it. A response without a string
- * `access_token` or a finite `expires_in` throws `server_error` with status 200.
+ * the request that issued the tokens, or from the read without it. A response that is no object, or
+ * without a string `access_token` or a finite `expires_in`, throws `server_error` with status 200.
  */
 export function tokens(
   response: TokenResponse,
   options: tokens.Options = {},
 ): Tokens {
-  // A success response without an access token or a lifetime, such as from a proxy, would save a
-  // session that sends no credential and never expires. The refusal quotes none of the response,
-  // which can hold a token, and has no `cause`.
+  // A success response without tokens, an access token, or a lifetime, such as from a proxy, would
+  // save a session that sends no credential and never expires. The refusal quotes none of the
+  // response, which can hold a token, and has no `cause`.
   if (
+    typeof response !== 'object' ||
+    response === null ||
     typeof response.access_token !== 'string' ||
     response.access_token === '' ||
     typeof response.expires_in !== 'number' ||
@@ -1091,6 +1548,20 @@ export declare namespace tokens {
      */
     sentAt?: number | undefined
   }
+}
+
+/**
+ * Reads the `tokens` of a headless response: a token response, or `Tokens` that the server read
+ * already. `Tokens` return as they are. Any other value goes through `tokens`, which refuses it unless
+ * it is a complete token response.
+ */
+export function headlessTokens(
+  value: Headless['tokens'],
+  options: tokens.Options = {},
+): Tokens {
+  if (typeof value === 'object' && value !== null && 'accessToken' in value)
+    return value
+  return tokens(value, options)
 }
 
 /**
@@ -1140,10 +1611,7 @@ export function withoutAccessKey(
   body: Omit<Headless, 'type'>,
   options: challengeSignature.Options & tokens.Options = {},
 ): WithoutAccessKey {
-  const tokens_ =
-    'accessToken' in body.tokens
-      ? body.tokens
-      : tokens(body.tokens, { sentAt: options.sentAt })
+  const tokens_ = headlessTokens(body.tokens, { sentAt: options.sentAt })
   return {
     ...tokens_,
     ...challengeSignature(body, options),
@@ -1154,14 +1622,244 @@ export function withoutAccessKey(
 /** An authorization without an access key: the tokens and the user. */
 export type WithoutAccessKey = Omit<Authorization, 'accessKey' | 'signer'>
 
+/**
+ * Throws `Accounts.RequestError` with `server_error` and status 0 for a lazy chunk load that fails
+ * in a browser without a connection, as the loaded action throws offline, with the failure as its
+ * `cause`. Rethrows any other failure.
+ */
+export function unloaded(
+  error: unknown,
+  options: unloaded.Options = {},
+): never {
+  const { noun } = options
+  if (globalThis.navigator?.onLine !== false) throw error
+  throw new RequestError({
+    cause: error,
+    code: 'server_error',
+    message:
+      noun === undefined
+        ? 'The browser is offline, so the sign-in receives no response. Check the connection, then sign in again.'
+        : `The browser is offline, so the ${noun} receives no response. Check the connection, then try again.`,
+    status: 0,
+  })
+}
+
+export declare namespace unloaded {
+  type Options = {
+    /** The action that failed to load, such as `revocation`, `change`, or `payment`. Absent for a sign-in. */
+    noun?: string | undefined
+  }
+}
+
 /** One owner of a Tempo Account, as the API returns it. */
 type Owner = {
   /** The passkey that holds a `webAuthn` owner key of the user's. */
   credential?: TempoAccount.TempoAccount.Key.Credential | undefined
   /** The address of the owner key. */
   owner: `0x${string}`
-  /** The owner type, such as `privy` or `webAuthn`. */
+  /** The owner type, such as `webAuthn`. */
   type: string
   /** The owner's signing weight. */
   weight: number
+}
+
+/**
+ * Records, for each API that `session.fetch` calls, whether the API refused the access token of the
+ * call's own refresh, as `machines.refusal` decides. An API is the origin and path of a URL. The
+ * oldest API leaves first once the record holds `refusalsLimit`.
+ */
+export function refusals() {
+  const actors = new Map<string, machines.refusal.Actor>()
+  const digestOf = (token: string) =>
+    Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
+  return {
+    /** Records that the API answered `token` with a success. */
+    accepted(api: string, token: string) {
+      actors.get(api)?.send({ digest: digestOf(token), type: 'token.accepted' })
+    },
+    /**
+     * Starts the check of the API's refusal of `token`, the token of the call's own refresh, and
+     * returns the function that ends it with whether the API refused the token.
+     */
+    check(api: string, token: string) {
+      const actor = actors.get(api) ?? createActor(machines.refusal).start()
+      // The API moves to the end, so the oldest API leaves first.
+      actors.delete(api)
+      actors.set(api, actor)
+      const oldest = actors.keys().next().value
+      if (actors.size > refusalsLimit && oldest !== undefined) {
+        actors.get(oldest)?.stop()
+        actors.delete(oldest)
+      }
+      const check = Symbol()
+      actor.send({ check, digest: digestOf(token), type: 'check.start' })
+      return (refused: boolean) =>
+        actor.send({ check, type: refused ? 'check.refused' : 'check.ended' })
+    },
+    /** Returns whether the API refused `token`, the token of a refresh, with no success since. */
+    refuses(api: string, token: string) {
+      const actor = actors.get(api)
+      return (
+        actor !== undefined &&
+        machines.refuses(actor.getSnapshot(), digestOf(token))
+      )
+    },
+  }
+}
+
+export namespace machines {
+  /**
+   * The record of one API's refusal of the access token of a refresh. An API that refuses the token
+   * of a refresh refuses each token of the session, such as an API of another audience, so
+   * `session.fetch` refreshes no more for that API until the token changes. The check of a refusal
+   * reads the body after the call returns, so a success of the API with its token, or a check of
+   * another token, ends it unrecorded. Checks of one token run together, and any of them that finds
+   * the refusal records it. A check of a refused token, such as of a call that shared the refresh,
+   * keeps the refusal.
+   *
+   * | State      | A refusal of the token                         |
+   * | ---------- | ---------------------------------------------- |
+   * | `idle`     | Refreshes.                                     |
+   * | `checking` | Refreshes.                                     |
+   * | `refused`  | Refreshes only for a token other than `digest`. |
+   */
+  export const refusal = setup({
+    actions: {
+      /** Holds the check and the digest of its token, in place of the checks of another token. */
+      start: assign((args) => {
+        assertEvent(args.event, 'check.start')
+        return { checks: [args.event.check], digest: args.event.digest }
+      }),
+      /** Adds the check to the checks of its token. */
+      join: assign((args) => {
+        assertEvent(args.event, 'check.start')
+        return { checks: [...args.context.checks, args.event.check] }
+      }),
+      /** Removes the check that ended. */
+      leave: assign((args) => {
+        assertEvent(args.event, 'check.ended')
+        const ended = args.event.check
+        return {
+          checks: args.context.checks.filter((check) => check !== ended),
+        }
+      }),
+      /** Clears the checks, once one of them recorded the refusal. */
+      settle: assign(() => ({ checks: [] })),
+      /** Clears the checks and the digest. */
+      clear: assign(() => ({ checks: [], digest: undefined })),
+    },
+    guards: {
+      /** The event names a check in progress. */
+      current: (args) =>
+        'check' in args.event && args.context.checks.includes(args.event.check),
+      /** The event names the last check in progress. */
+      last: (args) =>
+        'check' in args.event &&
+        args.context.checks.length === 1 &&
+        args.context.checks[0] === args.event.check,
+      /** The event names the token of the check or of the refusal. */
+      token: (args) =>
+        'digest' in args.event && args.event.digest === args.context.digest,
+    },
+    types: {
+      context: {} as refusal.Context,
+      events: {} as refusal.Event,
+    },
+  }).createMachine({
+    context: { checks: [], digest: undefined },
+    id: 'refusal',
+    initial: 'idle',
+    states: {
+      checking: {
+        on: {
+          'check.ended': [
+            { actions: 'clear', guard: 'last', target: 'idle' },
+            { actions: 'leave', guard: 'current' },
+          ],
+          'check.refused': {
+            actions: 'settle',
+            guard: 'current',
+            target: 'refused',
+          },
+          'check.start': [
+            { actions: 'join', guard: 'token' },
+            { actions: 'start', reenter: true, target: 'checking' },
+          ],
+          'token.accepted': {
+            actions: 'clear',
+            guard: 'token',
+            target: 'idle',
+          },
+        },
+      },
+      idle: {
+        on: { 'check.start': { actions: 'start', target: 'checking' } },
+      },
+      refused: {
+        on: {
+          'check.start': {
+            actions: 'start',
+            guard: not('token'),
+            target: 'checking',
+          },
+          'token.accepted': {
+            actions: 'clear',
+            guard: 'token',
+            target: 'idle',
+          },
+        },
+      },
+    },
+  })
+
+  /** Returns whether the API refused the token of `digest`. */
+  export function refuses(snapshot: refusal.Snapshot, digest: string) {
+    return snapshot.matches('refused') && snapshot.context.digest === digest
+  }
+
+  /** The types of {@link refusal}. */
+  export namespace refusal {
+    /** The context of the record. */
+    export type Context = {
+      /** The checks in progress of the token of `digest`. */
+      checks: readonly symbol[]
+      /** The SHA-256 digest of the token of the check or of the refusal. */
+      digest: string | undefined
+    }
+
+    /** An event of the record. */
+    export type Event =
+      /** A call started the check of the API's refusal of the token of its own refresh. */
+      | {
+          /** The check. */
+          check: symbol
+          /** The SHA-256 digest of the token. */
+          digest: string
+          type: 'check.start'
+        }
+      /** The check found that the API refused the token, which the session still holds. */
+      | {
+          /** The check. */
+          check: symbol
+          type: 'check.refused'
+        }
+      /** The check found no refusal, or the session replaced the token. */
+      | {
+          /** The check. */
+          check: symbol
+          type: 'check.ended'
+        }
+      /** The API answered a token with a success that did not follow a redirect. */
+      | {
+          /** The SHA-256 digest of the token. */
+          digest: string
+          type: 'token.accepted'
+        }
+
+    /** A running record. */
+    export type Actor = ActorRefFrom<typeof refusal>
+
+    /** A snapshot of the record. */
+    export type Snapshot = SnapshotFrom<typeof refusal>
+  }
 }

@@ -8,7 +8,6 @@
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { Accounts } from 'accounts'
-import { viem } from 'accounts/plugins'
 import { wagmi } from 'accounts/wagmi'
 import { parseUnits } from 'viem'
 import { Addresses } from 'viem/tempo'
@@ -36,7 +35,7 @@ export const accounts = Accounts.create({
     limits: [{ limit: '100', token: 'ousd' }],
   }),
   chain: 'testnet',
-  plugins: [viem(), wagmi()],
+  plugins: [wagmi()],
 })
 
 /** Cache of the mutations of wagmi's hooks. */

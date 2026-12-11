@@ -10,6 +10,7 @@ import {
   setup,
 } from 'xstate'
 import * as Broadcast from '../internal/Broadcast.js'
+import * as Clock from '../internal/Clock.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 
@@ -72,10 +73,13 @@ export function create(client: create.Client): Store.Store {
     try {
       return await client.sendCommand(args)
     } catch (error) {
-      const code =
-        error instanceof Error
-          ? /^[A-Z][A-Z0-9_]*\b/.exec(error.message)?.[0]
-          : undefined
+      const code = (() => {
+        if (!(error instanceof Error)) return undefined
+        // An `ioredis` Cluster client with auto-pipelining refuses a command whose keys occupy two
+        // hash slots before it sends it, with a message of its own, where Redis answers `CROSSSLOT`.
+        if (error.message === crossSlot) return 'CROSSSLOT'
+        return /^[A-Z][A-Z0-9_]*\b/.exec(error.message)?.[0]
+      })()
       throw new Error(
         code ? `${args[0]} failed with ${code}.` : `${args[0]} failed.`,
       )
@@ -93,15 +97,36 @@ export function create(client: create.Client): Store.Store {
 
   // Each replica holds its own client, so a lock in memory orders no other replica's writes, such
   // as two sign-ins of one `sid` that rewrite its logout index at once.
-  async function lock<result>(key: string, fn: () => Promise<result>) {
+  async function lock<result>(
+    key: string,
+    fn: () => Promise<result>,
+    options?: Store.lock.Options,
+  ) {
     const name = `${key}:lock`
     // Each hold sets a token of its own, so a holder whose lease expired deletes no lock that
     // another replica took since.
     const token = crypto.randomUUID()
-    while (
-      (await send(['SET', name, token, 'NX', 'PX', String(lease)])) !== 'OK'
-    )
+    // A waiter that gave up takes no lock, and sends no further attempt.
+    options?.signal?.throwIfAborted()
+    // A failed attempt can still have taken the lock, such as one whose reply the connection lost,
+    // so it gives the lock back before it rejects, and no later hold waits on its lease.
+    const attempt = () =>
+      send(['SET', name, token, 'NX', 'PX', String(lease)]).catch(
+        async (error: unknown) => {
+          await send(['EVAL', release, '1', name, token]).catch(() => undefined)
+          throw error
+        },
+      )
+    while ((await attempt()) !== 'OK') {
       await new Promise((resolve) => setTimeout(resolve, 10))
+      options?.signal?.throwIfAborted()
+    }
+    // An attempt in flight at the abort can still take the lock, which then goes back at once, so a
+    // waiter that gave up runs no fn and holds no lock.
+    if (options?.signal?.aborted) {
+      await send(['EVAL', release, '1', name, token]).catch(() => undefined)
+      options.signal.throwIfAborted()
+    }
     // A hold that runs longer than the lease, such as a slow refresh, renews it, so no other replica
     // takes the lock and sends the same refresh token. A crashed holder renews nothing, so its lock
     // expires within `lease`. Each renewal caps the lease at the deadline of the hold, also if a
@@ -121,6 +146,9 @@ export function create(client: create.Client): Store.Store {
           },
         },
       }),
+      // The renewals keep no process alive, such as a CLI whose last fill was never signed, so the
+      // process exits once `fn` waits on nothing else, and its lease expires within `lease`.
+      { clock: Clock.unref },
     ).start()
     try {
       return await fn()
@@ -260,6 +288,10 @@ export function create(client: create.Client): Store.Store {
     update,
   }
 }
+
+/** The refusal of an `ioredis` Cluster client for a command whose keys occupy two hash slots. */
+const crossSlot =
+  'All the keys in a pipeline command should belong to the same slot'
 
 /**
  * Milliseconds that a `lock` holds without a renewal, so the lock of a crashed holder expires. A

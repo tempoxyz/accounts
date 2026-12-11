@@ -124,6 +124,8 @@ describe('dpop', () => {
     await database.close()
 
     expect(Dpop.thumbprint(keyOf(plugin)).length).toBe(43)
+    // The store keeps no DPoP key, so the key lasts as long as the process.
+    expect(keyOf(plugin).lifetime).toBe('process')
     expect(queries).toMatchInlineSnapshot(`[]`)
   })
 

@@ -4,6 +4,7 @@
  * sign-in requests, which the node registers at its first transfer.
  * @module
  */
+import * as TestPlaywright from 'accounts/test/playwright'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -250,7 +251,11 @@ test.describe('dialog', () => {
 
     await test.step('signs in in the frame, and holds the verification of the code', async () => {
       await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      // The test holds the verification's response, which `Playwright.signIn` awaits.
+      await TestPlaywright.signIn(await Playwright.dialog(page), {
+        code,
+        email,
+      })
       await verifying
       await capture('verifying')
     })
@@ -297,7 +302,8 @@ test.describe('dialog', () => {
   }) => {
     await page.goto(url)
     // The frame posts the token response of the code that Tempo ID redeemed, with the request's
-    // `state`. Another `state` reads as a forged result, which the page refuses.
+    // `state`. Another `state` reads as a forged result, which the page refuses. A new user's
+    // passkey account posts the response of its creation.
     await page.route(`${TempoId.url}/v1/auth/code/verify`, async (route) => {
       const response = await route.fetch()
       const body = (await response.json()) as {
@@ -306,6 +312,17 @@ test.describe('dialog', () => {
       if (body.result?.web_message) body.result.web_message.state = 'forged'
       await route.fulfill({ json: body, response })
     })
+    await page.route(
+      `${TempoId.url}/v1/account/passkey/verify`,
+      async (route) => {
+        const response = await route.fetch()
+        const body = (await response.json()) as {
+          web_message?: { state?: string }
+        }
+        if (body.web_message) body.web_message.state = 'forged'
+        await route.fulfill({ json: body, response })
+      },
+    )
     let release = () => {}
     const held = new Promise<void>((resolve) => {
       release = resolve
@@ -392,12 +409,6 @@ test.describe('dialog', () => {
     page,
   }) => {
     const message = 'Sign in to the web test app'
-    const key = await Web.enter_dialog(page, {
-      capture,
-      code,
-      email,
-      fund: false,
-    })
     await page.goto(
       Web.url({
         instanceResource: Apps.mcp.resource,
@@ -405,6 +416,18 @@ test.describe('dialog', () => {
         path: Apps.web.paths.dialog,
       }),
     )
+    const key =
+      await test.step('signs in through the popup for the resource', async () => {
+        const window = await Playwright.popup(page, {
+          open: () => Playwright.start(page, { name: 'Sign in' }),
+        })
+        await window.waitForURL(`${TempoId.url}/**`)
+        await Playwright.signIn(window, { code, email })
+        const session = await Playwright.outcome(page, { name: 'Sign in' })
+        expect(session.state).toBe('fulfilled')
+        await capture('signed in')
+        return session.value.key as Web.Key
+      })
     await expect(page.locator('#status')).toHaveText('signedIn')
 
     await test.step('signs the message in the frame, since the signature keeps no token', async () => {
@@ -862,6 +885,47 @@ test.describe('dialog', () => {
     errors.splice(0)
   })
 
+  test('replaces a preloaded frame that failed to load, and signs in in the dialog', async ({
+    capture,
+    code,
+    email,
+    errors,
+    page,
+  }) => {
+    // The preload's page fails, as at a 503 of a proxy while the page loads. Later loads pass.
+    let loads = 0
+    await page.route(`${TempoId.url}/embed**`, (route) =>
+      loads++ === 0
+        ? route.fulfill({ body: 'Service unavailable', status: 503 })
+        : route.fallback(),
+    )
+    await page.goto(url)
+
+    await test.step('holds no frame once the preload fails', async () => {
+      await expect.poll(() => loads).toBe(1)
+      await expect(Playwright.frame(page)).toHaveCount(0)
+      await capture('failed preload')
+    })
+
+    await test.step('loads a new frame at the click, and offers no popup', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await expect(Playwright.frame(page)).toHaveCount(1)
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+
+      expect(await Playwright.outcome(page, { name: 'Sign in' })).toMatchObject(
+        {
+          state: 'fulfilled',
+          value: { email },
+        },
+      )
+      expect(loads).toBe(2)
+      await capture('signed in')
+    })
+
+    // The browser logs the load that the test refused.
+    expect(errors.splice(0)).toEqual([Web.consoleErrors[503]])
+  })
+
   test('rejects a sign-in in a browser without a connection at once, and offers no popup', async ({
     capture,
     context,
@@ -946,6 +1010,54 @@ test.describe('dialog', () => {
     await context.setOffline(false)
     // The browser logs the load of the dialog's code that failed offline.
     errors.splice(0)
+  })
+
+  test('loads no default dialog chunk while mount reauthorization restores a session, and preloads after sign-out', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await page.goto(Web.url({ default: '1', path: Apps.web.paths.dialog }))
+
+    await test.step('signs in on the default dialog', async () => {
+      await Playwright.start(page, { name: 'Sign in' })
+      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      expect(
+        (await Playwright.outcome(page, { name: 'Sign in' })).value,
+      ).toMatchObject({ email })
+      await capture('signed in')
+    })
+
+    const chunks: string[] = []
+    page.on('request', (request) => {
+      if (/\/DefaultDialogLoader(?:-[^/]+)?\.js(?:$|\?)/.test(request.url()))
+        chunks.push(request.url())
+    })
+
+    await test.step('restores the session at mount on an empty memory store without loading the default dialog chunk', async () => {
+      await page.goto(`${url}?default=1&reauthorize=1&store=memory`)
+      await expect(page.locator('#status')).toHaveText('signedIn')
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            if (typeof requestIdleCallback === 'function')
+              requestIdleCallback(() => resolve(), { timeout: 1_500 })
+            else setTimeout(resolve, 0)
+          }),
+      )
+      expect(chunks).toEqual([])
+      await expect(Playwright.frame(page)).toHaveCount(0)
+      await capture('restored without default dialog')
+    })
+
+    await test.step('loads the default dialog and preloads the frame after sign-out', async () => {
+      await Playwright.start(page, { name: 'Sign out' })
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await expect(Playwright.frame(page)).toHaveCount(1)
+      expect(chunks).toHaveLength(1)
+      await capture('preloaded after sign-out')
+    })
   })
 
   test('pushes the request of a sign-in with `par`, and signs in in a popup', async ({

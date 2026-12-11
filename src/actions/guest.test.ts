@@ -473,6 +473,10 @@ describe('Actions.guest.session on each store preset', () => {
         calls.push(`set ${key}`)
         await memory.setItem(key, value, options)
       },
+      async update(key, fn) {
+        calls.push(`update ${key}`)
+        return await memory.update!(key, fn)
+      },
     })
 
     await Guest.session(config(store))
@@ -480,9 +484,8 @@ describe('Actions.guest.session on each store preset', () => {
     expect(calls).toMatchInlineSnapshot(`
       [
         "get tempo-id:guest:["http://127.0.0.1:9","cli:guest-example"]",
-        "set tempo-id:guest:["http://127.0.0.1:9","cli:guest-example"]",
-        "get tempo-id:guest:["http://127.0.0.1:9","cli:guest-example"]:revision",
-        "set tempo-id:guest:["http://127.0.0.1:9","cli:guest-example"]:revision",
+        "update tempo-id:guest:["http://127.0.0.1:9","cli:guest-example"]",
+        "update tempo-id:guest:["http://127.0.0.1:9","cli:guest-example"]:revision",
       ]
     `)
   })

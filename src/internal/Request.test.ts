@@ -2,9 +2,9 @@
  * Tests the request builders: the registered resources that a request names, the authorization URL
  * that holds them, the key authorization of an access key that another party holds, the chain that
  * a challenge without an access key names, and the refusal of an access key expiry that has passed,
- * is fractional, or holds milliseconds, a negative limit, a fractional or negative period, a duration
+ * is fractional, holds milliseconds, or is a duration that ends after the year 33658, a negative limit, a fractional or negative period, a duration
  * period above the safe integers, two limits on one token, two scopes of one call, a zero or repeated
- * recipient, and empty limits or scopes.
+ * recipient, a scope on a listed token without its limit, and empty limits or scopes.
  * @module
  */
 import { Base64 } from 'ox'
@@ -221,6 +221,7 @@ describe('authorizeUrl', () => {
         "clientId",
         "issuer",
         "redirectUri",
+        "silent",
         "state",
         "verifier",
       ]
@@ -296,6 +297,92 @@ describe('authorizeUrl', () => {
       }
     `)
   })
+  test('throws scope_without_limit, and builds no request, for a scope on a listed token that the limits leave out', async () => {
+    const auth = Accounts.from({ chain: 42431, clientId: 'client_1' })
+    const pathUsd = '0x20c0000000000000000000000000000000000000'
+    const contract = '0x2222222222222222222222222222222222222222'
+
+    const error = await Request.authorizeUrl(auth, {
+      accessKey: {
+        expiry: '1d',
+        limits: [{ limit: '100', token: 'ousd' }],
+        scopes: [
+          { address: contract, selector: '0xa9059cbb' },
+          { address: pathUsd, selector: '0xa9059cbb' },
+        ],
+      },
+      redirectUri: 'https://app.example/callback',
+    }).catch((error: unknown) => error)
+
+    expect({
+      field: (error as Accounts.RequestError).field,
+      message: (error as Accounts.RequestError).message,
+      reason: (error as Accounts.RequestError).reason,
+      status: (error as Accounts.RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "field": "accessKey.scopes.1.address",
+        "message": "Scope on 0x20c0000000000000000000000000000000000000 has no limit. Add a limit for it, or remove the scope.",
+        "reason": "scope_without_limit",
+        "status": 0,
+      }
+    `)
+
+    // An access key on another chain than the instance's checks that chain's listing: alphaUSD is
+    // listed on testnet, not on mainnet.
+    const other = await Request.authorizeUrl(
+      Accounts.from({ chain: 4217, clientId: 'client_1' }),
+      {
+        accessKey: {
+          chainId: 42431,
+          expiry: '1d',
+          limits: [{ limit: '100', token: 'ousd' }],
+          scopes: [
+            {
+              address: '0x20c0000000000000000000000000000000000001',
+              selector: '0xa9059cbb',
+            },
+          ],
+        },
+        redirectUri: 'https://app.example/callback',
+      },
+    ).catch((error: unknown) => error)
+
+    expect((other as Accounts.RequestError).reason).toMatchInlineSnapshot(
+      `"scope_without_limit"`,
+    )
+
+    // A scope on an unlisted contract, or on a listed token without any limits, is Tempo ID's to
+    // check, so the request builds.
+    const urls = await Promise.all(
+      (
+        [
+          {
+            expiry: '1d',
+            limits: [{ limit: '100', token: 'ousd' }],
+            scopes: [{ address: contract, selector: '0xa9059cbb' }],
+          },
+          {
+            expiry: '1d',
+            scopes: [{ address: pathUsd, selector: '0xa9059cbb' }],
+          },
+        ] satisfies Permissions.Permissions[]
+      ).map((accessKey) =>
+        Request.authorizeUrl(auth, {
+          accessKey,
+          redirectUri: 'https://app.example/callback',
+        }).then((url) => typeof url),
+      ),
+    )
+
+    expect(urls).toMatchInlineSnapshot(`
+      [
+        "object",
+        "object",
+      ]
+    `)
+  })
+
   test('throws duplicate_scope and invalid_recipients, and builds no request, for a repeated scope, a scope of any call beside another on a token, a zero or repeated spender, and a repeated recipient', async () => {
     const auth = Accounts.from({ chain: 42431, clientId: 'client_1' })
     const ousd = '0x20c0000000000000000000006a37da5c996874be'
@@ -712,6 +799,50 @@ describe('permissions', () => {
         "reason": "invalid_expiry",
         "status": 0,
       }
+    `)
+  })
+
+  test('throws `invalid_expiry` naming the duration, cut to 20 characters, for a duration expiry that ends after the year 33658', () => {
+    const messages = (
+      [
+        '99999999w',
+        '9999999999999w',
+        `${'9'.repeat(100)}w`,
+      ] as Permissions.Duration[]
+    ).map((expiry) => {
+      try {
+        Request.permissions(
+          { chainId: 42431 },
+          {
+            accessKey: {
+              expiry,
+              limits: [{ limit: '100', token: 'ousd' }],
+            },
+          },
+        )
+      } catch (error) {
+        return {
+          message: (error as Error).message.split('\n')[0],
+          reason: (error as Accounts.RequestError).reason,
+        }
+      }
+    })
+
+    expect(messages).toMatchInlineSnapshot(`
+      [
+        {
+          "message": "Invalid \`expiry\`: the duration "99999999w" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.",
+          "reason": "invalid_expiry",
+        },
+        {
+          "message": "Invalid \`expiry\`: the duration "9999999999999w" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.",
+          "reason": "invalid_expiry",
+        },
+        {
+          "message": "Invalid \`expiry\`: the duration "9999999999999999999…" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.",
+          "reason": "invalid_expiry",
+        },
+      ]
     `)
   })
 

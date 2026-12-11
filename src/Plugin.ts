@@ -55,7 +55,9 @@ export type Plugin<
           | undefined
         /**
          * Runs after `signOut`, in the order of `plugins`. In a browser, it also runs after another
-         * tab's sign-out empties this instance's session.
+         * tab's sign-out empties this instance's session. Another instance's sign-out on the same
+         * store in the same process also runs it where a `device.signIn` is in progress, also where
+         * this instance holds no session.
          */
         afterSignOut?: ((context: Context) => Promise<void> | void) | undefined
         /**
@@ -201,6 +203,11 @@ export type Context = {
      * call reads again.
      */
     load: () => Promise<void>
+    /**
+     * Reads the chain ID that a new instance on the same store selects: the stored selection, else
+     * the configured chain. It selects nothing. Rejects when the read fails.
+     */
+    stored: () => Promise<number>
     /** Calls `listener` at each change of the chain. Returns the function that unsubscribes. */
     subscribe: (
       listener: (chainId: number, previous: number) => void,
@@ -240,8 +247,10 @@ export type Context = {
     change: (options?: ChangeOptions) => Change
     /**
      * Revokes the refresh token of `session`, which no change saved, such as a renewal that a retry
-     * discards, beside the caller. It ends no Tempo ID session. A revocation without an answer
-     * enters the store's unanswered entry, so the next sign-out sends it again.
+     * discards, beside the caller. It ends no Tempo ID session. It waits for a sign-out with
+     * `everywhere` of the instance, and sends nothing during another instance's logout, or after a
+     * logout since the call, which ends the token. A revocation without an answer enters the
+     * store's unanswered entry, so the next sign-out sends it again.
      */
     discard: (session: Session.Any) => void
     /**
@@ -251,6 +260,13 @@ export type Context = {
      * requests in flight.
      */
     ended: () => Promise<boolean>
+    /**
+     * Resolves once every sign-out that runs now empties the session, or settles without emptying
+     * it, with whether one had not emptied it yet. It waits for no revocation or logout, so a
+     * sign-in that started before the session emptied learns from `change.overtaken()` whether the
+     * sign-out overtook it. Resolves at once with `false` without one. Never rejects.
+     */
+    emptied: () => Promise<boolean>
     /** Returns the session, without reading the store. */
     get: () => Session.Any | undefined
     /**
@@ -266,14 +282,56 @@ export type Context = {
       locked?: boolean | undefined
     }) => Promise<Session.Any | undefined>
     /**
+     * The key of the saved session in the instance's `store`. It names the deployment, the app, the
+     * configured chain, and the configured resource set, so a plugin's record of the session takes
+     * it as the prefix of its own key.
+     */
+    name: string
+    /**
+     * Resolves once every `session.get` and `authorize` call that runs now settles, with whether
+     * one ran. A call that starts before the last one settles also counts. Resolves at once with
+     * `false` without one. Never rejects.
+     */
+    reads: () => Promise<boolean>
+    /**
+     * Refreshes the session's tokens after Tempo ID refused its live access token, and returns the
+     * session. The call joins a refresh in progress in the instance, which then sends no second
+     * request, and `session.accessToken` joins this one. If a joined refresh resolves while the
+     * session still holds `refreshToken`, the call starts a fresh refresh for `refreshToken`.
+     * Rejects as `session.refresh` does.
+     */
+    refresh: (options: {
+      /**
+       * Runs under the lock right before the refresh's own tokens set the session, with the
+       * committed session, so subscribers observe any synchronous effect it performs. Any returned
+       * promise is awaited beside the commit's store writes. A joined refresh, a refresh that
+       * returns stored tokens without a request, or a refresh that another change overtakes runs none.
+       */
+      after?: ((session: Session.Any) => Promise<void> | void) | undefined
+      /**
+       * Runs under the lock once the refresh sends a request, before the request. A rejection sends
+       * no request, and the call rejects with it. A joined refresh runs none.
+       */
+      before?: (() => Promise<void>) | undefined
+      /**
+       * The refresh token that the refresh sends. If the session holds another one at the lock, such
+       * as another user's, the call sends no request, and returns the session.
+       */
+      refreshToken: string
+    }) => Promise<Session.Any | undefined>
+    /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
      * adoption in place of no session, or another user's, runs the plugins' `afterSignIn` hooks,
      * for a caller that commits no session after it. Defaults to `false`.
      */
     reload: (options?: {
-      /** Whether an adoption runs the plugins' `afterSignIn` hooks. Defaults to `false`. */
-      hooks?: boolean | undefined
+      /**
+       * Whether an adoption runs the plugins' `afterSignIn` hooks, or a function that decides it from the
+       * adopted session, for a caller that commits a session after some adoptions only. Defaults
+       * to `false`.
+       */
+      hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       /**
        * The store's refresh token rotations, as `rotations` reads them beside the reload. If they
        * show the adopted session as the successor of the dropped refresh token, the adoption
@@ -288,11 +346,25 @@ export type Context = {
      */
     renewing: () => Session.Any | undefined
     /**
+     * Reads the session that the store holds, without setting it. Unlike `reload`, it returns a copy
+     * of the instance's tokens too, such as one that another instance on the store saved with the
+     * Tempo Account that its read returned. Resolves `undefined` without a stored session, and for
+     * a record that the library cannot decode. Rejects only when the store's read fails.
+     */
+    stored: () => Promise<Session.Any | undefined>
+    /**
      * Reads the store's refresh token rotations, which a change with `sent` takes as its
      * `rotations`, so the read runs beside the read of the token. Resolves `undefined` when the
      * read fails. Never rejects.
      */
-    rotations: () => Promise<readonly Rotation[] | undefined>
+    rotations: (options?: {
+      /**
+       * Whether the read lands in a conditional write of the list that it read, so it returns the
+       * list that the latest write left. Resolves `undefined` for a store without `update`.
+       * Defaults to `false`.
+       */
+      latest?: boolean | undefined
+    }) => Promise<readonly Rotation[] | undefined>
     /**
      * Resolves once every authorization that runs now, through `authorize`, settles, with whether one
      * ran. Resolves at once with `false` without one. Never rejects.
@@ -313,6 +385,11 @@ export type Context = {
      * reads its saved session, and while a sign-in runs.
      */
     status: Status
+    /**
+     * Deletes the stored signed-out mark, as a sign-in does, for a sign-in that leaves the page,
+     * such as `redirect.login`. The instance keeps its own copy until the page leaves. Never rejects.
+     */
+    unmark: () => Promise<void>
   }
 }
 

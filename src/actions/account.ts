@@ -1,18 +1,15 @@
 /**
  * Reads the signed-in user's Tempo Account for the app, upgrades a wallet.tempo passkey's account
- * from the app's page, signs messages as the account with the user's cloud wallet, and revokes or
- * changes the account's access keys with it, or on Tempo ID's approval pages in a redirect, a frame
- * in a dialog, or a popup.
+ * from the app's page, and revokes or changes the account's access keys on Tempo ID's approval
+ * pages in a redirect, a frame in a dialog, or a popup.
  * @module
  */
 import { Address, Base64, Bytes, Hex } from 'ox'
-import { Authentication, type Types } from 'ox/webauthn'
+import type { Authentication, Types } from 'ox/webauthn'
 import {
   formatTransactionReceipt,
   type RpcTransactionReceipt,
   type TransactionReceipt,
-  type TypedData,
-  type TypedDataDefinition,
 } from 'viem'
 import {
   type ActorRefFrom,
@@ -31,11 +28,13 @@ import {
   SupersededError,
 } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Callback from '../internal/Callback.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
-import * as Payment from '../internal/Payment.js'
+import * as Payment from '../internal/PaymentFields.js'
 import * as Popup from '../internal/Popup.js'
+import * as PopupWindow from '../internal/PopupWindow.js'
 import type * as Sheet from '../internal/Sheet.js'
 import type { Permissions } from '../Permissions.js'
 import type * as Session from '../Session.js'
@@ -93,6 +92,8 @@ export class PageRequiredError extends Error {
           return 'No browser window: the approval page opens in a frame or a popup only from a page. Open it through a redirect instead.'
         if (options.sender === false)
           return "No browser window, and no plugin sends payments: the payment page opens only from a page. Outside a page, add the `viem` plugin, so the session's access key sends the payment."
+        if (options.scopes === false)
+          return "No browser window: the payment page opens only from a page. Outside a page, the session's access key makes only the calls that its scopes allow, so this payment needs a sign-in for an access key whose scopes allow it."
         return "No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, within its limits and before its expiry, so a payment above them needs a sign-in for an access key that holds it."
       })(),
       options.cause === undefined ? undefined : { cause: options.cause },
@@ -112,6 +113,12 @@ export declare namespace PageRequiredError {
      * for an access key that holds the payment. Defaults to `false`.
      */
     payment?: boolean | undefined
+    /**
+     * Whether the access key's scopes allow the payment's call. If they do not, such as for a
+     * transfer without a memo of an access key that sends only with a memo, the message of the
+     * payment page names the scopes. Defaults to `true`.
+     */
+    scopes?: boolean | undefined
     /**
      * Whether a plugin of the instance sends a payment with the session's access key. Without one,
      * the message of the payment page names that plugin as the fix, since no sign-in sends the
@@ -153,7 +160,7 @@ const payDialog = {
  * @example
  * ```ts
  * const connection = await Actions.account.connection(auth, { accessToken })
- * // { accessKeys: [{ address: '0x…', holder: { kind: 'api', name: 'Example API', … }, … }], app: { … } }
+ * // { accessKeys: [{ address: '0x…', device: null, holder: { kind: 'api', name: 'Example API', … }, … }], app: { … } }
  * ```
  */
 export async function connection(
@@ -232,10 +239,9 @@ export async function connections(
 
 /**
  * Ends the connection of the app and the user of `accessToken`, at `POST /v1/connection/disconnect`.
- * Tempo ID removes the user's consent and every token of the app, then revokes each live access key
- * of the connection on its chain with the account's cloud wallet, the app's own and those that APIs
- * hold for it. Returns the revoked access keys, and in `remaining` those that it could not revoke,
- * such as the access keys of an account that only a passkey owns.
+ * Tempo ID removes the user's consent and every token of the app. It revokes no access key on the
+ * chain, so it returns each live access key of the connection in `remaining`, the app's own and
+ * those that APIs hold for it. The account's passkey revokes them on Tempo ID's connections page.
  *
  * @throws {Accounts.RequestError} With `server_error` and status 0, when the disconnection
  *   receives no response, such as offline. `cause` holds the platform's error. Disconnect again.
@@ -266,7 +272,7 @@ export async function disconnect(
       json: { client_id: auth.clientId },
     }),
   )
-  return { remaining: body.remaining ?? [], revoked: body.revoked }
+  return { remaining: body.remaining ?? [] }
 }
 
 export declare namespace disconnect {
@@ -277,9 +283,9 @@ export declare namespace disconnect {
 
   type ReturnType = {
     /**
-     * The connection's live access keys that the disconnection could not revoke, such as those of an
-     * account that only a passkey owns, which the user revokes on Tempo ID's connections page. The
-     * grant ends either way. Empty from a Tempo ID that reports none.
+     * The connection's live access keys, which stay valid on the chain until the user revokes them
+     * on Tempo ID's connections page. The grant ends either way. Empty from a Tempo ID that reports
+     * none.
      */
     remaining: readonly {
       /** The access key's address. */
@@ -287,23 +293,14 @@ export declare namespace disconnect {
       /** Why no transaction revoked it. */
       reason:
         | 'foreign_account'
-        | 'insufficient_balance'
         | 'unknown_key'
         | 'upstream_unavailable'
         | 'webauthn_required'
     }[]
-    /** The access keys that the disconnection revoked. */
-    revoked: readonly {
-      /** The access key's address. */
-      address: `0x${string}`
-      /** The revoking transaction's hash, or `null` for an access key revoked already. */
-      transaction: `0x${string}` | null
-    }[]
   }
 
   /** The response body, whose `remaining` an earlier Tempo ID leaves out. */
-  type Response = Omit<ReturnType, 'remaining'> &
-    Partial<Pick<ReturnType, 'remaining'>>
+  type Response = Partial<ReturnType>
 }
 
 /**
@@ -325,7 +322,7 @@ export async function disconnectApp(
       json: { app: options.app, client_id: auth.clientId },
     }),
   )
-  return { remaining: body.remaining ?? [], revoked: body.revoked }
+  return { remaining: body.remaining ?? [] }
 }
 
 export declare namespace disconnectApp {
@@ -337,11 +334,9 @@ export declare namespace disconnectApp {
 
 /**
  * Returns the user's Tempo Account for the app as a Viem configurable account (TIP-1107): the
- * selected one, or the oldest in the app's realms. For a user without one, it creates an account that a
- * cloud wallet owns in the first realm, if that realm creates cloud wallets. Only a page with the
- * session cookie creates one. Outside a page, a read with `accessToken` for such a user throws
- * `session_required` before the creation request. With `chain`, the address is the account's on that
- * chain. On a chain with configurable accounts, the account carries its
+ * selected one, or the oldest in the app's realms. The read creates no account, so a user without
+ * one receives `undefined`. A passkey sign-in creates the first account. With `chain`, the address
+ * is the account's on that chain. On a chain with configurable accounts, the account carries its
  * configuration, and a passkey of the user's among its owners signs for it through `getFn`.
  * Elsewhere, the account holds its address alone. A redirect throws `redirect_refused`, since the
  * request does not follow it. React Native's `fetch` follows it.
@@ -371,8 +366,6 @@ export async function get(
     auth.url,
   )
   const listed = await Api.json<{
-    creatable?: boolean | undefined
-    id: string
     tempo: readonly Api.TempoAccountResponse[]
   }>(
     await offline.fetch!(url, {
@@ -390,44 +383,9 @@ export async function get(
         : {}),
     }),
   )
-  const tempo = await (async () => {
-    if (listed.tempo.length > 0) return listed.tempo
-    // A realm that creates no account, such as `default`, needs no creation request.
-    if (listed.creatable === false) return []
-    // The creation reads only a page's session cookie. Outside a page, such as in React Native or
-    // a CLI, no cookie reaches Tempo ID, so the creation is refused before its round trip.
-    if (options.accessToken !== undefined && Api.page() === undefined)
-      throw new RequestError({
-        code: 'login_required',
-        message:
-          'The user holds no account, and only a page with the session cookie creates one. Sign in with an access key, which creates the account.',
-        reason: 'session_required',
-        status: 0,
-      })
-    // Creation is a JSON write, which a page on another site cannot send.
-    const created = await Api.json<{
-      id: string
-      tempo: readonly Api.TempoAccountResponse[]
-    }>(
-      await offline.fetch!(new URL('/v1/account', auth.url), {
-        body: JSON.stringify({
-          ...(chain !== undefined ? { chain } : {}),
-          client_id: auth.clientId,
-        }),
-        credentials: 'include',
-        headers: { 'content-type': 'application/json' },
-        method: 'POST',
-        // A redirect would send the session cookie's request to another origin.
-        redirect: 'manual',
-      }),
-    )
-    // The creation reads the session cookie, whose user can differ from the token's.
-    if (created.id !== listed.id) return []
-    return created.tempo
-  })()
-  const [account] = tempo
+  const [account] = listed.tempo
   if (!account) return undefined
-  return Api.tempoAccount(account, { getFn: options.getFn })
+  return ApiAccount.tempoAccount(account, { getFn: options.getFn })
 }
 
 export declare namespace get {
@@ -436,11 +394,7 @@ export declare namespace get {
      * The app's access token, from a sign-in or refresh, which authenticates the read in place of
      * the session cookie, such as in a frame on another site, whose requests carry no cookie. With
      * it, the read sends the token as a Bearer token, or as a DPoP token with a proof from the
-     * instance's `dpop` key. A user without an account still needs the session cookie, which the
-     * creation of the first account reads. If that cookie names another user, the action returns
-     * `undefined`.
-     * Outside a page, no cookie reaches Tempo ID, so the action throws `session_required` with
-     * status 0, and sends no creation request.
+     * instance's `dpop` key.
      */
     accessToken?: string | undefined
     /**
@@ -453,7 +407,7 @@ export declare namespace get {
      * Runs the ceremony of a passkey owner when the account signs, in place of
      * `navigator.credentials.get`.
      */
-    getFn?: Api.tempoAccount.Options['getFn']
+    getFn?: ApiAccount.tempoAccount.Options['getFn']
   }
 
   /** The account, or `undefined` when the user has none in the app's realms. */
@@ -523,81 +477,93 @@ export async function pay<const options extends pay.Options>(
   auth: Config,
   options: options,
 ): Promise<pay.ReturnType<options>> {
-  const { account, attempt, challenge, note, to, token } = options
-  const amount = Payment.amount(options.amount)
-  Payment.to(to)
-  // Text goes on the chain as its UTF-8 bytes, and hex as its own bytes.
-  const memo =
-    options.memo === undefined ? undefined : Payment.memo(options.memo)
-  // A dialog needs a page, which also holds the default redirect URI. Without one, only the attempt
-  // can send the payment.
-  if (typeof document === 'undefined') {
-    const sent = await attempt
-    if (sent) return sent as pay.ReturnType<options>
-    throw new PageRequiredError({ payment: true })
-  }
-  const redirectUri = approvalRedirectUri(auth, options)
-  const chainId = options.chainId ?? auth.chainId
-  // A function's message arrives while the dialog or the popup opens, so the user waits for the
-  // slower of the two only. Its signal aborts once the call ends.
-  const ending = new AbortController()
-  const issued =
-    typeof challenge === 'function' ? challenge(ending.signal) : undefined
-  // A page that fails first leaves the function's rejection unread.
-  issued?.catch(() => {})
-
-  const url = await approve(auth, {
-    ...payDialog,
-    challenge: issued,
-    hold: attempt,
-    mode: options.mode ?? 'iframe',
-    noun: 'payment',
-    path: '/pay',
-    query: payQuery(auth, {
-      account,
-      amount,
-      chainId,
-      challenge: typeof challenge === 'string' ? challenge : undefined,
-      memo,
-      note,
-      redirectUri,
-      to,
-      token,
-    }),
-    signal: options.signal,
-  })
-    .catch(async (error: unknown) => {
-      // The attempt can still send the payment after the page ends, such as at a close of the dialog.
+  const reserved = PopupWindow.take(options)
+  let handed = false
+  try {
+    const { account, attempt, challenge, note, to, token } = options
+    const amount = Payment.amount(options.amount)
+    Payment.to(to)
+    // Text goes on the chain as its UTF-8 bytes, and hex as its own bytes.
+    const memo =
+      options.memo === undefined ? undefined : Payment.memo(options.memo)
+    // A dialog needs a page, which also holds the default redirect URI. Without one, only the attempt
+    // can send the payment.
+    if (typeof document === 'undefined') {
       const sent = await attempt
-      if (sent) return sent
-      throw error
+      if (sent) return sent as pay.ReturnType<options>
+      throw new PageRequiredError({ payment: true })
+    }
+    const redirectUri = approvalRedirectUri(auth, options)
+    const chainId = options.chainId ?? auth.chainId
+    // A function's message arrives while the dialog or the popup opens, so the user waits for the
+    // slower of the two only. Its signal aborts once the call ends.
+    const ending = new AbortController()
+    const issued =
+      typeof challenge === 'function' ? challenge(ending.signal) : undefined
+    // A page that fails first leaves the function's rejection unread.
+    issued?.catch(() => {})
+
+    handed = true
+    const url = await approve(auth, {
+      ...payDialog,
+      challenge: issued,
+      hold: attempt,
+      mode: options.mode ?? 'iframe',
+      noun: 'payment',
+      path: '/pay',
+      query: payQuery(auth, {
+        account,
+        amount,
+        chainId,
+        challenge: typeof challenge === 'string' ? challenge : undefined,
+        memo,
+        note,
+        redirectUri,
+        to,
+        token,
+      }),
+      reserved,
+      signal: options.signal,
     })
-    .finally(() => ending.abort())
-  if (!(url instanceof URL)) return url as pay.ReturnType<options>
-  const transaction = transactionOf(url, { redirectUri })
-  if (!transaction) throw transactionOf.missing()
-  const address = (() => {
-    const value = Callback.parameter(url, { name: 'account', redirectUri })
-    if (value !== undefined && Address.validate(value, { strict: false }))
-      return Address.checksum(value)
-    // An earlier page returns no account for a request that names one.
-    if (value === undefined && account !== undefined) return account
-    throw missing('account')
-  })()
-  if (challenge === undefined)
-    return { address, transaction } as pay.ReturnType<options>
-  const challengeSignature = Callback.parameter(url, {
-    name: 'challenge_signature',
-    redirectUri,
-  })
-  if (!challengeSignature || !Hex.validate(challengeSignature)) {
-    // The transfer landed, so the payment of a function's message returns without the signature,
-    // such as from an earlier page that takes no message after it loads.
-    if (typeof challenge === 'function')
+      .catch(async (error: unknown) => {
+        // The attempt can still send the payment after the page ends, such as at a close of the dialog.
+        const sent = await attempt
+        if (sent) return sent
+        throw error
+      })
+      .finally(() => ending.abort())
+    if (!(url instanceof URL)) return url as pay.ReturnType<options>
+    const transaction = transactionOf(url, { redirectUri })
+    if (!transaction) throw transactionOf.missing()
+    const address = (() => {
+      const value = Callback.parameter(url, { name: 'account', redirectUri })
+      if (value !== undefined && Address.validate(value, { strict: false }))
+        return Address.checksum(value)
+      // An earlier page returns no account for a request that names one.
+      if (value === undefined && account !== undefined) return account
+      throw missing('account')
+    })()
+    if (challenge === undefined)
       return { address, transaction } as pay.ReturnType<options>
-    throw missing('challenge_signature')
+    const challengeSignature = Callback.parameter(url, {
+      name: 'challenge_signature',
+      redirectUri,
+    })
+    if (!challengeSignature || !Hex.validate(challengeSignature)) {
+      // The transfer landed, so the payment of a function's message returns without the signature,
+      // such as from an earlier page that takes no message after it loads.
+      if (typeof challenge === 'function')
+        return { address, transaction } as pay.ReturnType<options>
+      throw missing('challenge_signature')
+    }
+    return {
+      address,
+      challengeSignature,
+      transaction,
+    } as pay.ReturnType<options>
+  } finally {
+    if (!handed) reserved?.popup.close()
   }
-  return { address, challengeSignature, transaction } as pay.ReturnType<options>
 }
 
 export declare namespace pay {
@@ -765,7 +731,9 @@ export async function pay_preload(
   payPreloads.set(auth, entry)
   entry.ready = (async () => {
     // A chunk that fails to load leaves no frame, and `pay` loads its own.
-    const Sheet = await import('../internal/Sheet.js').catch(() => undefined)
+    const Sheet = await import('../internal/SheetLoader.js').catch(
+      () => undefined,
+    )
     // A script that runs before the body parses, such as one in the head, loads once it parses.
     if (!document.body)
       await new Promise((resolve) =>
@@ -929,103 +897,115 @@ export async function pay_guest(
   auth: Config,
   options: pay_guest.Options,
 ): Promise<pay_guest.ReturnType> {
-  const { note, to, token } = options
-  const amount = Payment.amount(options.amount)
-  Payment.to(to)
-  const memo =
-    options.memo === undefined ? undefined : Payment.memo(options.memo)
-  if (typeof document === 'undefined')
-    throw new PageRequiredError({ payment: true })
-  const redirectUri = approvalRedirectUri(auth, options)
-  const chainId = options.chainId ?? auth.chainId
-  // The guest module loads at the first guest payment, and signs from the store, with no request.
-  const loading = import('./guest.js')
-  loading.catch(() => {})
-  // The checkout ID names this payment. Each guest request of the payment, also a renewal, signs the
-  // same one, so Tempo ID keeps one record for it, and another payment never shares that record.
-  // `Bytes.random` needs only `crypto.getRandomValues`, which React Native polyfills, and the
-  // URL-safe Base64 holds only letters, digits, `-`, and `_`.
-  const checkout = Base64.fromBytes(Bytes.random(16), { pad: false, url: true })
-  // A guest offer binds the page's selection of Continue as guest to this payment.
-  const state =
-    typeof options.session === 'function'
-      ? Base64.fromBytes(Bytes.random(16), { pad: false, url: true })
-      : undefined
-
-  /**
-   * Returns the guest module, or throws `SignedOutError` once the instance's session no longer holds
-   * the guest session `held`, such as after a sign-out, which keeps the key pair.
-   */
-  const holding = async (held: Session.GuestSession) => {
-    const Guest = await loading
-    if (
-      options.current &&
-      !Guest.active({ current: options.current(), started: held })
-    )
-      throw new SignedOutError()
-    return Guest
-  }
-
-  const url = await approve(auth, {
-    guest: {
-      request: async (held) => {
-        const Guest = await holding(held)
-        const { address, value } = await Guest.request(auth, {
-          chainId,
-          checkout,
-          redirectUri,
-        })
-        // A store that lost the session's key pair holds a new guest account, which pays nothing
-        // for this session.
-        if (!Address.isEqual(address, held.address)) throw new SignedOutError()
-        return value
-      },
-      session: options.session,
-      // The instance's session must hold the guest session before and after the signature.
-      sign: async (transaction, held) =>
-        (await loading).transfer(auth, {
-          amount,
-          chainId,
-          current: options.current,
-          memo,
-          session: held,
-          to,
-          token,
-          transaction,
-        }),
-      state,
-    },
-    label: 'Pay with Tempo',
-    mode: options.mode ?? 'iframe',
-    noun: 'payment',
-    path: '/pay',
-    query: {
-      amount,
-      chain_id: String(chainId),
-      client_id: auth.clientId,
-      ...(state !== undefined ? { guest: 'offer' } : {}),
-      ...(memo !== undefined ? { memo } : {}),
-      ...(note !== undefined ? { note } : {}),
-      redirect_uri: redirectUri,
-      ...(state !== undefined ? { state } : {}),
-      to,
-      token,
-    },
-    signal: options.signal,
-    skeleton: 'payment',
-    text: 'Continue in a Tempo ID window to pay.',
-  })
-  const transaction = transactionOf(url, { redirectUri })
-  if (!transaction) throw transactionOf.missing()
-  const address = machines.payer({
-    account: Callback.parameter(url, { name: 'account', redirectUri }),
-    held:
+  const reserved = PopupWindow.take(options)
+  let handed = false
+  try {
+    const { note, to, token } = options
+    const amount = Payment.amount(options.amount)
+    Payment.to(to)
+    const memo =
+      options.memo === undefined ? undefined : Payment.memo(options.memo)
+    if (typeof document === 'undefined')
+      throw new PageRequiredError({ payment: true })
+    const redirectUri = approvalRedirectUri(auth, options)
+    const chainId = options.chainId ?? auth.chainId
+    // The guest module loads at the first guest payment, and signs from the store, with no request.
+    const loading = import('./guest.js')
+    loading.catch(() => {})
+    // The checkout ID names this payment. Each guest request of the payment, also a renewal, signs the
+    // same one, so Tempo ID keeps one record for it, and another payment never shares that record.
+    // `Bytes.random` needs only `crypto.getRandomValues`, which React Native polyfills, and the
+    // URL-safe Base64 holds only letters, digits, `-`, and `_`.
+    const checkout = Base64.fromBytes(Bytes.random(16), {
+      pad: false,
+      url: true,
+    })
+    // A guest offer binds the page's selection of Continue as guest to this payment.
+    const state =
       typeof options.session === 'function'
-        ? undefined
-        : options.session.address,
-  })
-  if (!address) throw missing('account')
-  return { address, transaction }
+        ? Base64.fromBytes(Bytes.random(16), { pad: false, url: true })
+        : undefined
+
+    /**
+     * Returns the guest module, or throws `SignedOutError` once the instance's session no longer holds
+     * the guest session `held`, such as after a sign-out, which keeps the key pair.
+     */
+    const holding = async (held: Session.GuestSession) => {
+      const Guest = await loading
+      if (
+        options.current &&
+        !Guest.active({ current: options.current(), started: held })
+      )
+        throw new SignedOutError()
+      return Guest
+    }
+
+    handed = true
+    const url = await approve(auth, {
+      guest: {
+        request: async (held) => {
+          const Guest = await holding(held)
+          const { address, value } = await Guest.request(auth, {
+            chainId,
+            checkout,
+            redirectUri,
+          })
+          // A store that lost the session's key pair holds a new guest account, which pays nothing
+          // for this session.
+          if (!Address.isEqual(address, held.address))
+            throw new SignedOutError()
+          return value
+        },
+        session: options.session,
+        // The instance's session must hold the guest session before and after the signature.
+        sign: async (transaction, held) =>
+          (await loading).transfer(auth, {
+            amount,
+            chainId,
+            current: options.current,
+            memo,
+            session: held,
+            to,
+            token,
+            transaction,
+          }),
+        state,
+      },
+      label: 'Pay with Tempo',
+      mode: options.mode ?? 'iframe',
+      noun: 'payment',
+      path: '/pay',
+      query: {
+        amount,
+        chain_id: String(chainId),
+        client_id: auth.clientId,
+        ...(state !== undefined ? { guest: 'offer' } : {}),
+        ...(memo !== undefined ? { memo } : {}),
+        ...(note !== undefined ? { note } : {}),
+        redirect_uri: redirectUri,
+        ...(state !== undefined ? { state } : {}),
+        to,
+        token,
+      },
+      reserved,
+      signal: options.signal,
+      skeleton: 'payment',
+      text: 'Continue in a Tempo ID window to pay.',
+    })
+    const transaction = transactionOf(url, { redirectUri })
+    if (!transaction) throw transactionOf.missing()
+    const address = machines.payer({
+      account: Callback.parameter(url, { name: 'account', redirectUri }),
+      held:
+        typeof options.session === 'function'
+          ? undefined
+          : options.session.address,
+    })
+    if (!address) throw missing('account')
+    return { address, transaction }
+  } finally {
+    if (!handed) reserved?.popup.close()
+  }
 }
 
 export declare namespace pay_guest {
@@ -1050,24 +1030,16 @@ export declare namespace pay_guest {
 }
 
 /**
- * Revokes the access key `accessKey` of the user's Tempo Account `account` on the chain `chainId`,
- * with the user's cloud wallet as the owner. Tempo ID sends the transaction from the account, since
- * the chain refuses keychain changes from an access key, and returns its receipt, or `null` when the
- * chain held the access key revoked already. An access key that the chain has not registered yet
- * registers without limits or calls and revokes in the same transaction, so its key authorization
- * can never register it later. The access key must be one that Tempo ID signed for the user.
+ * Revokes the access key `accessKey` of the user's Tempo Account `account` on the chain `chainId`
+ * on Tempo ID's approval page, where the account's passkey signs. Any app revokes an access key
+ * that Tempo ID signed for the app itself. Tempo ID sends the transaction from the account, since
+ * the chain refuses keychain changes from an access key. An access key that the chain has not
+ * registered yet registers without limits or calls and revokes in the same transaction, so its key
+ * authorization can never register it later.
  *
- * With `accessToken`, any app, first-party or third-party, revokes an access key that Tempo ID signed
- * for the app itself, through `POST /v1/access-keys/revoke`, without an approval or a recent
- * sign-in. Without it, the page of a first-party app with the `tempo-id:sign` scope revokes any of
- * the user's access keys through `POST /v1/account/access-keys/revoke`, with the session cookie,
- * after the user approves the revocation there.
- *
- * With `mode: 'redirect'`, any app revokes its own access key on Tempo ID's approval page, where the
- * account's owner signs, a passkey included. The action then returns the page's `url` to send the
- * browser to. The page returns to `redirectUri` with `state` and `transaction`, the hash of the
- * transaction, or with `error` and `error_description`. An app uses it when `accessToken` throws
- * `webauthn_required`, for an account that only a passkey owns.
+ * With `mode: 'redirect'`, the action returns the page's `url` to send the browser to. The page
+ * returns to `redirectUri` with `state` and `transaction`, the hash of the transaction, or with
+ * `error` and `error_description`.
  *
  * With `mode: 'iframe'` or `mode: 'popup'`, the same approval page opens on the app's page: in a
  * frame in a dialog, the dialog that the sign-in uses, or in a popup window. The action resolves
@@ -1081,39 +1053,27 @@ export declare namespace pay_guest {
  * opens only within one. A page that sends `Cross-Origin-Opener-Policy: same-origin` severs its
  * handle to the popup, so a popup's call stays pending until `signal` aborts.
  *
- * @throws {Accounts.RequestError} When Tempo ID refuses the request, with one of these `reason`
- *   values, which [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes:
- *   - `invalid_token`: With `accessToken`, the token is malformed, expired, or revoked, or belongs
- *     to another app than `clientId`.
- *   - `invalid_dpop_proof`: With a DPoP `accessToken`, the proof is missing, invalid, or replayed.
- *   - `sign_not_permitted`: Without `accessToken`, the page is not the page of a first-party app
- *     with the `tempo-id:sign` scope, or `clientId` names another app.
- *   - `session_required`: Without `accessToken`, the user is not signed in to Tempo ID.
- *   - `unknown_key`: The user holds no live access key at the address on the account and chain,
- *     or, with `accessToken`, none that Tempo ID signed for the app.
+ * @throws {Accounts.RequestError} With `mode: 'iframe'` or `mode: 'popup'`, when the approval page
+ *   refuses the revocation, with one of these `reason` values, which
+ *   [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes. With
+ *   `mode: 'redirect'`, the page returns the same reasons to the redirect URI as
+ *   `error_description`, and a visitor without a session as `error=login_required`.
+ *   - `unknown_key`: The user holds no live access key of the app at the address on the account
+ *     and chain.
  *   - `foreign_account`: The account is not the user's in the realms of the app that `clientId`
  *     names.
- *   - `webauthn_required`: No cloud wallet of the user owns the account on the chain. The
- *     account's passkey revokes the access key, on the approval page or the permissions page.
  *   - `invalid_field`: An address or the chain ID is malformed.
  *   - `insufficient_balance`: The account cannot pay the network fee of the transaction, and no
  *     sponsor pays it. A deposit to the account resolves it.
  *   - `rate_limited`: The user exceeded the limit of account requests. Retry after `Retry-After`
  *     seconds.
- *   - `upstream_unavailable`: The chain or the cloud wallet's provider failed. Retry later.
+ *   - `upstream_unavailable`: The chain failed. Retry later.
  *   - `unexpected`: An unexpected failure. Retry the request.
  * @throws {Accounts.RequestError} With `server_error` and status 0, with `mode: 'iframe'` or
  *   `mode: 'popup'` in a browser without a connection, before any page opens.
  *
  * @example
  * ```ts
- * const receipt = await Actions.account.revokeAccessKey(auth, {
- *   accessKey: session.accessKey.keyAuthorization.keyId,
- *   accessToken: session.tokens.accessToken,
- *   account: session.accessKey.account,
- *   chainId: 31318,
- * })
- *
  * const { url } = await Actions.account.revokeAccessKey(auth, {
  *   accessKey: session.accessKey.keyAuthorization.keyId,
  *   account: session.accessKey.account,
@@ -1132,9 +1092,7 @@ export declare namespace pay_guest {
  * }
  * ```
  */
-export async function revokeAccessKey<
-  const mode extends revokeAccessKey.Mode = 'request',
->(
+export async function revokeAccessKey<const mode extends revokeAccessKey.Mode>(
   auth: Config,
   options: revokeAccessKey.Options<mode>,
 ): Promise<revokeAccessKey.ReturnType<mode>> {
@@ -1142,11 +1100,9 @@ export async function revokeAccessKey<
   // The type parameter follows the caller's `mode`. The union of every mode narrows on it.
   const delivery: revokeAccessKey.Options = options
 
-  if (
-    delivery.mode === 'iframe' ||
-    delivery.mode === 'popup' ||
-    delivery.mode === 'redirect'
-  ) {
+  const reserved = PopupWindow.take(options)
+  let handed = false
+  try {
     // A dialog needs a page, which also holds the default redirect URI.
     if (delivery.mode !== 'redirect' && typeof document === 'undefined')
       throw new PageRequiredError()
@@ -1165,12 +1121,14 @@ export async function revokeAccessKey<
       url.search = new URLSearchParams(query).toString()
       return { url: url.href } as revokeAccessKey.ReturnType<mode>
     }
+    handed = true
     const url = await approve(auth, {
       label: 'Revoke access with Tempo',
       mode: delivery.mode,
       noun: 'revocation',
       path: '/access-keys/revoke',
       query,
+      reserved,
       signal: delivery.signal,
       text: 'Continue in a Tempo ID window to revoke access.',
     })
@@ -1178,34 +1136,9 @@ export async function revokeAccessKey<
     return {
       transaction: transactionOf(url, { redirectUri }) ?? null,
     } as revokeAccessKey.ReturnType<mode>
+  } finally {
+    if (!handed) reserved?.popup.close()
   }
-  const { accessToken } = delivery
-
-  const shared = { account, chainId, client_id: auth.clientId }
-  const response = await (async () => {
-    if (!accessToken)
-      return await Api.post(auth, '/v1/account/access-keys/revoke', {
-        json: { ...shared, target: { address: accessKey, type: 'address' } },
-      })
-    const path = '/v1/access-keys/revoke'
-    // The route's CORS response admits any origin without credentials, which a browser refuses for
-    // a request with credentials, so the access token is the only credential.
-    return await Api.post(auth, path, {
-      credentials: 'omit',
-      headers: await Api.tokenHeaders(auth, {
-        accessToken,
-        method: 'POST',
-        url: new URL(path, auth.url),
-      }),
-      json: { ...shared, address: accessKey },
-    })
-  })()
-  const body = await Api.json<{ receipt?: RpcTransactionReceipt | undefined }>(
-    response,
-  )
-  return (
-    body.receipt ? formatTransactionReceipt(body.receipt) : null
-  ) as revokeAccessKey.ReturnType<mode>
 }
 
 export declare namespace revokeAccessKey {
@@ -1213,11 +1146,10 @@ export declare namespace revokeAccessKey {
   type Dialog = 'iframe' | 'popup'
 
   /**
-   * How the revocation reaches the account's owner: `request` sends it to Tempo ID, which signs
-   * with the user's cloud wallet, `redirect` returns the URL of Tempo ID's approval page, and
-   * `iframe` and `popup` open that page on the app's page.
+   * Where Tempo ID's approval page opens: `redirect` returns the page's URL, and `iframe` and
+   * `popup` open the page on the app's page.
    */
-  type Mode = Dialog | 'redirect' | 'request'
+  type Mode = Dialog | 'redirect'
 
   type Options<mode extends Mode = Mode> = {
     /** The access key's address. */
@@ -1227,12 +1159,10 @@ export declare namespace revokeAccessKey {
     /** The access key's chain ID. */
     chainId: number
     /**
-     * How the revocation reaches the account's owner. `redirect` returns the URL of Tempo ID's
-     * approval page, where the account's owner signs, as an account that only a passkey owns needs.
-     * `iframe` opens that page on the app's page in a frame in a dialog, and `popup` in a popup
-     * window. Defaults to `request`, which opens no page.
+     * Where Tempo ID's approval page opens. `redirect` returns the page's URL. `iframe` opens the
+     * page on the app's page in a frame in a dialog, and `popup` in a popup window.
      */
-    mode?: mode | undefined
+    mode: mode
   } & Modes[mode]
 
   /** The options of each mode, which no other mode takes. */
@@ -1256,17 +1186,6 @@ export declare namespace revokeAccessKey {
       /** An opaque value that the page returns as it is. */
       state?: string | undefined
     }
-    request: {
-      /**
-       * The app's access token, from a sign-in or refresh, which authenticates the revocation of the
-       * app's own access key, for any app. The request sends it as a Bearer token, or as a DPoP token
-       * with a proof from the instance's `dpop` key, and no session cookie. Absent, the request needs
-       * the session cookie and the page of a first-party app with `tempo-id:sign`.
-       */
-      accessToken?: string | undefined
-      /** Sends the revocation to Tempo ID, which opens no page. */
-      mode?: 'request' | undefined
-    }
   }
 
   namespace Modes {
@@ -1283,8 +1202,8 @@ export declare namespace revokeAccessKey {
   }
 
   /**
-   * What the caller's `mode` returns: the receipt of the revoking transaction, the approval page's
-   * URL, or the hash of the transaction that the approval page sent.
+   * What the caller's `mode` returns: the approval page's URL, or the hash of the transaction that
+   * the approval page sent.
    */
   type ReturnType<mode extends Mode = Mode> = Returns[mode]
 
@@ -1296,11 +1215,6 @@ export declare namespace revokeAccessKey {
       /** The approval page's URL, to send the browser to. */
       url: string
     }
-    /**
-     * The receipt of the revoking transaction, which Tempo ID returns with its response, or `null`
-     * when the chain held the access key revoked already.
-     */
-    request: TransactionReceipt | null
   }
 
   namespace Returns {
@@ -1320,9 +1234,8 @@ export declare namespace revokeAccessKey {
  * one transaction, from the page of a first-party app with the `tempo-id:sign` scope, through
  * `POST /v1/account/access-keys/revoke` with the session cookie, after the user approves the
  * revocation there. Without `keyIds`, it revokes every live access key of the account on the chain,
- * at most 100, newest first. A cloud wallet signs on the server. For an account that a passkey owns,
- * the passkey signs once at the page's origin, which the passkey's relying party must cover beside
- * Tempo ID's. An access key that the chain has not registered yet registers without limits or calls
+ * at most 100, newest first. The account's passkey signs once at the page's origin, which the
+ * passkey's relying party must cover beside Tempo ID's. An access key that the chain has not registered yet registers without limits or calls
  * and revokes in the same transaction. Each access key must be one that Tempo ID signed for the user.
  *
  * Returns the transaction's receipt, or `null` when the chain sent no transaction, and each access
@@ -1355,6 +1268,7 @@ export async function revokeAccessKeys(
   >(await Api.post(auth, path, { json }))
   const body = await (async () => {
     if (!('next' in first)) return first
+    const { Authentication } = await import('../internal/WebAuthn.js')
     const deserialized = Authentication.deserializeOptions(first.next.options)
     const assertion = Authentication.serializeResponse(
       await Authentication.sign(
@@ -1406,181 +1320,39 @@ export declare namespace revokeAccessKeys {
 }
 
 /**
- * Signs `message` as the user's Tempo Account `account`, with the user's cloud wallet as the owner.
- * Tempo ID signs the message's EIP-191 hash. On a chain with configurable accounts, it returns the
- * account's serialized signature envelope (TIP-1107), which the signature verifier precompile's
- * `verifyConfigurableAccount` accepts. On a chain that `chain` names without them, the account is
- * the cloud wallet's own address, and it returns the cloud wallet's secp256k1 signature. Call it from the page of a first-party app with
- * the `tempo-id:sign` scope. An account that only a passkey owns throws `webauthn_required`, since
- * its passkey signs in the browser.
- *
- * @example
- * ```ts
- * const signature = await Actions.account.signMessage(auth, {
- *   account: tempoAccount.address,
- *   chain: 'devnet',
- *   message: 'Sign in to app.example.com',
- * })
- * ```
- */
-export async function signMessage(
-  auth: Config,
-  options: signMessage.Options,
-): Promise<`0x${string}`> {
-  const { account, chain, message } = options
-  const body = await Api.json<{ signature: `0x${string}` }>(
-    await Api.post(auth, '/v1/account/sign-message', {
-      json: {
-        account,
-        // An empty name goes to the API, whose schema refuses it, so no default chain signs.
-        ...(chain !== undefined ? { chain } : {}),
-        client_id: auth.clientId,
-        message:
-          typeof message === 'string'
-            ? message
-            : {
-                raw:
-                  typeof message.raw === 'string'
-                    ? message.raw
-                    : Hex.fromBytes(message.raw),
-              },
-      },
-    }),
-  )
-  return body.signature
-}
-
-export declare namespace signMessage {
-  type Options = {
-    /** The address of the user's Tempo Account on `chain`, which the user's cloud wallet owns. */
-    account: `0x${string}`
-    /**
-     * The chain whose configuration of the account signs, by its name in `GET /v1/chains`, such as
-     * `devnet`, or its ID. Defaults to the first chain whose accounts are configurable.
-     */
-    chain?: number | string | undefined
-    /** The message, as UTF-8 text, or as raw bytes or hex. */
-    message:
-      | string
-      | {
-          /** The message's raw bytes. */
-          raw: `0x${string}` | Uint8Array
-        }
-  }
-}
-
-/**
- * Signs `typedData` (EIP-712) as the user's Tempo Account `account`, with the user's cloud wallet as
- * the owner, as {@link signMessage} signs a message. Tempo ID derives the typed data's EIP-712 hash,
- * and returns the account's serialized signature envelope on a chain with configurable accounts, or
- * the cloud wallet's secp256k1 signature on a chain that `chain` names without them. Each
- * bigint travels as a decimal string.
- *
- * @example
- * ```ts
- * const signature = await Actions.account.signTypedData(auth, {
- *   account: tempoAccount.address,
- *   typedData: {
- *     domain: { name: 'App', version: '1', chainId: 31318 },
- *     message: { amount: 1_000_000n },
- *     primaryType: 'Order',
- *     types: { Order: [{ name: 'amount', type: 'uint256' }] },
- *   },
- * })
- * ```
- */
-export async function signTypedData<
-  const typedData extends TypedData | Record<string, unknown>,
-  primaryType extends keyof typedData | 'EIP712Domain',
->(
-  auth: Config,
-  options: signTypedData.Options<typedData, primaryType>,
-): Promise<`0x${string}`> {
-  const { account, chain, typedData } = options
-  const body = await Api.json<{ signature: `0x${string}` }>(
-    await Api.post(auth, '/v1/account/sign-typed-data', {
-      json: {
-        account,
-        // An empty name goes to the API, whose schema refuses it, so no default chain signs.
-        ...(chain !== undefined ? { chain } : {}),
-        client_id: auth.clientId,
-        // JSON holds no bigint, so each one travels as its decimal string, which the hash reads.
-        typedData: JSON.parse(
-          JSON.stringify(
-            {
-              domain: typedData.domain ?? {},
-              message: typedData.message,
-              primaryType: typedData.primaryType,
-              types: typedData.types,
-            },
-            (_, value: unknown) =>
-              typeof value === 'bigint' ? value.toString() : value,
-          ),
-        ) as unknown,
-      },
-    }),
-  )
-  return body.signature
-}
-
-export declare namespace signTypedData {
-  type Options<
-    typedData extends TypedData | Record<string, unknown> = TypedData,
-    primaryType extends keyof typedData | 'EIP712Domain' = keyof typedData,
-  > = {
-    /** The address of the user's Tempo Account on `chain`, which the user's cloud wallet owns. */
-    account: `0x${string}`
-    /**
-     * The chain whose configuration of the account signs, by its name in `GET /v1/chains`, such as
-     * `devnet`, or its ID. Defaults to the first chain whose accounts are configurable.
-     */
-    chain?: number | string | undefined
-    /** The typed data, as Viem's `signTypedData` takes it. */
-    typedData: TypedDataDefinition<typedData, primaryType>
-  }
-}
-
-/**
  * Changes the limits, the scopes, or both of the access key `accessKey` of the user's Tempo Account
- * `account` on the chain `chainId`, with the user's cloud wallet as the owner. Each limit replaces the
- * amount of its token that the access key can still spend, and keeps the limit's period. A token
- * that `limits` leaves out keeps its limit. `scopes` replace the access key's scopes. An access key
- * that the chain has not registered yet registers with the new permissions, so its earlier key
- * authorization can never register it. The new permissions meet the rules of every flow.
+ * `account` on the chain `chainId`, on Tempo ID's approval page, which shows the change. The
+ * account's passkey signs there. Any app changes an access key that Tempo ID signed for the app
+ * itself. Each limit replaces the amount of its token that the access key can still spend, and
+ * keeps the limit's period. A token that `limits` leaves out keeps its limit. `scopes` replace the
+ * access key's scopes. An access key that the chain has not registered yet registers with the new
+ * permissions, so its earlier key authorization can never register it. The new permissions meet
+ * the rules of every flow.
  *
- * Without `mode`, the page of a first-party app with the `tempo-id:sign` scope changes any of the
- * user's access keys through `POST /v1/account/access-keys/update`, after the user approves the
- * change there, and the action returns the receipt. With `mode: 'redirect'`, any app changes its own
- * access key on Tempo ID's approval page, which shows the change. The action then returns the page's `url` to send the browser to. The page
+ * With `mode: 'redirect'`, the action returns the page's `url` to send the browser to. The page
  * returns to `redirectUri` with `state` and `transaction`, the hash of the transaction, or with
  * `error` and `error_description`.
  *
  * With `mode: 'iframe'` or `mode: 'popup'`, the same approval page opens on the app's page: in a
- * frame in a dialog, the dialog that the sign-in uses, or in a popup window. The account's owner
- * signs there, a passkey included, and the action resolves with the `transaction`. A Cancel on the
- * page throws `Accounts.RequestError` with `access_denied`, and a close of the dialog or the popup
- * throws an `AbortError`. A frame without a Tempo ID session, or one that the app's page covers,
- * requests a popup, which opens at once within the user's click, else from a click on the dialog's
- * offer. In a browser without IntersectionObserver v2,
+ * frame in a dialog, the dialog that the sign-in uses, or in a popup window. The action resolves
+ * with the `transaction`. A Cancel on the page throws `Accounts.RequestError` with `access_denied`,
+ * and a close of the dialog or the popup throws an `AbortError`. A frame without a Tempo ID session,
+ * or one that the app's page covers, requests a popup, which opens at once within the user's click,
+ * else from a click on the dialog's offer. In a browser without IntersectionObserver v2,
  * a call within a click opens the popup at once unless the dialog's preloaded frame reported that
  * Tempo ID trusts the app. Call it in a click handler, since a popup opens only within one. A
  * page that sends `Cross-Origin-Opener-Policy: same-origin` severs its handle to the popup, so a
  * popup's call stays pending until `signal` aborts.
  *
- * @throws {Accounts.RequestError} When Tempo ID refuses the request without `mode: 'redirect'`,
- *   with one of these `reason` values, which
- *   [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes. The approval page
- *   returns the same reasons to the redirect URI as `error_description`, and a visitor without a
- *   session as `error=login_required`.
- *   - `sign_not_permitted`: The page is not the page of a first-party app with the `tempo-id:sign`
- *     scope, or `clientId` names another app.
- *   - `session_required`: The user is not signed in to Tempo ID.
- *   - `unknown_key`: The user holds no live access key at the address on the account and chain,
- *     or, on the approval page, none of the app's.
+ * @throws {Accounts.RequestError} With `mode: 'iframe'` or `mode: 'popup'`, when the approval page
+ *   refuses the change, with one of these `reason` values, which
+ *   [Errors](https://github.com/tempoxyz/id/blob/main/docs/errors.md) describes. With
+ *   `mode: 'redirect'`, the page returns the same reasons to the redirect URI as
+ *   `error_description`, and a visitor without a session as `error=login_required`.
+ *   - `unknown_key`: The user holds no live access key of the app at the address on the account
+ *     and chain.
  *   - `foreign_account`: The account is not the user's in the realms of the app that `clientId`
  *     names.
- *   - `webauthn_required`: No cloud wallet of the user owns the account on the chain. The
- *     account's passkey changes the access key on the approval page.
  *   - `invalid_field`: The access key is revoked, with `field: "address"`. Or a token of `limits`
  *     is one that the access key has no limit of, or appears twice, with `field` on that token. Or
  *     the request names neither `limits` nor `scopes`, or a field is malformed. A negative limit,
@@ -1594,20 +1366,13 @@ export declare namespace signTypedData {
  *     sponsor pays it. A deposit to the account resolves it.
  *   - `rate_limited`: The user exceeded the limit of account requests. Retry after `Retry-After`
  *     seconds.
- *   - `upstream_unavailable`: The chain or the cloud wallet's provider failed. Retry later.
+ *   - `upstream_unavailable`: The chain failed. Retry later.
  *   - `unexpected`: An unexpected failure. Retry the request.
  * @throws {Accounts.RequestError} With `server_error` and status 0, with `mode: 'iframe'` or
  *   `mode: 'popup'` in a browser without a connection, before any page opens.
  *
  * @example
  * ```ts
- * const receipt = await Actions.account.updateAccessKey(auth, {
- *   accessKey: '0x9f10…',
- *   account: tempoAccount.address,
- *   chainId: 31318,
- *   limits: [{ limit: 10_000_000n, token: '0x20c0…' }],
- * })
- *
  * const { url } = await Actions.account.updateAccessKey(auth, {
  *   accessKey: session.accessKey.keyAuthorization.keyId,
  *   account: session.accessKey.account,
@@ -1628,63 +1393,60 @@ export declare namespace signTypedData {
  * }
  * ```
  */
-export async function updateAccessKey<
-  const mode extends updateAccessKey.Mode = 'request',
->(
+export async function updateAccessKey<const mode extends updateAccessKey.Mode>(
   auth: Config,
   options: updateAccessKey.Options<mode>,
 ): Promise<updateAccessKey.ReturnType<mode>> {
-  const { accessKey, account, chainId } = options
-  // The type parameter follows the caller's `mode`. The union of every mode narrows on it.
-  const delivery: updateAccessKey.Options = options
+  const reserved = PopupWindow.take(options)
+  let handed = false
+  try {
+    const { accessKey, account, chainId } = options
+    // The type parameter follows the caller's `mode`. The union of every mode narrows on it.
+    const delivery: updateAccessKey.Options = options
 
-  // Tempo ID refuses a negative limit and two limits on one token, so they are refused before any
-  // request, and a dialog opens no window, as a sign-in refuses them.
-  const limits = options.limits ?? []
-  const negative = limits.findIndex((entry) => entry.limit < 0n)
-  if (negative !== -1)
-    throw new RequestError({
-      code: 'invalid_request',
-      field: `limits.${negative}.limit`,
-      message: `Invalid limit on ${limits[negative]!.token}: the limit is negative. Use a limit of 0 or more.`,
-      reason: 'invalid_field',
-      status: 0,
-    })
+    // Tempo ID refuses a negative limit and two limits on one token, so they are refused before any
+    // request, and a dialog opens no window, as a sign-in refuses them.
+    const limits = options.limits ?? []
+    const negative = limits.findIndex((entry) => entry.limit < 0n)
+    if (negative !== -1)
+      throw new RequestError({
+        code: 'invalid_request',
+        field: `limits.${negative}.limit`,
+        message: `Invalid limit on ${limits[negative]!.token}: the limit is negative. Use a limit of 0 or more.`,
+        reason: 'invalid_field',
+        status: 0,
+      })
 
-  // Tokens compare as lowercase text, so a malformed token reaches Tempo ID, which refuses it.
-  const repeated = limits.findIndex((entry, index) =>
-    limits
-      .slice(0, index)
-      .some(
-        (earlier) => earlier.token.toLowerCase() === entry.token.toLowerCase(),
-      ),
-  )
-  if (repeated !== -1)
-    throw new RequestError({
-      code: 'invalid_request',
-      field: `limits.${repeated}.token`,
-      message: `Duplicate limit for ${limits[repeated]!.token}. Limit each token once.`,
-      reason: 'invalid_field',
-      status: 0,
-    })
+    // Tokens compare as lowercase text, so a malformed token reaches Tempo ID, which refuses it.
+    const repeated = limits.findIndex((entry, index) =>
+      limits
+        .slice(0, index)
+        .some(
+          (earlier) =>
+            earlier.token.toLowerCase() === entry.token.toLowerCase(),
+        ),
+    )
+    if (repeated !== -1)
+      throw new RequestError({
+        code: 'invalid_request',
+        field: `limits.${repeated}.token`,
+        message: `Duplicate limit for ${limits[repeated]!.token}. Limit each token once.`,
+        reason: 'invalid_field',
+        status: 0,
+      })
 
-  const change = {
-    ...(options.limits
-      ? {
-          limits: options.limits.map((entry) => ({
-            limit: Hex.fromNumber(entry.limit),
-            token: entry.token,
-          })),
-        }
-      : {}),
-    ...(options.scopes ? { scopes: options.scopes } : {}),
-  }
+    const change = {
+      ...(options.limits
+        ? {
+            limits: options.limits.map((entry) => ({
+              limit: Hex.fromNumber(entry.limit),
+              token: entry.token,
+            })),
+          }
+        : {}),
+      ...(options.scopes ? { scopes: options.scopes } : {}),
+    }
 
-  if (
-    delivery.mode === 'iframe' ||
-    delivery.mode === 'popup' ||
-    delivery.mode === 'redirect'
-  ) {
     // A dialog needs a page, which also holds the default redirect URI.
     if (delivery.mode !== 'redirect' && typeof document === 'undefined')
       throw new PageRequiredError()
@@ -1707,34 +1469,23 @@ export async function updateAccessKey<
       url.search = new URLSearchParams(query).toString()
       return { url: url.href } as updateAccessKey.ReturnType<mode>
     }
+    handed = true
     const url = await approve(auth, {
       label: 'Change access with Tempo',
       mode: delivery.mode,
       noun: 'change',
       path: '/access-keys/update',
       query,
+      reserved,
       signal: delivery.signal,
       text: 'Continue in a Tempo ID window to change access.',
     })
     const transaction = transactionOf(url, { redirectUri })
     if (!transaction) throw transactionOf.missing()
     return { transaction } as updateAccessKey.ReturnType<mode>
+  } finally {
+    if (!handed) reserved?.popup.close()
   }
-
-  const body = await Api.json<{ receipt: RpcTransactionReceipt }>(
-    await Api.post(auth, '/v1/account/access-keys/update', {
-      json: {
-        account,
-        address: accessKey,
-        chainId,
-        client_id: auth.clientId,
-        ...change,
-      },
-    }),
-  )
-  return formatTransactionReceipt(
-    body.receipt,
-  ) as updateAccessKey.ReturnType<mode>
 }
 
 export declare namespace updateAccessKey {
@@ -1742,8 +1493,8 @@ export declare namespace updateAccessKey {
   type Dialog = revokeAccessKey.Dialog
 
   /**
-   * How the change reaches the account's owner: `request` sends it to Tempo ID, `redirect` returns
-   * the URL of Tempo ID's approval page, and `iframe` and `popup` open that page on the app's page.
+   * Where Tempo ID's approval page opens: `redirect` returns the page's URL, and `iframe` and
+   * `popup` open the page on the app's page.
    */
   type Mode = revokeAccessKey.Mode
 
@@ -1767,27 +1518,20 @@ export declare namespace updateAccessKey {
         }[]
       | undefined
     /**
-     * How the change reaches the account's owner. `redirect` returns the URL of Tempo ID's approval
-     * page, which shows the change, as a third-party app needs, since its own page cannot show what
-     * the user approves. `iframe` opens that page on the app's page in a frame in a dialog, and
-     * `popup` in a popup window. Defaults to `request`, which opens no page.
+     * Where Tempo ID's approval page opens. `redirect` returns the page's URL. `iframe` opens the
+     * page on the app's page in a frame in a dialog, and `popup` in a popup window.
      */
-    mode?: mode | undefined
+    mode: mode
     /** The calls that the access key can make after the change. Absent, the scopes stay. */
     scopes?: Permissions['scopes']
   } & Modes[mode]
 
   /** The options of each mode, which no other mode takes. */
-  type Modes = Omit<revokeAccessKey.Modes, 'request'> & {
-    request: {
-      /** Sends the change to Tempo ID, which opens no page. */
-      mode?: 'request' | undefined
-    }
-  }
+  type Modes = revokeAccessKey.Modes
 
   /**
-   * What the caller's `mode` returns: the receipt of the transaction that changed the access key,
-   * the approval page's URL, or the hash of the transaction that the approval page sent.
+   * What the caller's `mode` returns: the approval page's URL, or the hash of the transaction that
+   * the approval page sent.
    */
   type ReturnType<mode extends Mode = Mode> = Returns[mode]
 
@@ -1796,8 +1540,6 @@ export declare namespace updateAccessKey {
     iframe: Returns.Dialog
     popup: Returns.Dialog
     redirect: revokeAccessKey.Returns['redirect']
-    /** The receipt of the transaction that changed the access key. */
-    request: TransactionReceipt
   }
 
   namespace Returns {
@@ -1905,432 +1647,466 @@ async function approve<held = never>(
   auth: Config,
   options: approve.Options<held>,
 ): Promise<URL | held> {
-  const { challenge, guest, hold, mode, path, query, signal } = options
-  const redirectUri = query.redirect_uri
-  signal?.throwIfAborted()
-  // React Native defines `window` without `location`, so the check reads `document`.
-  if (typeof document === 'undefined') throw new PageRequiredError()
-  // Tempo ID posts the return only to the redirect URI's origin.
-  if (new URL(redirectUri).origin !== window.location.origin)
-    throw new OriginError({ origin: window.location.origin, redirectUri })
-  // Without a connection, the frame and the popup load no page of Tempo ID, so the dialog would
-  // offer a popup at its timeout that fails too. The call fails as a request without a response.
-  if (navigator.onLine === false)
-    throw new RequestError({
-      code: 'server_error',
-      message: `The browser is offline, so the ${options.noun} receives no response. Check the connection, then try again.`,
-      status: 0,
-    })
-
-  const origin = new URL(auth.url).origin
-  /** Returns the message of `error` that the page shows. */
-  const fault = (error: unknown) =>
-    error instanceof Error ? error.message : 'Signing failed.'
-  // The values of the page's URL, the guest requests of the payment, and the guest account's one
-  // signature, which the machine holds.
-  // A guest offer opens the signed-out page, whose URL waits for no guest request. The guest
-  // request arrives once the user selects Continue as guest.
-  const actor = createActor(
-    machines.approval.provide({
-      actors: {
-        // The machine's end aborts the signature, such as at a close of the dialog or an abort of
-        // the payment, so the page receives no signature that the call no longer awaits.
-        sign: fromPromise<void, machines.approval.Signature>(async (args) => {
-          const { id, source, transaction } = args.input
-          const post = (message: object) => {
-            if (args.signal.aborted) return
-            source.postMessage(
-              { id, type: 'tempo-id:guest.signature', ...message },
-              origin,
-            )
-          }
-          if (!guest) throw new Error('No guest payment.')
-          try {
-            post({
-              transaction: await guest.sign(transaction, await session()),
-            })
-          } catch (error) {
-            // No signature exists, so the page can post the transaction again.
-            post({ error: fault(error) })
-            throw error
-          }
-        }),
-        start: fromPromise((args) =>
-          typeof guest?.session === 'function'
-            ? guest.session({ signal: args.signal })
-            : Promise.reject(new Error('No guest offer.')),
-        ),
-      },
-    }),
-    {
-      input: {
-        challenge: challenge !== undefined,
-        guest: guest !== undefined && guest.state === undefined,
-        offer: typeof guest?.session === 'function',
-      },
-    },
-  ).start()
-  challenge?.then(
-    (message) => actor.send({ message, type: 'challenge.resolve' }),
-    () => {},
-  )
-  /**
-   * Returns the guest session: the held one, or the guest offer's, which the machine starts once at
-   * the user's selection. A failed start lets the next selection try again, and fails no payment,
-   * since the user can still sign in on the page. A supersession ends the call below.
-   */
-  const session = async () => {
-    if (!guest) throw new Error('No guest payment.')
-    if (typeof guest.session !== 'function') return guest.session
-    actor.send({ type: 'offer.start' })
-    const result = machines.guest(
-      await waitFor(
-        actor,
-        (snapshot) => !snapshot.matches({ offer: 'starting' }),
-      ),
-    )
-    if (result.type === 'started') return result.session
-    if (result.type === 'failed' || result.type === 'superseded')
-      throw result.error
-    throw new Error('No guest offer.')
+  const { challenge, guest, hold, mode, path, query, reserved, signal } =
+    options
+  let consumed = false
+  const release = () => {
+    if (consumed) return
+    consumed = true
+    reserved?.popup.close()
   }
-  // A sign-out since the payment started supersedes the whole payment, so its guest offer ends the
-  // page, and the call rejects with `SupersededError`.
-  const superseded = new Promise<never>((_, reject) => {
-    const subscription = actor.subscribe((snapshot) => {
-      const result = machines.guest(snapshot)
-      if (result.type !== 'superseded') return
-      subscription.unsubscribe()
-      reject(result.error)
-    })
-  })
-  superseded.catch(() => {})
-  /** Signs a fresh guest request, which the page's URL holds from then on. */
-  const renew = async () => {
-    if (!guest) throw new Error('No guest payment.')
-    const value = await guest.request(await session())
-    actor.send({ type: 'guest.resolve', value })
-    return value
-  }
-  // The first guest request, which the guest account signs from the store, with no request. A
-  // guest offer signs none until the user selects Continue as guest.
-  const requested = guest && guest.state === undefined && renew()
-  // The values that the page's URL waits for. Each rejects the call itself, so `pending` only signals.
-  const pending =
-    challenge || requested
-      ? Promise.all([challenge, requested]).then(() => undefined)
-      : undefined
-  pending?.catch(() => {})
-  /**
-   * Returns the page's URL: in a frame at `/embed` and the path, or in a popup at the path. A popup
-   * keeps the method that the frame requests, such as `mach` for Buy MACH.
-   */
-  const toUrl = (
-    display: 'frame' | 'popup',
-    method?: Sheet.load.Popup['method'],
-  ) => {
-    const values = machines.values(actor.getSnapshot())
-    return approvalUrl(auth, {
-      path: display === 'frame' ? `/embed${path}` : path,
-      query: {
-        ...query,
-        ...(display === 'popup' && values.message !== undefined
-          ? { challenge: values.message }
-          : {}),
-        ...(values.guest !== undefined ? { guest: values.guest } : {}),
-        ...(display === 'popup' ? { display } : {}),
-        ...(method ? { method } : {}),
-      },
-    })
-  }
-  // The windows of this payment's frame and popups, the only sources of its guest messages, so a
-  // concurrent payment's page never reaches this one's listener.
-  const sources = new Set<Window>()
-  /**
-   * Opens the popup within the gesture: at the page, or blank until the values of its URL arrive,
-   * since a popup blocker accepts `window.open` only within the gesture. A later popup of a guest
-   * payment, such as the frame's deposit, holds a fresh guest request, since the first one expires.
-   * Returns the popup, and the navigation of a blank popup, which rejects as its values do.
-   */
-  const open = (entry: approve.Popup = {}) => {
-    // A guest offer that the user has not taken signs no guest request for a later popup.
-    const renewal =
-      entry.later && guest && machines.values(actor.getSnapshot()).guest
-        ? renew()
-        : undefined
-    if (!renewal && machines.ready(actor.getSnapshot())) {
-      const popup = Popup.openPopup(toUrl('popup', entry.method))
-      if (popup) sources.add(popup)
-      return { popup }
-    }
-    const popup = Popup.openPopup('about:blank')
-    if (popup) sources.add(popup)
-    const shown = (renewal ?? pending ?? Promise.resolve()).then(() => {
-      if (popup && !popup.closed)
-        popup.location.href = toUrl('popup', entry.method)
-    })
-    shown.catch(() => {})
-    return { popup, shown }
-  }
-  const closed = () =>
-    new DOMException(`The user closed the ${options.noun}.`, 'AbortError')
-  /** Returns the return to the app, or throws the page's refusal or Cancel. */
-  const finish = (value: string) => {
-    const url = new URL(value)
-    const refusal = Callback.error(url, { redirectUri })
-    if (refusal) throw refusal
-    return url
-  }
-
-  /**
-   * Resolves once the page in `popup` returns to the app, or the user closes the popup. `shown` is
-   * the navigation of a blank popup.
-   */
-  const watch = async (popup: Window, shown?: Promise<void>) => {
-    let abort: (() => void) | undefined
-    let settled = false
-    let unblock: (() => void) | undefined
-    let unwatch: (() => void) | undefined
-    try {
-      return await new Promise<URL>((resolve, reject) => {
-        // The dialog's module loads from a chunk of its own, as `funding.open` loads it.
-        void import('../internal/Sheet.js').then(
-          (Sheet) => {
-            if (settled) return
-            unblock = Sheet.waiting({
-              onCancel: () => reject(closed()),
-              popup,
-            })
-          },
-          () => undefined,
-        )
-        abort = () => reject(signal?.reason)
-        signal?.addEventListener('abort', abort, { once: true })
-        superseded.catch(reject)
-        // A rejected challenge or guest request closes the blank popup before any page shows. A
-        // blank popup sends no `tempo-id:popup.open`, so the watcher misses its close, which the
-        // end of `shown` reads.
-        shown?.then(() => {
-          if (popup.closed) reject(closed())
-        }, reject)
-        unwatch = Popup.watchPopup(popup, {
-          onCallback: (value) => {
-            // The watcher stops at the first message, and an approval page posts only its return
-            // URL, so any other message ends the call.
-            if (!('url' in value))
-              return reject(
-                new RequestError({
-                  code: 'invalid_request',
-                  message:
-                    'Invalid return: the approval page posted no return URL. Try again.',
-                  status: 0,
-                }),
-              )
-            try {
-              resolve(finish(value.url))
-            } catch (error) {
-              reject(error)
-            }
-          },
-          onClose: () => reject(closed()),
-          onClosed: () => unblock?.(),
-          origin,
-        })
-      })
-    } finally {
-      settled = true
-      if (abort) signal?.removeEventListener('abort', abort)
-      unblock?.()
-      unwatch?.()
-      popup.close()
-    }
-  }
-
-  // The page posts the guest payment's transaction for the guest account to sign, and asks for a
-  // fresh guest request before the last one expires, from Tempo ID's origin, with a guest request of
-  // this payment. The check accepts only the requested transfer, and the guest account signs one
-  // transaction for each payment, so no second prepared transaction ever lands.
-  const listener = (event: MessageEvent) => {
-    // Only this payment's own frame or popups post its messages.
-    if (!event.source || !sources.has(event.source as Window)) return
-    const data = event.data as {
-      guest?: unknown
-      id?: unknown
-      state?: unknown
-      transaction?: unknown
-      type?: unknown
-    } | null
-    if (!guest || event.origin !== origin) return
-    // The guest requests are unique to this payment, so another payment's page never reaches it. A
-    // guest offer's selection names the offer's `state` in place of a guest request, and asks for
-    // the first one.
-    const offered =
-      guest.state !== undefined &&
-      data?.type === 'tempo-id:guest.request' &&
-      data.state === guest.state
-    if (
-      !offered &&
-      (typeof data?.guest !== 'string' ||
-        !machines.issued(actor.getSnapshot(), { value: data.guest }))
-    )
-      return
-    const source = event.source as Window
-    if (data.type === 'tempo-id:guest.request') {
-      renew().then(
-        (value) =>
-          source.postMessage(
-            { id: data.id, type: 'tempo-id:guest.requested', value },
-            origin,
-          ),
-        (error: unknown) =>
-          source.postMessage(
-            {
-              error: fault(error),
-              id: data.id,
-              type: 'tempo-id:guest.requested',
-            },
-            origin,
-          ),
-      )
-      return
-    }
-    if (data.type !== 'tempo-id:guest.sign') return
-    if (!machines.signs(actor.getSnapshot())) {
-      source.postMessage(
-        {
-          error:
-            'Refused signature: the guest account signs one transaction for each payment. Start the payment again.',
-          id: data.id,
-          type: 'tempo-id:guest.signature',
-        },
-        origin,
-      )
-      return
-    }
-    actor.send({
-      id: data.id,
-      source,
-      transaction: data.transaction,
-      type: 'sign.start',
-    })
-  }
-  if (guest) window.addEventListener('message', listener)
   try {
-    return await present()
-  } finally {
-    if (guest) window.removeEventListener('message', listener)
-    actor.stop()
-  }
-
-  /** Shows the page in a popup or in the dialog's frame, and resolves with its return. */
-  async function present(): Promise<URL | held> {
-    // A popup blocker accepts `window.open` only within the gesture, so the popup opens before any
-    // `await`. A popup cannot cover a send in progress, so `hold` settles first. As in a sign-in, a
-    // browser without IntersectionObserver v2 opens the popup within the gesture unless the preloaded
-    // frame reports the app as trusted. A plugin's send that outlasts the gesture leaves no popup to
-    // open, so the frame's page offers it, and the user's click on Continue opens it.
-    const direct =
-      mode === 'popup' || (Popup.activated() && !FrameTrust.frames(auth))
-    if (direct) {
-      // A popup shows the payment, so a preloaded frame serves no later call.
-      if (path === '/pay') pay_discard(auth)
-      const held = hold && (await hold)
-      if (held) return held
-      // An abort while `hold` runs fired before the listener of `watch`, so it rejects here, and
-      // no popup opens.
-      signal?.throwIfAborted()
-      if (mode === 'popup' || Popup.activated()) {
-        const { popup, shown } = open()
-        if (popup === null) throw new BlockedError()
-        return await watch(popup, shown)
-      }
-    }
-    // A send that settled before the frame leaves its page without a cover.
-    const covering = direct ? undefined : hold
-
-    const Sheet = await import('../internal/Sheet.js')
-    // The guest request is local work, so the frame's URL waits for it with no request.
-    if (requested) await requested
-    // An abort while the dialog's module loads fired before the listener below, so it rejects here.
+    const redirectUri = query.redirect_uri
     signal?.throwIfAborted()
-    // A payment takes the preloaded frame of its own page, and closes a frame of another one. It takes
-    // it only past the last abort above, so an aborted call leaves the frame for `pay_discard`.
-    const preloaded = path === '/pay' ? payPreloads.get(auth) : undefined
-    if (preloaded) payPreloads.delete(auth)
-    // A covered page shows its own skeleton, measured from its screen, until the cover lifts.
-    const url = `${toUrl('frame')}${covering ? '&covered=true' : ''}${challenge ? '&deferred=true' : ''}`
-    // A preloaded frame of the same page has loaded the payment and its quote, so it shows at once.
-    // It needs no cover, since its dialog shows only once `hold` sends nothing, as a covered one does.
-    const reused =
-      !challenge && preloaded && payReusable(preloaded, { url: toUrl('frame') })
-        ? preloaded.sheet
-        : undefined
-    if (!reused) preloaded?.sheet?.close()
-    const sheet =
-      reused ??
-      Sheet.load(
-        approvalSheet(auth, {
-          // A page that waits for `hold` takes no input until it settles. A page that waits for the
-          // challenge's message shows the payment meanwhile, and keeps Pay busy itself.
-          covered: covering !== undefined,
-          deferred: challenge !== undefined,
-          label: options.label,
-          path,
-          skeleton: options.skeleton,
-          text: options.text,
-          url,
-        }),
+    // React Native defines `window` without `location`, so the check reads `document`.
+    if (typeof document === 'undefined') throw new PageRequiredError()
+    // Tempo ID posts the return only to the redirect URI's origin.
+    if (new URL(redirectUri).origin !== window.location.origin)
+      throw new OriginError({ origin: window.location.origin, redirectUri })
+    // Without a connection, the frame and the popup load no page of Tempo ID, so the dialog would
+    // offer a popup at its timeout that fails too. The call fails as a request without a response.
+    if (navigator.onLine === false)
+      throw new RequestError({
+        code: 'server_error',
+        message: `The browser is offline, so the ${options.noun} receives no response. Check the connection, then try again.`,
+        status: 0,
+      })
+
+    const origin = new URL(auth.url).origin
+    /** Returns the message of `error` that the page shows. */
+    const fault = (error: unknown) =>
+      error instanceof Error ? error.message : 'Signing failed.'
+    // The values of the page's URL, the guest requests of the payment, and the guest account's one
+    // signature, which the machine holds.
+    // A guest offer opens the signed-out page, whose URL waits for no guest request. The guest
+    // request arrives once the user selects Continue as guest.
+    const actor = createActor(
+      machines.approval.provide({
+        actors: {
+          // The machine's end aborts the signature, such as at a close of the dialog or an abort of
+          // the payment, so the page receives no signature that the call no longer awaits.
+          sign: fromPromise<void, machines.approval.Signature>(async (args) => {
+            const { id, source, transaction } = args.input
+            const post = (message: object) => {
+              if (args.signal.aborted) return
+              source.postMessage(
+                { id, type: 'tempo-id:guest.signature', ...message },
+                origin,
+              )
+            }
+            if (!guest) throw new Error('No guest payment.')
+            try {
+              post({
+                transaction: await guest.sign(transaction, await session()),
+              })
+            } catch (error) {
+              // No signature exists, so the page can post the transaction again.
+              post({ error: fault(error) })
+              throw error
+            }
+          }),
+          start: fromPromise((args) =>
+            typeof guest?.session === 'function'
+              ? guest.session({ signal: args.signal })
+              : Promise.reject(new Error('No guest offer.')),
+          ),
+        },
+      }),
+      {
+        input: {
+          challenge: challenge !== undefined,
+          guest: guest !== undefined && guest.state === undefined,
+          offer: typeof guest?.session === 'function',
+        },
+      },
+    ).start()
+    challenge?.then(
+      (message) => actor.send({ message, type: 'challenge.resolve' }),
+      () => {},
+    )
+    /**
+     * Returns the guest session: the held one, or the guest offer's, which the machine starts once at
+     * the user's selection. A failed start lets the next selection try again, and fails no payment,
+     * since the user can still sign in on the page. A supersession ends the call below.
+     */
+    const session = async () => {
+      if (!guest) throw new Error('No guest payment.')
+      if (typeof guest.session !== 'function') return guest.session
+      actor.send({ type: 'offer.start' })
+      const result = machines.guest(
+        await waitFor(
+          actor,
+          (snapshot) => !snapshot.matches({ offer: 'starting' }),
+        ),
       )
-    const framed = sheet.window()
-    if (framed) sources.add(framed)
-    let abort: (() => void) | undefined
-    try {
-      return await new Promise<URL | held>((resolve, reject) => {
-        abort = () => reject(signal?.reason)
-        signal?.addEventListener('abort', abort, { once: true })
-        superseded.catch(reject)
-        const show = () =>
-          sheet.show({
+      if (result.type === 'started') return result.session
+      if (result.type === 'failed' || result.type === 'superseded')
+        throw result.error
+      throw new Error('No guest offer.')
+    }
+    // A sign-out since the payment started supersedes the whole payment, so its guest offer ends the
+    // page, and the call rejects with `SupersededError`.
+    const superseded = new Promise<never>((_, reject) => {
+      const subscription = actor.subscribe((snapshot) => {
+        const result = machines.guest(snapshot)
+        if (result.type !== 'superseded') return
+        subscription.unsubscribe()
+        reject(result.error)
+      })
+    })
+    superseded.catch(() => {})
+    /** Signs a fresh guest request, which the page's URL holds from then on. */
+    const renew = async () => {
+      if (!guest) throw new Error('No guest payment.')
+      const value = await guest.request(await session())
+      actor.send({ type: 'guest.resolve', value })
+      return value
+    }
+    // The first guest request, which the guest account signs from the store, with no request. A
+    // guest offer signs none until the user selects Continue as guest.
+    const requested = guest && guest.state === undefined && renew()
+    // The values that the page's URL waits for. Each rejects the call itself, so `pending` only signals.
+    const pending =
+      challenge || requested
+        ? Promise.all([challenge, requested]).then(() => undefined)
+        : undefined
+    pending?.catch(() => {})
+    /**
+     * Returns the page's URL: in a frame at `/embed` and the path, or in a popup at the path. A popup
+     * keeps the method that the frame requests, such as `mach` for Buy MACH.
+     */
+    const toUrl = (
+      display: 'frame' | 'popup',
+      method?: Sheet.load.Popup['method'],
+    ) => {
+      const values = machines.values(actor.getSnapshot())
+      return approvalUrl(auth, {
+        path: display === 'frame' ? `/embed${path}` : path,
+        query: {
+          ...query,
+          ...(display === 'popup' && values.message !== undefined
+            ? { challenge: values.message }
+            : {}),
+          ...(values.guest !== undefined ? { guest: values.guest } : {}),
+          ...(display === 'popup' ? { display } : {}),
+          ...(method ? { method } : {}),
+        },
+      })
+    }
+    // The windows of this payment's frame and popups, the only sources of its guest messages, so a
+    // concurrent payment's page never reaches this one's listener.
+    const sources = new Set<Window>()
+    /**
+     * Opens the popup within the gesture: at the page, or blank until the values of its URL arrive,
+     * since a popup blocker accepts `window.open` only within the gesture. A later popup of a guest
+     * payment, such as the frame's deposit, holds a fresh guest request, since the first one expires.
+     * Returns the popup, and the navigation of a blank popup, which rejects as its values do.
+     */
+    const open = (entry: approve.Popup = {}) => {
+      // A guest offer that the user has not taken signs no guest request for a later popup.
+      const renewal =
+        entry.later && guest && machines.values(actor.getSnapshot()).guest
+          ? renew()
+          : undefined
+      if (!entry.later && reserved && !consumed) {
+        consumed = true
+        const popup = reserved.popup
+        sources.add(popup)
+        const ready =
+          !renewal && machines.ready(actor.getSnapshot())
+            ? Promise.resolve()
+            : (renewal ?? pending ?? Promise.resolve())
+        const shown = ready.then(() => {
+          if (popup && !popup.closed)
+            popup.location.href = toUrl('popup', entry.method)
+        })
+        shown.catch(() => {})
+        return { popup, shown }
+      }
+      if (!renewal && machines.ready(actor.getSnapshot())) {
+        const popup = Popup.openPopup(toUrl('popup', entry.method))
+        if (popup) sources.add(popup)
+        return { popup }
+      }
+      const popup = Popup.openPopup('about:blank')
+      if (popup) sources.add(popup)
+      const shown = (renewal ?? pending ?? Promise.resolve()).then(() => {
+        if (popup && !popup.closed)
+          popup.location.href = toUrl('popup', entry.method)
+      })
+      shown.catch(() => {})
+      return { popup, shown }
+    }
+    const closed = () =>
+      new DOMException(`The user closed the ${options.noun}.`, 'AbortError')
+    /** Returns the return to the app, or throws the page's refusal or Cancel. */
+    const finish = (value: string) => {
+      const url = new URL(value)
+      const refusal = Callback.error(url, { redirectUri })
+      if (refusal) throw refusal
+      return url
+    }
+
+    /**
+     * Resolves once the page in `popup` returns to the app, or the user closes the popup. `shown` is
+     * the navigation of a blank popup.
+     */
+    const watch = async (popup: Window, shown?: Promise<void>) => {
+      let abort: (() => void) | undefined
+      let settled = false
+      let unblock: (() => void) | undefined
+      let unwatch: (() => void) | undefined
+      try {
+        return await new Promise<URL>((resolve, reject) => {
+          // The dialog's module loads from a chunk of its own, as `funding.open` loads it.
+          void import('../internal/SheetLoader.js').then(
+            (Sheet) => {
+              if (settled) return
+              unblock = Sheet.waiting({
+                onCancel: () => reject(closed()),
+                popup,
+              })
+            },
+            () => undefined,
+          )
+          abort = () => reject(signal?.reason)
+          signal?.addEventListener('abort', abort, { once: true })
+          superseded.catch(reject)
+          // A rejected challenge or guest request closes the blank popup before any page shows. A
+          // blank popup sends no `tempo-id:popup.open`, so the watcher misses its close, which the
+          // end of `shown` reads.
+          shown?.then(() => {
+            if (popup.closed) reject(closed())
+          }, reject)
+          unwatch = Popup.watchPopup(popup, {
             onCallback: (value) => {
+              // The watcher stops at the first message, and an approval page posts only its return
+              // URL, so any other message ends the call.
+              if (!('url' in value))
+                return reject(
+                  new RequestError({
+                    code: 'invalid_request',
+                    message:
+                      'Invalid return: the approval page posted no return URL. Try again.',
+                    status: 0,
+                  }),
+                )
               try {
-                resolve(finish(value))
+                resolve(finish(value.url))
               } catch (error) {
                 reject(error)
               }
             },
-            onCancel: () => reject(closed()),
-            onPopup: (entry) => {
-              // The payment page opens the deposit pages at once for a frame's Buy MACH.
-              const { popup, shown } = open({
-                later: true,
-                method: entry.method,
-              })
-              if (popup === null) {
-                // The offer's Continue is the user's click, so only a blocker refuses it.
-                if (!entry.automatic) reject(new BlockedError())
-                return false
-              }
-              sheet.close()
-              watch(popup, shown).then(resolve, reject)
-              return true
-            },
+            onClose: () => reject(closed()),
+            onClosed: () => unblock?.(),
+            origin,
           })
-        // The page loads in the hidden dialog while `hold` runs, so an access key's send shows no
-        // dialog. A send of `hold` ends the call, and the dialog shows only once it sends nothing.
-        if (covering)
-          covering.then((held) => (held ? resolve(held) : show()), reject)
-        else show()
-        // The cover lifts once, after `hold` sends nothing and the message arrives, so the page takes
-        // no input while `hold` can still send, and receives the message with the lift.
-        if (covering || challenge)
-          Promise.all([covering, challenge]).then(([held, value]) => {
-            if (!held) sheet.uncover({ challenge: value })
-          }, reject)
-      })
-    } finally {
-      if (abort) signal?.removeEventListener('abort', abort)
-      sheet.close()
+        })
+      } finally {
+        settled = true
+        if (abort) signal?.removeEventListener('abort', abort)
+        unblock?.()
+        unwatch?.()
+        popup.close()
+      }
     }
+
+    // The page posts the guest payment's transaction for the guest account to sign, and asks for a
+    // fresh guest request before the last one expires, from Tempo ID's origin, with a guest request of
+    // this payment. The check accepts only the requested transfer, and the guest account signs one
+    // transaction for each payment, so no second prepared transaction ever lands.
+    const listener = (event: MessageEvent) => {
+      // Only this payment's own frame or popups post its messages.
+      if (!event.source || !sources.has(event.source as Window)) return
+      const data = event.data as {
+        guest?: unknown
+        id?: unknown
+        state?: unknown
+        transaction?: unknown
+        type?: unknown
+      } | null
+      if (!guest || event.origin !== origin) return
+      // The guest requests are unique to this payment, so another payment's page never reaches it. A
+      // guest offer's selection names the offer's `state` in place of a guest request, and asks for
+      // the first one.
+      const offered =
+        guest.state !== undefined &&
+        data?.type === 'tempo-id:guest.request' &&
+        data.state === guest.state
+      if (
+        !offered &&
+        (typeof data?.guest !== 'string' ||
+          !machines.issued(actor.getSnapshot(), { value: data.guest }))
+      )
+        return
+      const source = event.source as Window
+      if (data.type === 'tempo-id:guest.request') {
+        renew().then(
+          (value) =>
+            source.postMessage(
+              { id: data.id, type: 'tempo-id:guest.requested', value },
+              origin,
+            ),
+          (error: unknown) =>
+            source.postMessage(
+              {
+                error: fault(error),
+                id: data.id,
+                type: 'tempo-id:guest.requested',
+              },
+              origin,
+            ),
+        )
+        return
+      }
+      if (data.type !== 'tempo-id:guest.sign') return
+      if (!machines.signs(actor.getSnapshot())) {
+        source.postMessage(
+          {
+            error:
+              'Refused signature: the guest account signs one transaction for each payment. Start the payment again.',
+            id: data.id,
+            type: 'tempo-id:guest.signature',
+          },
+          origin,
+        )
+        return
+      }
+      actor.send({
+        id: data.id,
+        source,
+        transaction: data.transaction,
+        type: 'sign.start',
+      })
+    }
+    if (guest) window.addEventListener('message', listener)
+    try {
+      return await present()
+    } finally {
+      if (guest) window.removeEventListener('message', listener)
+      actor.stop()
+    }
+
+    /** Shows the page in a popup or in the dialog's frame, and resolves with its return. */
+    async function present(): Promise<URL | held> {
+      // A popup blocker accepts `window.open` only within the gesture, so the popup opens before any
+      // `await`. A popup cannot cover a send in progress, so `hold` settles first. As in a sign-in, a
+      // browser without IntersectionObserver v2 opens the popup within the gesture unless the preloaded
+      // frame reports the app as trusted. A plugin's send that outlasts the gesture leaves no popup to
+      // open, so the frame's page offers it, and the user's click on Continue opens it.
+      const direct =
+        Boolean(reserved) ||
+        mode === 'popup' ||
+        (Popup.activated() && !FrameTrust.frames(auth))
+      if (direct) {
+        // A popup shows the payment, so a preloaded frame serves no later call.
+        if (path === '/pay') pay_discard(auth)
+        const held = hold && (await hold)
+        if (held) {
+          release()
+          return held
+        }
+        // An abort while `hold` runs fired before the listener of `watch`, so it rejects here, and
+        // no popup opens.
+        signal?.throwIfAborted()
+        if (Boolean(reserved) || mode === 'popup' || Popup.activated()) {
+          const { popup, shown } = open()
+          if (popup === null) throw new BlockedError()
+          return await watch(popup, shown)
+        }
+      }
+      release()
+      // A send that settled before the frame leaves its page without a cover.
+      const covering = direct ? undefined : hold
+
+      const Sheet = await import('../internal/SheetLoader.js')
+      // The guest request is local work, so the frame's URL waits for it with no request.
+      if (requested) await requested
+      // An abort while the dialog's module loads fired before the listener below, so it rejects here.
+      signal?.throwIfAborted()
+      // A payment takes the preloaded frame of its own page, and closes a frame of another one. It takes
+      // it only past the last abort above, so an aborted call leaves the frame for `pay_discard`.
+      const preloaded = path === '/pay' ? payPreloads.get(auth) : undefined
+      if (preloaded) payPreloads.delete(auth)
+      // A covered page shows its own skeleton, measured from its screen, until the cover lifts.
+      const url = `${toUrl('frame')}${covering ? '&covered=true' : ''}${challenge ? '&deferred=true' : ''}`
+      // A preloaded frame of the same page has loaded the payment and its quote, so it shows at once.
+      // It needs no cover, since its dialog shows only once `hold` sends nothing, as a covered one does.
+      const reused =
+        !challenge &&
+        preloaded &&
+        payReusable(preloaded, { url: toUrl('frame') })
+          ? preloaded.sheet
+          : undefined
+      if (!reused) preloaded?.sheet?.close()
+      const sheet =
+        reused ??
+        Sheet.load(
+          approvalSheet(auth, {
+            // A page that waits for `hold` takes no input until it settles. A page that waits for the
+            // challenge's message shows the payment meanwhile, and keeps Pay busy itself.
+            covered: covering !== undefined,
+            deferred: challenge !== undefined,
+            label: options.label,
+            path,
+            skeleton: options.skeleton,
+            text: options.text,
+            url,
+          }),
+        )
+      const framed = sheet.window()
+      if (framed) sources.add(framed)
+      let abort: (() => void) | undefined
+      try {
+        return await new Promise<URL | held>((resolve, reject) => {
+          abort = () => reject(signal?.reason)
+          signal?.addEventListener('abort', abort, { once: true })
+          superseded.catch(reject)
+          const show = () =>
+            sheet.show({
+              onCallback: (value) => {
+                try {
+                  resolve(finish(value))
+                } catch (error) {
+                  reject(error)
+                }
+              },
+              onCancel: () => reject(closed()),
+              onPopup: (entry) => {
+                // The payment page opens the deposit pages at once for a frame's Buy MACH.
+                const { popup, shown } = open({
+                  later: true,
+                  method: entry.method,
+                })
+                if (popup === null) {
+                  // The offer's Continue is the user's click, so only a blocker refuses it.
+                  if (!entry.automatic) reject(new BlockedError())
+                  return false
+                }
+                sheet.close()
+                watch(popup, shown).then(resolve, reject)
+                return true
+              },
+            })
+          // The page loads in the hidden dialog while `hold` runs, so an access key's send shows no
+          // dialog. A send of `hold` ends the call, and the dialog shows only once it sends nothing.
+          if (covering)
+            covering.then((held) => (held ? resolve(held) : show()), reject)
+          else show()
+          // The cover lifts once, after `hold` sends nothing and the message arrives, so the page takes
+          // no input while `hold` can still send, and receives the message with the lift.
+          if (covering || challenge)
+            Promise.all([covering, challenge]).then(([held, value]) => {
+              if (!held) sheet.uncover({ challenge: value })
+            }, reject)
+        })
+      } finally {
+        if (abort) signal?.removeEventListener('abort', abort)
+        sheet.close()
+      }
+    }
+  } finally {
+    release()
   }
 }
 
@@ -2409,6 +2185,8 @@ declare namespace approve {
       /** The registered redirect URI, on the page's origin. */
       redirect_uri: string
     }
+    /** A popup window opened synchronously within the user gesture before this action loaded. */
+    reserved?: PopupWindow.Reserved | undefined
     /** Rejects the action with the signal's reason, and closes the dialog or the popup. */
     signal: AbortSignal | undefined
     /** The skeleton before the page shows, such as `payment`. Defaults to a list. */
@@ -2423,19 +2201,13 @@ declare namespace approve {
  * chain of `accessKey`, from a page that the passkey's relying party covers. The passkey signs
  * once. With `accessKey`, an access key that signed as the passkey's own account, Tempo ID first
  * registers the access key through a transaction that the access key signs and Tempo ID sponsors,
- * so the access key keeps working after the upgrade. The account keeps its address. The passkey
- * stays its only owner, unless `addOwner` adds the user's cloud wallet in the same transaction. Call
- * it when a sign-in or `Actions.authorize` returns `upgradeAvailable: true`.
- *
- * An account that is configurable already throws `owner_exists`, unless `addOwner` adds the cloud
- * wallet to an account that the passkey alone owns.
- *
- * A cloud wallet's own account from another chain upgrades with `account` and `chain` alone. Tempo
- * ID signs that upgrade, so no passkey signs, and `addOwner` or `accessKey` throws `invalid_field`.
+ * so the access key keeps working after the upgrade. The account keeps its address, and the passkey
+ * stays its only owner. Call it when a sign-in or `Actions.authorize` returns
+ * `upgradeAvailable: true`. An account that is configurable already throws `owner_exists`.
  *
  * @example
  * ```ts
- * const authorization = await Actions.email.signIn(auth, { code, email })
+ * const authorization = await Actions.passkey.signIn(auth)
  * if (authorization.upgradeAvailable)
  *   await Actions.account.upgrade(auth, { accessKey: authorization.accessKey })
  * ```
@@ -2455,7 +2227,6 @@ export async function upgrade(
   const json = {
     ...(chain !== undefined ? { chain } : {}),
     client_id: auth.clientId,
-    ...(options.addOwner ? { add_owner: options.addOwner } : {}),
     ...(accessKey ? { key_authorization: accessKey.keyAuthorization } : {}),
     target: { account, type: 'account' },
   }
@@ -2468,11 +2239,12 @@ export async function upgrade(
         }
       }
   >(await Api.post(auth, '/v1/account/upgrade', { json }))
-  // An upgrade that the chain holds already, or that Tempo ID signs, returns the account without a
-  // step.
-  if ('account' in first) return Api.tempoAccount(first.account, { getFn })
+  // An upgrade that the chain holds already returns the account without a step.
+  if ('account' in first)
+    return ApiAccount.tempoAccount(first.account, { getFn })
 
   const { next } = first
+  const { Authentication } = await import('../internal/WebAuthn.js')
   const deserialized = Authentication.deserializeOptions(next.options)
   const assertion = Authentication.serializeResponse(
     await Authentication.sign(
@@ -2494,7 +2266,7 @@ export async function upgrade(
       },
     }),
   )
-  return Api.tempoAccount(upgraded.account, { getFn })
+  return ApiAccount.tempoAccount(upgraded.account, { getFn })
 }
 
 export declare namespace upgrade {
@@ -2507,13 +2279,6 @@ export declare namespace upgrade {
     accessKey?: AccessKey.AccessKey | undefined
     /** The account to upgrade. Defaults to `accessKey.account`. */
     account?: `0x${string}` | undefined
-    /**
-     * The owner that the upgrade adds beside the passkey. `privy` adds the user's cloud wallet, so an
-     * emailed-code sign-in reaches the account and signs its access keys. For an upgraded account that the
-     * passkey alone owns, the passkey signs the update that adds it. Absent, the passkey stays the
-     * only owner.
-     */
-    addOwner?: 'privy' | undefined
     /**
      * The chain to upgrade on, by its name in `GET /v1/chains`, such as `testnet`, or its ID.
      * Defaults to the chain of `accessKey`, or the first chain whose accounts are configurable. An
@@ -2559,6 +2324,11 @@ export declare namespace Connection {
     chainId: number
     /** When Tempo ID signed the access key, in milliseconds. */
     createdAt: number
+    /**
+     * The name that the device grant reported for the access key, such as `laptop`, or `null` for
+     * an access key from another flow.
+     */
+    device: string | null
     /** When the access key expires, in milliseconds. */
     expiresAt: number
     /** Who holds the access key: the app, or an API that holds it for the app's connection. */
@@ -2580,9 +2350,14 @@ export declare namespace Connection {
   /** A connection as Tempo ID's response holds it. */
   type Response = Omit<Connection, 'accessKeys'> & {
     /** The live access keys, with their times in Unix seconds. */
-    accessKeys: readonly (Omit<AccessKey, 'createdAt' | 'expiresAt'> & {
+    accessKeys: readonly (Omit<
+      AccessKey,
+      'createdAt' | 'device' | 'expiresAt'
+    > & {
       /** When Tempo ID signed the access key, in Unix seconds. */
       createdAt: number
+      /** The device grant's name. Absent from a Tempo ID that does not record it. */
+      device?: string | null | undefined
       /** What the access key may do, of which the package reads the expiry. */
       description: {
         /** When the access key expires, in Unix seconds. */
@@ -2600,6 +2375,7 @@ function toConnection(body: Connection.Response): Connection {
       address: entry.address,
       chainId: entry.chainId,
       createdAt: entry.createdAt * 1000,
+      device: entry.device ?? null,
       expiresAt: entry.description.expiry * 1000,
       holder: entry.holder,
     })),

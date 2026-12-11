@@ -97,8 +97,10 @@ export function react(options: react.Options = {}) {
               let failed = false
               const reauthorize = defaulted
                 ? async () => {
+                    // A mount runs no passkey prompt, so a passkey-owned account restores without
+                    // an access key.
                     const result = await instance
-                      .authorize()
+                      .authorize({ passkey: 'skip' })
                       .catch((error: unknown) => {
                         failed = machines.transient(error)
                         return undefined
@@ -154,7 +156,9 @@ export function react(options: react.Options = {}) {
          * of the status. The first render restores the saved session through
          * `accounts.session.get()`, which also completes a redirect's callback. With the plugin's
          * `reauthorizeOnMount`, it authorizes the browser's Tempo ID session when it finds no
-         * session, or an expired one. After an `accounts.signOut` without `everywhere`, in this
+         * session, or an expired one. The default authorization passes `passkey: 'skip'`, so a
+         * passkey-owned account restores without an access key, with no prompt. After an
+         * `accounts.signOut` without `everywhere`, in this
          * tab or another, it authorizes nothing until the next sign-in, and a component that mounts
          * then keeps the status `signedOut`. After one with `everywhere`, it authorizes nothing until the logout's
          * answer. After a reload during that logout, it authorizes nothing until the next sign-in.
@@ -485,11 +489,15 @@ export namespace machines {
    * Returns whether a failure of the default authorization is transient, so the next mount retries:
    * an error without Tempo ID's answer, a server error, a status of 429, or a refusal for load. Any
    * other refusal, such as `webauthn_required` after a passkey prompt that the user dismissed, a
-   * refused redirect, or `interaction_required` for an instance with `resource`, repeats at every
-   * attempt, so it is a decline. The entry loads no error class, so the
-   * error's name and fields identify a `RequestError`.
+   * refused redirect, `interaction_required` for an instance with `resource`, or a sign-out or
+   * newer sign-in that overtook the authorization (`SupersededError`), is a decline. The entry
+   * loads no error class, so the error's name and fields identify `RequestError` and
+   * `SupersededError`.
    */
   export function transient(error: unknown) {
+    // A sign-out or a newer sign-in overtook the authorization, which is no transient failure.
+    if (error instanceof Error && error.name === 'Accounts.SupersededError')
+      return false
     if (!(error instanceof Error) || error.name !== 'Accounts.RequestError')
       return true
     const { code, reason, status } = error as Error & {

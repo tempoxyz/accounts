@@ -1,10 +1,14 @@
 /**
- * Runs the `email` plugin without a server: what `email.sendCode` and `email.signIn` throw for a
- * request without a response, in a browser and on a backend.
+ * Runs the `email` plugin without Tempo ID: what `email.sendCode` and `email.signIn` throw for a
+ * request without a response, in a browser and on a backend, and for a success response that ends
+ * before its body.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
+import * as Session from '../Session.js'
 import * as Store from '../Store.js'
 import { email } from './index.js'
 
@@ -18,6 +22,59 @@ describe('email', () => {
       store: Store.memory(),
       url: 'http://127.0.0.1:9',
     })
+  }
+
+  // An instance with a session, whose Tempo ID accepts the code, then closes the connection before
+  // the body it announced. Other requests receive an empty JSON object.
+  async function dropped(headers: Record<string, string>) {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      request.resume()
+      request.on('end', () => {
+        if (request.url !== '/v1/auth/code/verify') {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          return response.end('{}')
+        }
+        response.writeHead(200, {
+          ...headers,
+          'content-length': '1024',
+          'content-type': 'application/json',
+        })
+        response.write('{"result":', () => response.socket?.destroy())
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const store = Store.memory()
+    await store.setItem(
+      `tempo-id:session:${JSON.stringify([url, 'tempo-example-web', 42431])}`,
+      {
+        state: {
+          session: Session.from({
+            accessToken: 'access-token',
+            expiresAt: Date.now() + 60 * 60 * 1000,
+            refreshToken: 'refresh-token',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        },
+        version: 0,
+      },
+    )
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'tempo-example-web',
+      plugins: [email()],
+      store,
+      url,
+    })
+    const close = () =>
+      new Promise((resolve) => {
+        server.closeAllConnections()
+        server.close(resolve)
+      })
+    return { accounts, close, requests }
   }
 
   test('sendCode throws RequestError with status 0 when the request receives no response', async () => {
@@ -54,6 +111,73 @@ describe('email', () => {
         "status": 0,
       }
     `)
+  })
+
+  test('signIn throws RequestError with status 0 that names the spent code, with signedIn and no session, when the success response with Tempo-Id-Signed-In ends before its body', async () => {
+    const { accounts, close, requests } = await dropped({
+      'tempo-id-signed-in': 'true',
+    })
+
+    try {
+      const error = await accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: unknown) => error)
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.RequestError: The sign-in response ended before its body arrived, so the code is spent. Check the connection, then request a new code.]`,
+      )
+      expect({
+        requests,
+        session: await accounts.session.get(),
+        signedIn: (error as Accounts.RequestError).signedIn,
+        status: (error as Accounts.RequestError).status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /v1/auth/code/verify",
+          ],
+          "session": undefined,
+          "signedIn": true,
+          "status": 0,
+        }
+      `)
+    } finally {
+      await close()
+    }
+  })
+
+  test('signIn throws RequestError with status 0, without signedIn, and keeps the session, when the success response without Tempo-Id-Signed-In ends before its body', async () => {
+    const { accounts, close, requests } = await dropped({})
+
+    try {
+      const error = await accounts.email
+        .signIn({ code: '123456', email: 'user@example.com' })
+        .catch((error: unknown) => error)
+
+      expect(error).toMatchInlineSnapshot(
+        `[Accounts.RequestError: The response ended before its body arrived. Check the connection, then retry the request.]`,
+      )
+      expect({
+        requests,
+        session: (await accounts.session.get())?.user,
+        signedIn: (error as Accounts.RequestError).signedIn,
+        status: (error as Accounts.RequestError).status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /v1/auth/code/verify",
+          ],
+          "session": {
+            "email": "user@example.com",
+            "id": "user_1",
+          },
+          "signedIn": false,
+          "status": 0,
+        }
+      `)
+    } finally {
+      await close()
+    }
   })
 
   test('sendCode and signIn throw RequestError with status 0 on a backend when the request receives no response', async () => {
@@ -404,5 +528,86 @@ describe('email', () => {
       .catch((error: unknown) => error)
 
     expect(error instanceof Accounts.RequestError).toMatchInlineSnapshot(`true`)
+  })
+  test('signIn on an instance that loaded the stored refusals sends no chain that another instance on the same store refused since', async () => {
+    // Tempo ID refuses the chain of the account's view as unlisted, and signs in without it.
+    const verifies: string[] = []
+    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const idToken = [
+      'e30',
+      Buffer.from(JSON.stringify(claims)).toString('base64url'),
+      'c2ln',
+    ].join('.')
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.on('data', (chunk) => (body += chunk))
+      request.on('end', () => {
+        response.setHeader('content-type', 'application/json')
+        if (request.url !== '/v1/auth/code/verify') return response.end('{}')
+        const json = JSON.parse(body) as { account?: { chain: number } }
+        verifies.push(json.account ? 'chain' : 'no chain')
+        if (json.account) {
+          response.statusCode = 400
+          return response.end(
+            JSON.stringify({
+              error: 'invalid_request',
+              field: 'account.chain',
+              reason: 'invalid_field',
+            }),
+          )
+        }
+        response.end(
+          JSON.stringify({
+            result: {
+              authorization: {
+                tokens: {
+                  access_token: crypto.randomUUID(),
+                  expires_in: 3600,
+                  id_token: idToken,
+                  refresh_token: crypto.randomUUID(),
+                },
+                type: 'tokens',
+              },
+              type: 'authorization',
+            },
+            user: { id: claims.sub },
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const store = Store.memory()
+    const [first, second] = [0, 1].map(() =>
+      Accounts.create({
+        accessKey: false,
+        chain: 42431,
+        clientId: 'tempo-example-web',
+        plugins: [email()],
+        store,
+        url: `http://127.0.0.1:${port}`,
+      }),
+    )
+    try {
+      // Both instances load the stored refusals at the code request, before either sign-in.
+      await Promise.all(
+        [first!, second!].map((accounts) =>
+          accounts.email.sendCode({ email: claims.email }),
+        ),
+      )
+      await first!.email.signIn({ code: '123456', email: claims.email })
+      verifies.length = 0
+
+      await second!.email.signIn({ code: '123456', email: claims.email })
+
+      expect(verifies).toMatchInlineSnapshot(`
+        [
+          "no chain",
+        ]
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 })

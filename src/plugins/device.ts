@@ -36,7 +36,8 @@ export class OnCodeRequiredError extends Error {
  * `poll` run the same grant across requests, such as on a backend, and set no session.
  *
  * The `viem` plugin's retry shows the code of its device grant through `onCode` too, for a
- * transaction above the balance or the limit of the access key.
+ * transaction above the balance or the limit of the access key. For a balance, the code's `funding`
+ * names the balance that the account must hold, so the app can ask for a deposit.
  *
  * The user approves the limits of the grant's access key, so they may exceed the headless
  * [ceiling](https://github.com/tempoxyz/id/blob/main/docs/permissions.md#headless-ceiling).
@@ -70,7 +71,7 @@ export class OnCodeRequiredError extends Error {
  * ```
  */
 export function device(options: device.Options = {}) {
-  const { onCode } = options
+  const { device: name, onCode } = options
   // The sign-ins in progress of each instance, with whether a completed change overtook each. An
   // instance without a session serves many users, so its sign-outs overtake none.
   const pending = new WeakMap<Config, Set<Entry>>()
@@ -134,6 +135,7 @@ export function device(options: device.Options = {}) {
             DeviceActions.authorize(context.config, {
               accessKey,
               challenge: parameters.challenge,
+              device: parameters.device ?? name,
               funding: parameters.funding,
               resource: parameters.resource,
               scope: parameters.scope,
@@ -144,6 +146,7 @@ export function device(options: device.Options = {}) {
             Promise.resolve(
               onCode({
                 expiresIn: grant.expiresIn,
+                funding: parameters.funding,
                 userCode: grant.userCode,
                 verificationUri: grant.verificationUri,
                 verificationUriComplete: grant.verificationUriComplete,
@@ -182,10 +185,10 @@ export function device(options: device.Options = {}) {
         async authorize(
           parameters: device.authorize.Parameters,
         ): Promise<device.authorize.ReturnType> {
-          const grant = await DeviceActions.authorize(
-            context.config,
-            parameters,
-          )
+          const grant = await DeviceActions.authorize(context.config, {
+            ...parameters,
+            device: parameters.device ?? name,
+          })
           return {
             deviceCode: grant.deviceCode,
             expiresIn: grant.expiresIn,
@@ -220,15 +223,56 @@ export function device(options: device.Options = {}) {
         ): Promise<device.fundGuest.ReturnType> {
           if (!onCode) throw new OnCodeRequiredError()
           const { signal } = parameters
-          const code = await DeviceActions.fund(context.config, parameters)
-          if (signal?.aborted) throw signal.reason
-          await onCode({
-            expiresIn: code.expiresIn,
-            userCode: code.userCode,
-            verificationUri: code.verificationUri,
-            verificationUriComplete: code.verificationUriComplete,
+          const reason = () =>
+            signal?.reason !== undefined
+              ? signal.reason
+              : Object.assign(new Error('The request was aborted.'), {
+                  name: 'AbortError',
+                })
+          if (signal?.aborted) throw reason()
+          // The call removes its listener once it settles, so a signal that many calls share, such
+          // as a CLI's Ctrl+C, keeps none of them.
+          let abort_signal: (() => void) | undefined
+          // The code request's own signal, since a fetch can keep its listener on the signal it
+          // takes.
+          const controller = new AbortController()
+          const aborted = new Promise<never>((_, reject) => {
+            abort_signal = () => {
+              const error = reason()
+              controller.abort(error)
+              reject(error)
+            }
+            signal?.addEventListener('abort', abort_signal, { once: true })
           })
-          return code
+          aborted.catch(() => undefined)
+          /** Settles with `promise`, or rejects at once when `signal` aborts. */
+          const until = <value>(promise: Promise<value>) =>
+            Promise.race([promise, aborted])
+
+          try {
+            const code = await until(
+              DeviceActions.fund(context.config, {
+                ...parameters,
+                device: parameters.device ?? name,
+                signal: controller.signal,
+              }),
+            )
+            if (signal?.aborted) throw reason()
+            // A guest payment's hint is a shortfall, not a balance, so it stays out of `Code.funding`.
+            await until(
+              Promise.resolve(
+                onCode({
+                  expiresIn: code.expiresIn,
+                  userCode: code.userCode,
+                  verificationUri: code.verificationUri,
+                  verificationUriComplete: code.verificationUriComplete,
+                }),
+              ),
+            )
+            return code
+          } finally {
+            if (abort_signal) signal?.removeEventListener('abort', abort_signal)
+          }
         },
         /**
          * Sends one poll of a device code that `authorize` started, as `Actions.device.poll` does.
@@ -254,6 +298,11 @@ export function device(options: device.Options = {}) {
          *   the token response holds a key authorization that does not parse, such as of a newer
          *   signature type. The approval redeemed the code, so a later poll fails with
          *   `invalid_grant`. The error quotes none of it. Update the package, then start a new grant.
+         * @throws {Accounts.RequestError} With `server_error` and status 200, after the approval, when
+         *   the key authorization authorizes another access key than `accessKey` names, such as the
+         *   access key of another grant. The approval redeemed the code. The poll tries to revoke
+         *   the refresh token, and the access token stays live until it expires. Pass the access
+         *   key of `authorize`, then start a new grant.
          * @throws {Accounts.RequestError} With `invalid_public_key` and status 0, before any request,
          *   as `device.authorize` throws it.
          *
@@ -331,6 +380,8 @@ export function device(options: device.Options = {}) {
          *     whole number of seconds or holds milliseconds, or an `accessKey.limits` `period` is fractional, negative,
          *     or above `Number.MAX_SAFE_INTEGER` seconds. The call throws before the request that
          *     carries the access key.
+         *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
+         *     33658.
          *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative, or a `funding`
          *     amount, currency, or token is malformed, with the `field`, such as `funding.amount`. The
          *     call throws before the request that carries the access key.
@@ -341,6 +392,9 @@ export function device(options: device.Options = {}) {
          *     name one call on a target, or `spenders` or a scope's `recipients` hold the zero
          *     address or a repeated address. The call throws before the request that carries the
          *     access key.
+         *   - `scope_without_limit` with status 0: An `accessKey.scopes` entry names a token that
+         *     Tempo ID lists, such as pathUSD, which `accessKey.limits` leaves out. The call throws
+         *     before the request that carries the access key.
          *   - `invalid_field`, `rate_limited`, `upstream_unavailable`, `unexpected`: A field is
          *     missing or malformed, or a retry later may succeed.
          * @throws {Accounts.RequestError} With `server_error` and status 0, when the code request
@@ -354,8 +408,9 @@ export function device(options: device.Options = {}) {
          *   the token response holds a key authorization that does not parse, such as of a newer
          *   signature type. The error quotes none of it. Update the package, then sign in again.
          * @throws {Accounts.RequestError} With `expired_token`, when the call polled until
-         *   `expiresIn` passed. If the last poll failed with a network error, a rate limit, or a
-         *   server error, `cause` holds that error. Request a new code.
+         *   `expiresIn` passed. A poll without a response by then ends at the expiry. If the last
+         *   poll failed with a network error, a rate limit, or a server error, `cause` holds that
+         *   error. Request a new code.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this
          *   sign-in was pending. A sign-out of the instance throws it once the sign-out completes,
          *   also while the code request or `onCode` is pending, and no poll follows. A sign-in that
@@ -388,6 +443,7 @@ export function device(options: device.Options = {}) {
           const loading = context.chain.load()
           const change = context.session.change({
             loading: loading.catch(() => undefined),
+            signIn: true,
           })
           // The sign-in registers before its first await, so a sign-out at any later point ends it.
           const controller = new AbortController()
@@ -493,6 +549,8 @@ export function device(options: device.Options = {}) {
           } finally {
             signal?.removeEventListener('abort', abort_signal)
             entries.delete(entry)
+            // An abort of `signal` ends the sign-in without a commit or a failure of the change.
+            change.release()
           }
         },
       }
@@ -529,6 +587,12 @@ type Entry = {
 
 export declare namespace device {
   type Options = {
+    /**
+     * The name that the device page shows for each code request of the instance, up to 64
+     * characters, such as `Build server`. The `viem` plugin's retry sends it too. The `device` of a
+     * call replaces it. Defaults to the hostname in Node, Bun, and Deno, or `Unknown device`.
+     */
+    device?: string | undefined
     /**
      * Shows the user code and the page to approve it on, such as in a terminal. `device.signIn`
      * needs it, and so does the `viem` plugin's retry outside a page. Absent, only
@@ -575,6 +639,12 @@ export declare namespace device {
   type Code = {
     /** Seconds until the code expires. */
     expiresIn: number
+    /**
+     * The balance that the account must hold after the approval, not the shortfall, such as the
+     * balance that a transaction needs in the `viem` plugin's retry. Absent for a sign-in without
+     * `funding`, and for `fundGuest`, whose hint is the amount that the guest account lacks.
+     */
+    funding?: Funding.Funding | undefined
     /** The code that the user enters on the device page, such as `BCDF-GHJK`. */
     userCode: string
     /** The device page. */
@@ -605,6 +675,12 @@ export declare namespace device {
        * Tempo ID's page shows the message, from any app, with or without an access key.
        */
       challenge?: string | undefined
+      /**
+       * The name of the access key, up to 64 characters, such as `laptop`. Tempo ID's device page
+       * and connections page show it, and `connection.get` returns it as the access key's `device`.
+       * Defaults to the plugin's `device`.
+       */
+      device?: string | undefined
       /**
        * The amount that the app needs in the user's Tempo Account. After the approval, an account
        * that holds less opens Tempo ID's funding page in place of the approved screen, as

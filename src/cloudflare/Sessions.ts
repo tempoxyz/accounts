@@ -27,21 +27,28 @@ const maxNameSize = 1024
  * of the two that its `config` does not name. The object signs each DPoP proof with the `dpop` of
  * its `config`, since no `CryptoKey` crosses RPC. Each call thus names the thumbprint of the
  * instance's DPoP key, and the object refuses a call that issues or uses tokens if `config` holds
- * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass. `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the
- * index of its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
- * `discard`. Its `store` keeps each entry in the object that the entry's key names, so every
+ * another DPoP key, or none. `end`, `close`, `link`, and `unlink` sign no proof, so they pass.
+ * `close`, `link`, and `unlink` call the object of the session's `sid`, which holds the index of
+ * its session IDs. `end` with `sid` calls `endSid`, and `end` with `revoke: false` calls
+ * `discard`. `end` without `sid` then calls `unlinkTag` on the object of the ended session's `sid`
+ * with the tag that the plugin gave both the session and its entry at the sign-in, so each sign-in again leaves no entry in
+ * the index, and a session that a sign-in saves again under the ID keeps its own. Its `store` keeps
+ * each entry in the object that the entry's key names, so every
  * request's instance shares the `viem` plugin's marks of registered access keys. An object of an
- * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `take`, `unlink`, and the
+ * earlier release lacks `close`, `discard`, `endSid`, `issue`, `link`, `redeem`, `take`, `unlink`, `unlinkTag`, and the
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
- * error, so during a rollout such a sign-in reuses the browser's Tempo ID session. It drops
- * `organization` too, and its `complete` checks no organization, so the tokens of such a sign-in
- * name no organization. An object of this release refuses the callback of a sign-in that named
- * `organization` with tokens of another organization, or none.
+ * error, so during a rollout such a sign-in reuses the browser's Tempo ID session, and a silent
+ * sign-in of `handler.authenticate` may show Tempo ID's sign-in page. Deploy the object before a
+ * page that runs `authenticate` in `silent` mode. Such an object drops `organization` too, and its
+ * `complete` checks no organization, so the tokens of such a sign-in name no organization. An
+ * object of this release refuses the callback of a sign-in that named `organization` with tokens
+ * of another organization, or none.
  *
- * A session ID whose object name exceeds 1024 bytes, such as the value of a crafted cookie, names
- * no session. `get`, `headers`, `end`, and `take` then return without a call, and `complete`
- * throws `Accounts.PendingNotFoundError`, as for any other unknown ID. The plugin's `start` and
- * `save` refuse an `id` that is no session ID before they call an object.
+ * A value that is no session ID, or whose object name exceeds 1024 bytes, such as the value of a
+ * crafted cookie, names no session, since no object stores one under it. `get`, `headers`,
+ * `end`, and `take` then return without a call, and `complete` throws
+ * `Accounts.PendingNotFoundError`, as for any other unknown ID. The plugin's `start` and `save`
+ * refuse such an `id` before they call an object.
  *
  * @throws {Accounts.PendingNotFoundError} From a returned operation, when an object returns it.
  * @throws {Accounts.RedirectUriRequiredError} From `start`, when neither the call nor the instance
@@ -49,6 +56,9 @@ const maxNameSize = 1024
  * @throws {Accounts.RequestError} From a returned operation, for a refusal that an object returns,
  * and with `invalid_dpop_proof` and status 400 when the instance's DPoP key differs from the DPoP
  * key of the object's `config`.
+ * @throws {Permissions.TokenUnknownError} From `start`, when an object refuses the access key, as
+ * `Permissions.resolve` does. The error keeps its class and message across RPC, as the other errors
+ * of `Permissions` do.
  *
  * @example
  * ```ts
@@ -87,22 +97,27 @@ export function durableObject(
       namespace.getByName(Rpc.name({ clientId: app.clientId, id }))
     const index = (sid: string) =>
       namespace.getByName(Rpc.indexName({ clientId: app.clientId, sid }))
-    /** Returns whether the object of the session `id` can read its name, and so hold a session. */
+    /**
+     * Returns whether the object of `id` can hold a session: `id` is a session ID, which the
+     * object's `start` and `save` require, and the object can read its name.
+     */
     const named = (id: string) =>
+      BackendSessions.validId(id) &&
       new TextEncoder().encode(Rpc.name({ clientId: app.clientId, id }))
         .byteLength <= maxNameSize
     return {
       async complete(options) {
         if (!named(options.id)) throw new PendingNotFoundError()
+        const { pending, ...rest } = options
+        const call = { ...rest, jkt, scope, tempoIdUrl }
+        // An object of an earlier release reads no `pending`, and would find no sign-in in its
+        // store. It has no `redeem`, so a sealed sign-in's call throws there instead.
         return current(
           Rpc.fromWire(
             Rpc.unwrap(
-              await stub(options.id).complete({
-                ...options,
-                jkt,
-                scope,
-                tempoIdUrl,
-              }),
+              pending
+                ? await stub(options.id).redeem({ ...call, pending })
+                : await stub(options.id).complete(call),
             ),
           ),
           options.id,
@@ -126,17 +141,34 @@ export function durableObject(
               tempoIdUrl,
             }),
           )
-        // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
-        // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
-        // or `end` ends the session of any issue.
-        else if (revoke === false)
-          Rpc.unwrap(
-            await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl }),
+        else {
+          // An object of an earlier release reads only `id` from `end`, and would revoke. It has no
+          // `discard`, so the call throws instead. An object that reads no `issuedAt` from `discard`
+          // or `end` ends the session of any issue.
+          const ended = Rpc.unwrap(
+            revoke === false
+              ? await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl })
+              : await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
           )
-        else
-          Rpc.unwrap(
-            await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
-          )
+          // The object of the `sid` drops the entry of the tag, so each sign-in again of the `sid`
+          // leaves no entry. An entry that a sign-in links again under the ID holds another tag, and
+          // stays. A failed write keeps the entry, which a logout token drops, and `end` still
+          // resolves. An object of an earlier release returns no tag. An index object of an earlier
+          // release lacks `unlinkTag`, and its `unlink` would drop the entry of any tag, so the call
+          // throws and the entry stays.
+          if (ended?.tag !== undefined)
+            await index(ended.sid)
+              .unlinkTag({
+                id,
+                jkt,
+                scope,
+                sid: ended.sid,
+                tag: ended.tag,
+                tempoIdUrl,
+              })
+              .then(Rpc.unwrap)
+              .catch(() => undefined)
+        }
       },
       async get(options) {
         if (!named(options.id)) return undefined
@@ -173,17 +205,23 @@ export function durableObject(
       },
       async link(options) {
         return Rpc.unwrap(
-          await index(options.sid).link({ ...options, jkt, scope, tempoIdUrl }),
+          await index(options.sid).link({
+            ...options,
+            jkt,
+            scope,
+            tempoIdUrl,
+          }),
         )
       },
       async save(options) {
-        const { session } = options
+        const { session, tag } = options
         const saved = Rpc.unwrap(
           await stub(options.id).save({
             id: options.id,
             jkt,
             scope,
             session: Rpc.toWire(session),
+            ...(tag ? { tag } : {}),
             tempoIdUrl,
           }),
         )
@@ -197,7 +235,13 @@ export function durableObject(
       },
       async start(options) {
         return Rpc.unwrap(
-          await stub(options.id).start({ ...options, jkt, scope, tempoIdUrl }),
+          await stub(options.id).start({
+            ...options,
+            jkt,
+            permissionsErrors: true,
+            scope,
+            tempoIdUrl,
+          }),
         )
       },
       // Each entry, such as a mark of a registered access key, lives in the object that its key

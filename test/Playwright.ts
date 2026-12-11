@@ -2,16 +2,20 @@
  * Extends Playwright's `test` with a new address per test, the inbox's sign-in codes, and screenshots
  * for the report. A test fails if its page logs a console error or throws. `approve`, `deny`,
  * `deposit`, `device`, `form`, `frame`, `funding`, `grant`, `guest`, `payment`, `prompt`, and `revoke` hold the
- * suite's only selectors of the package's dialog and of Tempo ID's own pages, beside `dialog` and
- * `signIn`, which `accounts/test/playwright` exports. `abort`, `call`, `calls`,
+ * suite's only selectors of the package's dialog and of Tempo ID's own pages, beside `dialog`, which
+ * `accounts/test/playwright` exports, and `signIn`, which wraps its sign-in. `abort`, `call`, `calls`,
  * `issue`, `outcome`, `run`, `send`, `signIn_custom`, `start`, and `submit` drive the controls of a
  * test app's page, each of which runs one action and shows what it returned or threw.
- * `authenticator` adds a virtual authenticator to a page, which holds the passkeys of a test. The
- * `tempoApi` fixture starts the Tempo API for the tests that take it.
+ * The `authenticator` fixture adds a virtual authenticator to each page of the test, which holds
+ * the test's passkeys, and `signIn` creates the passkey account that Tempo ID's sign-in page offers
+ * a new user. The `tempoApi` fixture starts the Tempo API for the tests that take it.
  * @module
  */
 import {
   test as base,
+  type BrowserContext,
+  type CDPSession,
+  errors,
   expect,
   type FrameLocator,
   type Locator,
@@ -23,7 +27,7 @@ import * as TempoApi from './TempoApi.js'
 import * as TempoId from './TempoId.js'
 
 export { expect }
-export { dialog, signIn } from 'accounts/test/playwright'
+export { dialog } from 'accounts/test/playwright'
 
 /** One call of a transaction: the contract, and the selector with its arguments. */
 export type Call = {
@@ -50,6 +54,12 @@ export type Outcome = {
 export const test = base.extend<
   {
     /**
+     * The virtual authenticator of the test's pages, which holds each passkey that a page creates,
+     * and answers each ceremony with no prompt. Each page that the test opens, such as a popup,
+     * receives one, which holds the same passkeys.
+     */
+    authenticator: authenticator.ReturnType
+    /**
      * Adds a screenshot to the report under `name`, as proof of a step: of the test's page, or of
      * `target`, such as a second tab.
      */
@@ -70,6 +80,15 @@ export const test = base.extend<
     tempoApi: void
   }
 >({
+  authenticator: [
+    async ({ context, page }, use) => {
+      const passkeys = authenticators(context)
+      await use(await passkeys.of(page))
+      passkeys.stop()
+    },
+    // Each sign-in of a new user creates a passkey, so each test holds the authenticator.
+    { auto: true },
+  ],
   capture: async ({ page }, use, info) => {
     await use(async (name, target = page) => {
       await info.attach(name, {
@@ -152,6 +171,8 @@ export async function approve(
   options: approve.Options = {},
 ) {
   await hydrated(target)
+  // An approval can start a passkey ceremony, which Chromium cancels in a page without focus.
+  if (!('owner' in target)) await target.bringToFront()
   const button = target.getByRole('button', { name: 'Approve' })
   if (options.held) {
     await expect(button).toBeEnabled()
@@ -171,46 +192,122 @@ export declare namespace approve {
 }
 
 /**
- * Adds a virtual authenticator to `page`, which holds each passkey that the page creates, and
- * answers each ceremony with no prompt. Returns the reads and the settings of the authenticator.
+ * Adds a virtual authenticator to each page of `context`, now and at its creation, which holds each
+ * passkey that the page creates, and answers each ceremony with no prompt. Each authenticator holds
+ * the passkeys of the others, with their counts of assertions, so a passkey that a popup created
+ * signs on its opener. Returns `of`, which returns the reads and the settings of a page's
+ * authenticator, and `stop`, which adds none to later pages.
  */
-export async function authenticator(
-  page: Page,
-): Promise<authenticator.ReturnType> {
-  const session = await page.context().newCDPSession(page)
-  await session.send('WebAuthn.enable')
-  const { authenticatorId } = await session.send(
-    'WebAuthn.addVirtualAuthenticator',
-    {
-      options: {
-        automaticPresenceSimulation: true,
-        hasResidentKey: true,
-        hasUserVerification: true,
-        isUserVerified: true,
-        protocol: 'ctap2',
-        transport: 'internal',
+export function authenticators(context: BrowserContext) {
+  const entries = new Map<Page, Promise<authenticators.Entry>>()
+  const known = new Map<string, authenticators.Credential>()
+
+  /** Adds the authenticator of `page`, with the passkeys of the others. */
+  async function attach(page: Page): Promise<authenticators.Entry> {
+    const session = await context.newCDPSession(page)
+    await session.send('WebAuthn.enable')
+    const { authenticatorId } = await session.send(
+      'WebAuthn.addVirtualAuthenticator',
+      {
+        options: {
+          automaticPresenceSimulation: true,
+          hasResidentKey: true,
+          hasUserVerification: true,
+          isUserVerified: true,
+          protocol: 'ctap2',
+          transport: 'internal',
+        },
       },
-    },
-  )
+    )
+    // Each passkey that a page of the context created, since its page can close or lose its
+    // authenticator, such as a popup that ends its sign-in.
+    for (const credential of known.values())
+      await session.send('WebAuthn.addCredential', {
+        authenticatorId,
+        credential: credential as never,
+      })
+    for (const event of [
+      'WebAuthn.credentialAdded',
+      'WebAuthn.credentialAsserted',
+    ] as const)
+      session.on(event, (params) => {
+        const { credential } = params
+        known.set(credential.credentialId, credential)
+        // Copies the passkey into the authenticator of each other page. A page can close during
+        // the copy, such as a popup that ends its sign-in.
+        ;(async () => {
+          for (const [other, pending] of entries) {
+            if (other === page || other.isClosed()) continue
+            const entry = await pending.catch(() => undefined)
+            if (!entry) continue
+            const target = { authenticatorId: entry.authenticatorId }
+            await entry.session
+              .send('WebAuthn.removeCredential', {
+                ...target,
+                credentialId: credential.credentialId,
+              })
+              // The authenticator holds no copy of a new passkey.
+              .catch(() => undefined)
+            await entry.session.send('WebAuthn.addCredential', {
+              ...target,
+              credential,
+            })
+          }
+        })().catch(() => undefined)
+      })
+    return { authenticatorId, session }
+  }
+
+  /** Returns the authenticator of `page`, which the first call adds. */
+  async function of(page: Page): Promise<authenticator.ReturnType> {
+    const pending = entries.get(page) ?? attach(page)
+    entries.set(page, pending)
+    const { authenticatorId, session } = await pending
+    return {
+      async credentials() {
+        const { credentials } = await session.send('WebAuthn.getCredentials', {
+          authenticatorId,
+        })
+        return credentials.map((credential) => ({
+          id: credential.credentialId,
+          signCount: credential.signCount,
+        }))
+      },
+      async verifies(isUserVerified) {
+        await session.send('WebAuthn.setUserVerified', {
+          authenticatorId,
+          isUserVerified,
+        })
+      },
+    }
+  }
+
+  const listener = (page: Page) => {
+    // A popup's sign-in creates its passkey after the email's code, long after the page opens.
+    of(page).catch(() => undefined)
+  }
+  context.on('page', listener)
   return {
-    async credentials() {
-      const { credentials } = await session.send('WebAuthn.getCredentials', {
-        authenticatorId,
-      })
-      return credentials.map((credential) => ({
-        id: credential.credentialId,
-        signCount: credential.signCount,
-      }))
-    },
-    async verifies(isUserVerified) {
-      await session.send('WebAuthn.setUserVerified', {
-        authenticatorId,
-        isUserVerified,
-      })
+    of,
+    stop() {
+      context.off('page', listener)
     },
   }
 }
 
+export declare namespace authenticators {
+  /** A passkey of a virtual authenticator, as CDP's `WebAuthn` domain describes it. */
+  type Credential = { credentialId: string }
+  /** The authenticator of a page, and the CDP session that drives it. */
+  type Entry = {
+    /** The ID of the virtual authenticator. */
+    authenticatorId: string
+    /** The CDP session of the page. */
+    session: CDPSession
+  }
+}
+
+/** The reads and the settings of a page's virtual authenticator, which the fixture returns. */
 export declare namespace authenticator {
   /** A passkey that the authenticator holds. */
   type Credential = {
@@ -258,16 +355,8 @@ export declare namespace call {
  * threw. A call that reverts rejects the whole transaction.
  */
 export async function calls(page: Page, options: calls.Options) {
-  await uncovered(page)
-  // A call of a `viem/tempo` action also holds its ABI and its arguments, which the form does not
-  // take.
-  const calls = options.calls.map((call) => ({ data: call.data, to: call.to }))
-  await page.getByLabel('Calls').fill(JSON.stringify(calls))
-  await page.getByLabel('Fee token').fill(options.feeToken ?? '')
-  await page
-    .getByLabel('Fields')
-    .fill(options.fields ? Json.stringify(options.fields) : '')
-  return run(page, { name: 'Send calls' })
+  await submit_calls(page, options)
+  return outcome(page, { name: 'Send calls' })
 }
 
 export declare namespace calls {
@@ -303,6 +392,15 @@ export declare namespace choose {
     /** The button's label. `Continue` opens the popup of the sign-in, and `Cancel` rejects the sign-in. */
     name: 'Cancel' | 'Continue'
   }
+}
+
+/**
+ * Continues as the signed-in user on Tempo ID's sign-in page in `target`: a page, or the frame of a
+ * dialog. Tempo ID shows the page to a returning user who holds a Tempo ID session.
+ */
+export async function continueAs(target: FrameLocator | Page) {
+  await hydrated(target)
+  await target.getByRole('button', { name: /^Continue as / }).click()
 }
 
 /**
@@ -508,6 +606,23 @@ export declare namespace issue {
 }
 
 /**
+ * Waits for a dialog of Tempo ID on `page`, such as the offer of a popup, with no gesture. A call
+ * that runs while it waits sees none.
+ */
+export async function offered(page: Page) {
+  await expect
+    .poll(
+      () =>
+        script(
+          page,
+          `document.querySelector('dialog[data-tempo-id-dialog][open]:not([data-closing])') !== null`,
+        ),
+      { timeout: 10_000 },
+    )
+    .toBe(true)
+}
+
+/**
  * Returns what an action of the test app on `page` returned or threw, once it settles.
  */
 export async function outcome(
@@ -693,6 +808,160 @@ async function shown(target: FrameLocator | Page) {
 }
 
 /**
+ * Signs `email` in on Tempo ID's sign-in form in `target`, as `signIn` of `accounts/test/playwright`
+ * does, and creates the passkey account that the form then offers a user without a Tempo Account.
+ * The virtual authenticator of the `authenticator` fixture creates the passkey. Tempo ID creates no
+ * account itself, so the first sign-in of each user takes the step.
+ */
+export async function signIn(
+  target: FrameLocator | Page,
+  options: signIn.Options,
+) {
+  const { approval: approvable = true, ...rest } = options
+  const page = 'owner' in target ? target.owner().page() : target
+  // Chromium cancels a passkey ceremony in a page without focus, such as after a test opens a
+  // second tab.
+  await page.bringToFront()
+  const verified = page.waitForResponse((response) => {
+    const { origin, pathname } = new URL(response.url())
+    return (
+      origin === TempoId.url &&
+      pathname === '/v1/auth/code/verify' &&
+      response.request().method() === 'POST'
+    )
+  })
+  // A trusted frame, and an app with `accountCreation: 'signIn'`, create the account with no click,
+  // possibly before the code's response is read, so the wait starts first.
+  const created = page
+    .waitForResponse((response) => {
+      const { origin, pathname } = new URL(response.url())
+      return (
+        origin === TempoId.url &&
+        pathname === '/v1/account/passkey/verify' &&
+        response.request().method() === 'POST'
+      )
+    })
+    .then(() => 'created' as const)
+  // The wait ends with the test, unanswered, for a user who holds an account.
+  created.catch(() => undefined)
+  // A popup can close as soon as the code verifies, so the wait for its close starts first.
+  const closed =
+    'owner' in target
+      ? undefined
+      : new Promise<void>((resolve) => {
+          if (target.isClosed()) resolve()
+          else target.once('close', () => resolve())
+        })
+  await TestPlaywright.signIn(target, rest)
+
+  // The response names the step wherever the mode places it, such as in the frame's approval.
+  const response = await verified
+  if (!(await response.text().catch(() => '')).includes('"type":"createOwner"'))
+    return
+  // A wait that rejects, such as at the close of a popup, never wins the race.
+  const settled = <value>(promise: Promise<value>) =>
+    promise.catch(() => new Promise<never>(() => {}))
+  // A locator's wait reads the page, and each read holds a gesture, so each wait stops once its race
+  // ends, and `end` returns once no read is in flight. Otherwise the page's next call that needs no
+  // gesture, such as a blocked popup, finds one.
+  const race = () => {
+    let ended = false
+    const loops: Promise<unknown>[] = []
+    return {
+      async end() {
+        ended = true
+        await Promise.allSettled(loops)
+      },
+      until<value>(wait: (timeout: number) => Promise<value>) {
+        const loop = (async () => {
+          while (!ended) {
+            try {
+              return await wait(1_000)
+            } catch (error) {
+              if (!(error instanceof errors.TimeoutError)) throw error
+            }
+          }
+          throw new Error('The race ended.')
+        })()
+        loops.push(loop)
+        return settled(loop)
+      },
+    }
+  }
+  const first = race()
+  const button = target.getByRole('button', { name: 'Create wallet' })
+  const prompted = first
+    .until((timeout) => button.waitFor({ timeout }))
+    .then(() => 'prompted' as const)
+  // An approval page creates the account at Approve. A sign-in without an access key or a challenge
+  // creates none, and leaves Tempo ID's page: the dialog closes, or the popup closes or returns.
+  const approval = first
+    .until((timeout) =>
+      target.getByRole('button', { name: 'Approve' }).waitFor({ timeout }),
+    )
+    .then(() => 'approval' as const)
+  const left = (
+    'owner' in target
+      ? first.until((timeout) =>
+          target.owner().waitFor({ state: 'hidden', timeout }),
+        )
+      : Promise.race([
+          closed,
+          first.until((timeout) =>
+            target.waitForURL((url) => url.origin !== TempoId.url, { timeout }),
+          ),
+        ])
+  ).then(() => 'left' as const)
+  const step = await Promise.race([settled(created), prompted, approval, left])
+  await first.end()
+  if (step === 'created' || step === 'left') return
+  // A full page's caller reads and approves the approval, which creates the account.
+  if (step === 'approval' && !('owner' in target)) return
+  if (step === 'approval') {
+    if (!approvable)
+      throw new Error('Tempo ID showed an approval page after the code.')
+    await approve(target)
+    // A frame that may not create a passkey offers a popup, whose page creates the account.
+    const second = race()
+    const offered = second
+      .until((timeout) =>
+        prompt(page)
+          .getByRole('button', { name: 'Continue' })
+          .waitFor({ timeout }),
+      )
+      .then(() => 'offered' as const)
+    const next = await Promise.race([settled(created), offered])
+    await second.end()
+    if (next === 'created') return
+    const window = await popup(page, {
+      open: () => choose(page, { name: 'Continue' }),
+    })
+    await window.waitForURL(`${TempoId.url}/**`)
+    await window.bringToFront()
+    const action = window.getByRole('button', {
+      name: /^(Approve|Create wallet)$/,
+    })
+    await expect(action).toBeEnabled()
+    await action.click()
+    return
+  }
+  await expect(button).toBeEnabled()
+  if ((await target.locator('main[data-in-view]').count()) > 0)
+    await shown(target)
+  await button.click()
+}
+
+export declare namespace signIn {
+  type Options = TestPlaywright.signIn.Options & {
+    /**
+     * Whether an approval page may follow the code in a frame, which `signIn` then approves.
+     * Defaults to `true`.
+     */
+    approval?: boolean | undefined
+  }
+}
+
+/**
  * Signs `email` in on the custom page of the test app on `page`, with the app's own form, which
  * shows no page of Tempo ID. The form sends a code to the address, then runs the sign-in action of
  * `options.name` with the code that the inbox holds. Returns what the action returned or threw.
@@ -743,6 +1012,24 @@ export async function submit(page: Page, options: send.Options) {
   await page.getByLabel('Recipient').fill(options.to)
   await page.getByLabel('Amount').fill(options.amount)
   await start(page, { name: 'Send OUSD' })
+}
+
+/**
+ * Starts a transaction of `options.calls` from the session of the test app on `page`, with the
+ * "Send calls" form of the page, and waits for no outcome, such as before a screen that the
+ * transaction opens. `outcome` of `Send calls` then returns what the transaction returned or threw.
+ */
+export async function submit_calls(page: Page, options: calls.Options) {
+  await uncovered(page)
+  // A call of a `viem/tempo` action also holds its ABI and its arguments, which the form does not
+  // take.
+  const calls = options.calls.map((call) => ({ data: call.data, to: call.to }))
+  await page.getByLabel('Calls').fill(JSON.stringify(calls))
+  await page.getByLabel('Fee token').fill(options.feeToken ?? '')
+  await page
+    .getByLabel('Fields')
+    .fill(options.fields ? Json.stringify(options.fields) : '')
+  await start(page, { name: 'Send calls' })
 }
 
 /**

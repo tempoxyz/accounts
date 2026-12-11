@@ -12,8 +12,7 @@ import {
 } from '../Accounts.js'
 import type * as Funding from './Funding.js'
 import * as Pending from './Pending.js'
-import * as Permissions from '../Permissions.js'
-import * as AccessKey from './AccessKey.js'
+import * as Permissions from './Permissions.js'
 import * as Api from './Api.js'
 
 /** Unpadded URL-safe Base64, as PKCE and `key_authorization` use. */
@@ -54,7 +53,7 @@ export async function authorizeUrl(
   // Another party holds an access key named by its address, so the page keeps no material for it.
   const resolved =
     accessKey && !('address' in accessKey)
-      ? await AccessKey.resolve(accessKey)
+      ? await (await import('./AccessKey.js')).resolve(accessKey)
       : undefined
   const authorization = (() => {
     if (!accessKey) return undefined
@@ -83,6 +82,8 @@ export async function authorizeUrl(
       : {}),
     ...(options.organization ? { organization: options.organization } : {}),
     redirectUri,
+    ...(options.responseMode ? { responseMode: options.responseMode } : {}),
+    silent: options.prompt === 'none',
     // `Bytes.random` needs only `crypto.getRandomValues`, which React Native polyfills.
     state: Base64.fromBytes(Bytes.random(16), base64url),
     verifier: Base64.fromBytes(Bytes.random(32), base64url),
@@ -187,8 +188,11 @@ export declare namespace authorizeUrl {
     organization?: string | undefined
     /** Whether the request goes to `/oauth2/par` first. Defaults to {@link pushes}. */
     par?: boolean | undefined
-    /** `login` requests a new sign-in of a user whom the browser holds signed in. */
-    prompt?: 'login' | undefined
+    /**
+     * `login` requests a new sign-in of a user whom the browser holds signed in. `none` shows no page,
+     * and returns `login_required` without a Tempo ID session.
+     */
+    prompt?: 'login' | 'none' | undefined
     /** Defaults to the instance's `redirectUri`, or the page's origin. */
     redirectUri?: string | undefined
     /** The registered resources that the tokens are for. Defaults to the instance's `resource`. */
@@ -293,13 +297,14 @@ export function request(
  * Returns the resolved permissions of `accessKey`. Throws `invalid_expiry` for an expiry that is not
  * a whole number of seconds, such as `Date.now() / 1000 + 3600`, or that holds milliseconds, such as
  * `Date.now() + 3_600_000`, and `expiry_passed` for an expiry that has passed, such as a lifetime
- * passed as Unix seconds, as Tempo ID refuses them, or would read as thousands of years away. An expiry of
- * 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
+ * passed as Unix seconds, as Tempo ID refuses them, or would read as thousands of years away. It also
+ * throws `invalid_expiry` for a duration that ends after the year 33658, such as `'99999999w'`. An
+ * expiry of 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
  * `invalid_field` for a negative limit, `invalid_period` for a period, as a number or a duration,
  * that is not a whole number of seconds from 0 to `Number.MAX_SAFE_INTEGER`, `duplicate_limit` for
- * two limits on one token, `duplicate_scope` for two scopes of one call on a target, and
+ * two limits on one token, `duplicate_scope` for two scopes of one call on a target,
  * `invalid_recipients` for the zero address or a repeated address in `spenders` or a scope's
- * `recipients`. A dialog calls it before its popup opens, so a refused request opens no window.
+ * `recipients`, and `scope_without_limit` for a scope on a listed token that the limits leave out. A dialog calls it before its popup opens, so a refused request opens no window.
  */
 export function permissions(
   auth: Pick<Config, 'chainId'>,
@@ -309,6 +314,21 @@ export function permissions(
   const resolved = Permissions.resolve(options.accessKey, {
     chainId: auth.chainId,
   })
+  // A duration that ends after the year 33658 resolves to a Unix time that the checks below read as
+  // fractional or as milliseconds, so it is refused with a message that names the duration. The
+  // message holds at most 20 characters of it, as a duration can be as long as a string can.
+  if (
+    typeof options.accessKey.expiry === 'string' &&
+    resolved.expiry !== undefined &&
+    !(resolved.expiry < millisecondExpiry)
+  )
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'accessKey.expiry',
+      message: `Invalid \`expiry\`: the duration "${options.accessKey.expiry.length > 20 ? `${options.accessKey.expiry.slice(0, 19)}…` : options.accessKey.expiry}" ends after the year 33658. Use a shorter duration, such as \`'1d'\`.`,
+      reason: 'invalid_expiry',
+      status: 0,
+    })
   if (resolved.expiry !== undefined && !Number.isSafeInteger(resolved.expiry))
     throw new RequestError({
       code: 'invalid_request',
@@ -441,6 +461,30 @@ export function permissions(
       field: `accessKey.scopes.${repeated.index}.selector`,
       message: `Duplicate scope for ${repeated.scope.selector ?? 'any call'} on ${repeated.scope.address}. Name each call on a target once.`,
       reason: 'duplicate_scope',
+      status: 0,
+    })
+  // Tempo ID refuses a scope on a token that it lists when the limits leave the token out, since
+  // the call moves that token. A page's sign-in shows the refusal only in a popup after a click, and
+  // its callback holds no `reason`, so it is refused before any request.
+  const isListed = resolved.limits
+    ? Permissions.listed({ chainId: resolved.chainId })
+    : undefined
+  const unlimited = isListed
+    ? scopes.findIndex(
+        (scope) =>
+          Address.validate(scope.address, { strict: false }) &&
+          !resolved.limits!.some((limit) =>
+            Address.isEqual(limit.token, scope.address),
+          ) &&
+          isListed(scope.address),
+      )
+    : -1
+  if (unlimited !== -1)
+    throw new RequestError({
+      code: 'invalid_authorization_details',
+      field: `accessKey.scopes.${unlimited}.address`,
+      message: `Scope on ${scopes[unlimited]!.address} has no limit. Add a limit for it, or remove the scope.`,
+      reason: 'scope_without_limit',
       status: 0,
     })
   // Tempo ID refuses the zero address or a repeated address among the recipients of a scope, which

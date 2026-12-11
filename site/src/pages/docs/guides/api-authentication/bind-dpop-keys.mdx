@@ -200,7 +200,7 @@ Each use case sets one option of the <SourceLink name="dpop" path="src/plugins/d
 
 ### Keep the DPoP key in the app's store
 
-The <SourceLink name="dpop.store" path="src/plugins/dpop.ts">`store`</SourceLink> option names where the DPoP key stays across runs. An instance with its own <SourceLink name="create.store" path="src/Accounts.ts">`store`</SourceLink> passes the same store, so the DPoP key stays beside the session, such as for a CLI.
+The <SourceLink name="dpop.store" path="src/plugins/dpop.ts">`store`</SourceLink> option names where the DPoP key stays across runs. An instance with its own <SourceLink name="create.store" path="src/Accounts.ts">`store`</SourceLink> passes the same store, so the DPoP key stays beside the session, such as for a CLI. A `cli:` client ID without a `store` keeps its session in <SourceLink name="create" path="src/stores/File.ts">`Store.file`</SourceLink>, so it passes that store to the plugin.
 
 ```ts [tempo.config.ts]
 import { Accounts, Store } from 'accounts'
@@ -230,6 +230,22 @@ In a browser, the store must keep a `CryptoKey` as it is, as IndexedDB and <Sour
 :::
 
 Outside a browser, the wagmi connector's `reconnect` skips such a session, and its `connect` signs in again.
+
+An Expo app passes <SourceLink name="secureStore" path="src/plugins/expo.ts">`secureStore`</SourceLink> of `accounts/expo`, the store of the <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> preset, so the DPoP key stays in the device's secure store beside the session. Without it, <SourceLink name="create" path="src/Accounts.ts">`Accounts.create`</SourceLink> throws, since the next launch could not refresh the session. React Native has no `crypto.subtle`, so the app installs a WebCrypto polyfill before it calls `dpop`.
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { expo, secureStore } from 'accounts/expo'
+import { dpop } from 'accounts/plugins'
+
+export const accounts = Accounts.create({
+  clientId: 'example-mobile',
+  plugins: [
+    expo({ redirectUri: 'com.example.app:/callback' }),
+    await dpop({ store: secureStore() }), // [!code hl]
+  ],
+})
+```
 
 ### Set the DPoP key of the instance
 

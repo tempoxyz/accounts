@@ -6,7 +6,7 @@
 import type { Store } from '../Store.js'
 
 /** Opens a store in the page's IndexedDB. */
-export function create(): Store {
+export function create(): create.ReturnType {
   // The browser can close the connection, such as when it deletes the site's data, and a closed
   // connection refuses every transaction. A closed or failed connection opens again at the next
   // request.
@@ -67,12 +67,33 @@ export function create(): Store {
 
   return {
     getItem: (key) => run('readonly', (objectStore) => objectStore.get(key)),
+    async removeIf(key, fn) {
+      // The delete runs in the transaction of the read. The browser runs readwrite transactions
+      // whose scopes overlap one at a time, also those of other tabs, so no write lands between.
+      await run('readwrite', (objectStore) => {
+        const request = objectStore.get(key)
+        request.onsuccess = () => {
+          if (fn(request.result)) objectStore.delete(key)
+        }
+        return request
+      })
+    },
     async removeItem(key) {
       await run('readwrite', (objectStore) => objectStore.delete(key))
     },
     async setItem(key, value) {
       await run('readwrite', (objectStore) => objectStore.put(value, key))
     },
+  }
+}
+
+export declare namespace create {
+  type ReturnType = Store & {
+    /**
+     * Reads the value at `key`, and deletes it in the same transaction when `fn` returns `true`,
+     * so a write of another tab lands before the read or after the deletion.
+     */
+    removeIf: (key: string, fn: (value: unknown) => boolean) => Promise<void>
   }
 }
 

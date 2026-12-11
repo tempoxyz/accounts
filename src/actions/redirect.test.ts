@@ -1,19 +1,22 @@
 /**
  * Tests the refusals of `redirect` that need no server: a callback's denial, a forged `state`, a
- * posted refusal, a body without a token response, a token response whose ID token is absent or
+ * posted token response for a request that asked for a code, a posted refusal, a body without a token response, a token response whose ID token is absent or
  * unreadable, a callback without the app's own access key, a pushed request without a response, and
  * the index read of `start` after its pushed request. Also the result of a redirect for another
  * party's access key, without the access key at the callback, and the lifetime of the app's own
  * access key for a granted and a shortened expiry. Also the completion of `complete` for each configured
- * chain in one store.
+ * chain in one store. Also the code exchange's refused client authentication, from a local server.
  * @module
  */
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Address, Base64, Secp256k1 } from 'ox'
 import { AccountConfig, KeyAuthorization } from 'ox/tempo'
 import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
-import { create, from, RequestError } from '../Accounts.js'
+import { type Config, create, from, RequestError } from '../Accounts.js'
 import * as Pending from '../internal/Pending.js'
+import * as Request from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Store from '../Store.js'
@@ -28,6 +31,7 @@ import {
 const pending = Pending.from({
   accessKey: false,
   redirectUri: 'https://app.example.com/',
+  responseMode: 'web_message',
   state: 'af0ifjsldkj',
   verifier: 'verifier',
 })
@@ -40,6 +44,7 @@ const limits = [{ limit: '5', token: 'ousd' }] as const
  */
 async function config(options: {
   chain: number
+  resource?: Config['resource']
   selected?: number | undefined
   store: Store.Store
 }) {
@@ -56,6 +61,7 @@ async function config(options: {
         id: 'capture',
       }),
     ],
+    ...(options.resource !== undefined ? { resource: options.resource } : {}),
     store: options.store,
     url: 'https://id.example.com',
   })
@@ -288,9 +294,367 @@ describe('handleCallback', () => {
       }
     `)
   })
+
+  test('throws RequestError with status 0 and `signedIn` when the code exchange receives no response within its deadline', async () => {
+    const requests: string[] = []
+    // Tempo ID accepts the code exchange, and never answers it.
+    const server = Http.createServer((request) => {
+      requests.push(`${request.method} ${request.url}`)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({
+      clientId: 'https://app.example.com',
+      url: `http://127.0.0.1:${port}`,
+    })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const started = Date.now()
+    const error = await Promise.race([
+      handleCallback(auth, { pending, url }).catch((error: unknown) => error),
+      new Promise((resolve) => setTimeout(() => resolve('pending'), 30_000)),
+    ]).finally(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+    const elapsed = Date.now() - started
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token",
+      ]
+    `)
+    expect(
+      error instanceof RequestError
+        ? {
+            code: error.code,
+            message: error.message,
+            signedIn: error.signedIn,
+            status: error.status,
+          }
+        : String(error),
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "The code exchange received no response. Check the connection, and sign in again.",
+        "signedIn": true,
+        "status": 0,
+      }
+    `)
+    expect(elapsed < 27_000).toMatchInlineSnapshot(`true`)
+  }, 35_000)
+
+  test('names the fix of a refused client authentication, and keeps the description of a refusal with a reason', async () => {
+    const secret = 'client-secret'
+    const refusals = [
+      {
+        error: 'invalid_client',
+        error_description: 'invalid client_secret',
+        error_uri: 'https://id.example.com/errors/invalid_client',
+      },
+      {
+        error: 'invalid_client',
+        error_description: 'The app is not registered.',
+        reason: 'invalid_client',
+      },
+    ]
+    const requests: string[] = []
+    // Tempo ID refuses the app's client authentication at the code exchange, with each refusal in
+    // turn.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(401, { 'content-type': 'application/json' })
+      response.end(JSON.stringify(refusals[requests.length - 1]))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({
+      clientId: 'https://app.example.com',
+      clientSecret: secret,
+      url: `http://127.0.0.1:${port}`,
+    })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const errors: unknown[] = []
+    try {
+      for (const _ of refusals) {
+        const error = await handleCallback(auth, { pending, url }).catch(
+          (error: unknown) => error,
+        )
+        errors.push(
+          error instanceof RequestError
+            ? {
+                cause: error.cause instanceof RequestError,
+                code: error.code,
+                message: error.message,
+                quoted: String(error).includes(secret),
+                reason: error.reason,
+                signedIn: error.signedIn,
+                status: error.status,
+                uri: error.uri,
+              }
+            : String(error),
+        )
+      }
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token",
+        "POST /oauth2/token",
+      ]
+    `)
+    expect(errors).toMatchInlineSnapshot(`
+      [
+        {
+          "cause": true,
+          "code": "invalid_client",
+          "message": "Refused client authentication: the issuer does not accept the app's \`clientSecret\` or \`clientAssertion\` for its \`clientId\`. Check them, then sign in again.",
+          "quoted": false,
+          "reason": undefined,
+          "signedIn": true,
+          "status": 401,
+          "uri": "https://id.example.com/errors/invalid_client",
+        },
+        {
+          "cause": false,
+          "code": "invalid_client",
+          "message": "The app is not registered.",
+          "quoted": false,
+          "reason": "invalid_client",
+          "signedIn": true,
+          "status": 401,
+          "uri": undefined,
+        },
+      ]
+    `)
+  })
+  test('reads a success response of the code exchange that holds JSON `null` as a token response without tokens, not as a fault before the request', async () => {
+    const requests: string[] = []
+    // A proxy in front of Tempo ID answers the code exchange with status 200 and the JSON `null`.
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end('null')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({
+      clientId: 'https://app.example.com',
+      url: `http://127.0.0.1:${port}`,
+    })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const error = await (async () => {
+      try {
+        return await handleCallback(auth, { pending, url })
+      } catch (error) {
+        return error
+      } finally {
+        await new Promise((resolve) => server.close(resolve))
+      }
+    })()
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "POST /oauth2/token",
+      ]
+    `)
+    expect(
+      error instanceof RequestError
+        ? {
+            code: error.code,
+            message: error.message,
+            signedIn: error.signedIn,
+            status: error.status,
+          }
+        : String(error),
+    ).toMatchInlineSnapshot(`
+      {
+        "code": "server_error",
+        "message": "Invalid response: the token response holds no access token or no lifetime. Check the instance's \`url\`, then retry the request.",
+        "signedIn": true,
+        "status": 200,
+      }
+    `)
+  })
+
+  test("refuses an ID token whose `aud` names another app than the redirect's `clientId`, or whose `exp` has passed, and revokes its refresh token", async () => {
+    const clientId = 'https://app.example.com'
+    const now = Math.floor(Date.now() / 1000)
+    const claims = [
+      { aud: clientId, exp: now + 600, sub: 'user_app' },
+      { aud: 'https://other.example.com', exp: now + 600, sub: 'user_other' },
+      {
+        aud: [clientId, 'https://other.example.com'],
+        exp: now + 600,
+        sub: 'user_both',
+      },
+      { aud: clientId, exp: now - 3600, sub: 'user_expired' },
+    ]
+    const requests: string[] = []
+    let next = 0
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      if (request.url === '/oauth2/revoke') {
+        response.writeHead(200)
+        response.end()
+        return
+      }
+      const payload = Base64.fromString(
+        JSON.stringify({ email: 'user@example.com', ...claims[next++] }),
+        { pad: false, url: true },
+      )
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          access_token: 'access-token',
+          expires_in: 3600,
+          id_token: `e30.${payload}.signature`,
+          refresh_token: 'refresh-token',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = from({ clientId, url: `http://127.0.0.1:${port}` })
+    const url = new URL(pending.redirectUri)
+    url.search = new URLSearchParams({
+      code: 'code',
+      state: pending.state,
+    }).toString()
+
+    const results = await (async () => {
+      try {
+        const results = []
+        for (const _ of claims)
+          results.push(
+            await handleCallback(auth, {
+              pending: { ...pending, clientId },
+              url,
+            }).then(
+              (result) => ({ user: result.user.id }),
+              (error: RequestError) => ({
+                code: error.code,
+                message: error.message,
+                signedIn: error.signedIn,
+              }),
+            ),
+          )
+        return results
+      } finally {
+        await new Promise((resolve) => server.close(resolve))
+      }
+    })()
+
+    expect({ requests, results }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST /oauth2/token",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
+        ],
+        "results": [
+          {
+            "user": "user_app",
+          },
+          {
+            "code": "server_error",
+            "message": "Invalid ID token: the response holds an ID token for another app than the instance's \`clientId\`. Check the \`clientId\`, then sign in again.",
+            "signedIn": true,
+          },
+          {
+            "code": "server_error",
+            "message": "Invalid ID token: the response holds an ID token for another app than the instance's \`clientId\`. Check the \`clientId\`, then sign in again.",
+            "signedIn": true,
+          },
+          {
+            "code": "server_error",
+            "message": "Expired ID token: the response holds an ID token whose \`exp\` has passed. Check the device clock, then sign in again.",
+            "signedIn": true,
+          },
+        ],
+      }
+    `)
+  })
 })
 
 describe('handleResult', () => {
+  test('refuses a token response for a request that asked for a code, and completes one in the web message mode', async () => {
+    const auth = from({ clientId: 'app', url: 'https://id.example.com' })
+    const claims = Base64.fromString(JSON.stringify({ sub: 'user_1' }), {
+      pad: false,
+      url: true,
+    })
+    const authorization = {
+      access_token: 'access-token',
+      expires_in: 3600,
+      id_token: `e30.${claims}.signature`,
+      refresh_token: 'refresh-token',
+    }
+    const [code, posted] = await Promise.all([
+      Request.authorizeUrl(auth, {
+        display: 'popup',
+        redirectUri: 'https://app.example.com/',
+      }),
+      Request.authorizeUrl(auth, {
+        display: 'popup',
+        redirectUri: 'https://app.example.com/',
+        responseMode: 'web_message',
+      }),
+    ])
+
+    const refused = (() => {
+      try {
+        handleResult({
+          authorization,
+          pending: code.pending,
+          state: code.pending.state,
+        })
+        return undefined
+      } catch (error) {
+        if (!(error instanceof RequestError)) throw error
+        return {
+          code: error.code,
+          field: error.field,
+          signedIn: error.signedIn,
+        }
+      }
+    })()
+    const completed = handleResult({
+      authorization,
+      pending: posted.pending,
+      state: posted.pending.state,
+    })
+
+    expect(refused).toMatchInlineSnapshot(`
+      {
+        "code": "invalid_request",
+        "field": "response_mode",
+        "signedIn": false,
+      }
+    `)
+    expect(completed.refreshToken).toMatchInlineSnapshot(`"refresh-token"`)
+  })
+
   test('refuses a forged state, before the user is signed in', () => {
     expect(refusal({ authorization: { access_token: 'a' }, state: 'forged' }))
       .toMatchInlineSnapshot(`
@@ -412,7 +776,7 @@ describe("handleResult with the app's own access key", () => {
               KeyAuthorization.from(authorization, { signature }),
             ),
           },
-          pending: started.pending,
+          pending: { ...started.pending, responseMode: 'web_message' },
           state: started.pending.state,
         })
       } catch (error) {
@@ -485,7 +849,7 @@ describe("handleResult with the app's own access key", () => {
               }),
             ),
           },
-          pending: started.pending,
+          pending: { ...started.pending, responseMode: 'web_message' },
           state: started.pending.state,
         })
       } catch (error) {
@@ -572,7 +936,7 @@ async function granted(options: granted.Options) {
         KeyAuthorization.from(authorization, { signature }),
       ),
     },
-    pending: started.pending,
+    pending: { ...started.pending, responseMode: 'web_message' },
     state: started.pending.state,
   })
 
@@ -633,7 +997,7 @@ describe('handleResult with an addressed access key', () => {
           KeyAuthorization.from(authorization, { signature }),
         ),
       },
-      pending: started.pending,
+      pending: { ...started.pending, responseMode: 'web_message' },
       state: started.pending.state,
     })
 
@@ -692,6 +1056,7 @@ describe('handleResult with an addressed access key', () => {
     const earlier = {
       ...rest,
       key: accessKey,
+      responseMode: 'web_message',
     } as never as typeof started.pending
 
     const result = handleResult({
@@ -774,14 +1139,14 @@ describe('handleResult with an addressed access key and a challenge', () => {
 
     const signed = handleResult({
       authorization: { ...body, challenge_signature: '0xabcd' },
-      pending: started.pending,
+      pending: { ...started.pending, responseMode: 'web_message' },
       state: started.pending.state,
     })
     const unsigned = (() => {
       try {
         handleResult({
           authorization: body,
-          pending: started.pending,
+          pending: { ...started.pending, responseMode: 'web_message' },
           state: started.pending.state,
         })
         return undefined
@@ -832,6 +1197,41 @@ describe('complete', () => {
       {
         "apart": true,
         "once": true,
+      }
+    `)
+  })
+
+  test('keeps the completion of each configured resource apart in one store, and completes instances with the same resources once', async () => {
+    const store = Store.memory()
+    const none = await config({ chain: 42431, store })
+    const a = await config({
+      chain: 42431,
+      resource: 'https://mcp-a.example/mcp',
+      store,
+    })
+    const ab = await config({
+      chain: 42431,
+      resource: ['https://mcp-a.example/mcp', 'https://mcp-b.example/mcp'],
+      store,
+    })
+    const ba = await config({
+      chain: 42431,
+      resource: ['https://mcp-b.example/mcp', 'https://mcp-a.example/mcp'],
+      store,
+    })
+
+    const completions = [none, a, ab, ba].map((auth) => complete(auth))
+    await Promise.allSettled(completions)
+
+    expect({
+      apartAB: completions[1] !== completions[2],
+      apartNoneA: completions[0] !== completions[1],
+      sameReordered: completions[2] === completions[3],
+    }).toMatchInlineSnapshot(`
+      {
+        "apartAB": true,
+        "apartNoneA": true,
+        "sameReordered": true,
       }
     `)
   })
@@ -1053,6 +1453,53 @@ describe('organization', () => {
         "code": "access_denied",
         "reason": "organization_membership_required",
         "signedIn": true,
+      }
+    `)
+  })
+})
+
+describe('silent refusal marking', () => {
+  const auth = from({
+    clientId: 'https://app.example.com',
+    redirectUri: 'https://app.example.com/',
+    url: 'https://id.example.com',
+  })
+
+  test('marks login_required as a silent refusal only for a prompt=none redirect', async () => {
+    const interactive = await createUrl(auth)
+    const interactiveError = await handleCallback(auth, {
+      pending: interactive.pending,
+      url: `https://app.example.com/?error=login_required&state=${interactive.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    const silent = await createUrl(auth, { prompt: 'none' })
+    const silentError = await handleCallback(auth, {
+      pending: silent.pending,
+      url: `https://app.example.com/?error=login_required&state=${silent.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    const { silent: _, ...legacyPending } = interactive.pending
+    const legacyError = await handleCallback(auth, {
+      pending: legacyPending,
+      url: `https://app.example.com/?error=login_required&state=${legacyPending.state}`,
+    }).catch((error: unknown) => error)
+
+    const silentDenied = await handleCallback(auth, {
+      pending: silent.pending,
+      url: `https://app.example.com/?error=access_denied&state=${silent.pending.state}`,
+    }).catch((error: unknown) => error)
+
+    expect({
+      interactive: SignIn.silentRefusal(interactiveError),
+      legacy: SignIn.silentRefusal(legacyError),
+      silent: SignIn.silentRefusal(silentError),
+      silentDenied: SignIn.silentRefusal(silentDenied),
+    }).toMatchInlineSnapshot(`
+      {
+        "interactive": false,
+        "legacy": true,
+        "silent": true,
+        "silentDenied": false,
       }
     `)
   })

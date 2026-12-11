@@ -69,7 +69,10 @@ export type Runtime = {
   cache?: Cache | undefined
   /**
    * Keeps a promise of background work running after the response, such as the `waitUntil` of a
-   * Worker. The promise never rejects. Defaults to a function that leaves the promise to run.
+   * Worker. Verifiers pass background key set fetches to it, and the `viem` plugin passes
+   * background writes of access key registration marks. The promise never rejects, and a
+   * synchronous throw is ignored while the work runs. Defaults to a function that leaves the promise
+   * to run.
    */
   defer?: ((promise: Promise<unknown>) => void) | undefined
 }

@@ -27,6 +27,24 @@ describe('passkey', () => {
     })
   }
 
+  // Commits a session, as a sign-in does.
+  function committer() {
+    return Plugin.from({
+      actions: (context) => ({
+        commit: () =>
+          context.session.change().commit(
+            Session.from({
+              accessToken: 'access-token',
+              expiresAt: Date.now() + 60 * 60 * 1000,
+              refreshToken: 'refresh-token',
+              user: { email: 'user@example.com', id: 'user_1' },
+            }),
+          ),
+      }),
+      id: 'test',
+    })
+  }
+
   test('signIn throws RequestError with status 0, and keeps the user signed out, when the request receives no response', async () => {
     const accounts = create()
 
@@ -90,6 +108,69 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn rejects with the reason of a signal that aborts after the chain read while the sign-out mark and passkey module load, and sends no options request', async () => {
+    const requests: string[] = []
+    const memory = Store.memory()
+    const controller = new AbortController()
+    const reason = new Error('The user left the sign-in form.')
+    let releaseMark: (() => void) | undefined
+    const readingMark = new Promise<void>((resolve) => {
+      releaseMark = resolve
+    })
+    let holdMark = false
+    let markReached: (() => void) | undefined
+    const reachedMark = new Promise<void>((resolve) => {
+      markReached = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.from({
+        getItem: async (key) => {
+          if (holdMark && key.endsWith(':signed-out')) {
+            markReached!()
+            await readingMark
+          }
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    // Load the stored chain first so `await loading` finishes before the sign-out mark read settles.
+    await accounts.session.get()
+    holdMark = true
+
+    const pending = accounts.passkey
+      .signIn({ accessKey: { expiry: '1h' }, signal: controller.signal })
+      .catch((error: unknown) => error)
+    await reachedMark
+    // Let `await loading` resume past its pre-import abort check while the mark read is still open.
+    await Promise.resolve()
+    await Promise.resolve()
+    controller.abort(reason)
+    releaseMark!()
+    const error = await pending
+
+    expect({
+      aborted: error === reason,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": true,
+        "requests": [],
+      }
+    `)
+  })
+
   test('signIn rejects with the reason of a signal that aborts during the read of the chain, and sends no options request', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
@@ -123,6 +204,55 @@ describe('passkey', () => {
       {
         "requests": [],
         "session": undefined,
+      }
+    `)
+  })
+
+  test('signIn rejects with the reason of a signal that aborts during the read of the chain while the sign-out mark read stays open', async () => {
+    const requests: string[] = []
+    const memory = Store.memory()
+    const controller = new AbortController()
+    const reason = new Error('The user left the sign-in form.')
+    let releaseMark: (() => void) | undefined
+    const readingMark = new Promise<void>((resolve) => {
+      releaseMark = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.from({
+        getItem: async (key) => {
+          if (key.endsWith(':signed-out')) await readingMark
+          return memory.getItem(key)
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    // The call runs up to its read of the chain, so the abort follows the first check.
+    const pending = accounts.passkey
+      .signIn({ accessKey: { expiry: '1h' }, signal: controller.signal })
+      .catch((error: unknown) => error)
+    controller.abort(reason)
+    const error = await pending
+    releaseMark!()
+
+    expect({
+      aborted: error === reason,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": true,
+        "requests": [],
       }
     `)
   })
@@ -205,6 +335,35 @@ describe('passkey', () => {
       [
         "/v1/realms",
         "/v1/realms",
+      ]
+    `)
+  })
+
+  test("available and prepare resolve false, and never reject, when the instance's fetch throws at once", async () => {
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      // An app's fetch wrapper that allows only HTTPS checks its input before it returns a promise, so it throws at once for this http URL.
+      fetch: (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input)
+        if (url.protocol !== 'https:')
+          throw new TypeError(`Refusing to fetch ${url.protocol} URL`)
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const available = await Promise.all([
+      accounts.passkey.available().catch((error: unknown) => error),
+      accounts.passkey.prepare({ accessKey: false }).available,
+    ])
+
+    expect(available).toMatchInlineSnapshot(`
+      [
+        false,
+        false,
       ]
     `)
   })
@@ -325,6 +484,200 @@ describe('passkey', () => {
         "shared": false,
       }
     `)
+  })
+
+  test('signIn that starts while a signOut runs sends no options request, and throws SupersededError once the sign-out settles', async () => {
+    const requests: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    // The sign-out empties the session after the sign-in starts, so it overtakes the sign-in.
+    const signingOut = accounts.signOut()
+    const error = await accounts.passkey
+      .signIn({ accessKey: false })
+      .catch((error: unknown) => error)
+    await signingOut
+
+    expect({
+      error,
+      requests,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.],
+        "requests": [],
+        "session": undefined,
+      }
+    `)
+  })
+
+  test('signIn that starts once a signOut emptied the session sends its options request at once, while the revocation runs', async () => {
+    const paths: string[] = []
+    let release: (() => void) | undefined
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: async (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : input)
+          .pathname
+        paths.push(path)
+        // The revocation stalls, as on a slow network.
+        if (path === '/oauth2/revoke') await held
+        return fetch(input, init)
+      },
+      plugins: [passkey(), committer()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.test.commit()
+
+    const signingOut = accounts.signOut().catch(() => undefined)
+    await expect.poll(() => paths.includes('/oauth2/revoke')).toBe(true)
+    const signingIn = accounts.passkey
+      .signIn({ accessKey: false })
+      .catch(() => undefined)
+    await expect
+      .poll(() => paths.includes('/v1/auth/passkey/options'))
+      .toBe(true)
+    const sent = [...paths]
+    release!()
+    await Promise.all([signingOut, signingIn])
+
+    expect(sent).toMatchInlineSnapshot(`
+      [
+        "/oauth2/revoke",
+        "/v1/auth/passkey/options",
+      ]
+    `)
+  })
+
+  test('signIn that starts while a signOut writes its mark rejects with the reason of a signal that aborts, before the sign-out settles', async () => {
+    const memory = Store.memory()
+    let hold = false
+    let release: (() => void) | undefined
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [passkey(), committer()],
+      store: Store.from({
+        getItem: (key) => memory.getItem(key),
+        removeItem: (key) => memory.removeItem(key),
+        setItem: async (key, value, options) => {
+          if (hold && key.endsWith(':signed-out')) await held
+          return memory.setItem(key, value, options)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    await accounts.test.commit()
+    hold = true
+
+    // The write of the sign-out's mark stalls, so the session stays until the write settles.
+    const signingOut = accounts.signOut().catch(() => undefined)
+    const controller = new AbortController()
+    const reason = new Error('The user left the sign-in form.')
+    const signingIn = accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+    controller.abort(reason)
+    const error = await signingIn
+    const session = accounts.session.get() !== undefined
+    hold = false
+    release!()
+    await signingOut
+
+    expect({ aborted: error === reason, session }).toMatchInlineSnapshot(`
+      {
+        "aborted": true,
+        "session": true,
+      }
+    `)
+  })
+
+  test('signIn that starts while a signOut with everywhere runs sends no request of its own, also no second logout', async () => {
+    const paths: string[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'first-party-app',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey(), committer()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.test.commit()
+
+    const signingOut = accounts
+      .signOut({ everywhere: true })
+      .catch(() => undefined)
+    const error = await accounts.passkey
+      .signIn({ accessKey: false })
+      .catch((error: unknown) => error)
+    await signingOut
+
+    expect({ error, paths }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SupersededError: Another sign-in or a sign-out completed while this sign-in was pending. Sign in again.],
+        "paths": [
+          "/oauth2/revoke",
+          "/v1/auth/logout",
+        ],
+      }
+    `)
+  })
+
+  test('signIn with a signal keeps no abort listener on it once the call settles, so a long-lived signal holds none', async () => {
+    const accounts = create()
+    const controller = new AbortController()
+    const { signal } = controller
+    const listeners = new Set<unknown>()
+    const add = signal.addEventListener.bind(signal)
+    const remove = signal.removeEventListener.bind(signal)
+    signal.addEventListener = ((
+      type: string,
+      listener: unknown,
+      options?: unknown,
+    ) => {
+      if (type === 'abort') listeners.add(listener)
+      add(type, listener as EventListener, options as AddEventListenerOptions)
+    }) as typeof signal.addEventListener
+    signal.removeEventListener = ((
+      type: string,
+      listener: unknown,
+      options?: unknown,
+    ) => {
+      if (type === 'abort') listeners.delete(listener)
+      remove(type, listener as EventListener, options as EventListenerOptions)
+    }) as typeof signal.removeEventListener
+
+    for (let i = 0; i < 3; i++)
+      await accounts.passkey
+        .signIn({ accessKey: false, signal })
+        .catch(() => undefined)
+
+    expect(listeners.size).toBe(0)
   })
 
   test('prepare requests options that offer every passkey at the signIn of a handle that a signOut without everywhere followed', async () => {
@@ -512,17 +865,17 @@ describe('passkey', () => {
     ).toMatchInlineSnapshot(`
       [
         {
-          "message": "The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.",
+          "message": "The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.",
           "reason": "session_required",
           "status": 0,
         },
         {
-          "message": "The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.",
+          "message": "The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.",
           "reason": "session_required",
           "status": 0,
         },
         {
-          "message": "The user signed out of the app, so the passkey would join the account of the user who signed out. Sign in before the registration.",
+          "message": "The user signed out of the app, so the passkey would belong to the user who signed out. Sign in before the registration.",
           "reason": "session_required",
           "status": 0,
         },
@@ -885,6 +1238,269 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn throws Store.InvalidFileError, and sends no request, for a file that holds no valid JSON', async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      // Nothing listens at the URL, so an options request would reject with `Accounts.RequestError`.
+      const error = await accounts.passkey
+        .signIn({ accessKey: false })
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test("prepare's signIn throws Store.InvalidFileError, and sends no request after the prepare, for a file that holds no valid JSON", async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      const prepared = accounts.passkey.prepare({
+        accessKey: false,
+        available: true,
+      })
+      await prepared.available
+      const before = paths.length
+      // Nothing listens at the URL, so the sign-in would reject with `Accounts.RequestError`.
+      const error = await prepared
+        .signIn()
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+      paths.splice(0, before)
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test('register with accessKey throws Store.InvalidFileError, and sends no request, for a file that holds no valid JSON', async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      // Nothing listens at the URL, so the registration would reject with `Accounts.RequestError`.
+      const error = await accounts.passkey
+        .register({
+          accessKey: {
+            expiry: '7d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+        })
+        .catch((error: unknown) =>
+          String(error).replace(directory, '<directory>'),
+        )
+
+      expect({ error, paths }).toMatchInlineSnapshot(`
+        {
+          "error": "Store.InvalidFileError: Invalid file: <directory>/session.json holds no valid JSON. Remove the file, and sign in again.",
+          "paths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test("signIn, prepare's signIn and register with accessKey keep the session, throw the store's error, and send no request, for a file that the process cannot read", async () => {
+    const paths: string[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    const kept = Path.join(directory, 'kept.json')
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        paths.push(
+          new URL(input instanceof Request ? input.url : input).pathname,
+        )
+        return fetch(input, init)
+      },
+      plugins: [passkey(), committer()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      await accounts.test.commit()
+      // A directory takes the file's place, so each read fails, also for a process that runs as root,
+      // which file permissions do not stop.
+      Fs.renameSync(file, kept)
+      Fs.mkdirSync(file)
+      const name = (error: unknown) => (error as NodeJS.ErrnoException).code
+      const signIn = await accounts.passkey
+        .signIn({ accessKey: false })
+        .catch(name)
+      // The direct sign-in sent nothing, before the prepare's own requests start.
+      const signInPaths = [...paths]
+      const prepared = accounts.passkey.prepare({
+        accessKey: false,
+        available: true,
+      })
+      await expect
+        .poll(() => paths.includes('/v1/auth/passkey/options'))
+        .toBe(true)
+      const before = paths.length
+      const preparedSignIn = await prepared.signIn().catch(name)
+      const register = await accounts.passkey
+        .register({ accessKey: { expiry: '1h' }, name: 'User' })
+        .catch(name)
+      paths.splice(0, before)
+      Fs.rmdirSync(file)
+      Fs.renameSync(kept, file)
+      const session = await accounts.session.get()
+
+      expect({
+        paths,
+        preparedSignIn,
+        register,
+        session: session?.refreshToken,
+        signIn,
+        signInPaths,
+      }).toMatchInlineSnapshot(`
+        {
+          "paths": [],
+          "preparedSignIn": "EISDIR",
+          "register": "EISDIR",
+          "session": "refresh-token",
+          "signIn": "EISDIR",
+          "signInPaths": [],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
+  test("prepare's signIn requests the chain that a file selects once it holds valid JSON again, after the prepare's read failed", async () => {
+    const chains: number[] = []
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const file = Path.join(directory, 'session.json')
+    Fs.writeFileSync(file, '{"tempo-id:session', { mode: 0o600 })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : input)
+          .pathname
+        if (
+          path === '/v1/auth/passkey/options' &&
+          typeof init?.body === 'string'
+        ) {
+          const body = JSON.parse(init.body) as {
+            continue?: {
+              authorize?: { key_authorization?: { chainId?: string } }
+            }
+          }
+          chains.push(
+            Number(body.continue?.authorize?.key_authorization?.chainId),
+          )
+        }
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.file(file),
+      url: 'http://127.0.0.1:9',
+    })
+
+    try {
+      const prepared = accounts.passkey.prepare({
+        accessKey: { expiry: '1h' },
+        available: true,
+      })
+      await expect.poll(() => chains.length).toBe(1)
+      // The damaged file is removed, and another process on the file selects chain 1337.
+      Fs.rmSync(file)
+      const other = Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        plugins: [passkey()],
+        store: Store.file(file),
+        url: 'http://127.0.0.1:9',
+      })
+      await other.switchChain({ chainId: 1337 })
+      await prepared.signIn().catch(() => undefined)
+
+      expect({
+        chainId: accounts.config.chainId,
+        chains,
+      }).toMatchInlineSnapshot(`
+        {
+          "chainId": 1337,
+          "chains": [
+            42431,
+            1337,
+            1337,
+          ],
+        }
+      `)
+    } finally {
+      Fs.rmSync(directory, { force: true, recursive: true })
+    }
+  })
+
   test('register throws session_required, and sends no request, after a sign-out when the store refuses each read', async () => {
     const paths: string[] = []
     const path = Path.join(
@@ -1096,6 +1712,231 @@ describe('passkey', () => {
         "invalid_public_key",
         "invalid_public_key",
       ]
+    `)
+  })
+
+  test('prepare requests new options on the switched chain at signIn after switchChain, also with select: true', async () => {
+    const requests: { allow: unknown; chainId: number }[] = []
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : input)
+          .pathname
+        if (
+          path === '/v1/auth/passkey/options' &&
+          typeof init?.body === 'string'
+        ) {
+          const body = JSON.parse(init.body) as {
+            allow?: unknown
+            continue?: {
+              authorize?: { key_authorization?: { chainId?: string } }
+            }
+          }
+          requests.push({
+            allow: body.allow ?? null,
+            chainId: Number(
+              body.continue?.authorize?.key_authorization?.chainId,
+            ),
+          })
+        }
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const prepared = accounts.passkey.prepare({
+      accessKey: { expiry: '1h' },
+      available: true,
+    })
+    await expect.poll(() => requests.length).toBe(1)
+    const beforeFirst = requests.length
+    await accounts.switchChain({ chainId: 1337 })
+    await prepared.signIn().catch(() => undefined)
+    const afterFirst = requests.slice(beforeFirst)
+
+    const fixed = accounts.passkey.prepare({
+      accessKey: { expiry: '1h' },
+      available: true,
+      select: true,
+    })
+    await expect
+      .poll(() => requests.length)
+      .toBeGreaterThan(beforeFirst + afterFirst.length)
+    const beforeFixed = requests.length
+    await accounts.switchChain({ chainId: 42431 })
+    await fixed.signIn().catch(() => undefined)
+    const afterFixed = requests.slice(beforeFixed)
+
+    expect({
+      afterFirst: [...new Set(afterFirst.map((r) => JSON.stringify(r)))].map(
+        (s) => JSON.parse(s),
+      ),
+      afterFixed: [...new Set(afterFixed.map((r) => JSON.stringify(r)))].map(
+        (s) => JSON.parse(s),
+      ),
+      initial: requests[0],
+      initialFixed: requests[beforeFixed - 1],
+    }).toMatchInlineSnapshot(`
+      {
+        "afterFirst": [
+          {
+            "allow": null,
+            "chainId": 1337,
+          },
+        ],
+        "afterFixed": [
+          {
+            "allow": {
+              "type": "all",
+            },
+            "chainId": 42431,
+          },
+        ],
+        "initial": {
+          "allow": null,
+          "chainId": 42431,
+        },
+        "initialFixed": {
+          "allow": {
+            "type": "all",
+          },
+          "chainId": 1337,
+        },
+      }
+    `)
+  })
+
+  test('prepare binds a refreshed signIn to the chain at its start when switchChain runs before available resolves', async () => {
+    const chains: number[] = []
+    let releaseRealms!: () => void
+    const realmsGate = new Promise<void>((resolve) => {
+      releaseRealms = resolve
+    })
+    let realmsReached!: () => void
+    const reachedRealms = new Promise<void>((resolve) => {
+      realmsReached = resolve
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      fetch: async (input, init) => {
+        const path = new URL(input instanceof Request ? input.url : input)
+          .pathname
+        if (path === '/v1/realms') {
+          realmsReached()
+          await realmsGate
+        }
+        if (
+          path === '/v1/auth/passkey/options' &&
+          typeof init?.body === 'string'
+        ) {
+          const body = JSON.parse(init.body) as {
+            continue?: {
+              authorize?: { key_authorization?: { chainId?: string } }
+            }
+          }
+          chains.push(
+            Number(body.continue?.authorize?.key_authorization?.chainId),
+          )
+        }
+        return fetch(input, init)
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const prepared = accounts.passkey.prepare({
+      accessKey: { expiry: '1h' },
+    })
+    await reachedRealms
+    // Settle the handle's initial chain load on 42431 while GET /v1/realms is still open.
+    await accounts.session.get()
+    await accounts.switchChain({ chainId: 1337 })
+    const pending = prepared.signIn().catch(() => undefined)
+    // Switch back to 42431 before GET /v1/realms settles; the started signIn stays on 1337.
+    await accounts.switchChain({ chainId: 42431 })
+    releaseRealms()
+    await pending
+
+    expect([...new Set(chains)]).toMatchInlineSnapshot(`
+      [
+        1337,
+      ]
+    `)
+  })
+
+  test('signIn and prepare offer every passkey in an instance that holds the session once another process on the store signs out', async () => {
+    const allows: unknown[] = []
+    const store = Store.memory()
+    const create = (store: Store.Store) =>
+      Accounts.create({
+        chain: 42431,
+        clientId: 'https://app.example.com',
+        fetch: (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input)
+          if (url.pathname === '/v1/auth/passkey/options')
+            allows.push(
+              (JSON.parse(String(init?.body)) as { allow?: unknown }).allow ??
+                null,
+            )
+          return fetch(input, init)
+        },
+        plugins: [
+          passkey(),
+          // Commits a session, as a sign-in does.
+          Plugin.from({
+            actions: (context) => ({
+              commit: () =>
+                context.session.change().commit(
+                  Session.from({
+                    accessToken: 'access-token',
+                    expiresAt: Date.now() + 60 * 60 * 1000,
+                    refreshToken: 'refresh-token',
+                    user: { email: 'user@example.com', id: 'user_1' },
+                  }),
+                ),
+            }),
+            id: 'test',
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+    const accounts = create(store)
+    // Another process on the same entries, such as a replica on one `Store.postgres` table, whose
+    // messages never reach this one.
+    const other = create(
+      Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    )
+    await other.test.commit()
+    // This process reads the stored session, then the other process signs it out.
+    const held = (await accounts.session.get())?.user?.id
+    await other.signOut().catch(() => undefined)
+
+    await accounts.passkey.signIn({ accessKey: false }).catch(() => undefined)
+    accounts.passkey.prepare({ accessKey: false, available: true })
+    await expect.poll(() => allows.length).toBe(2)
+
+    expect({ allows, held }).toMatchInlineSnapshot(`
+      {
+        "allows": [
+          {
+            "type": "all",
+          },
+          {
+            "type": "all",
+          },
+        ],
+        "held": "user_1",
+      }
     `)
   })
 })

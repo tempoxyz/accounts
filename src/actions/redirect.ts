@@ -15,9 +15,11 @@ import type { Authorization } from '../internal/Authorization.js'
 import type * as Funding from '../internal/Funding.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
+import * as SignIn from '../internal/SignIn.js'
 import * as User from '../internal/User.js'
 import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
@@ -57,8 +59,14 @@ export function complete(
   options: complete.Options = {},
 ): Promise<complete.ReturnType> {
   // Instances that differ in their app, configured chain, or Tempo ID deployment each complete their
-  // own redirect. The configured chain names the instance also after `switchChain`.
-  const owner = `${auth.clientId}:${Verifier.configuredOf(auth)}:${Verifier.issuerOf(auth)}`
+  // own redirect, and instances with different configured resources stay apart too. The configured
+  // chain names the instance also after `switchChain`.
+  const owner = JSON.stringify([
+    auth.clientId,
+    Verifier.configuredOf(auth),
+    Verifier.issuerOf(auth),
+    Verifier.resourcesOf(auth),
+  ])
   const store = DefaultStore.get(auth.store)!
   let results = completed.get(store)
   if (!results) completed.set(store, (results = new Map()))
@@ -84,6 +92,15 @@ export function complete(
     early?.catch(() => undefined)
     // The callback's last `state` is the authorization response's, and names its redirect's entry.
     const state = url.searchParams.getAll('state').at(-1)
+    // Only a silent redirect reads the sign-out mark, beside the code exchange. The tab's ticket or
+    // mark shows a silent redirect before the store's first read. A failed read counts as none.
+    // Without `signedOut`, the read resolves `undefined`, and the result's reader reads it.
+    const read = () =>
+      (async () => options.signedOut?.())().catch(() => false as const)
+    const signedOut_early =
+      (ticket?.state === state ? ticket : started)?.silent === true
+        ? read()
+        : undefined
     const entry = await (async () => {
       if (state === undefined) return undefined
       const key = storeKey(state)
@@ -183,6 +200,14 @@ export function complete(
     const error = Callback.error(url, { redirectUri })
     if (mine && error) {
       await removed
+      const silent = ours
+        ? stored.silent !== false
+        : ticket !== undefined && ticket.state === state
+          ? ticket.silent !== false
+          : started !== undefined
+            ? started.silent !== false
+            : legacy
+      if (silent && SignIn.interactive(error)) SignIn.markSilent(error)
       throw error
     }
     if (!url.searchParams.has('code') || !stored) {
@@ -238,6 +263,9 @@ export function complete(
       ours && early ? early : redeem(auth, { pending: stored, url })
     // A failed removal surfaces first, below, so a refused exchange is not unhandled meanwhile.
     exchange.catch(() => undefined)
+    // A redirect of an earlier version, without `silent`, counts as interactive.
+    const signedOut =
+      stored.silent === true ? (signedOut_early ?? read()) : undefined
     // A failed removal fails the sign-in, so the exchange's tokens, which no session will hold, are
     // revoked.
     await removed?.catch(async (error: unknown) => {
@@ -246,11 +274,17 @@ export function complete(
     })
     const body = await exchange
     // `start` takes only the app's own access key, so the result holds `accessKey`.
-    return (await finish_revoke(auth, {
+    const authorization = (await finish_revoke(auth, {
       accessKey: options.accessKey,
       body,
       pending: stored,
     })) as handleCallback.WithoutAccessKey | Authorization
+    // The mark lets the `redirect` plugin restore no session of a silent redirect after a sign-out.
+    // A later caller receives this result, whatever its options, so a mark without a read lets the
+    // plugin read the sign-out itself.
+    if (signedOut)
+      SignIn.markSilentResult(authorization, { signedOut: await signedOut })
+    return authorization
   })()
   results.set(owner, result)
   return result
@@ -263,6 +297,13 @@ export declare namespace complete {
      * to rebuild the app's own access key.
      */
     accessKey?: AccessKey.own.Options | undefined
+    /**
+     * Resolves whether a sign-out followed the sign-in, such as `session.signedOut` of a plugin's
+     * context. Only the callback of a `prompt=none` redirect calls it, beside the code exchange. A
+     * rejection counts as `false`. Absent, no read runs. A page completes each redirect once, so a
+     * later call receives the first call's result, read with the first call's `signedOut`.
+     */
+    signedOut?: (() => Promise<boolean>) | undefined
   }
 
   /**
@@ -356,9 +397,10 @@ export declare namespace createUrl {
     organization?: string | undefined
     /**
      * `login` requests a new sign-in of a user whom the browser holds signed in, with the email field
-     * filled. Absent, Tempo ID reuses the browser's session.
+     * filled. `none` shows no Tempo ID page: a browser without a Tempo ID session returns
+     * `login_required` to the callback. Absent, Tempo ID reuses the browser's session.
      */
-    prompt?: 'login' | undefined
+    prompt?: 'login' | 'none' | undefined
     /** Defaults to the instance's `redirectUri`, or the page's origin. */
     redirectUri?: string | undefined
     /**
@@ -390,9 +432,11 @@ export declare namespace createUrl {
  * `RequestError` for a URL that is not a valid absolute URL, a forged `state`, a callback without a `code`,
  * or a refused code. If it refuses the token response of a redeemed code, such as one without a key
  * authorization, it revokes the response's refresh token before it throws. An exchange without a
- * response, such as offline, throws `server_error` with status 0 and `signedIn`. A fault before the
+ * response, such as offline, or without its response and body within 25 seconds, throws
+ * `server_error` with status 0 and `signedIn`. A fault before the
  * request, such as in the client assertion or the DPoP proof, throws `server_error` with status 0,
  * `signedIn`, and the fault as its `cause`. Its message names the client assertion and the DPoP key.
+ * A refused client authentication, such as for a rotated client secret, throws `invalid_client`.
  *
  * @example
  * ```ts
@@ -424,10 +468,10 @@ export async function handleCallback<
 
 /**
  * Completes a sign-in in the web message mode with `authorization`, the token response of the code
- * that Tempo ID redeemed, which its page posted in place of the callback URL. Throws on a `state`
- * that is not the pending sign-in's, and on a posted object that holds no token response. Each
- * failure of the posted object after the `state` check has `signedIn`, since the user signed in on
- * Tempo ID's pages.
+ * that Tempo ID redeemed, which its page posted in place of the callback URL. Throws for a pending
+ * sign-in whose request asked for a code, on a `state` that is not the pending sign-in's, and on a
+ * posted object that holds no token response. Each failure of the posted object after the `state`
+ * check has `signedIn`, since the user signed in on Tempo ID's pages.
  *
  * @example
  * ```ts
@@ -449,6 +493,16 @@ export function handleResult<
 >(
   options: handleResult.Options<pending, accessKey>,
 ): handleCallback.ReturnType<pending, accessKey> {
+  // The code of any other request redeems only on the page, with the PKCE verifier and the DPoP
+  // proof, so a posted token response completes only a request in the web message mode.
+  if (options.pending.responseMode !== 'web_message')
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'response_mode',
+      message:
+        'Invalid posted authorization: the request asked for a code. Start sign-in again from this app.',
+      status: 400,
+    })
   if (options.state !== options.pending.state)
     throw new RequestError({
       code: 'invalid_request',
@@ -499,7 +553,7 @@ export declare namespace handleResult {
     accessKey?: accessKey | undefined
     /** The token response that Tempo ID's page posted. */
     authorization: Record<string, unknown>
-    /** What `createUrl` returned to keep. */
+    /** What the request in the web message mode returned to keep, with its `responseMode`. */
     pending: pending
     /** The `state` that Tempo ID's page posted. */
     state: string | undefined
@@ -623,7 +677,11 @@ async function redeem(auth: Config, options: redeem.Options) {
   // A denial, such as `error=access_denied`, has the same fields in every flow as on the page. A
   // registered `code` stays on a refusal, so the denial is read first.
   const denial = Callback.error(url, { redirectUri })
-  if (denial) throw denial
+  if (denial) {
+    if (options.pending.silent !== false && SignIn.interactive(denial))
+      SignIn.markSilent(denial)
+    throw denial
+  }
   const code = url.searchParams.getAll('code').at(-1)
   if (!code)
     throw new RequestError({
@@ -637,11 +695,28 @@ async function redeem(auth: Config, options: redeem.Options) {
   // browser holds that user's Tempo ID session. A failed exchange then ends the app's earlier session.
   // Only a fetch that rejects is an exchange without a response. A fault before it, such as in the
   // client assertion or the DPoP proof, is the `cause` of its own error.
-  const config = Api.answered(auth, {
-    message:
-      'The code exchange received no response. Check the connection, and sign in again.',
-  })
-  return await Api.token(config, {
+  // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer starts
+  // at the fetch, after the client assertion and the DPoP proof, and covers the response's body too.
+  // An aborted exchange has no response, as one that rejects.
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const config = Api.answered(
+    {
+      ...auth,
+      fetch: ((input, init) => {
+        timer = setTimeout(() => controller.abort(), Api.exchangeTimeout)
+        return (auth.fetch ?? fetch)(input, {
+          ...init,
+          signal: controller.signal,
+        })
+      }) satisfies typeof fetch,
+    },
+    {
+      message:
+        'The code exchange received no response. Check the connection, and sign in again.',
+    },
+  )
+  const exchange = Api.token(config, {
     code,
     code_verifier: verifier,
     grant_type: 'authorization_code',
@@ -662,6 +737,24 @@ async function redeem(auth: Config, options: redeem.Options) {
         signedIn: true,
         status: error.status,
       })
+    // The issuer refuses the client authentication of a confidential app, such as a rotated secret,
+    // with `invalid_client` and a description that names no fix.
+    if (
+      error instanceof RequestError &&
+      error.code === 'invalid_client' &&
+      error.reason === undefined
+    )
+      throw new RequestError({
+        cause: error,
+        code: error.code,
+        field: error.field,
+        message:
+          "Refused client authentication: the issuer does not accept the app's `clientSecret` or `clientAssertion` for its `clientId`. Check them, then sign in again.",
+        meta: error.meta,
+        signedIn: true,
+        status: error.status,
+        uri: error.uri,
+      })
     if (error instanceof RequestError) throw signedIn(error)
     // The user signed in on Tempo ID's pages, so the error is `signedIn` too, which ends the app's
     // earlier session.
@@ -676,6 +769,11 @@ async function redeem(auth: Config, options: redeem.Options) {
       status: 0,
     })
   })
+  try {
+    return await exchange
+  } finally {
+    clearTimeout(timer)
+  }
 }
 
 /** Returns `error`, marked as a refusal after the user signed in. */
@@ -695,8 +793,11 @@ function signedIn(error: RequestError) {
 
 declare namespace redeem {
   type Options = {
-    /** The redirect's state, of which the exchange reads `redirectUri`, `state`, and `verifier`. */
-    pending: Pick<Pending.Pending, 'redirectUri' | 'state' | 'verifier'>
+    /** The redirect's state, of which the exchange reads `redirectUri`, `silent`, `state`, and `verifier`. */
+    pending: Pick<
+      Pending.Pending,
+      'redirectUri' | 'silent' | 'state' | 'verifier'
+    >
     /** The callback URL that Tempo ID redirected to. */
     url: URL
   }
@@ -724,9 +825,10 @@ async function finish_revoke(auth: Config, options: finish.Options) {
  * Returns the authorization of a redeemed code, with the access key of `pending`, or the tokens and
  * the user for a `Pending.WithoutAccessKey`. Throws a `RequestError` when a redirect with an access
  * key receives no key authorization, or when the token response does not parse, such as one without
- * an ID token. Each such failure has `signedIn`. A fault of the app's own access key throws as it
- * is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback without `accessKey`, and
- * `AccessKey.KeyTypeError` for an authorization of a configurable account.
+ * an ID token. An ID token whose `exp` has passed, or whose `aud` names another app than the
+ * redirect's `clientId`, throws too. Each such failure has `signedIn`. A fault of the app's own
+ * access key throws as it is, without `signedIn`: `AccessKey.SignerRequiredError` for a callback
+ * without `accessKey`, and `AccessKey.KeyTypeError` for an authorization of a configurable account.
  */
 function finish(
   options: finish.Options,
@@ -742,19 +844,23 @@ function finish(
       accessKey: latest,
       chainId: _chainId,
       challenge: challenged,
-      clientId: _clientId,
+      clientId,
       configured: _configured,
       issuer: _issuer,
       key: earlier,
       lifetime,
       organization,
       redirectUri: _redirectUri,
+      resources: _resources,
+      responseMode: _responseMode,
+      silent: _silent,
       state: _state,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {
       configured?: number | undefined
       key?: 'address' | false | undefined
+      resources?: readonly string[] | undefined
     }
     const kind = latest ?? earlier
     const authorization = ((): ReturnType<typeof finish> => {
@@ -764,7 +870,7 @@ function finish(
         return {
           ...tokens,
           ...Api.challengeSignature(body, { challenged }),
-          user: Api.user(tokens),
+          user: Api.user(tokens, { clientId }),
         }
       }
       if (!body.account || !body.key_authorization)
@@ -789,10 +895,10 @@ function finish(
             account: body.account,
             keyAuthorization: body.key_authorization,
           }),
-          user: Api.user(tokens),
+          user: Api.user(tokens, { clientId }),
         }
       }
-      const authorization = Api.authorization(
+      const authorization = ApiAccount.authorization(
         {
           account: body.account,
           ...(body.challenge_signature
@@ -801,7 +907,12 @@ function finish(
           key_authorization: body.key_authorization,
           tokens: body,
         },
-        { challenged, material, signer: AccessKey.own(options.accessKey) },
+        {
+          challenged,
+          clientId,
+          material,
+          signer: AccessKey.own(options.accessKey),
+        },
       )
       // An earlier expiry means that Tempo ID shortened the request, so the lifetime counts from the
       // granted expiry, as for a sign-in that recorded none.
@@ -953,6 +1064,7 @@ export async function start(
     ]
     const expired = rows.filter((entry) => entry.expiresAt <= now)
     const kept = rows.filter((entry) => entry.expiresAt > now)
+    const resources = Verifier.resourcesOf(auth)
     // The lock holds until every write settles, so a write that fails first never lets another
     // tab read the index while this tab's index write still runs.
     const results = await Promise.allSettled([
@@ -960,11 +1072,15 @@ export async function start(
       store.setItem(indexKey, kept, {
         expiresAt,
       }),
-      // The entry names the instance's configured chain, so the return completes it also after a
-      // `switchChain` in another tab.
+      // The entry names the instance's configured chain and resources, so the return completes it
+      // also after a `switchChain` in another tab, and an instance for another resource leaves it.
       store.setItem(
         storeKey(pending.state),
-        { ...pending, configured: Verifier.configuredOf(auth) },
+        {
+          ...pending,
+          configured: Verifier.configuredOf(auth),
+          ...(resources.length > 0 ? { resources } : {}),
+        },
         { expiresAt },
       ),
     ])
@@ -1021,9 +1137,9 @@ function exclusive<value>(
 }
 
 /**
- * The redirect this page load returns from, for each store, app, configured chain, and Tempo ID
- * deployment, so its code is redeemed once, and only by an instance that started it, also after
- * `switchChain`.
+ * The redirect this page load returns from, for each store, app, configured chain, Tempo ID
+ * deployment, and configured resources, so its code is redeemed once, and only by an instance that
+ * started it, also after `switchChain`.
  */
 const completed = new WeakMap<
   object,
@@ -1067,6 +1183,7 @@ function outdated(auth: Config, stored: NonNullable<Stored>) {
 type Stored =
   | ((Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey) & {
       configured?: number | undefined
+      resources?: readonly string[] | undefined
     })
   | null
   | undefined

@@ -15,8 +15,10 @@ import { Address, Secp256k1 } from 'ox'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import { KeyAuthorization } from 'ox/tempo'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
+import { Accounts } from '../src/index.js'
 import * as Session from '../src/Session.js'
 import * as Store from '../src/Store.js'
+import { wagmi } from '../src/wagmi/index.js'
 
 /** The folder of the mobile example. */
 const root = Path.resolve(import.meta.dirname, '../examples/mobile')
@@ -285,6 +287,42 @@ describe('examples/mobile', () => {
 
     expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`""`)
   }, 20_000)
+})
+
+describe('examples/wagmi', () => {
+  test('creates its instance with `wagmi()` alone, which adds the Viem client of `viem()`', () => {
+    // The example, its demo, and its guide, which each create the instance of the wagmi app.
+    const files = [
+      'examples/wagmi/main.tsx',
+      'site/src/demos/Wagmi.tsx',
+      'site/src/pages/docs/guides/wagmi.mdx',
+    ]
+    const accounts = Accounts.create({
+      chain: 'testnet',
+      // The page's origin, which a browser takes as the client ID.
+      clientId: 'https://app.example',
+      plugins: [wagmi()],
+    })
+
+    const calls = Object.fromEntries(
+      files.map((file) => [
+        file,
+        Fs.readFileSync(
+          Path.resolve(import.meta.dirname, '..', file),
+          'utf8',
+        ).match(/\bviem\(\)/g)?.length ?? 0,
+      ]),
+    )
+
+    expect(accounts.viem.chain.id).toMatchInlineSnapshot(`42431`)
+    expect(calls).toMatchInlineSnapshot(`
+      {
+        "examples/wagmi/main.tsx": 0,
+        "site/src/demos/Wagmi.tsx": 0,
+        "site/src/pages/docs/guides/wagmi.mdx": 0,
+      }
+    `)
+  })
 })
 
 describe('examples/* (Workers)', () => {

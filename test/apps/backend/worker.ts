@@ -5,10 +5,10 @@
  * | Path                    | Instance   | Serves                                                          |
  * | ----------------------- | ---------- | --------------------------------------------------------------- |
  * | `/api/*`                | `main`     | The sign-in routes, with the sessions in a Durable Object       |
- * | `/apis/deferred/*`      | An API     | The API of the resource whose policy holds no access key endpoint |
  * | `/apis/prepared/*`      | An API     | The API of the resource whose access key endpoint Tempo ID calls |
  * | `/app/*`                | `main`     | The app's own routes, which read the session's cookie           |
  * | `/assertion/*`          | `asserted` | A sign-in of the app with client assertions, and its logout token |
+ * | `/authenticated/*`      | `main`     | Pages that `handler.authenticate` guards: `silent/` in silent mode, any other in required mode |
  * | `/fund/*`               | `main`     | A sign-in with `funding`, through the `backend` plugin's calls  |
  * | `/headless/*`           | `headless` | A sign-in with an emailed code, from the app's own form         |
  * | `/headless/refused/*`   | `refused`  | The same for an app without backend sign-in                     |
@@ -22,7 +22,7 @@
  *
  * The build reads `VITE_CLIENT_ID`, `VITE_CLIENT_ID_API`, `VITE_CLIENT_ID_ASSERTION`,
  * `VITE_CLIENT_ID_HEADLESS`, `VITE_CLIENT_ID_PAGE`, `VITE_CLIENT_ID_SHORT`, `VITE_CLIENT_SECRET`,
- * `VITE_FEE_PAYER`, `VITE_PRIVATE_KEY`, `VITE_RESOURCE_DEFERRED`, `VITE_RESOURCE_PREPARED`,
+ * `VITE_FEE_PAYER`, `VITE_PRIVATE_KEY`, `VITE_RESOURCE_PREPARED`,
  * `VITE_TEMPO_API_KEY`, `VITE_TEMPO_API_URL`, `VITE_TEMPO_ID_URL`, `VITE_TEMPO_RPC_URL`, and `VITE_URL`, which
  * `test/Apps.ts` sets. Only this module reads the client secret, the private keys, and the API key,
  * so the pages' bundle holds none.
@@ -41,6 +41,7 @@ import { env } from 'cloudflare:workers'
 import { type Context, Hono } from 'hono'
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie'
 import { csrf } from 'hono/csrf'
+import { html } from 'hono/html'
 import { createClient, http, parseUnits } from 'viem'
 import { privateKeyToAccount } from 'viem/accounts'
 import { Addresses, Relay } from 'viem/tempo'
@@ -543,20 +544,6 @@ function apis(options: apis.Options) {
       const body = (await response.json()) as { error?: string | undefined }
       return c.json({ error: body.error ?? null, status: response.status })
     })
-    .post('/revoke', async (c) => {
-      const receipts = await accounts.connections.revoke(await caller(c))
-      return c.json({
-        transactionHashes: receipts.map((receipt) => receipt.transactionHash),
-      })
-    })
-    .post('/revoke-access-key', async (c) => {
-      const body = await c.req.json<{ accessKey: `0x${string}` }>()
-      const receipt = await accounts.connections.revokeAccessKey({
-        ...(await caller(c)),
-        accessKey: body.accessKey,
-      })
-      return c.json({ transactionHash: receipt?.transactionHash ?? null })
-    })
     .post('/send', async (c) => {
       const { connection } = await accounts.connections.connect({
         accessToken: bearer(c),
@@ -782,13 +769,6 @@ const fund = new Hono()
 export default new Hono()
   .all('/api/*', (c) => main.handler.fetch(c.req.raw))
   .route(
-    '/apis/deferred',
-    apis({
-      basePath: '/apis/deferred',
-      resource: import.meta.env.VITE_RESOURCE_DEFERRED,
-    }),
-  )
-  .route(
     '/apis/prepared',
     apis({
       basePath: '/apis/prepared',
@@ -797,6 +777,31 @@ export default new Hono()
   )
   .route('/app', routes(main))
   .route('/assertion', assertion)
+  // Each page renders only after `handler.authenticate`, as an app's middleware runs it.
+  .get('/authenticated/*', async (c) => {
+    const silent = c.req.path.startsWith('/authenticated/silent')
+    const result = await main.handler.authenticate(
+      c.req.raw,
+      silent ? { hint: false, mode: 'silent' } : { sessionGrant: true },
+    )
+    if (result.type === 'response') return result.response
+    const email =
+      result.type === 'session' && result.session.method === 'tempo-id'
+        ? result.session.user.email
+        : undefined
+    const response = await c.html(
+      html`<!doctype html>
+        <title>Authenticated</title>
+        <output id="session"
+          >${email ? `Signed in as ${email}` : 'Signed out'}</output
+        >`,
+    )
+    // A session that Tempo ID's session grant signed in sets the app's cookie.
+    if (result.type === 'session')
+      for (const [name, value] of result.headers ?? [])
+        response.headers.append(name, value)
+    return response
+  })
   .route('/fund', fund)
   // The longer path comes first, since the first route that matches a path answers it.
   .route('/headless/refused', signingIn(refused))
