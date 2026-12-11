@@ -489,6 +489,9 @@ const integrityAlgorithms = [
  * another origin drops the `Authorization`, `Cookie`, `DPoP`, and `Proxy-Authorization` headers.
  * Some runtimes keep them, such as Workers before the compatibility date 2025-09-01.
  *
+ * A redirect to the same origin sends the headers that `sign` returns for the next request, if the
+ * request holds a `DPoP` header.
+ *
  * If the caller sets `init.referrer` or `init.referrerPolicy`, the `Referrer-Policy` of a redirect
  * applies to the requests after it. Each request keeps the referrer that the request before it sent.
  * The `init.integrity` metadata applies only to the final response. After a redirect, the final
@@ -505,7 +508,7 @@ export async function tokenFetch(
   fn: typeof globalThis.fetch,
   options: tokenFetch.Options,
 ): Promise<Response> {
-  const { init, url } = options
+  const { init, sign, url } = options
   if ((init.redirect ?? 'follow') !== 'follow' || page() !== undefined)
     return fn(url, init)
 
@@ -590,6 +593,13 @@ export async function tokenFetch(
         'proxy-authorization',
       ])
         headers.delete(name)
+    // Each DPoP proof names the method and the URL of one request, and an API refuses a proof that
+    // it already accepted, so the next request at the same origin sends a new proof.
+    else if (sign && headers.has('dpop'))
+      for (const [name, value] of Object.entries(
+        await sign({ method: method ?? 'GET', url: next }),
+      ))
+        headers.set(name, value)
     if (referring) {
       // The referrer that a request sends is the referrer of the next (Fetch standard, "main
       // fetch"), so a later policy never restores what an earlier policy removed.
@@ -624,6 +634,16 @@ export declare namespace tokenFetch {
   type Options = {
     /** The request's options, with the headers of the access token. */
     init: Init
+    /**
+     * Returns the headers of the access token for a request that follows a redirect to the same
+     * origin, such as a new DPoP proof for its method and URL. Absent, the request keeps the headers.
+     */
+    sign?:
+      | ((request: {
+          method: string
+          url: URL
+        }) => Promise<Readonly<Record<string, string>>>)
+      | undefined
     /** The URL of the request. */
     url: URL
   }
