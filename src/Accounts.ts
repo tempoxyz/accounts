@@ -3463,6 +3463,7 @@ export function create<
                       guestClient(await import('./actions/guest.js'), options),
                     memo,
                     saved,
+                    signIn: guestSignIn,
                     session: held,
                   },
                   reserved,
@@ -3496,6 +3497,7 @@ export function create<
                       guestClient(await import('./actions/guest.js'), options),
                     memo,
                     saved,
+                    signIn: guestSignIn,
                     // A close of the page aborts the start, so no guest session commits after the payment.
                     session: (options) =>
                       SignIn.guest(context, {
@@ -4595,6 +4597,84 @@ export function create<
    * if it still holds that guest session, so no later payment signs with the removed key pair. The
    * sign-out waits for the payment, since it closes the payment's frame.
    */
+  /**
+   * Prepares the sign-in that the payment page completes once the user saves the guest account of
+   * `held` to a passkey: the authorization request of the instance's access key, as a headless
+   * sign-in sends it, and the DPoP proof of each of the page's requests. `complete` commits the
+   * authorization that the page posts, only for the guest account and while the instance still
+   * holds that guest session, so the app stays signed in as the account's user. Any other answer
+   * revokes the authorization's refresh token.
+   */
+  async function guestSignIn(held: Session.GuestSession) {
+    const [ApiAccount, Headless] = await Promise.all([
+      import('./internal/ApiAccount.js'),
+      import('./internal/Headless.js'),
+    ])
+    const accessKey = SignIn.accessKey(context, undefined)
+    const prepared = await Headless.prepare(config, {
+      // The access key option of a sign-in, which Headless.prepare resolves as passkey.signIn does.
+      accessKey: accessKey as never,
+    })
+    // The access key's lifetime counts from the request, as for a headless sign-in.
+    const sentAt = Date.now()
+    return {
+      async complete(value: unknown) {
+        const change = context.session.change()
+        const body = value as Api.Headless
+        const authorization = await Headless.revoking(config, {
+          body,
+          fn: () => {
+            const current = context.session.get()
+            if (
+              !current ||
+              !Session.guest(current) ||
+              current.address.toLowerCase() !== held.address.toLowerCase()
+            )
+              throw new SupersededError()
+            if (
+              !prepared.accessKey ||
+              body.account?.toLowerCase() !== held.address.toLowerCase()
+            )
+              throw new RequestError({
+                code: 'invalid_request',
+                message:
+                  'Invalid sign-in: the authorization after the save acts for another account than the saved guest account.',
+                status: 0,
+              })
+            return ApiAccount.authorization(body, {
+              ...prepared.accessKey,
+              clientId: config.clientId,
+              sentAt,
+            })
+          },
+        })
+        // The response lists the saved account first, so the session holds it with no read.
+        const account = (() => {
+          const [first] = body.tempo ?? []
+          if (!first || authorization.accessKey.chainId !== config.chainId)
+            return undefined
+          try {
+            return ApiAccount.tempoAccount(first, {
+              getFn: config.getFn as never,
+            })
+          } catch {
+            return undefined
+          }
+        })()
+        await change.commit(
+          SignIn.toSession({
+            ...Headless.withLifetime(authorization, {
+              lifetime: prepared.lifetime,
+            }),
+            account,
+          }),
+        )
+      },
+      headers: () => Headless.redemption(config),
+      request: prepared.authorize,
+    }
+  }
+
   async function guestSaved<value>(
     run: (saved: (session: Session.GuestSession) => void) => Promise<value>,
   ): Promise<value> {

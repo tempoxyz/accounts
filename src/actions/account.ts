@@ -983,6 +983,7 @@ export async function pay_guest(
           await Guest.disconnect(auth, { publicKey: held.publicKey })
         },
         session: options.session,
+        signIn: options.signIn,
         // The instance's session must hold the guest session before and after the signature.
         sign: async (transaction, held) =>
           (await loading).transfer(auth, {
@@ -1058,6 +1059,20 @@ export declare namespace pay_guest {
      * settles, so no later payment signs with the removed key pair.
      */
     saved?: ((session: Session.GuestSession) => void) | undefined
+    /**
+     * Prepares the app's sign-in as the user that saved the guest account of `session` to a passkey,
+     * which the payment page completes with Tempo ID. `complete` commits the authorization that the
+     * page posts. `Accounts.create` signs the app in this way, so the save ends in the user's
+     * session, and the payment's result still returns. Absent, the app stays signed out after the
+     * save.
+     */
+    signIn?:
+      | ((session: Session.GuestSession) => Promise<{
+          complete: (body: unknown) => Promise<void>
+          headers: () => Promise<Record<string, string>>
+          request: unknown
+        }>)
+      | undefined
     /**
      * The guest session whose guest account pays, or a function that starts it, for a guest offer
      * on the signed-out payment page. The function runs when the user selects Continue as guest,
@@ -1961,6 +1976,11 @@ async function approve<held = never>(
     let upgraded:
       | { session: Session.GuestSession; transaction: `0x${string}` }
       | undefined
+    // The app's sign-in after the save, prepared once, so each of the page's requests names the same
+    // access key.
+    let signing:
+      | ReturnType<NonNullable<typeof guest>['signIn'] & {}>
+      | undefined
     const listener = (event: MessageEvent) => {
       // Only this payment's own frame or popups post its messages.
       if (!event.source || !sources.has(event.source as Window)) return
@@ -2042,6 +2062,43 @@ async function approve<held = never>(
           void guest
             .saved?.(upgraded.session, upgraded.transaction)
             .catch(() => {})
+        return
+      }
+      // After the save, the page signs the app in as the user, whose passkey now owns the guest
+      // account. It asks for the app's authorization request, with a fresh DPoP proof for each of its
+      // requests, and posts the authorization that Tempo ID returns. Only a save that this payment
+      // signed opens the sign-in.
+      if (
+        data.type === 'tempo-id:guest.authorize' ||
+        data.type === 'tempo-id:guest.authorized'
+      ) {
+        const reply =
+          data.type === 'tempo-id:guest.authorize'
+            ? 'tempo-id:guest.authorization'
+            : 'tempo-id:guest.signedIn'
+        const held = upgraded
+        const signIn = guest.signIn
+        void (async () => {
+          if (!held || !signIn)
+            throw new Error('The app takes no sign-in after the save.')
+          signing ??= signIn(held.session)
+          const prepared = await signing
+          if (data.type === 'tempo-id:guest.authorize')
+            return {
+              headers: await prepared.headers(),
+              request: prepared.request,
+            }
+          await prepared.complete((data as { body?: unknown }).body)
+          return {}
+        })().then(
+          (value) =>
+            source.postMessage({ id: data.id, type: reply, ...value }, origin),
+          (error: unknown) =>
+            source.postMessage(
+              { error: fault(error), id: data.id, type: reply },
+              origin,
+            ),
+        )
         return
       }
       if (data.type !== 'tempo-id:guest.sign') return
@@ -2259,6 +2316,19 @@ declare namespace approve {
                 session: Session.GuestSession,
                 transaction: `0x${string}`,
               ) => Promise<void>)
+            | undefined
+          /**
+           * Prepares the app's sign-in as the user that saved the guest account of `session`. The
+           * page sends `request` to Tempo ID with `headers`, and posts the authorization it
+           * returns, which `complete` commits as the instance's session. Absent, the app stays
+           * signed out after the save.
+           */
+          signIn?:
+            | ((session: Session.GuestSession) => Promise<{
+                complete: (body: unknown) => Promise<void>
+                headers: () => Promise<Record<string, string>>
+                request: unknown
+              }>)
             | undefined
           /**
            * The `state` of a guest offer, which the signed-out page's URL holds beside
