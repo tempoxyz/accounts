@@ -52,6 +52,8 @@ import type {
  * key. The signature and its submission end at the code's expiry or an abort of `signal`, as a poll
  * does.
  *
+ * @throws {RequestError} With `server_error` and status 200, when the code response holds no device
+ *   code, user code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `invalid_claim` and status 0, before any request, for a `claim`
  *   without exactly one local secp256k1 owner that meets its threshold. `wait` throws it for a
  *   claim transaction that does more than the claim asks, or outlives it, and signs nothing.
@@ -184,6 +186,7 @@ export async function authorize<
     if (options.signal?.aborted) throw aborted()
     throw error
   })
+  checkCode(code, ['device_code', 'user_code', 'verification_uri'])
 
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
@@ -549,6 +552,8 @@ export declare namespace authorize {
  * @throws {RequestError} When Tempo ID refuses the code request, or with `server_error` and status 0
  *   when it receives no response. A malformed `funding` throws `invalid_field` with status 0, before
  *   any request.
+ * @throws {RequestError} With `server_error` and status 200, when the code response holds no user
+ *   code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `upstream_unavailable` and status 503 when Tempo ID cannot read the
  *   guest account's balance. The request moves no funds, so a retry later is safe.
  *
@@ -610,6 +615,7 @@ export async function fund(
     if (options.signal?.aborted) throw aborted()
     throw error
   })
+  checkCode(code, ['user_code', 'verification_uri'])
   return {
     expiresIn: code.expires_in,
     interval: code.interval,
@@ -994,6 +1000,28 @@ function copy<value>(value: value): value {
       Object.entries(value).map(([key, item]) => [key, copy(item)]),
     ) as value
   return value
+}
+
+/**
+ * Throws for a code response (RFC 8628 §3.2) that is no object, or lacks a field of `fields` or a
+ * positive `expires_in`. Without this check, the app shows a code of `undefined`, and the wait ends at once
+ * with `expired_token`, which names no fault of the response. `verification_uri_complete` is optional.
+ */
+function checkCode(code: unknown, fields: readonly string[]) {
+  const value = (
+    code !== null && typeof code === 'object' ? code : {}
+  ) as Record<string, unknown>
+  const missing = fields.filter(
+    (field) => typeof value[field] !== 'string' || value[field] === '',
+  )
+  if (typeof value.expires_in !== 'number' || !(value.expires_in > 0))
+    missing.push('expires_in')
+  if (missing.length === 0) return
+  throw new RequestError({
+    code: 'server_error',
+    message: `Invalid response: the code response holds no ${missing.map((field) => `\`${field}\``).join(', ')}. Check the instance's \`url\`, then retry the request.`,
+    status: 200,
+  })
 }
 
 /** The message of each RFC 8628 error that ends the poll, as a CLI shows it. */

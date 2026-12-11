@@ -168,6 +168,8 @@ export function device(options: device.Options = {}) {
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the code request, or the code request
          *   receives no response, as `device.signIn` lists.
+         * @throws {Accounts.RequestError} With `server_error` and status 200, when the code response holds
+         *   no device code, user code, verification URI, or positive lifetime. Check `url`.
          * @throws {Accounts.RequestError} With `invalid_public_key` and status 0, before any request,
          *   when `accessKey.publicKey` holds no uncompressed public key, such as a private key in its
          *   place. The error quotes none of the value.
@@ -422,6 +424,9 @@ export function device(options: device.Options = {}) {
          *   receives no response, such as offline. `cause` holds the platform's error.
          * @throws {Accounts.RequestError} With `redirect_refused` and status 0, before `onCode`, when
          *   `url` answers the code request with a redirect. Set `url` to the origin of Tempo ID.
+         * @throws {Accounts.RequestError} With `server_error` and status 200, before `onCode`, when the
+         *   code response holds no device code, user code, verification URI, or positive lifetime.
+         *   Check `url`.
          * @throws {Accounts.RequestError} While the call polls, with one of the `code` values of
          *   `device.poll` from the token endpoint: `access_denied`, `expired_token`, or
          *   `invalid_grant`.
