@@ -197,26 +197,14 @@ export async function runAuthorize(
         }
       : undefined
 
-  // Only a renewal of the expired session's account keeps its organization, whatever the instance's
-  // `accessKey` and `account`, which decide only whether the renewal derives an access key.
-  const inherits =
-    renewed !== undefined &&
-    (parameters.account === undefined ||
-      [renewing?.account, renewed.account?.address, renewed.address].some(
-        (address) =>
-          address !== undefined &&
-          Address.isEqual(parameters.account!, address),
-      ))
-
   // A renewal keeps the organization of the expired session, unless the call names another
   // organization, `null` for none, or another account.
   const implicit = parameters.organization === undefined
-  const organization =
-    parameters.organization === undefined
-      ? inherits
-        ? renewed?.user?.organization?.id
-        : undefined
-      : parameters.organization
+  const organization = InternalSession.machines.organization({
+    account: parameters.account,
+    organization: parameters.organization,
+    renewed,
+  })
 
   // The app's own access key, which the sign-in named by its public key or as a Viem account, leaves
   // no material in the session, which keeps neither its public key nor its signer. A revoked access
@@ -262,7 +250,7 @@ export async function runAuthorize(
             hint: parameters.hint,
             // A renewal keeps the organization of the expired session, unless the call names another
             // organization or another account.
-            organization: organization ?? undefined,
+            organization,
             // A renewal never continues without the access key that the sign-in named, so it never
             // drops a derived access key.
             passkey:
