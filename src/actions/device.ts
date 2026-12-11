@@ -66,7 +66,8 @@ import type {
  *   the claimed one. Their refresh token is revoked. Start a new grant.
  * @throws {RequestError} From `wait` of a grant with `claim`, with `expired_token` once the code
  *   expires. When Tempo ID accepted the claim before the expiry, the account belongs to the user's
- *   passkey, and `meta` holds its `account` and the `transactionHash` of the handover.
+ *   passkey, and `meta` holds its `account` and the `transactionHash` of the handover. `meta` has
+ *   no `transactionHash` when Tempo ID recovered a claim whose transaction the chain does not hold.
  *
  * @example
  * ```ts
@@ -316,13 +317,15 @@ export async function authorize<
       cause,
       code: 'expired_token',
       message: handover
-        ? `Device code expired after the claim handed the account ${handover.account} to the user's passkey in transaction ${handover.transactionHash}. The grant issued no tokens. Request a new code.`
+        ? `Device code expired after the claim handed the account ${handover.account} to the user's passkey${handover.transactionHash ? ` in transaction ${handover.transactionHash}` : ''}. The grant issued no tokens. Request a new code.`
         : 'Device code expired. Request a new code.',
       ...(handover
         ? {
             meta: {
               account: handover.account,
-              transactionHash: handover.transactionHash,
+              ...(handover.transactionHash
+                ? { transactionHash: handover.transactionHash }
+                : {}),
             },
           }
         : {}),
