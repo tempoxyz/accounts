@@ -4798,6 +4798,7 @@ describe('RequestError', () => {
       'malformed_body',
       'missing_key',
       'missing_permissions',
+      'organization_membership_required',
       'origin_required',
       'owner_exists',
       'passkey_limit',

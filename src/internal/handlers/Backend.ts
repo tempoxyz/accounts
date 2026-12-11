@@ -152,7 +152,7 @@ const relayScript = `(() => {
  * | Route | Serves |
  * | --- | --- |
  * | `POST /backchannel-logout` | Verifies the logout token that Tempo ID posts at the end of a Tempo ID session, ends each session of its `sid` that Tempo ID issued no later than the token, without a revocation, and answers 200. Answers 413 to a body above 64 KiB |
- * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` query parameter, and `prompt=login`, to `backend.start` |
+ * | `GET /login` | Starts a sign-in, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and redirects to Tempo ID. Passes the `loginHint` and `organization` query parameters, and `prompt=login`, to `backend.start` |
  * | `POST /login` | Starts a sign-in in the dialog, sets a `__Host-tempo-id.pending.` cookie of its own for 10 minutes, and returns `{ url }` |
  * | `GET /callback` | Completes the sign-in, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and redirects to `returnTo`. A silent sign-in of the user of the cookie's session keeps that session, and ends the new one. Answers 503 `temporarily_unavailable`, and keeps the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
  * | `POST /callback` | Completes the dialog's sign-in from `{ url }`, sets `__Host-tempo-id.sid`, deletes the session that the cookie named before without a revocation, and returns `{ session: { account, method, user } }`. Answers 413 to a body above 64 KiB, and 503 `temporarily_unavailable`, keeping the pending cookies, when a store or Durable Object call fails before the sign-in is spent |
@@ -234,7 +234,8 @@ export function create(options: create.Options): create.ReturnType {
   /**
    * Starts a sign-in under a new session ID, and redirects to Tempo ID's pages. The `returnTo`
    * query parameter, as in `GET /login?returnTo=/notes`, names the app's path to return to after
-   * the callback. `loginHint` fills the email field of Tempo ID's sign-in page, and `prompt=login`
+   * the callback. `loginHint` fills the email field of Tempo ID's sign-in page, `organization` names
+   * the organization whose member signs in, and `prompt=login`
    * requests a new sign-in, as `GET /login?prompt=login` does for a switch to another account. The
    * route drops any other `prompt`. A refusal of Tempo ID answers with its error body and status, or 503
    * `temporarily_unavailable` for a push without a response, a 429, a 5xx, or a response below 400
@@ -246,6 +247,7 @@ export function create(options: create.Options): create.ReturnType {
     const url = new URL(request.url)
     return redirect(request, {
       loginHint: url.searchParams.get('loginHint') || undefined,
+      organization: url.searchParams.get('organization') || undefined,
       prompt: url.searchParams.get('prompt') === 'login' ? 'login' : undefined,
       returnTo: url.searchParams.get('returnTo'),
     })
@@ -260,6 +262,7 @@ export function create(options: create.Options): create.ReturnType {
     options: {
       accessKey?: backend.start.Parameters['accessKey']
       loginHint?: string | undefined
+      organization?: string | undefined
       par?: boolean | undefined
       prompt?: 'login' | 'none' | undefined
       /**
@@ -279,6 +282,7 @@ export function create(options: create.Options): create.ReturnType {
           ? {}
           : { accessKey: options.accessKey }),
         loginHint: options.loginHint,
+        organization: options.organization,
         par: options.par,
         prompt: options.prompt,
         redirectUri: redirectUri(request),

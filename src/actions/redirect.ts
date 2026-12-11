@@ -20,6 +20,7 @@ import * as Callback from '../internal/Callback.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
+import * as User from '../internal/User.js'
 import * as Verifier from '../internal/Verifier.js'
 import type * as Pending from '../internal/Pending.js'
 import type {
@@ -384,6 +385,16 @@ export declare namespace createUrl {
      * field stays editable.
      */
     loginHint?: string | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+     *
+     * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+     * `organization_membership_required`.
+     * Absent, the request names no organization.
+     */
+    organization?: string | undefined
     /**
      * `login` requests a new sign-in of a user whom the browser holds signed in, with the email field
      * filled. `none` shows no Tempo ID page: a browser without a Tempo ID session returns
@@ -838,6 +849,7 @@ function finish(
       issuer: _issuer,
       key: earlier,
       lifetime,
+      organization,
       redirectUri: _redirectUri,
       resources: _resources,
       responseMode: _responseMode,
@@ -851,66 +863,73 @@ function finish(
       resources?: readonly string[] | undefined
     }
     const kind = latest ?? earlier
-    // `pending.accessKey` decides both the type and the runtime value of the result.
-    if (kind === false) {
-      const tokens = Api.tokens(body)
-      return {
-        ...tokens,
-        ...Api.challengeSignature(body, { challenged }),
-        user: Api.user(tokens, { clientId }),
+    const authorization = ((): ReturnType<typeof finish> => {
+      // `pending.accessKey` decides both the type and the runtime value of the result.
+      if (kind === false) {
+        const tokens = Api.tokens(body)
+        return {
+          ...tokens,
+          ...Api.challengeSignature(body, { challenged }),
+          user: Api.user(tokens, { clientId }),
+        }
       }
-    }
-    if (!body.account || !body.key_authorization)
-      throw new RequestError({
-        code: 'invalid_grant',
-        message:
-          'Missing key authorization in the token response. The code was already redeemed, or did not request an access key. Start sign-in again.',
-        signedIn: true,
-        status: 400,
-      })
-    // Another party holds an access key named by its address, so nothing here signs with it. The
-    // pending state records it, so a callback without `accessKey` still finds it.
-    if (
-      kind === 'address' ||
-      (options.accessKey && 'address' in options.accessKey)
-    ) {
-      const tokens = Api.tokens(body)
-      return {
-        ...tokens,
-        ...Api.challengeSignature(body, { challenged }),
-        accessKey: AccessKey.from({
+      if (!body.account || !body.key_authorization)
+        throw new RequestError({
+          code: 'invalid_grant',
+          message:
+            'Missing key authorization in the token response. The code was already redeemed, or did not request an access key. Start sign-in again.',
+          signedIn: true,
+          status: 400,
+        })
+      // Another party holds an access key named by its address, so nothing here signs with it. The
+      // pending state records it, so a callback without `accessKey` still finds it.
+      if (
+        kind === 'address' ||
+        (options.accessKey && 'address' in options.accessKey)
+      ) {
+        const tokens = Api.tokens(body)
+        return {
+          ...tokens,
+          ...Api.challengeSignature(body, { challenged }),
+          accessKey: AccessKey.from({
+            account: body.account,
+            keyAuthorization: body.key_authorization,
+          }),
+          user: Api.user(tokens, { clientId }),
+        }
+      }
+      const authorization = ApiAccount.authorization(
+        {
           account: body.account,
-          keyAuthorization: body.key_authorization,
-        }),
-        user: Api.user(tokens, { clientId }),
+          ...(body.challenge_signature
+            ? { challenge_signature: body.challenge_signature }
+            : {}),
+          key_authorization: body.key_authorization,
+          tokens: body,
+        },
+        {
+          challenged,
+          clientId,
+          material,
+          signer: AccessKey.own(options.accessKey),
+        },
+      )
+      // An earlier expiry means that Tempo ID shortened the request, so the lifetime counts from the
+      // granted expiry, as for a sign-in that recorded none.
+      const granted = KeyAuthorization.fromRpc(
+        authorization.accessKey.keyAuthorization,
+      ).expiry
+      if (!lifetime || !granted || granted < lifetime.expiry)
+        return authorization
+      return {
+        ...authorization,
+        accessKey: { ...authorization.accessKey, lifetime: lifetime.seconds },
       }
-    }
-    const authorization = ApiAccount.authorization(
-      {
-        account: body.account,
-        ...(body.challenge_signature
-          ? { challenge_signature: body.challenge_signature }
-          : {}),
-        key_authorization: body.key_authorization,
-        tokens: body,
-      },
-      {
-        challenged,
-        clientId,
-        material,
-        signer: AccessKey.own(options.accessKey),
-      },
-    )
-    // An earlier expiry means that Tempo ID shortened the request, so the lifetime counts from the
-    // granted expiry, as for a sign-in that recorded none.
-    const granted = KeyAuthorization.fromRpc(
-      authorization.accessKey.keyAuthorization,
-    ).expiry
-    if (!lifetime || !granted || granted < lifetime.expiry) return authorization
-    return {
-      ...authorization,
-      accessKey: { ...authorization.accessKey, lifetime: lifetime.seconds },
-    }
+    })()
+    // A Tempo ID that ignores `organization`, such as an earlier deployment, issues tokens of no
+    // organization, so the sign-in fails, as Tempo ID refuses a user who is not a member.
+    User.assertOrganization(authorization.user, organization)
+    return authorization
   } catch (error) {
     // A fault of the app's own access key, such as a callback without its `accessKey`, is no fault of
     // the token response, and every such callback repeats it. Its error passes as it is, and names
@@ -1094,6 +1113,8 @@ export declare namespace start {
     funding?: Funding.Funding | undefined
     /** The address that Tempo ID's sign-in page fills in its email field, as `login_hint`. */
     loginHint?: string | undefined
+    /** The organization ID whose member signs in, as `createUrl` takes it. Absent, none. */
+    organization?: string | undefined
     /** The registered resources that the tokens are for. Defaults to the instance's `resource`. */
     resource?: Config['resource']
   }

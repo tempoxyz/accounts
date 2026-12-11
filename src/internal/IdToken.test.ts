@@ -129,9 +129,12 @@ async function issuer() {
      * verifier admits unless `overrides` changes it. An `undefined` override removes the claim.
      */
     sign: (overrides: {
+      amr?: unknown
       aud?: string | string[]
       email?: undefined
       exp?: number
+      org_id?: unknown
+      org_role?: unknown
       sid?: string
       typ?: number | string
     }) => {

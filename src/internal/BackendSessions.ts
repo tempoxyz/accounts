@@ -464,11 +464,13 @@ export function create(
     const { idToken: _, ...rest } = tokens
     const { renewed: __, ...base } = stored
     // If the write fails, store still holds the rotated token, which `unknown` keeps unsent.
-    // A session of an earlier release records its owner from here on.
+    // A session of an earlier release records its owner from here on. The ID token names the user's
+    // role in the organization now, which only the user keeps.
     const next = await settle({
       ...base,
       ...rest,
       owner,
+      user: Api.refreshed(base.user, tokens),
       ...(refused === undefined ? {} : { renewed: true }),
     })
     unknown.delete(refreshToken)
@@ -1052,6 +1054,7 @@ export function create(
         // No backend sign-in starts a guest session, so none offers one.
         guest: false,
         loginHint: options.loginHint,
+        organization: options.organization,
         par: options.par,
         prompt: options.prompt,
         redirectUri: options.redirectUri,
@@ -1479,6 +1482,8 @@ export declare namespace start {
     id?: string | undefined
     /** The address that Tempo ID's sign-in page fills in its email field, as `login_hint`. */
     loginHint?: string | undefined
+    /** The organization ID whose member signs in. Needs the `openid` scope. Absent, none. */
+    organization?: string | undefined
     /** Whether the request goes to `/oauth2/par` first. Defaults to the instance's `par`. */
     par?: boolean | undefined
     /**
@@ -1644,7 +1649,10 @@ type StoredPending = {
    * earlier release, which waits `pendingLifetime`.
    */
   lifetime?: number | undefined
-  /** The state, the PKCE verifier, and any access key's material. */
+  /**
+   * The state, the PKCE verifier, any access key's material, and the organization that the callback
+   * checks.
+   */
   pending: Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey
 }
 
