@@ -345,6 +345,7 @@ export declare namespace authorize {
  * token goes as a Bearer token. Calls the instance's `fetch`. Throws `invalid_dpop_proof`, and
  * sends no request, for a DPoP token that the instance's key does not bind, or without a key.
  * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it.
+ *
  * Outside a page, a redirect to the same origin sends a new proof for the next request's method and
  * URL. In a page, the browser follows the redirect with the first proof.
  *

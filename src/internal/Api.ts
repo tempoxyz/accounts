@@ -487,9 +487,10 @@ const integrityAlgorithms = [
  * Sends a request that holds the headers of an access token, which {@link requestHeaders} returns,
  * and follows its redirects as `fetch` does (Fetch standard, "HTTP-redirect fetch"). A redirect to
  * another origin drops the `Authorization`, `Cookie`, `DPoP`, and `Proxy-Authorization` headers.
- * Some runtimes keep them, such as Workers before the compatibility date 2025-09-01. A redirect to
- * the same origin sends the headers that `sign` returns for the next request, if the request holds
- * a `DPoP` header.
+ * Some runtimes keep them, such as Workers before the compatibility date 2025-09-01.
+ *
+ * A redirect to the same origin sends the headers that `sign` returns for the next request, if the
+ * request holds a `DPoP` header.
  *
  * If the caller sets `init.referrer` or `init.referrerPolicy`, the `Referrer-Policy` of a redirect
  * applies to the requests after it. Each request keeps the referrer that the request before it sent.
