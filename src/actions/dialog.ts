@@ -155,7 +155,7 @@ export async function callback(auth: Config): Promise<boolean> {
  * `signIn` then opens a popup. An instance with a `resource` loads the frame, since the frame
  * reports whether its sign-in takes the resource, and `signMessage` signs in it. On a page that is not on the redirect URI's origin it loads nothing
  * either, since `signIn` then throws. A hidden page, such as a background tab, loads the frame once
- * it shows.
+ * it shows, unless the instance has a `resource` or the browser has no IntersectionObserver v2.
  *
  * @example
  * ```ts
@@ -189,8 +189,14 @@ export function preload(auth: Config, options: preload.Options = {}): void {
     return
   }
   // A hidden page, such as a background tab, shows no sign-in until the user shows it, so it loads
-  // the frame then. A sign-out in another tab then loads no frame in each hidden tab.
-  if (document.visibilityState === 'hidden') {
+  // the frame then. A sign-out in another tab then loads no frame in each hidden tab. A sign-in that
+  // starts before the frame reports opens a popup if its mode needs the report: in a browser without
+  // IntersectionObserver v2, or for an instance with a `resource`. Those pages load the frame at once.
+  if (
+    document.visibilityState === 'hidden' &&
+    visibility() &&
+    resources(auth).length === 0
+  ) {
     document.addEventListener(
       'visibilitychange',
       () => preload(auth, options),

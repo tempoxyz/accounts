@@ -1148,7 +1148,8 @@ export declare namespace dialog {
        * `backend`, a page loads it only if `GET {backend}/auth/session` returns no session, and a
        * sign-in after a sign-out without a reload loads it at the click. A page
        * that holds a frame that has not failed, such as one that a sign-in kept, loads no other.
-       * A hidden page, such as a background tab, loads the frame once it shows. Defaults to `true`.
+       * A hidden page, such as a background tab, loads the frame once it shows, unless the instance
+       * has a `resource` or the browser has no IntersectionObserver v2. Defaults to `true`.
        */
       preload?: boolean | undefined
     }
