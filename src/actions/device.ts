@@ -52,6 +52,8 @@ import type {
  * key. The signature and its submission end at the code's expiry or an abort of `signal`, as a poll
  * does.
  *
+ * @throws {RequestError} With `server_error` and status 200, when the code response holds no device
+ *   code, user code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `invalid_claim` and status 0, before any request, for a `claim`
  *   without exactly one local secp256k1 owner that meets its threshold. `wait` throws it for a
  *   claim transaction that does more than the claim asks, or outlives it, and signs nothing.
@@ -184,6 +186,7 @@ export async function authorize<
     if (options.signal?.aborted) throw aborted()
     throw error
   })
+  checkCode(code, { deviceCode: true })
 
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
@@ -549,6 +552,8 @@ export declare namespace authorize {
  * @throws {RequestError} When Tempo ID refuses the code request, or with `server_error` and status 0
  *   when it receives no response. A malformed `funding` throws `invalid_field` with status 0, before
  *   any request.
+ * @throws {RequestError} With `server_error` and status 200, when the code response holds no user
+ *   code, verification URI, or positive lifetime. Check the instance's `url`.
  * @throws {RequestError} With `upstream_unavailable` and status 503 when Tempo ID cannot read the
  *   guest account's balance. The request moves no funds, so a retry later is safe.
  *
@@ -610,6 +615,7 @@ export async function fund(
     if (options.signal?.aborted) throw aborted()
     throw error
   })
+  checkCode(code, { deviceCode: false })
   return {
     expiresIn: code.expires_in,
     interval: code.interval,
@@ -994,6 +1000,34 @@ function copy<value>(value: value): value {
       Object.entries(value).map(([key, item]) => [key, copy(item)]),
     ) as value
   return value
+}
+
+/**
+ * Throws for a code response (RFC 8628 §3.2) without the codes, the verification URIs, or a positive
+ * lifetime. Without this check, the app shows a code of `undefined`, and the wait ends at once with
+ * `expired_token`, which names no fault of the response.
+ */
+function checkCode(
+  code: Record<string, unknown>,
+  options: { deviceCode: boolean },
+) {
+  const strings = [
+    ...(options.deviceCode ? [code.device_code] : []),
+    code.user_code,
+    code.verification_uri,
+    code.verification_uri_complete,
+  ]
+  const valid =
+    strings.every((value) => typeof value === 'string' && value !== '') &&
+    typeof code.expires_in === 'number' &&
+    code.expires_in > 0
+  if (valid) return
+  throw new RequestError({
+    code: 'server_error',
+    message:
+      "Invalid response: the code response holds no device code, user code, verification URI, or lifetime. Check the instance's `url`, then retry the request.",
+    status: 200,
+  })
 }
 
 /** The message of each RFC 8628 error that ends the poll, as a CLI shows it. */

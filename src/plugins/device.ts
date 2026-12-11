@@ -422,6 +422,9 @@ export function device(options: device.Options = {}) {
          *   receives no response, such as offline. `cause` holds the platform's error.
          * @throws {Accounts.RequestError} With `redirect_refused` and status 0, before `onCode`, when
          *   `url` answers the code request with a redirect. Set `url` to the origin of Tempo ID.
+         * @throws {Accounts.RequestError} With `server_error` and status 200, before `onCode`, when the
+         *   code response holds no device code, user code, verification URI, or positive lifetime.
+         *   Check `url`.
          * @throws {Accounts.RequestError} While the call polls, with one of the `code` values of
          *   `device.poll` from the token endpoint: `access_denied`, `expired_token`, or
          *   `invalid_grant`.
