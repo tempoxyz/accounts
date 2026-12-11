@@ -554,6 +554,8 @@ export function passkey(options: passkey.Options = {}) {
                 const handle = await prepared.handle
                 const getFn = ceremony(change)
                 let call: 'account' | 'assertion' = 'assertion'
+                // A handle with `select: true` or `credentialId` outlives a change of the session's
+                // user, so the sign-in names the user of now.
                 const result = await handle
                   .signIn({
                     getFn: async (parameters) => {
@@ -568,6 +570,7 @@ export function passkey(options: passkey.Options = {}) {
                         if (running === current) running = undefined
                       }
                     },
+                    user: subject(),
                   })
                   .catch(change.fail)
                 return finish(change, result, resolved.account)

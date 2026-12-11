@@ -152,6 +152,8 @@ export function prepare<
         assertion,
         getFn: signInOptions.getFn,
         prepared,
+        // The session's user can change between the handle's options and its sign-in.
+        user: 'user' in signInOptions ? signInOptions.user : options.user,
       }).catch((error: unknown) => {
         pending ??= ahead()
         throw error
@@ -237,8 +239,11 @@ export declare namespace prepare {
     ) => Promise<signIn.ReturnType<chainId, hasAccessKey>>
   }
 
-  /** The options of the handle's `signIn`. */
-  type SignInOptions = Pick<signIn.Options, 'getFn'>
+  /**
+   * The options of the handle's `signIn`. `user`, if present, replaces the handle's `user`, also
+   * as `undefined` for an app whose session ended.
+   */
+  type SignInOptions = Pick<signIn.Options, 'getFn' | 'user'>
 }
 
 /**
@@ -719,6 +724,7 @@ export async function signIn<
     assertion,
     getFn: options.getFn,
     prepared,
+    user: options.user,
   })) as signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
 }
 
@@ -947,7 +953,7 @@ async function sign(prepared: Prepared, options: prepare.SignInOptions) {
 
 /** Sends the assertion, and returns the authorization, or the email step of a passkey without one. */
 async function verify(auth: Config, options: verify.Options) {
-  const { assertion, getFn, prepared } = options
+  const { assertion, getFn, prepared, user } = options
   // The access key's chain, else the instance's, selects the account's view.
   const chain = prepared.request.accessKey?.chainId ?? prepared.request.chainId
   // Tempo ID issues the tokens during the request, so their lifetime counts from its start.
@@ -985,7 +991,7 @@ async function verify(auth: Config, options: verify.Options) {
     // A prepared sign-in takes its ceremony at `signIn`, so the passkey step runs the same one.
     request: getFn ? { ...prepared.request, getFn } : prepared.request,
     sentAt,
-    user: prepared.request.user,
+    user,
   })
   // A response without the accounts, as from a server that predates them or where
   // `GET /v1/account` refuses them, leaves `account` out. Tempo ID lists the authorization's
@@ -1011,5 +1017,7 @@ declare namespace verify {
     getFn?: Authentication.sign.Options['getFn'] | undefined
     /** The options that the assertion signed. */
     prepared: Prepared
+    /** The user of the app's session at the sign-in. Absent for an app without a session. */
+    user?: string | undefined
   }
 }
