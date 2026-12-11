@@ -158,7 +158,7 @@ export async function authorize<
   const code = await Api.json<{
     device_code: string
     expires_in: number
-    interval: number
+    interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
@@ -185,6 +185,9 @@ export async function authorize<
     throw error
   })
 
+  // RFC 8628 §3.2 makes `interval` optional, so a response without it waits 5 seconds
+  // between polls, and never polls without a wait.
+  const interval = code.interval ?? defaultInterval
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
   // The claim's submission and handover, which each wait of the grant shares.
@@ -202,7 +205,7 @@ export async function authorize<
     const aborted = () =>
       signal?.reason ??
       Object.assign(new Error('The wait was aborted.'), { name: 'AbortError' })
-    let interval = code.interval
+    let wait_interval = interval
     // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
     let backoff = 1
     let failure: unknown
@@ -222,7 +225,7 @@ export async function authorize<
             resolve()
           },
           Math.min(
-            interval * backoff * 1000,
+            wait_interval * backoff * 1000,
             deadline - Date.now(),
             2 ** 31 - 1,
           ),
@@ -300,7 +303,7 @@ export async function authorize<
         if (signal?.aborted) throw aborted()
         continue
       }
-      if (result.slowDown) interval += 5
+      if (result.slowDown) wait_interval += 5
     }
     throw expired(failure)
   }
@@ -417,7 +420,7 @@ export async function authorize<
       }),
     deviceCode: code.device_code,
     expiresIn: code.expires_in,
-    interval: code.interval,
+    interval,
     userCode: code.user_code,
     verificationUri: code.verification_uri,
     verificationUriComplete: code.verification_uri_complete,
@@ -514,7 +517,10 @@ export declare namespace authorize {
     deviceCode: string
     /** Seconds until the code expires. */
     expiresIn: number
-    /** Seconds to wait between polls, as Tempo ID sets them. A `slow_down` adds 5. */
+    /**
+     * Seconds to wait between polls, as Tempo ID sets them. Defaults to 5 for a response without
+     * `interval`, as RFC 8628 sets it. A `slow_down` adds 5.
+     */
     interval: number
     /** The code that the user confirms. */
     userCode: string
@@ -584,7 +590,7 @@ export async function fund(
         })
   const code = await Api.json<{
     expires_in: number
-    interval: number
+    interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
@@ -612,7 +618,7 @@ export async function fund(
   })
   return {
     expiresIn: code.expires_in,
-    interval: code.interval,
+    interval: code.interval ?? defaultInterval,
     userCode: code.user_code,
     verificationUri: code.verification_uri,
     verificationUriComplete: code.verification_uri_complete,
@@ -995,6 +1001,9 @@ function copy<value>(value: value): value {
     ) as value
   return value
 }
+
+/** The seconds between polls for a code response without `interval` (RFC 8628 §3.2). */
+const defaultInterval = 5
 
 /** The message of each RFC 8628 error that ends the poll, as a CLI shows it. */
 const messages = {

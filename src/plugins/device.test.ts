@@ -706,4 +706,64 @@ describe('device', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
+  test('signIn waits 5 seconds between polls, as RFC 8628 sets it, for a code response without `interval`', async () => {
+    // The server answers the code request without `interval`, with a code that expires in 2
+    // seconds, and answers each poll with `authorization_pending`.
+    let polls = 0
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      response.statusCode = request.url === '/device/code' ? 200 : 400
+      response.setHeader('content-type', 'application/json')
+      if (request.url !== '/device/code') {
+        polls++
+        response.end(JSON.stringify({ error: 'authorization_pending' }))
+        return
+      }
+      response.end(
+        JSON.stringify({
+          device_code: 'code',
+          expires_in: 2,
+          user_code: 'BCDF-GHJK',
+          verification_uri: 'https://id.tempo.xyz/device',
+          verification_uri_complete:
+            'https://id.tempo.xyz/device?user_code=BCDF-GHJK',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: () => {} })],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const { interval } = await accounts.device.authorize({
+        accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      })
+      const error = await accounts.device
+        .signIn()
+        .catch((error: unknown) => error)
+
+      // The first poll waits 5 seconds, past the expiry of the code, so no poll follows.
+      expect({
+        code: (error as Accounts.RequestError).code,
+        interval,
+        polls,
+      }).toMatchInlineSnapshot(`
+        {
+          "code": "expired_token",
+          "interval": 5,
+          "polls": 0,
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }, 10_000)
 })
