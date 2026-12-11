@@ -113,7 +113,9 @@ const accounts = Accounts.create({
 
 <SourceLink name="tokens.verifyAccessToken" path="src/plugins/tokens.ts">`tokens.verifyAccessToken`</SourceLink> reads the token of the authorization header, and checks its signature, type, issuer, audience, expiry, and app. It returns the verified token, or `undefined` if the request holds no token that verifies.
 
-Without a verified token, the API answers 401 with a `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750), so the client refreshes the token. The API also refuses a DPoP token, which names a <SourceLink name="create.boundTo" path="src/AccessToken.ts">`boundTo`</SourceLink>, until it refuses a repeated proof, as [Bind DPoP keys](/docs/guides/api-authentication/bind-dpop-keys#refuse-a-repeated-proof) shows.
+If the access token expires, the API answers 401 with `WWW-Authenticate: Bearer error="invalid_token"` (RFC 6750). The client refreshes the token only for that exact error value, not for a description that mentions it.
+
+The API also refuses a DPoP token, which names a <SourceLink name="create.boundTo" path="src/AccessToken.ts">`boundTo`</SourceLink>, until it refuses a repeated proof, as [Bind DPoP keys](/docs/guides/api-authentication/bind-dpop-keys#refuse-a-repeated-proof) shows.
 
 ```ts [server.ts]
 import { Accounts } from 'accounts'

@@ -1431,7 +1431,7 @@ export type Accounts<
        * with a proof of the nonce, as `Actions.fetch` does. The instance keeps the last nonce of
        * each API origin, so later requests send it in their first proof.
        *
-       * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
+       * If a 401 challenge has `error="invalid_token"`, the call
        * refreshes the tokens once. If another refresh replaced the refused access token, such
        * as one that started beside the request, the call sends its tokens, and rotates the refresh
        * token no more. Tempo ID did not issue those tokens since the refusal, so if the API refuses
