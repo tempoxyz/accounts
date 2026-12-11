@@ -85,6 +85,30 @@ function grants(target: BrowserContext | Page) {
 }
 
 test.describe('session', () => {
+  test('releases dropped instances on a shared memory store', async ({
+    capture,
+    page,
+  }) => {
+    await page.goto(`${passive}&store=memory&preload=0`)
+    await test.step('drops the peers after they open their channels', async () => {
+      expect(
+        (await Playwright.run(page, { name: 'Drop instances' })).value,
+      ).toBe(20)
+      await capture('dropped')
+    })
+
+    await test.step('keeps no session reader alive through a channel', async () => {
+      await expect
+        .poll(async () => {
+          await page.requestGC()
+          return (await Playwright.run(page, { name: 'Count live readers' }))
+            .value
+        })
+        .toBe(0)
+      await capture('collected')
+    })
+  })
+
   test('restores the session at a page load with no request for tokens', async ({
     capture,
     code,
