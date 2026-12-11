@@ -1,9 +1,21 @@
 /**
- * Lightweight access key metadata helpers (`defaultExpiry`, `expired`, `expiry`, `held`) with no
- * cryptographic or Viem runtime imports, so session startup loads none of them.
+ * Lightweight access key metadata helpers (`defaultAccessKey`, `defaultExpiry`, `expired`, `expiry`,
+ * `held`) with no cryptographic or Viem runtime imports, so session startup loads none of them.
  * @module
  */
+import type { Permissions } from '../Permissions.js'
 import type { AccessKey, Material } from './AccessKey.js'
+
+/**
+ * Returns the access key of each sign-in of an instance without `accessKey`, and of a claim without
+ * one: 5 OUSD for a day.
+ */
+export function defaultAccessKey(): Permissions {
+  return {
+    expiry: defaultExpiry,
+    limits: [{ limit: '5', token: 'ousd' }],
+  }
+}
 
 /** The expiry of a sign-in's access key that names none. */
 export const defaultExpiry = '1d' as const

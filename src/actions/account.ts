@@ -31,6 +31,7 @@ import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as Callback from '../internal/Callback.js'
+import type * as Claim from '../internal/Claim.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import * as Payment from '../internal/PaymentFields.js'
 import * as Popup from '../internal/Popup.js'
@@ -147,6 +148,96 @@ const payDialog = {
   skeleton: 'payment',
   text: 'Continue in a Tempo ID window to pay.',
 } as const
+
+/**
+ * Completes a claim of an account: submits the signature of the claim's `digest` by the program's
+ * owner key, and Tempo ID broadcasts the transaction that hands the account to the user's passkey.
+ * The request sends no credential, since the signature authorizes it.
+ *
+ * @throws {Accounts.RequestError} With `claim_expired` when the claim is unknown, completed, or past
+ *   its expiry. Its `claim` holds a fresh claim when only the transaction expired.
+ * @throws {Accounts.RequestError} With `invalid_signature` when the signature is not the owner key's.
+ * @throws {Accounts.RequestError} With `claim_conflict` when the chain no longer holds the claimed
+ *   configuration.
+ * @throws {Accounts.RequestError} With `server_error` and status 0, when the request receives no
+ *   response, such as offline.
+ * @throws {Error} With the reason of `signal` once it aborts, or an `AbortError` where the
+ *   platform's `AbortSignal` has no `reason`.
+ *
+ * @example
+ * ```ts
+ * const digest = await Claim.verify(result.claim, grant.claim)
+ * const signature = await owner.sign({ hash: digest })
+ * const receipt = await Actions.account.claim(auth, { id: result.claim.id, signature })
+ * // { accessKey: { address: '0x…', expiry: 1767225600 }, account: '0x…', chainId: 4217, transactionHash: '0x…' }
+ * ```
+ */
+export async function claim(
+  auth: Config,
+  options: claim.Options,
+): Promise<claim.ReturnType> {
+  // A request without a response, such as offline, throws `server_error` with status 0.
+  const offline = Api.answered(auth, {
+    message:
+      'The claim received no response. Check the connection, and submit the claim again.',
+  })
+  const { signal } = options
+  // An abort rejects with the signal's reason. React Native's `AbortSignal` has no `reason`.
+  const aborted = (error: unknown) => {
+    if (!signal?.aborted) throw error
+    throw signal.reason !== undefined
+      ? signal.reason
+      : Object.assign(new Error('The claim was aborted.'), {
+          name: 'AbortError',
+        })
+  }
+  const body = await Api.json<claim.Response>(
+    await Api.post(offline, '/v1/account/claim', {
+      credentials: 'omit',
+      json: { id: options.id, signature: options.signature },
+      signal,
+    }).catch(aborted),
+  ).catch(aborted)
+  return {
+    accessKey: body.access_key ?? undefined,
+    account: body.account,
+    chainId: body.chain_id,
+    transactionHash: body.transaction_hash,
+  }
+}
+
+export declare namespace claim {
+  type Options = {
+    /** The pending claim's ID. */
+    id: Claim.Pending['id']
+    /** The owner key's signature of the claim's `digest`, serialized. */
+    signature: `0x${string}`
+    /**
+     * Aborts the request, and rejects with the signal's reason. Tempo ID may have received the
+     * signature already, so a later poll can still return the tokens.
+     */
+    signal?: AbortSignal | undefined
+  }
+
+  /** What `POST /v1/account/claim` returns. */
+  type Response = {
+    access_key: { address: `0x${string}`; expiry: number } | null
+    account: `0x${string}`
+    chain_id: number
+    transaction_hash: `0x${string}`
+  }
+
+  type ReturnType = {
+    /** The access key that the claim kept, or `undefined` for a claim without one. */
+    accessKey: { address: `0x${string}`; expiry: number } | undefined
+    /** The claimed account, which the user's passkey now owns. */
+    account: `0x${string}`
+    /** The chain of the account. */
+    chainId: number
+    /** The hash of the transaction that handed over the account. */
+    transactionHash: `0x${string}`
+  }
+}
 
 /**
  * Returns the connection of the app and the user of `accessToken`, at `GET /v1/connection`: the app,
