@@ -426,6 +426,95 @@ describe('relay guard', () => {
     `)
   })
 
+  test('answers a method outside those of `withRelay` with -32601, before `authorize` and the relay', async () => {
+    const keys = await issuer()
+    const users: string[] = []
+    const api = instance(keys, {
+      authorize: (options) => {
+        users.push(options.token.userId)
+      },
+    })
+    const policy = refusal()
+    const self = sponsor(keys, { plugins: [policy.plugin] })
+    const token = await keys.sign()
+
+    const responses: unknown[] = []
+    for (const accounts of [api, self])
+      for (const method of ['eth_getLogs', 'debug_traceBlockByNumber']) {
+        const response = await accounts.relay.fetch(rpc(token, method, {}))
+        responses.push({
+          ...(await failure(response)),
+          status: response.status,
+        })
+      }
+
+    expect(users).toMatchInlineSnapshot(`[]`)
+    expect(policy.methods).toMatchInlineSnapshot(`[]`)
+    expect(responses).toMatchInlineSnapshot(`
+      [
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+      ]
+    `)
+  })
+
+  test('answers a notification of a method outside those of `withRelay` with 204, and a request without a method string with -32600, before `authorize` and the relay', async () => {
+    const keys = await issuer()
+    const users: string[] = []
+    const api = instance(keys, {
+      authorize: (options) => {
+        users.push(options.token.userId)
+      },
+    })
+    const token = await keys.sign()
+    const request = (body: unknown) =>
+      new Request('https://app.example/api/relay', {
+        body: JSON.stringify(body),
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        method: 'POST',
+      })
+
+    const responses: unknown[] = []
+    for (const body of [
+      { jsonrpc: '2.0', method: 'eth_getLogs', params: [] },
+      { id: 1, jsonrpc: '2.0', params: [] },
+      { id: 2, jsonrpc: '2.0', method: 1 },
+    ]) {
+      const response = await api.relay.fetch(request(body))
+      responses.push(`${response.status} ${await response.text()}`)
+    }
+
+    expect(users).toMatchInlineSnapshot(`[]`)
+    expect(responses).toMatchInlineSnapshot(`
+      [
+        "204 ",
+        "200 {"error":{"code":-32600,"message":"Invalid request: the request names no method. Send a JSON-RPC request with a \`method\` string."},"id":null,"jsonrpc":"2.0"}",
+        "200 {"error":{"code":-32600,"message":"Invalid request: the request names no method. Send a JSON-RPC request with a \`method\` string."},"id":null,"jsonrpc":"2.0"}",
+      ]
+    `)
+  })
+
   test('gives `authorize` the JSON object of the body, as the route relays it', async () => {
     const keys = await issuer()
     const bodies: string[] = []

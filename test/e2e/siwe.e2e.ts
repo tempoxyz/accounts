@@ -54,6 +54,8 @@ function enter(page: Page, options: enter.Options) {
     const verified = posted(page, { url: verifyUrl })
     await Playwright.start(page, { name: 'Sign in' })
     await Playwright.signIn(await Playwright.dialog(page), { code, email })
+    // The new passkey signs the message at Approve.
+    await Playwright.approve(await Playwright.dialog(page))
     const signedIn = await Playwright.outcome(page, { name: 'Sign in' })
 
     expect(signedIn).toMatchObject({
@@ -200,6 +202,8 @@ test.describe('siwe', () => {
 
       await test.step('returns the session of the account that signed', async () => {
         await Playwright.signIn(popup, { code, email })
+        // The new passkey signs the message at Approve.
+        await Playwright.approve(popup)
         const signedIn = await Playwright.outcome(page, {
           name: 'Sign in in a popup',
         })
@@ -292,6 +296,8 @@ test.describe('siwe', () => {
       await test.step('rejects the sign-in with `invalid_request`, and sets no session', async () => {
         await Playwright.start(page, { name: 'Sign in' })
         await Playwright.signIn(await Playwright.dialog(page), { code, email })
+        // The new passkey signs the message at Approve.
+        await Playwright.approve(await Playwright.dialog(page))
 
         expect(
           await Playwright.outcome(page, { name: 'Sign in' }),
@@ -324,6 +330,8 @@ test.describe('siwe', () => {
       await test.step('rejects the sign-in with `server_error` and status 0, and sets no session', async () => {
         await Playwright.start(page, { name: 'Sign in' })
         await Playwright.signIn(await Playwright.dialog(page), { code, email })
+        // The new passkey signs the message at Approve.
+        await Playwright.approve(await Playwright.dialog(page))
 
         expect(
           await Playwright.outcome(page, { name: 'Sign in' }),
@@ -364,6 +372,8 @@ test.describe('siwe', () => {
       await test.step('rejects the sign-in with `access_denied`, and sets no session', async () => {
         await Playwright.start(page, { name: 'Sign in' })
         await Playwright.signIn(await Playwright.dialog(page), { code, email })
+        // The new passkey signs the message at Approve.
+        await Playwright.approve(await Playwright.dialog(page))
 
         expect(
           await Playwright.outcome(page, { name: 'Sign in' }),
@@ -517,6 +527,8 @@ test.describe('siwe', () => {
             await Playwright.dialog(page)
           },
         })
+        // The new passkey signs the message at Approve.
+        await Playwright.approve(await Playwright.dialog(page))
         const signedIn = await Playwright.outcome(page, {
           name: 'Sign in with the plugin',
         })

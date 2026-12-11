@@ -11,6 +11,7 @@ import * as PopupWindow from '../internal/PopupWindow.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Handler from '../internal/Handler.js'
+import * as Mount from '../internal/Mount.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Popup from '../internal/Popup.js'
 import * as SignIn from '../internal/SignIn.js'
@@ -248,7 +249,7 @@ export function create<const options extends dialog.Options = {}>(
       }
       /**
        * Drops the private key of the session's access key that an approval revoked, and keeps the
-       * access key as data, as `accessKey.revoke` of the `viem` plugin does. So the next transaction
+       * access key as data. So the next transaction
        * sends the node nothing that it refuses, and the store keeps no private key that signs
        * nothing. The access key keeps its `lifetime`, so no renewal requests a longer one. After its
        * expiry, the renewal refuses it with `missing_key`, since the session keeps no signer of it.
@@ -529,7 +530,7 @@ export function create<const options extends dialog.Options = {}>(
          * `accessKey`, `account`, and `chainId` for another of the app's access keys, such as one
          * that the app's server holds. Call it in a click handler, since a popup opens only within
          * the gesture. If the session holds the revoked access key, the call drops its private key
-         * and keeps it as data, as `accessKey.revoke` of the `viem` plugin does. On a page, a later
+         * and keeps it as data. On a page, a later
          * transfer then opens Tempo ID's payment page, and sends the node no transaction first.
          *
          * It runs `Actions.account.revokeAccessKey` with `mode: 'iframe'` or `mode: 'popup'`. A
@@ -718,6 +719,9 @@ export function create<const options extends dialog.Options = {}>(
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
          *     [`duplicate_scope`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_scope)
          *     for two `accessKey.scopes` of one call on a target,
+         *     [`scope_without_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#scope_without_limit)
+         *     for an `accessKey.scopes` entry on a token that Tempo ID lists, such as pathUSD, when
+         *     `accessKey.limits` leaves the token out,
          *     [`invalid_recipients`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_recipients)
          *     for the zero address or a repeated address in `spenders` or a scope's `recipients`, or
          *     [`empty_limits`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#empty_limits)
@@ -730,6 +734,9 @@ export function create<const options extends dialog.Options = {}>(
          *     and `POST /oauth2/par` receives no response, such as offline.
          *   - With `invalid_request`, when the `state` of the callback or of the posted
          *     authorization does not match the pending sign-in. Start the sign-in again.
+         *   - With `invalid_request` and the `field` `response_mode`, when the frame or the popup
+         *     posts an authorization for a request that asked for a code. The call revokes the
+         *     posted refresh token. Start the sign-in again.
          *   - With the callback's `error` and status 0, for a callback without a `code`, such as
          *     `access_denied` when the user denies the approval page. An access key that Tempo ID
          *     refuses before sign-in returns its own `error`, such as
@@ -1001,9 +1008,9 @@ export function create<const options extends dialog.Options = {}>(
           // An authorization of the browser's Tempo ID session, such as the one of `react` or of a
           // `session.get` with `reauthorize` at mount, restores a session without one, and renews
           // an expired one without a sign-in, so the frame waits for an authorization that runs. The
-          // page starts it as it renders, after this read, so the frame waits for the page first.
-          await rendered()
-          await context.session.settled()
+          // page starts it as it renders, after this read, and can start it after a read of its
+          // own, so the frame waits for the page and for its reads first.
+          await Mount.settled(context.session)
           // Without an authorization, the instance can keep the expired session, which shows a
           // sign-in.
           const current = context.session.get()
@@ -1478,22 +1485,6 @@ function framed(config: Plugin.Context['config']) {
     !Popup.http({ page: window.location.href, url: config.url }) &&
     !(config.par ?? Boolean(config.clientSecret || config.clientAssertion))
   )
-}
-
-/**
- * Resolves once the page loaded and its main thread is idle, so the authorizations that the page
- * starts as it renders, such as a restore at mount, already run.
- */
-async function rendered() {
-  if (document.readyState !== 'complete')
-    await new Promise((resolve) =>
-      window.addEventListener('load', resolve, { once: true }),
-    )
-  await new Promise<void>((resolve) => {
-    if (typeof requestIdleCallback === 'function')
-      requestIdleCallback(() => resolve(), { timeout: 1_000 })
-    else setTimeout(resolve, 0)
-  })
 }
 
 /**

@@ -562,7 +562,7 @@ export async function fund(
   const body = new URLSearchParams({
     chain_id: String(options.chainId),
     client_id: auth.clientId,
-    device: hostname(),
+    device: options.device ?? hostname(),
     ...fundingParameters(options.funding),
     guest_request: options.guest,
   })
@@ -614,6 +614,11 @@ export declare namespace fund {
   type Options = {
     /** The chain of the guest account's funds, which the guest request signs. */
     chainId: number
+    /**
+     * The name that the funding page shows, up to 64 characters. Defaults to the hostname in Node,
+     * Bun, and Deno, or `Unknown device`.
+     */
+    device?: string | undefined
     /** The amount and token that the guest account needs. */
     funding: Funding.Funding
     /**

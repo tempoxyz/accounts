@@ -8,4 +8,4 @@
 /* istanbul ignore file -- The entry loads only in React Native, which only an app drives. */
 import 'react-native-get-random-values'
 
-export { expo } from '../plugins/expo.js'
+export { expo, secureStore } from '../plugins/expo.js'

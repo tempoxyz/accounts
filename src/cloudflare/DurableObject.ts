@@ -5,7 +5,6 @@
  */
 /* istanbul ignore file -- The class runs only in workerd, which the suite reaches through a test Worker. */
 import * as Workers from 'cloudflare:workers'
-import type { TransactionReceipt } from 'viem'
 import * as Accounts from '../Accounts.js'
 import * as InternalConnections from '../internal/Connections.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
@@ -29,8 +28,7 @@ import * as Store from './Store.js'
  * throws for an API that the Worker does not serve. The object passes `clientId` itself. Without a
  * `url` of `config`, the object uses the `url` of the Worker's instance.
  *
- * The Worker verifies each token before it calls an object. The object connects and revokes at
- * Tempo ID.
+ * The Worker verifies each token before it calls an object. The object connects at Tempo ID.
  *
  * The Worker's Wrangler configuration binds the class with a SQLite migration:
  *
@@ -117,16 +115,6 @@ export function connections<env>(
       return Rpc.wrap(() => this.#connections(options).connect(options))
     }
 
-    revoke(options: connections.Call<InternalConnections.create.get.Options>) {
-      return Rpc.wrap(() => this.#connections(options).revoke(options))
-    }
-
-    revokeAccessKey(
-      options: connections.Call<InternalConnections.create.revokeAccessKey.Options>,
-    ) {
-      return Rpc.wrap(() => this.#connections(options).revokeAccessKey(options))
-    }
-
     /**
      * Returns the connections of the API that the object's name holds. Without a `url` of
      * `config`, the connections use `tempoIdUrl`, the Tempo ID of the Worker's instance.
@@ -161,7 +149,7 @@ export function connections<env>(
 export declare namespace connections {
   /**
    * The Durable Object class, whose instances serve the RPC methods of {@link Instance}. The
-   * object of a connection serves `resolve`, `get`, `revoke`, and `revokeAccessKey`. The object of
+   * object of a connection serves `resolve` and `get`. The object of
    * an app serves `prepare`, `read`, and `remove`. The Worker's entry exports the class under the
    * name of its binding.
    */
@@ -199,14 +187,6 @@ export declare namespace connections {
         | InternalConnections.create.connect.Unclaimed
       >
     >
-    /** Revokes every access key of the connection, then deletes the connection. */
-    revoke: (
-      options: Call<InternalConnections.create.get.Options>,
-    ) => Promise<Rpc.Result<readonly TransactionReceipt[]>>
-    /** Revokes one access key of the connection. */
-    revokeAccessKey: (
-      options: Call<InternalConnections.create.revokeAccessKey.Options>,
-    ) => Promise<Rpc.Result<TransactionReceipt | null>>
   }
 
   /**
@@ -317,21 +297,26 @@ export function sessions<env>(
   return class Sessions extends Workers.DurableObject<env> {
     /** The object's storage, which holds its session and its redirect in progress. */
     #store = Store.durableObject(this.ctx.storage)
+    /** The configuration of `config`, which the first call reads and concurrent calls share. */
+    #configured: Promise<sessions.Config> | undefined
     /**
-     * The sessions in the object's storage, which the first call creates and concurrent calls share.
-     * An alarm needs none.
+     * The sessions in the object's storage, for each origin of a Tempo ID, which the first call of
+     * the origin creates. Without a `url` of `config`, each Worker's `url` names the origin, so the
+     * object never reads a session of one Worker's Tempo ID for a Worker of another. An alarm needs
+     * none.
      */
-    #instance:
-      | Promise<{
-          /** The thumbprint of the DPoP key of `config`. Absent without one. */
-          jkt: string | undefined
-          sessions: BackendSessions.create.ReturnType
-          /** The scope of the sessions: the `scope` of `config`, or the Worker's. */
-          scope: string
-          /** The Tempo ID of the sessions: the `url` of `config`, or the Worker's. */
-          url: string
-        }>
-      | undefined
+    #instances = new Map<
+      string,
+      {
+        /** The thumbprint of the DPoP key of `config`. Absent without one. */
+        jkt: string | undefined
+        sessions: BackendSessions.create.ReturnType
+        /** The scope of the sessions: the `scope` of `config`, or the Worker's. */
+        scope: string
+        /** The Tempo ID of the sessions: the `url` of `config`, or the Worker's. */
+        url: string
+      }
+    >()
 
     /** Deletes the expired entries. An alarm can fire more than once, which changes nothing. */
     alarm() {
@@ -563,37 +548,56 @@ export function sessions<env>(
       return (await this.#configure(call)).sessions
     }
 
-    /** Returns the sessions of the configuration, which the first call creates and concurrent calls share. */
-    #configure(call: sessions.Call<object>) {
-      if (this.#instance) return this.#instance
+    /**
+     * Returns the sessions of the configuration at the call's Tempo ID, which the first call of its
+     * origin creates. Later calls of the origin share them, so one instance refreshes each session.
+     */
+    async #configure(call: sessions.Call<object>) {
       const { scope, tempoIdUrl } = call
-      const instance = (async () => {
+      const configured = await this.#config()
+      const { clientId } = Rpc.parseName(this.ctx.id.name)
+      // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
+      // each falls back to the Worker's instance.
+      const url = configured.url ?? tempoIdUrl
+      const origin = new URL(Accounts.from({ clientId, url }).url).origin
+      // No await follows the read, so concurrent calls of the origin share one instance.
+      const existing = this.#instances.get(origin)
+      if (existing) return existing
+      const auth = Accounts.create({
+        ...configured,
+        clientId,
+        scope: configured.scope ?? scope,
+        url,
+      }).config
+      const instance = {
+        jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
+        scope: auth.scope,
+        // Each index lives in its own object, so `end` in a session object has none to update.
+        sessions: BackendSessions.create(auth, {
+          indexes: false,
+          store: this.#store,
+        }),
+        url: auth.url,
+      }
+      this.#instances.set(origin, instance)
+      return instance
+    }
+
+    /**
+     * Returns the configuration of `config`, which the first call reads and concurrent calls share.
+     * A rejected promise leaves no configuration, so the next call reads it again.
+     */
+    #config() {
+      if (this.#configured) return this.#configured
+      const configured = (async () => {
         const { clientId } = Rpc.parseName(this.ctx.id.name)
-        const configured = await config(this.env, { clientId })
-        // A `config` can name `scope` or `url` as `undefined`, such as from an unset binding, so
-        // each falls back to the Worker's instance.
-        const auth = Accounts.create({
-          ...configured,
-          clientId,
-          scope: configured.scope ?? scope,
-          url: configured.url ?? tempoIdUrl,
-        }).config
-        return {
-          jkt: configured.dpop && Dpop.thumbprint(configured.dpop),
-          scope: auth.scope,
-          // Each index lives in its own object, so `end` in a session object has none to update.
-          sessions: BackendSessions.create(auth, {
-            indexes: false,
-            store: this.#store,
-          }),
-          url: auth.url,
-        }
+        return await config(this.env, { clientId })
       })().catch((error: unknown) => {
-        this.#instance = undefined
+        this.#configured = undefined
         throw error
       })
-      this.#instance = instance
-      return instance
+      this.#configured = configured
+      return configured
     }
   }
 }

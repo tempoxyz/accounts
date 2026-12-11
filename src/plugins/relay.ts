@@ -338,6 +338,8 @@ export declare namespace relay {
      * decides once for each request. `authorize` and the relay then receive that object in the
      * route's own encoding, not the bytes of the body. An object that the runtime cannot encode
      * returns 400, and an encoding above 1 MiB returns 413.
+     * Without `verify: false`, the route relays only the methods that Viem's `withRelay` sends. Any
+     * other method returns the JSON-RPC error -32601, before `authorize` runs.
      * If the issuer's key set cannot be fetched, it returns 503 with the reason
      * `temporarily_unavailable`.
      * In the Tempo API mode, an unreachable Tempo API also returns 503 with the reason

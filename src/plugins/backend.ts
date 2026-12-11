@@ -207,12 +207,11 @@ export function backend(options: backend.Options) {
         /**
          * Ends the connection of the app and the session's user at
          * `POST /v1/connection/disconnect`, with the session's access token, after a refresh if
-         * necessary. Tempo ID removes the user's consent and every token of the app, and revokes each
-         * live access key of the connection, as `connection.disconnect` does on a page. The call then
-         * deletes the session without a revocation, as `end` with `revoke: false` does, since Tempo ID
-         * revoked its refresh token, and reads a second revocation as reuse. The user's Tempo ID
-         * session stays. Returns the revoked access keys, and in `remaining` those that Tempo ID could
-         * not revoke. A session that a sign-in stores under `id` during the request stays, if Tempo
+         * necessary. Tempo ID removes the user's consent and every token of the app, as
+         * `connection.disconnect` does on a page. The call then deletes the session without a
+         * revocation, as `end` with `revoke: false` does, since Tempo ID revoked its refresh token,
+         * and reads a second revocation as reuse. The user's Tempo ID session stays. Returns in
+         * `remaining` the connection's live access keys, which Tempo ID does not revoke. A session that a sign-in stores under `id` during the request stays, if Tempo
          * ID issued its tokens in a later second than the tokens of the request. Returns `undefined`
          * without a session, and for a SIWE session, and sends no request. The app deletes the
          * session cookie itself.
@@ -254,7 +253,7 @@ export function backend(options: backend.Options) {
             }),
           )
           await sessions.end({ id, issuedAt, revoke: false })
-          return { remaining: body.remaining ?? [], revoked: body.revoked }
+          return { remaining: body.remaining ?? [] }
         },
         /**
          * Revokes the session's refresh token at Tempo ID's `POST /oauth2/revoke`, then deletes the
@@ -360,7 +359,8 @@ export function backend(options: backend.Options) {
          * no access token, and sends no request. If the API requires a DPoP nonce, its
          * `use_dpop_nonce` refusal sends the request once more with a proof of the nonce. The
          * instance keeps the last nonce of each API origin, so later requests send it in their first
-         * proof. If the response has status 401 and `WWW-Authenticate`
+         * proof. A redirect to another origin drops the access token. If the response has status 401
+         * and `WWW-Authenticate`
          * names `invalid_token`, such as after Tempo ID ended the user's session, the call refreshes
          * the session once. Without a challenge that holds an `error`, a JSON body whose `error` is
          * `invalid_token` refreshes it too. New tokens send the request again, if its body reads
@@ -419,11 +419,17 @@ export function backend(options: backend.Options) {
             return tokenHeaders && Object.fromEntries(new Headers(tokenHeaders))
           }
           const send = async (tokenHeaders: Record<string, string>) => {
-            const response = await (config.fetch ?? globalThis.fetch)(url, {
-              ...init,
-              headers: Api.requestHeaders(init.headers, { tokenHeaders }),
-              method,
-            })
+            const response = await Api.tokenFetch(
+              config.fetch ?? globalThis.fetch,
+              {
+                init: {
+                  ...init,
+                  headers: Api.requestHeaders(init.headers, { tokenHeaders }),
+                  method,
+                },
+                url,
+              },
+            )
             // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. After the
             // refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
             const next =
@@ -1023,8 +1029,13 @@ export declare namespace backend {
          * plugin, `tempo-id:challenge:` or `tempo-id:approval:`. A session ID holds only `A-Z`,
          * `a-z`, `0-9`, `-`, and `_`, so no session's key names the session of an instance that
          * shares the store, whose keys start with `tempo-id:session:[`. A session that an earlier
-         * release stored under another `id` still reads and ends. The store also holds the `viem`
-         * plugin's marks of registered access keys, under `tempo-id:registered:`. A redirect in
+         * release stored under another `id` still reads and ends. A Tempo ID session records the
+         * instance's `clientId` and the origin of its `url`, and a SIWE session records the
+         * `clientId`. An instance of another owner on the store serves and refreshes none of them. An
+         * earlier release recorded neither, so the `client_id` claim of the access token names the
+         * app of its session. Each instance serves and refreshes such a session without that claim,
+         * and serves each SIWE session of an earlier release. The store also holds the
+         * `viem` plugin's marks of registered access keys, under `tempo-id:registered:`. A redirect in
          * progress passes `expiresAt` to `setItem`, so the
          * store deletes an abandoned sign-in after 10 minutes, or 20 with `funding`. A session
          * passes one day after its access key's expiry, so the store deletes an abandoned session

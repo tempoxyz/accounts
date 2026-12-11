@@ -315,7 +315,7 @@ export async function signIn<
     request: options,
     sentAt,
   })
-  // A response without the accounts, as where `POST /v1/account` refuses them, leaves `account` out.
+  // A response without the accounts, as where `GET /v1/account` refuses them, leaves `account` out.
   // The page then reads them with `Actions.account.get`, whose refusal does not discard the
   // authorization. Tempo ID lists the access key's account first, then the others oldest first.
   const account = (() => {

@@ -46,6 +46,12 @@ export type ChangeOptions = {
    */
   loading?: Promise<unknown> | undefined
   /**
+   * Whether only the instance holds the session's account, such as an account of another chain than
+   * the store's selection. No write of the session holds that account, also a later write, such as
+   * a refresh's. Defaults to `false`.
+   */
+  localAccount?: boolean | undefined
+  /**
    * Whether the caller holds `exclusive`, so an expired update's bookkeeping runs without taking the
    * lock again. Defaults to `false`.
    */
@@ -71,6 +77,12 @@ export type ChangeOptions = {
    * change, the sign-out revokes the change's new tokens, and never this token again.
    */
   sent?: string | undefined
+  /**
+   * Whether the change is a sign-in that stays in progress until it commits or fails, such as the
+   * polls of a device grant. Another context's sign-out that overtakes it runs the sign-out hooks
+   * also where the instance holds no session, so a plugin ends the sign-in. Defaults to `false`.
+   */
+  signIn?: boolean | undefined
   /**
    * Whether the store holds the session that an update commits, such as tokens that a refresh read
    * from the store. The commit of an update then writes nothing, and posts no message. A change
@@ -140,12 +152,40 @@ export type Rotation = {
 /** The message that a tab posts to the instance's other tabs after it saves the session. */
 type Message = {
   /**
+   * Whether Tempo ID answered the sender's logout, which ended the Tempo ID session, in the message
+   * that reports its end. Absent after a logout without an answer, which can leave the Tempo ID
+   * session, and from tabs of earlier versions, so other tabs keep the signed-out mark then.
+   */
+  answered?: boolean | undefined
+  /**
    * When the tab posted the message, after its save, in milliseconds since the epoch. A sign-in
    * after it in another tab follows the sign-out. Absent from a message that states no time.
    */
   at?: number | undefined
-  /** Whether the sign-out ends the Tempo ID session, whose logout revokes every tab's restore. */
+  /**
+   * Whether the sign-out ends the Tempo ID session, whose logout revokes every tab's restore. The
+   * logout starts after the message, and Tempo ID can refuse it, so the message ends no session that
+   * the store cannot empty, such as another tab's in `Store.memory`.
+   */
   everywhere?: boolean | undefined
+  /**
+   * The ID of the sender's sign-out with `everywhere`, which each of its messages names. Another tab
+   * counts its logout once, also when the sign-out empties the store again and names it twice.
+   */
+  id?: string | undefined
+  /**
+   * Whether the message reports the end of the sender's logout, which succeeded or received no
+   * answer, so it can have revoked every token of the Tempo ID session. Its `at` is the time before
+   * the logout.
+   */
+  logout?: boolean | undefined
+  /**
+   * Whether the message reports that the sender's sign-out with `everywhere` revoked no token of the
+   * Tempo ID session: Tempo ID refused its logout, or the sender sent none. Until this message or
+   * the end of the logout arrives, other tabs count the logout as one that can have revoked their
+   * tokens, since a tab that closes during its logout reports nothing.
+   */
+  refused?: boolean | undefined
   /** Whether a sign-out saved the session, which other tabs count as a sign-out. */
   signOut: boolean
 }
@@ -222,6 +262,11 @@ export type Change = {
   /** Returns whether a change that overtakes this one completed, without a side effect. */
   overtaken: () => boolean
   /**
+   * Ends the registration of a change with `signIn`, such as at an abort of the app's `signal`, so a
+   * later sign-out of another context runs no hooks for it. A commit and a failure end it too.
+   */
+  release: () => void
+  /**
    * Returns whether a refusal marked `signedIn` in this instance emptied the session since the change
    * started, without a side effect.
    */
@@ -296,8 +341,15 @@ export function create(options: create.Options): create.ReturnType {
     store,
   } = options
 
+  // The accounts that a change with `localAccount` committed, which no write holds. A later change
+  // that keeps the same account, such as a refresh, keeps it out of the store too.
+  const localAccounts = new WeakSet<object>()
   const writes = store
-    ? queue(store, { getFn: options.getFn, guest: options.guest === true })
+    ? queue(store, {
+        getFn: options.getFn,
+        guest: options.guest === true,
+        local: localAccounts,
+      })
     : undefined
   // The lock of `exclusive` without Web Locks, for a store without a `lock` of its own.
   // The store's `lock` runs with the store as its receiver, as its other members do.
@@ -317,26 +369,50 @@ export function create(options: create.Options): create.ReturnType {
     typeof BroadcastChannel !== 'undefined'
       ? new BroadcastChannel(`${name}:session`)
       : undefined
+  // The other tabs' logouts that counted, by ID: whether their refusal counted, and the count of
+  // other tabs' logouts once each started.
+  const remotes = new Map<string, { refused: boolean; remote: number }>()
   // A sign-out applies at once, since the tab that signs out holds the lock through its logout
   // request, unless this instance runs a refresh. The refresh then reads the sign-out from the
   // store, and revokes its new tokens. Any other change waits for the lock. It then follows a
   // sign-out that asked for the lock first.
   const receive = (data: unknown, connected?: boolean) => {
     const message = data as Message | undefined
+    /** Returns whether the start or the refusal of the message's logout counts, and records it. */
+    const tally = (refused: boolean) => {
+      const id = message?.id
+      const entry = id === undefined ? undefined : remotes.get(id)
+      const counts = machines.tallies({ id, refused, seen: entry?.refused })
+      // A start counts as the next logout of other tabs, which the event after the call counts.
+      const remote = (actor?.getSnapshot().context.logouts.remote ?? 0) + 1
+      if (counts && id !== undefined)
+        remotes.set(id, { refused, remote: entry?.remote ?? remote })
+      return counts
+    }
+    // A refusal changes no session, so it needs no read of the store.
+    if (message?.refused) {
+      if (tally(true)) actor?.send({ type: 'logout.remote_refuse' })
+      return
+    }
     const options = {
+      answered: message?.answered === true,
       at: message?.at,
       connected,
       everywhere: message?.everywhere === true,
+      logout: message?.logout === true,
       signOut: message?.signOut === true,
     }
-    // Another tab's logout revokes the tokens of this tab's restore, as this tab's own does.
-    if (message?.everywhere) actor?.send({ type: 'logout.remote' })
+    // Another tab's logout revokes the tokens of this tab's restore, as this tab's own does. Its end
+    // or its refusal follows in a later message.
+    if (options.logout) actor?.send({ type: 'logout.remote_end' })
+    else if (options.everywhere && tally(false))
+      actor?.send({ type: 'logout.remote' })
     // The plugins' hooks run after the lock releases, since a hook that takes the lock, such as
     // through `exclusive`, would otherwise wait for itself.
     void (async () => {
       // An adoption sends no request, and the message came from a context that the Web Lock spans,
       // so it waits for no lock of other processes, such as the lock of `Store.postgres`.
-      const hooks = await (options.signOut &&
+      const hooks = await ((options.signOut || options.logout) &&
       (actor?.getSnapshot().context.exclusives ?? 0) === 0
         ? adopt(options)
         : exclusive(() => adopt(options), { local: true }))
@@ -353,6 +429,11 @@ export function create(options: create.Options): create.ReturnType {
     enabled && !channel
       ? store?.connect?.(name, (data) => receive(data, true))
       : undefined
+  /** Posts `message` to the instance's other tabs, and to the other instances on the store. */
+  const broadcast = (message: Message) => {
+    channel?.postMessage(message)
+    post?.(message)
+  }
   const actor = enabled
     ? createActor(
         machines.session.provide({
@@ -370,16 +451,16 @@ export function create(options: create.Options): create.ReturnType {
               // Only a sign-out's save names its logout. Another save during it, such as a sign-in's,
               // ends no Tempo ID session.
               const everywhere = signOut && args.context.signingOut?.everywhere
+              const id =
+                everywhere &&
+                (args.event.type === 'signOut' ||
+                  args.event.type === 'signOut.empty')
+                  ? args.event.logout
+                  : undefined
               writes
                 ?.save(name, args.context.session)
                 .then(() => {
-                  const message = {
-                    at: Date.now(),
-                    everywhere,
-                    signOut,
-                  } satisfies Message
-                  channel?.postMessage(message)
-                  post?.(message)
+                  broadcast({ at: Date.now(), everywhere, id, signOut })
                 })
                 .catch(() => undefined)
             },
@@ -408,12 +489,19 @@ export function create(options: create.Options): create.ReturnType {
   // The count of other tabs' logouts when the instance's session last changed. A later logout ended
   // the Tempo ID session of that session, and revoked its tokens.
   let obtainedLogouts = 0
+  // The count of the ends of other tabs' logouts when the instance's session last changed.
+  let obtainedEnded = 0
+  // The ends of other tabs' logouts that signed the instance out: when each logout started, and the
+  // count of sign-outs with it. A sign-in that started after such a logout follows it, so that
+  // sign-out overtakes no such sign-in.
+  const remoteEnds: { at: number; signOuts: number }[] = []
   let held = actor?.getSnapshot().context.session
   actor?.subscribe((snapshot) => {
     if (snapshot.context.session === held) return
     held = snapshot.context.session
     obtained = Date.now()
     obtainedLogouts = snapshot.context.logouts.remote
+    obtainedEnded = snapshot.context.logouts.ended
   })
 
   /** Returns the machine's context. */
@@ -555,11 +643,18 @@ export function create(options: create.Options): create.ReturnType {
   // next `preload` reads again in its place.
   let unclaimed: Promise<Session.Any | undefined> | undefined
   // The run of the latest sign-out, which a call that joins it returns, and the next one follows.
-  // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise.
-  let latest: Promise<void> | undefined
+  // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise, which
+  // resolves with the sign-in page of its logout.
+  let latest: Promise<string | undefined> | undefined
+  // The page that the latest sign-out's sign-in page returns to.
+  let latestReturnTo: string | undefined
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
+  // The sign-ins in progress, by the check of whether a sign-out overtook each. Another context's
+  // sign-out that overtakes one runs the hooks also where the instance holds no session, so a plugin
+  // ends its sign-in, such as the polls of a device grant.
+  const signIns = new Set<() => boolean>()
 
   /** Returns whether this instance holds the signed-out mark, in its machine or without one. */
   function holdsMark() {
@@ -833,7 +928,7 @@ export function create(options: create.Options): create.ReturnType {
    */
   async function reload(
     options: {
-      hooks?: boolean | undefined
+      hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
     } = {},
   ) {
@@ -908,8 +1003,12 @@ export function create(options: create.Options): create.ReturnType {
     // A session whose access key expired is no sign-in, as `adopt` decides, so the lapsed session
     // that it replaces still counts as the same user's.
     const revived = hidden && !!session && !Session.expired(session)
+    const hooks =
+      typeof options.hooks === 'function'
+        ? !!session && options.hooks(session)
+        : options.hooks
     if (
-      options.hooks &&
+      hooks &&
       machines.signsIn({ current: revived ? undefined : current, session })
     )
       void runSignIn(session!).catch(() => undefined)
@@ -937,6 +1036,11 @@ export function create(options: create.Options): create.ReturnType {
    * it drops, as {@link revokeDropped} describes.
    */
   async function adopt(options: {
+    /**
+     * Whether Tempo ID answered the logout whose end the message reports, which ended the Tempo ID
+     * session, so the sign-out leaves no mark.
+     */
+    answered?: boolean | undefined
     /** When the other tab posted its message, in milliseconds since the epoch. */
     at?: number | undefined
     /**
@@ -949,6 +1053,11 @@ export function create(options: create.Options): create.ReturnType {
      * the store signed out, so this instance holds the mark too.
      */
     everywhere?: boolean | undefined
+    /**
+     * Whether the message reports the end of another tab's logout, which succeeded or received no
+     * answer. It saved no session, so it ends at most this instance's session.
+     */
+    logout?: boolean | undefined
     /**
      * Whether a stored signed-out mark, or the mark of a logout in progress, keeps the stored
      * session out, as for a read of `signedOut`. Another context's sign-out sets its mark before it
@@ -990,22 +1099,42 @@ export function create(options: create.Options): create.ReturnType {
     if (
       machines.signsOut({
         at: options.at,
-        everywhere: options.everywhere,
         connected: options.connected,
         local: store?.local,
+        logout: options.logout,
         signedIn,
         signOut: options.signOut,
-        stored: read?.stored,
+        // After a failed read, or a failed write here, the store's copy tells nothing, so the end of
+        // a logout reads the instance's session in its place, as a sign-out does.
+        stored: read?.stored ?? (options.logout ? current : undefined),
       })
     ) {
       const { session: shown } = machines.status(actor.getSnapshot())
-      actor.send({ marked: !options.everywhere, type: 'signOut.remote' })
+      let signingIn = false
+      for (const overtaken of signIns)
+        if (overtaken()) signIns.delete(overtaken)
+        else signingIn = true
+      // A logout that ended the Tempo ID session leaves no mark, as a sign-out with `everywhere` does.
+      // One without an answer can leave the Tempo ID session, so it marks the instance as a sign-out
+      // without `everywhere` does.
+      actor.send({
+        marked: !options.everywhere && !(options.logout && options.answered),
+        type: 'signOut.remote',
+      })
+      if (options.logout && options.at !== undefined)
+        remoteEnds.push({ at: options.at, signOuts: context().signOuts })
       // A local store still holds the session that the logout revoked, so the write empties it, and
       // no later read of the store sets it again.
       if (read?.stored) actor.send({ type: 'save' })
-      return current || shown ? async () => onSignOut?.() : undefined
+      return machines.signOutHooks({
+        current: !!current,
+        shown: !!shown,
+        signingIn,
+      })
+        ? async () => onSignOut?.()
+        : undefined
     }
-    if (!read) return undefined
+    if (options.logout || !read) return undefined
     const { stored } = read
     // A message that waited for the lock before a refusal reads the session that the refusal ended,
     // which the store keeps until the end of the refusal takes the lock after it.
@@ -1600,11 +1729,12 @@ export function create(options: create.Options): create.ReturnType {
   }
 
   /**
-   * Revokes the refresh token of `session`, a sign-in's whose save the store refused, under the
-   * lock, unless a logout since `started`, the commit that received it, can have revoked it, or a
-   * context revoked it. It ends no Tempo ID session. A revocation without an answer enters the
-   * unanswered entry, or the instance's retained tokens when the store refuses the entry, so the
-   * next sign-out sends it again.
+   * Revokes the refresh token of `session`, a sign-in's whose save the store refused or that a
+   * caller discards, under the lock, unless a logout since `started`, the commit that received it,
+   * can have revoked it, or a context revoked it. It ends no Tempo ID session. While the store holds
+   * the mark of a logout, the token enters the unanswered entry, or the instance's retained tokens
+   * when the store refuses the entry, so the next sign-out sends it, unless another tab's logout
+   * started or ended since. So does a revocation without an answer.
    */
   async function revokeUnsaved(
     session: Session.Any,
@@ -1619,21 +1749,45 @@ export function create(options: create.Options): create.ReturnType {
       await waitFor(
         actor,
         (snapshot) =>
-          machines.restored({ current: snapshot.context, started }) !==
-          undefined,
+          machines.restored({
+            current: snapshot.context,
+            started,
+            starts: [...remotes.values()],
+          }) !== undefined,
       )
       const settled = await exclusive(
         async () => {
           const current = context()
-          const restored = machines.restored({ current, started })
+          const restored = machines.restored({
+            current,
+            started,
+            starts: [...remotes.values()],
+          })
           // A sign-out with `everywhere` that started since waits for the lock, so the revocation
           // frees it, and waits for that logout's outcome.
           if (restored === undefined) return false
           // A logout ended the Tempo ID session that issued the token, and a second revocation of
           // the token counts as a reuse.
           if (restored) return true
-          const digests = await revoked.read()
+          const [digests, logout] = await Promise.all([
+            revoked.read(),
+            (async () => store?.getItem(`${name}:signed-out:logout`))().catch(
+              () => undefined,
+            ),
+          ])
           if (revoked.has(digests, session)) return true
+          // The mark of a logout, such as another tab's, which started before this instance heard
+          // of it, can stay after a logout that ended nothing, such as one that Tempo ID refused, or
+          // of a tab that closed during it. The token then waits for the next sign-out, which sends
+          // no revocation once this instance hears of a logout that ended it.
+          if (typeof logout === 'string') {
+            marked.set(refreshToken, {
+              ended: current.logouts.ended,
+              remote: current.logouts.remote,
+            })
+            await retain(refreshToken, { logouts: current.logouts.remote })
+            return true
+          }
           // No store holds the token, so a revocation without an answer keeps it for the next
           // sign-out.
           await signOut(session, {
@@ -1660,6 +1814,7 @@ export function create(options: create.Options): create.ReturnType {
   ) {
     deferredSuccessors.delete(refreshToken)
     retained.delete(refreshToken)
+    marked.delete(refreshToken)
     if (!store) return
     const tokens = current ?? (await unanswered.read())
     if (!tokens?.includes(refreshToken)) return
@@ -1691,13 +1846,20 @@ export function create(options: create.Options): create.ReturnType {
       await waitFor(
         actor,
         (snapshot) =>
-          machines.restored({ current: snapshot.context, started }) !==
-          undefined,
+          machines.restored({
+            current: snapshot.context,
+            started,
+            starts: [...remotes.values()],
+          }) !== undefined,
       )
       const result = await exclusive(
         async () => {
           const current = context()
-          const restored = machines.restored({ current, started })
+          const restored = machines.restored({
+            current,
+            started,
+            starts: [...remotes.values()],
+          })
           // A sign-out with `everywhere` that started since waits for the lock, so the revocation
           // frees it, and waits for that logout's outcome.
           if (restored === undefined)
@@ -1807,14 +1969,21 @@ export function create(options: create.Options): create.ReturnType {
       await waitFor(
         actor,
         (snapshot) =>
-          machines.restored({ current: snapshot.context, started }) !==
-          undefined,
+          machines.restored({
+            current: snapshot.context,
+            started,
+            starts: [...remotes.values()],
+          }) !== undefined,
       )
       // The lock holds a later sign-out's logout until the revocation's answer.
       const settled = await exclusive(
         async () => {
           const current = context()
-          const restored = machines.restored({ current, started })
+          const restored = machines.restored({
+            current,
+            started,
+            starts: [...remotes.values()],
+          })
           // A sign-out with `everywhere` that started since waits for the lock, so the restore
           // frees it, and waits for that logout's outcome.
           if (restored === undefined) return false
@@ -1958,6 +2127,10 @@ export function create(options: create.Options): create.ReturnType {
   // Each token maps to the count of other tabs' logouts when it entered, since a later logout ends
   // it, and a second revocation counts as a reuse.
   const retained = new Map<string, number>()
+  // The refresh tokens that entered the unanswered entry, or the retained tokens, while the store
+  // held the mark of a logout, each with the counts of other tabs' logouts then. That logout can
+  // still run, and its end revokes them, so a sign-out after it sends them no more.
+  const marked = new Map<string, machines.outlived.Counts>()
   // The refresh tokens of expired updates whose rotation check could not run because the rotations
   // read failed, keyed by refresh token. They stay out of `unanswered` and `retained` until a later
   // rotations read confirms they are unshared and unrotated, so no sign-out revokes a rotated token.
@@ -2167,6 +2340,7 @@ export function create(options: create.Options): create.ReturnType {
           fail: (error) => Promise.reject(error),
           overtaken: () => false,
           refused: () => false,
+          release() {},
           prepare: () => Promise.resolve(undefined),
           async unsent() {},
           withdraw: () => Promise.resolve(),
@@ -2174,6 +2348,8 @@ export function create(options: create.Options): create.ReturnType {
 
       // The context when the change starts, such as whether a sign-out runs, which a restore reads.
       const started = context()
+      // When the change started, which orders it after the logouts of other tabs.
+      const startedAt = Date.now()
       // The instance's chain when the change starts, which a sign-in requests its access key on. A
       // change that waits for the stored selection starts on the loaded chain. The handler runs
       // before the request's own wait for the same read ends.
@@ -2195,6 +2371,9 @@ export function create(options: create.Options): create.ReturnType {
       const overtaken = () =>
         machines.overtaken({
           current: context(),
+          excused: remoteEnds.filter(
+            (end) => end.at < startedAt && end.signOuts > started.signOuts,
+          ).length,
           restore: options.restore,
           started,
           update: options.update,
@@ -2364,15 +2543,34 @@ export function create(options: create.Options): create.ReturnType {
           // The logout of an overtaken sign-in revokes the tokens of a restore in progress too, and
           // no restore waits for it, so it counts from its start as one of unknown outcome.
           if (logout) actor.send({ type: 'logout.unknown' })
-          await signOut(session, { logout })
+          // Other tabs on a local store end their sessions once this logout can have revoked them, as
+          // after a sign-out's logout, also when that one was refused.
+          const at = Date.now()
+          const ends = (answered: boolean) =>
+            broadcast({
+              ...(answered ? { answered } : {}),
+              at,
+              logout: true,
+              signOut: false,
+            })
+          await signOut(session, {
+            logout,
+            onLoggedOut: () => ends(true),
+            onLogoutUnknown: () => ends(false),
+          })
         }
         return new SupersededError()
       }
+      if (options.signIn) signIns.add(overtaken)
       return {
         async check() {
           if (overtaken()) throw await superseded()
         },
+        release() {
+          signIns.delete(overtaken)
+        },
         async commit(session, failure) {
+          signIns.delete(overtaken)
           if (overtaken()) {
             if (session) throw await superseded(session)
             // A refusal after an unanswered attempt leaves the rotation of the sent token unknown, so
@@ -2475,8 +2673,11 @@ export function create(options: create.Options): create.ReturnType {
                           )?.locks
                         const decision =
                           kept.refreshToken &&
-                          machines.restored({ current: context(), started }) !==
-                            true
+                          machines.restored({
+                            current: context(),
+                            started,
+                            starts: [...remotes.values()],
+                          }) !== true
                             ? machines.revokesExpired({
                                 digest: digest(kept.refreshToken),
                                 digests,
@@ -2605,6 +2806,8 @@ export function create(options: create.Options): create.ReturnType {
               return undefined
             }
           })()
+          if (options.localAccount && kept?.account)
+            localAccounts.add(kept.account)
           set(kept, {
             saved: !!options.update && !!options.stored && !writes?.failed(),
             signIn,
@@ -2676,6 +2879,7 @@ export function create(options: create.Options): create.ReturnType {
           if (kept && unread) onMoved?.(kept)
         },
         fail: async (error, failure = {}) => {
+          signIns.delete(overtaken)
           if (overtaken()) throw await superseded(undefined, error, failure)
           // A refusal empties only the session that this change started from, not a newer sign-in's.
           if (
@@ -2959,7 +3163,9 @@ export function create(options: create.Options): create.ReturnType {
       }
     },
     discard(session) {
-      void revokeExpired(session, { unsaved: true })
+      // A logout since the call can have ended the token, and a second revocation counts as a reuse.
+      if (actor) void revokeUnsaved(session, context())
+      else void revokeExpired(session, { unsaved: true })
     },
     async ended() {
       if (!actor || !context().signingOut) return false
@@ -3011,6 +3217,17 @@ export function create(options: create.Options): create.ReturnType {
         actor.send({ type: 'read.end' })
       }
     },
+    async reads() {
+      // An actor that stopped ends its reads with it, and notifies no later wait.
+      if (!actor) return false
+      const snapshot = actor.getSnapshot()
+      if (snapshot.status !== 'active' || snapshot.context.reads === 0)
+        return false
+      // An actor that stops during the wait ends it, so the wait resolves, and never rejects.
+      return await waitFor(actor, (snapshot) => snapshot.context.reads === 0)
+        .then(() => true)
+        .catch(() => false)
+    },
     async contended() {
       const locks = (
         globalThis.navigator as { locks?: LockManager } | undefined
@@ -3023,6 +3240,17 @@ export function create(options: create.Options): create.ReturnType {
     refreshBlocked: () =>
       actor ? machines.refreshBlocked(actor.getSnapshot()) : false,
     reload,
+    async stored() {
+      if (!writes) return undefined
+      // A record that the library cannot decode holds no session, as hydration reads it. Only a
+      // failed read of the store rejects.
+      const value = await writes.storage.read(name).catch((error: unknown) => {
+        if (error instanceof StoreValue.InvalidValueError) return undefined
+        throw error
+      })
+      const decoded = await writes.storage.decode(value).catch(() => undefined)
+      return decoded?.session
+    },
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
       options.latest ? rotations.latest() : rotations.read(),
@@ -3072,10 +3300,15 @@ export function create(options: create.Options): create.ReturnType {
       const everywhere = options.everywhere === true
       if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
         actor.send({ everywhere, type: 'signOut.join' })
-        // A sign-out runs, so `latest` holds its run, as `signOut.start` and `signOut.finish` show.
-        return latest!
+        // A call during `signOut.start`, such as from a listener, finds no run yet, so it gets no page.
+        if (!latest) return Promise.resolve(undefined)
+        // The sign-in page returns to the run's own `returnTo`, so a call with another one gets no page.
+        if (options.returnTo === latestReturnTo) return latest
+        return latest.then(() => undefined)
       }
       const previous = latest
+      latest = undefined
+      latestReturnTo = undefined
       // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
       if (actor) actor.send({ everywhere, type: 'signOut.start' })
       else markedLocal = !everywhere
@@ -3086,12 +3319,18 @@ export function create(options: create.Options): create.ReturnType {
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
       const marked = logout ? markLogout(logout) : mark(true)
-      const run: Promise<void> = (async () => {
+      const run: Promise<string | undefined> = (async () => {
         await previous?.catch(() => undefined)
+        // The run resolves with the sign-in page, so a call that joins it, such as a second click
+        // of a sign-out button, leaves for the same page.
+        let signInUrl: string | undefined
         await Promise.all([
           end({
             everywhere,
-            onSignInUrl: options.onSignInUrl,
+            logout,
+            onSignInUrl: (url) => {
+              signInUrl = url
+            },
             returnTo: options.returnTo,
             revoked: options.revoked,
           }),
@@ -3112,12 +3351,14 @@ export function create(options: create.Options): create.ReturnType {
         // so its mark stays until the next sign-in, since no context knows whether the logout ended
         // the Tempo ID session.
         if (logout && !holdsMark()) await unmark(logout)
+        return signInUrl
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.
         actor?.send({ everywhere, type: 'signOut.finish' })
         if (latest === run) latest = undefined
       })
       latest = run
+      latestReturnTo = options.returnTo
       return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },
@@ -3161,6 +3402,8 @@ export function create(options: create.Options): create.ReturnType {
   /** Ends the session: at once in this instance, then at Tempo ID under the refresh lock. */
   async function end(options: {
     everywhere: boolean
+    /** The ID of the logout of a sign-out with `everywhere`, which its messages name. */
+    logout?: string | undefined
     onSignInUrl?: ((url: string) => void) | undefined
     returnTo?: string | undefined
     revoked?: string | undefined
@@ -3201,10 +3444,13 @@ export function create(options: create.Options): create.ReturnType {
     // Only the session that the failed write held counts, not one that the instance adopted since.
     const unsaved = !!local && writes?.unsaved() === local
     const logouts = obtainedLogouts
+    const endedLogouts = obtainedEnded
     // The sign-out changes the session, so the time that the instance obtained its tokens is read first.
     const since = obtained
+    // The time before the logout, which the message of its end names, as the sign-out's own does.
+    const at = Date.now()
     // The session empties at once, also while a refresh in another tab holds the lock.
-    actor?.send({ type: 'signOut' })
+    actor?.send({ logout: options.logout, type: 'signOut' })
     const ownSignIns = actor ? context().signIns : 0
     const deferredRotated =
       deferredSuccessors.size > 0 ? new Set(rotated.keys()) : undefined
@@ -3214,6 +3460,8 @@ export function create(options: create.Options): create.ReturnType {
     // The revocation waits for the lock that a refresh holds, so it revokes the refresh token that
     // is current, never one that a refresh rotated. A refresh in another tab can save its rotated
     // token after the sign-out, so the store is read and emptied again.
+    // Whether the logout can have revoked the Tempo ID session's tokens, which its end reported.
+    let reported = false
     await exclusive(async () => {
       // The empty session saves first, so the store holds another context's session only when that
       // context saved it after the sign-out. After a failed save, the store holds this instance's
@@ -3221,20 +3469,18 @@ export function create(options: create.Options): create.ReturnType {
       // The revoked digests and the unanswered entry change only under the lock, so they are read
       // once, beside the store's session.
       let deferredReadError: unknown
-      const [{ failed, stored }, earlier, digests, entries] = await Promise.all(
-        [
-          emptied.then(async (failed) => ({ failed, stored: await read() })),
-          unanswered.read(),
-          revoked.read(),
-          unsaved || deferredSuccessors.size > 0
-            ? rotations.read({
-                onError: (error) => {
-                  deferredReadError ??= error
-                },
-              })
-            : undefined,
-        ],
-      )
+      const [{ failed, stored }, entry, digests, entries] = await Promise.all([
+        emptied.then(async (failed) => ({ failed, stored: await read() })),
+        unanswered.read(),
+        revoked.read(),
+        unsaved || deferredSuccessors.size > 0
+          ? rotations.read({
+              onError: (error) => {
+                deferredReadError ??= error
+              },
+            })
+          : undefined,
+      ])
       // After a failed write, another context without a shared channel, such as another process, can
       // have rotated the instance's token and signed out. A revocation of a rotated token counts as a
       // reuse, so the instance's own token ends only while the rotations show it unrotated.
@@ -3242,6 +3488,17 @@ export function create(options: create.Options): create.ReturnType {
       // A store that holds an earlier copy of the instance's user never held the instance's tokens.
       const held =
         !before || !local || Session.subject(before) !== Session.subject(local)
+      // A token that entered while the store held the mark of a logout is sent no more once another
+      // tab's logout started or ended since, which can be that logout. A second revocation counts as
+      // a reuse. The entry then drops it.
+      const outlived = actor
+        ? machines.outlived({
+            current: context().logouts,
+            marked,
+            starts: [...remotes.values()],
+          })
+        : []
+      const earlier = entry?.filter((token) => !outlived.includes(token))
       const revocable = (token: string | undefined) =>
         machines.revocable({
           entries,
@@ -3265,7 +3522,11 @@ export function create(options: create.Options): create.ReturnType {
       })
       // The store then holds the instance's session again, or none.
       if (ending.empty)
-        actor?.send({ type: current ? 'save' : 'signOut.empty' })
+        actor?.send(
+          current
+            ? { type: 'save' }
+            : { logout: options.logout, type: 'signOut.empty' },
+        )
 
       // A failed save still ends the server session and revokes the refresh token. Its error wins
       // over the sign-out's, since the store still holds the session.
@@ -3283,9 +3544,20 @@ export function create(options: create.Options): create.ReturnType {
         !!ended?.refreshToken && ended.refreshToken === options.revoked
       const stale =
         unsaved && ended === local && !revocable(ended?.refreshToken)
+      // Another tab's logout since the instance obtained its session can have revoked its tokens,
+      // and a second revocation counts as a reuse.
+      const loggedOut =
+        !!actor &&
+        ended === local &&
+        machines.covered({
+          current: context().logouts,
+          obtained: { ended: endedLogouts, remote: logouts },
+          starts: [...remotes.values()],
+        })
       const revoking =
         known ||
         stale ||
+        loggedOut ||
         (ended?.refreshToken && rotated.has(ended.refreshToken)) ||
         revoked.has(digests, ended)
           ? undefined
@@ -3297,10 +3569,17 @@ export function create(options: create.Options): create.ReturnType {
       const unsavedToken = revocable(ending.unsaved?.refreshToken)
         ? ending.unsaved?.refreshToken
         : undefined
-      const resent = machines.resent({
+      // A retained token that entered under the mark of a logout follows {@link machines.outlived},
+      // so a refused logout since keeps it.
+      const unmarked = machines.resent({
         remote: actor ? context().logouts.remote : undefined,
         retained,
       })
+      const resent = [...retained.keys()].filter((token) =>
+        marked.has(token)
+          ? !outlived.includes(token)
+          : unmarked.includes(token),
+      )
       // Deferred expired-update tokens re-check rotations once readable; those confirmed unshared
       // and unrotated join this sign-out's pending revocations, and those shared or rotated drop.
       const deferredRevoking: { remote: number; token: string }[] = []
@@ -3315,8 +3594,11 @@ export function create(options: create.Options): create.ReturnType {
             token === revoking?.refreshToken ||
             token === options.revoked ||
             (now &&
-              machines.restored({ current: now, started: meta.started }) ===
-                true)
+              machines.restored({
+                current: now,
+                started: meta.started,
+                starts: [...remotes.values()],
+              }) === true)
           ) {
             deferredSuccessors.delete(token)
             continue
@@ -3368,6 +3650,21 @@ export function create(options: create.Options): create.ReturnType {
         !earlier.includes(revoking.refreshToken) &&
         !erased &&
         (await revoked.mark(digests, [revoking.refreshToken]))
+      // Other tabs end their sessions on a local store, which the sign-out cannot empty, only once the
+      // logout can have revoked their tokens. After a refusal, they keep their sessions, and revoke
+      // them at their own sign-outs.
+      // Only a logout that Tempo ID answered ended the Tempo ID session, so the other tabs drop their
+      // signed-out marks.
+      const ends = (answered: boolean) => {
+        reported = true
+        broadcast({
+          ...(answered ? { answered } : {}),
+          at,
+          id: options.logout,
+          logout: true,
+          signOut: false,
+        })
+      }
       const answered = new Set<string>()
       // The errors of the pending revocations without an answer, by token.
       const errors = new Map<string, unknown>()
@@ -3387,8 +3684,14 @@ export function create(options: create.Options): create.ReturnType {
           // The machine counts the logout that succeeded, and the one of unknown outcome, which a
           // restore that the sign-out overtook reads. Only after a logout that Tempo ID refused,
           // that restore revokes its own tokens.
-          onLoggedOut: () => actor?.send({ type: 'logout.succeed' }),
-          onLogoutUnknown: () => actor?.send({ type: 'logout.unknown' }),
+          onLoggedOut: () => {
+            actor?.send({ type: 'logout.succeed' })
+            ends(true)
+          },
+          onLogoutUnknown: () => {
+            actor?.send({ type: 'logout.unknown' })
+            ends(false)
+          },
           onSignInUrl: options.onSignInUrl,
           // Only an answered revocation marks its token, also when the logout after it fails. One
           // without an answer leaves the next sign-out to send it again.
@@ -3417,8 +3720,11 @@ export function create(options: create.Options): create.ReturnType {
         const after = context()
         for (const [token, meta] of deferredSuccessors) {
           if (
-            machines.restored({ current: after, started: meta.started }) ===
-            true
+            machines.restored({
+              current: after,
+              started: meta.started,
+              starts: [...remotes.values()],
+            }) === true
           )
             deferredSuccessors.delete(token)
         }
@@ -3441,6 +3747,9 @@ export function create(options: create.Options): create.ReturnType {
           ? [revoking.refreshToken]
           : []),
       ]
+      // Whether the entry holds none of the tokens that a logout outlived, so their marks can go. A
+      // write that the store refused, or an entry that the sign-out never read, can still hold them.
+      let dropped = false
       const [, persisted] = await Promise.all([
         revoked.write(digests, marks, { always: keepalive }),
         (async () => {
@@ -3450,13 +3759,21 @@ export function create(options: create.Options): create.ReturnType {
           if (earlier === undefined) {
             const again = live.length > 0 ? await unanswered.read() : undefined
             if (!again) return live.length === 0 ? [] : undefined
-            return unanswered.write([
-              ...again.filter((token) => !live.includes(token)),
+            const written = await unanswered.write([
+              ...again.filter(
+                (token) => !live.includes(token) && !outlived.includes(token),
+              ),
               ...live,
             ])
+            dropped = written !== undefined
+            return written
           }
-          if (earlier.length > 0 || live.length > 0)
-            return unanswered.write(live)
+          if (entry!.length > 0 || live.length > 0) {
+            const written = await unanswered.write(live)
+            dropped = written !== undefined
+            return written
+          }
+          dropped = true
           return []
         })(),
       ])
@@ -3492,6 +3809,8 @@ export function create(options: create.Options): create.ReturnType {
       })
       retained.clear()
       for (const [token, remote] of kept) retained.set(token, remote)
+      for (const token of [...(dropped ? outlived : []), ...answered])
+        marked.delete(token)
       if (erased) throw erased.error
       if (signedOut) throw signedOut.error
       // The revocation of an unsaved session's token, or of a retained one, is the only end of that
@@ -3537,6 +3856,11 @@ export function create(options: create.Options): create.ReturnType {
         onUnanswered?.(error)
         throw error
       }
+    }).finally(() => {
+      // Each logout that another tab counts reports its outcome, so a tab that keeps its session
+      // revokes it at its own sign-out.
+      if (options.everywhere && !reported)
+        broadcast({ at, id: options.logout, refused: true, signOut: false })
     })
     // An ordinary sign-out resolves only after any expired-update successor revocation settles,
     // unless an `everywhere` logout starts meanwhile (which waits for this sign-out first).
@@ -3716,8 +4040,10 @@ export declare namespace create {
     delegate: <value>(fn: () => Promise<value>) => Promise<value>
     /**
      * Revokes the refresh token of `session`, which no change saved, such as a renewal that a retry
-     * discards, beside the caller. It ends no Tempo ID session. A revocation without an answer enters
-     * the unanswered entry, so the next sign-out sends it again.
+     * discards, beside the caller. It ends no Tempo ID session. It waits for a sign-out with
+     * `everywhere` of the instance, and sends nothing during another context's logout, or after a
+     * logout since the call, which ends the token. A revocation without an answer enters the
+     * unanswered entry, so the next sign-out sends it again.
      */
     discard: (session: Session.Any) => void
     /**
@@ -3785,10 +4111,23 @@ export declare namespace create {
      */
     read: <value>(fn: () => Promise<value>) => Promise<value>
     /**
+     * Resolves once every `read` that runs now ends, with whether one ran. A `read` that starts
+     * before the last one ends also counts. Resolves at once with `false` without one. Never
+     * rejects.
+     */
+    reads: () => Promise<boolean>
+    /**
      * Returns whether a nested refresh would deadlock with an exclusive lock run whose commit is
      * awaiting `onSignIn` hooks.
      */
     refreshBlocked: () => boolean
+    /**
+     * Reads the session that the store holds, without setting it. Unlike `reload`, it returns a copy
+     * of the instance's tokens too, such as one that another instance on the store saved with the
+     * Tempo Account that its read returned. Resolves `undefined` without a stored session, and for
+     * a record that the library cannot decode. Rejects only when the store's read fails.
+     */
+    stored: () => Promise<Session.Any | undefined>
     /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
@@ -3796,8 +4135,12 @@ export declare namespace create {
      * for a caller that commits no session after it. Defaults to `false`.
      */
     reload: (options?: {
-      /** Whether an adoption runs the plugins' `afterSignIn` hooks. Defaults to `false`. */
-      hooks?: boolean | undefined
+      /**
+       * Whether an adoption runs the plugins' `afterSignIn` hooks, or a function that decides it from the
+       * adopted session, for a caller that commits a session after some adoptions only. Defaults
+       * to `false`.
+       */
+      hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       /**
        * The store's refresh token rotations, as `rotations` reads them beside the reload. If they
        * show the adopted session as the successor of the dropped refresh token, the adoption
@@ -3838,12 +4181,14 @@ export declare namespace create {
      * sign-out, the call reads the store, and sets a stored session of another context.
      */
     signedOut: () => Promise<boolean>
-    /** Empties the session, and revokes its refresh token. */
+    /**
+     * Empties the session, and revokes its refresh token. Resolves with the sign-in page that the
+     * logout started for `returnTo`, also for a call that joins a sign-out in progress, or
+     * `undefined` without one.
+     */
     signOut: (options?: {
       /** Whether the user's Tempo ID session ends too, for every app. Defaults to `false`. */
       everywhere?: boolean | undefined
-      /** Receives the sign-in page that the logout started, with `returnTo`. */
-      onSignInUrl?: ((url: string) => void) | undefined
       /** The page that the next sign-in returns to, whose session handoff the logout starts. */
       returnTo?: string | undefined
       /**
@@ -3851,7 +4196,7 @@ export declare namespace create {
        * no revocation of it. Absent, the sign-out revokes the session's refresh token.
        */
       revoked?: string | undefined
-    }) => Promise<void>
+    }) => Promise<string | undefined>
     /** The status of the session, with the session to show. */
     status: Status
     /** Calls `listener` with each new session and the one before it. Returns the unsubscribe. */
@@ -4283,14 +4628,16 @@ function queue(store: Store, options: queue.Options = {}) {
     },
     /** Writes `session` after every earlier write. */
     save: (name: string, session: Session.Any | undefined) =>
-      enqueue(
-        async () =>
-          store.setItem(name, {
-            state: { session: await toSaved(session) },
-            version: 0,
-          }),
-        session,
-      ),
+      enqueue(async () => {
+        // The write leaves out an account that only the instance holds, and keeps the rest.
+        const local =
+          !!session?.account && !!options.local?.has(session.account)
+        const saved = local ? { ...session, account: undefined } : session
+        await store.setItem(name, {
+          state: { session: await toSaved(saved) },
+          version: 0,
+        })
+      }, session),
     storage,
   }
 }
@@ -4299,6 +4646,8 @@ declare namespace queue {
   type Options = TempoAccount.deserialize.Options & {
     /** Whether the instance holds guest sessions. Without it, a stored guest session reads as signed out. */
     guest?: boolean | undefined
+    /** The accounts that only the instance holds, which no write saves. Defaults to none. */
+    local?: Pick<WeakSet<object>, 'has'> | undefined
   }
 }
 
@@ -4525,6 +4874,26 @@ export namespace machines {
           renewing: renewing && toChain(renewing, { chainId }),
         }
       }),
+      /**
+       * Counts the end of another tab's logout, which succeeded or received no answer, so it can have
+       * revoked this tab's tokens.
+       */
+      conclude: assign((args) => ({
+        logouts: {
+          ...args.context.logouts,
+          ended: args.context.logouts.ended + 1,
+        },
+      })),
+      /**
+       * Counts another tab's logout that revoked no token, since Tempo ID refused it or the tab sent
+       * none, so this tab's sign-out revokes its own tokens.
+       */
+      spare: assign((args) => ({
+        logouts: {
+          ...args.context.logouts,
+          refused: args.context.logouts.refused + 1,
+        },
+      })),
       /** Counts another tab's logout, which revokes the tokens of this tab's restore. */
       logout: assign((args) => ({
         logouts: {
@@ -4710,7 +5079,15 @@ export namespace machines {
       expired: undefined,
       lapsed: undefined,
       loaded: false,
-      logouts: { remote: 0, running: 0, started: 0, succeeded: 0, unknown: 0 },
+      logouts: {
+        ended: 0,
+        refused: 0,
+        remote: 0,
+        running: 0,
+        started: 0,
+        succeeded: 0,
+        unknown: 0,
+      },
       marked: false,
       moved: undefined,
       preflights: 0,
@@ -4761,6 +5138,8 @@ export namespace machines {
       'preflight.start': { actions: 'preflight' },
       load: { actions: 'load', target: '.settling' },
       'logout.remote': { actions: 'logout' },
+      'logout.remote_end': { actions: 'conclude' },
+      'logout.remote_refuse': { actions: 'spare' },
       'logout.succeed': { actions: 'succeed' },
       'logout.unknown': { actions: 'doubt' },
       'read.end': [
@@ -4878,6 +5257,16 @@ export namespace machines {
        * refuses revokes none.
        */
       logouts: {
+        /**
+         * The number of other tabs' logouts that succeeded or received no answer, as their tabs
+         * reported. A tab that closes during its logout reports none.
+         */
+        ended: number
+        /**
+         * The number of other tabs' logouts that revoked no token, since Tempo ID refused them or
+         * their tabs sent none, as their tabs reported.
+         */
+        refused: number
         /** The number of other tabs' logouts that started. */
         remote: number
         /** The number of this instance's sign-outs with `everywhere` in progress. */
@@ -4885,8 +5274,8 @@ export namespace machines {
         /** The number of logouts that started, here or in another tab. */
         started: number
         /**
-         * The number of this instance's logouts that succeeded. No tab learns the outcome of
-         * another tab's logout.
+         * The number of this instance's logouts that succeeded. Another tab's logout that succeeded
+         * counts in `ended`.
          */
         succeeded: number
         /**
@@ -5075,6 +5464,17 @@ export namespace machines {
           type: 'logout.remote'
         }
       | {
+          /**
+           * Another tab's logout succeeded or received no answer, so it can have revoked this tab's
+           * tokens.
+           */
+          type: 'logout.remote_end'
+        }
+      | {
+          /** Another tab's logout revoked no token, since Tempo ID refused it or the tab sent none. */
+          type: 'logout.remote_refuse'
+        }
+      | {
           /** A logout of this instance succeeded, so Tempo ID ended its session and revoked its tokens. */
           type: 'logout.succeed'
         }
@@ -5113,10 +5513,14 @@ export namespace machines {
           type: 'signInHooks.start'
         }
       | {
+          /** The ID of the sign-out's logout, for a sign-out with `everywhere`. */
+          logout?: string | undefined
           /** A sign-out emptied the session, and overtakes every change that started before it. */
           type: 'signOut'
         }
       | {
+          /** The ID of the sign-out's logout, for a sign-out with `everywhere`. */
+          logout?: string | undefined
           /** A sign-out emptied the store again, after another context saved the session it ended. */
           type: 'signOut.empty'
         }
@@ -5407,6 +5811,50 @@ export namespace machines {
    * - Otherwise: `true`.
    */
   /**
+   * Returns the tokens that entered while the store held the mark of a logout, which a sign-out
+   * sends no more. That logout can have run then, so its end revokes them, and a second revocation
+   * counts as a reuse. A logout counts as {@link covered} counts it, so a refused one, or one of a
+   * tab of an earlier version that never ended, leaves the token to the sign-out.
+   *
+   * | Since the token entered                               | Sent again |
+   * | ----------------------------------------------------- | ---------- |
+   * | No other tab's logout started or ended                | yes        |
+   * | Each logout that started revoked no token             | yes        |
+   * | Only a logout without an ID started                   | yes        |
+   * | A logout with an ID started that reported no refusal  | no         |
+   * | Another tab's logout ended, such as the mark's        | no         |
+   */
+  export function outlived(
+    options: machines.outlived.Options,
+  ): machines.outlived.ReturnType {
+    const { current, marked, starts } = options
+    return [...marked]
+      .filter(([, entered]) =>
+        machines.covered({ current, obtained: entered, starts }),
+      )
+      .map(([token]) => token)
+  }
+
+  export declare namespace outlived {
+    /** The counts of other tabs' logouts. */
+    type Counts = Pick<session.Context['logouts'], 'ended' | 'remote'>
+
+    type Options = {
+      /** The counts of other tabs' logouts now. */
+      current: Pick<Counts, 'ended'>
+      /** The tokens that entered while the store held the mark, each with the counts then. */
+      marked: ReadonlyMap<string, Counts>
+      /**
+       * The other tabs' logouts whose messages named an ID: whether their refusal counted, and the
+       * count of other tabs' logouts once each started.
+       */
+      starts: machines.covered.Options['starts']
+    }
+
+    type ReturnType = string[]
+  }
+
+  /**
    * Returns the retained tokens that a sign-out sends again: those that no other tab's logout ended
    * since they entered. That logout revoked them, and a second revocation counts as a reuse.
    * Without a context, as in a backend's instance, every retained token is sent.
@@ -5541,19 +5989,29 @@ export namespace machines {
    * the restore sends no revocation, which would count as a reuse. Returns `undefined` while a
    * sign-out with `everywhere` of this instance runs. The first row that applies decides.
    *
-   * | Since the restore started                                 | Result      |
-   * | --------------------------------------------------------- | ----------- |
-   * | Another tab's logout started, whose outcome no tab learns | `true`      |
-   * | A logout of this instance succeeded                       | `true`      |
-   * | A logout of this instance has an unknown outcome          | `true`      |
-   * | A sign-out with `everywhere` of this instance runs now    | `undefined` |
-   * | Otherwise, such as after a logout that Tempo ID refused   | `false`     |
+   * A logout of another tab counts from its start until its tab reports that Tempo ID refused it,
+   * as {@link covered} counts it. A tab of an earlier version names no ID and reports no refusal, so
+   * its logout counts from its start, whatever its outcome.
+   *
+   * | Since the restore started                                     | Result      |
+   * | ------------------------------------------------------------- | ----------- |
+   * | Another tab's logout started that reported no refusal         | `true`      |
+   * | Another tab's logout ended, also one that started before      | `true`      |
+   * | A logout of this instance succeeded                           | `true`      |
+   * | A logout of this instance has an unknown outcome              | `true`      |
+   * | A sign-out with `everywhere` of this instance runs now        | `undefined` |
+   * | Otherwise, such as after a logout that Tempo ID refused       | `false`     |
    */
   export function restored(
     options: machines.restored.Options,
   ): machines.restored.ReturnType {
-    const { current, started } = options
-    if (current.logouts.remote !== started.logouts.remote) return true
+    const { current, started, starts } = options
+    // Each start counts once, so the starts since beyond the refused ones reported no refusal.
+    const refused = starts.filter(
+      (start) => start.refused && start.remote > started.logouts.remote,
+    ).length
+    if (current.logouts.remote - started.logouts.remote > refused) return true
+    if (current.logouts.ended !== started.logouts.ended) return true
     if (current.logouts.succeeded !== started.logouts.succeeded) return true
     if (current.logouts.unknown !== started.logouts.unknown) return true
     if (current.logouts.running > 0) return undefined
@@ -5566,9 +6024,95 @@ export namespace machines {
       current: session.Context
       /** The instance's context when the restore started. */
       started: session.Context
+      /**
+       * The other tabs' logouts whose messages named an ID: whether their refusal counted, and the
+       * count of other tabs' logouts once each started.
+       */
+      starts: machines.covered.Options['starts']
     }
 
     type ReturnType = boolean | undefined
+  }
+
+  /**
+   * Returns whether another tab's logout can have revoked the session that the instance obtained,
+   * so the instance's sign-out sends no revocation, which would count as a reuse. A logout whose
+   * messages name its ID counts from its start until its tab reports that it revoked no token. A
+   * tab that closes during its logout reports nothing, so its logout counts. Only the refusal of a
+   * logout that started since counts, so a refusal of an earlier one cancels no later logout. A tab
+   * of an earlier version names no ID and reports no refusal, so its logout counts only at its end.
+   *
+   * | Since the instance obtained the session                | Result  |
+   * | ------------------------------------------------------ | ------- |
+   * | No other tab's logout started or ended                 | `false` |
+   * | Each logout that started revoked no token              | `false` |
+   * | A logout with an ID started that reported no refusal   | `true`  |
+   * | Only a logout without an ID started                    | `false` |
+   * | A logout ended, also one that started before           | `true`  |
+   */
+  export function covered(
+    options: machines.covered.Options,
+  ): machines.covered.ReturnType {
+    const { current, obtained, starts } = options
+    if (current.ended !== obtained.ended) return true
+    return starts.some(
+      (start) => start.remote > obtained.remote && !start.refused,
+    )
+  }
+
+  export declare namespace covered {
+    type Options = {
+      /** The counts of other tabs' logouts now. */
+      current: Pick<session.Context['logouts'], 'ended'>
+      /** The counts of other tabs' logouts when the instance's session last changed. */
+      obtained: Pick<session.Context['logouts'], 'ended' | 'remote'>
+      /**
+       * The other tabs' logouts whose messages named an ID: whether their refusal counted, and the
+       * count of other tabs' logouts once each started.
+       */
+      starts: readonly { refused: boolean; remote: number }[]
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether another tab's message about its logout counts. A sign-out with `everywhere`
+   * names its logout's ID in each message, and can name it in two starts, when it empties the store
+   * again. Each logout counts once, and its refusal once, only after its start. A refusal of a start
+   * that never arrived, such as after a failed save, then cancels no other logout.
+   *
+   * | Message                                                    | Result  |
+   * | ---------------------------------------------------------- | ------- |
+   * | A start without an ID                                      | `true`  |
+   * | A start of a logout that did not count                     | `true`  |
+   * | A start of a logout that counted                           | `false` |
+   * | A refusal of a logout that counted                         | `true`  |
+   * | A refusal that counted already                             | `false` |
+   * | A refusal of a logout that did not count, or without an ID | `false` |
+   */
+  export function tallies(
+    options: machines.tallies.Options,
+  ): machines.tallies.ReturnType {
+    const { id, refused, seen } = options
+    if (refused) return id !== undefined && seen === false
+    return id === undefined || seen === undefined
+  }
+
+  export declare namespace tallies {
+    type Options = {
+      /** The ID of the logout that the message names. */
+      id: string | undefined
+      /** Whether the message reports the logout's refusal. */
+      refused: boolean
+      /**
+       * Whether the logout's refusal counted, `false` when only its start counted, or `undefined`
+       * when neither did.
+       */
+      seen: boolean | undefined
+    }
+
+    type ReturnType = boolean
   }
 
   /**
@@ -5995,23 +6539,30 @@ export namespace machines {
    * - An update, such as a refresh, yields to any change.
    * - A restore yields to a sign-in. It reads the Tempo ID session that a sign-out ends, so it also
    *   yields when a sign-out ran as it started, or runs now.
-   * - Every change yields to a sign-out.
+   * - Every change yields to a sign-out, except a sign-in to the end of another tab's logout that
+   *   started before it, which the sign-in follows.
    */
   export function overtaken(
     options: machines.overtaken.Options,
   ): machines.overtaken.ReturnType {
-    const { current, restore, started, update } = options
+    const { current, excused, restore, started, update } = options
     if (update) return current.version !== started.version
     if (restore && current.signIns !== started.signIns) return true
     if (restore && current.signingOut) return true
     if (restore && started.signingOut) return true
-    return current.signOuts !== started.signOuts
+    const signOuts = current.signOuts - started.signOuts
+    return signOuts > (restore ? 0 : excused)
   }
 
   export declare namespace overtaken {
     type Options = {
       /** The instance's context now. */
       current: session.Context
+      /**
+       * The number of sign-outs since the change started that ended another tab's logout, which
+       * started before the change. A sign-in follows such a logout, so those overtake no sign-in.
+       */
+      excused: number
       /** Whether the change restores the browser's Tempo ID session, as {@link ChangeOptions} describes. */
       restore?: boolean | undefined
       /** The instance's context when the change started. */
@@ -6642,27 +7193,54 @@ export namespace machines {
   }
 
   /**
-   * Returns whether another tab's sign-out message signs the instance out: the store holds no
-   * session, or the sign-out ended the Tempo ID session with `everywhere`, the store is local, the
-   * message came from another tab and not through the store's `connect`, and the instance signed
-   * in before the message. A local store, such as `Store.memory`,
-   * holds each tab's own session, which the other tab's sign-out cannot empty. Its logout revoked
-   * the tokens of the browser's Tempo ID session, also those of that store. A sign-in after the
-   * message, such as while the message waited for the lock, follows the logout, so it stays.
+   * Returns whether another context's sign-out runs the sign-out hooks of the instance: the instance
+   * held a session, showed one, or has a sign-in in progress that the sign-out did not overtake
+   * before, such as the polls of a device grant, which the hooks end.
+   */
+  export function signOutHooks(
+    options: machines.signOutHooks.Options,
+  ): machines.signOutHooks.ReturnType {
+    const { current, shown, signingIn } = options
+    return current || shown || signingIn
+  }
+
+  export declare namespace signOutHooks {
+    type Options = {
+      /** Whether the instance held a session before the sign-out. */
+      current: boolean
+      /** Whether the status of the instance showed a session before the sign-out. */
+      shown: boolean
+      /** Whether a sign-in with `signIn` is in progress, which no earlier sign-out overtook. */
+      signingIn: boolean
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether another tab's message signs the instance out: its sign-out's message when the
+   * store holds no session, or the message of its logout's end when the store is local, the message
+   * came from another tab and not through the store's `connect`, and the instance signed in before
+   * the logout. A local store, such as `Store.memory`, holds each tab's own session, which the other
+   * tab's sign-out cannot empty. A logout that succeeded, or received no answer, can have revoked
+   * the tokens of the browser's Tempo ID session, also those of that store. One that Tempo ID
+   * refused revoked none, so the session stays, and its own sign-out revokes it. A sign-in after the
+   * logout started, such as while the message waited for the lock, follows it, so it stays. A sign-in
+   * that started after the logout and still runs follows it too, so the end overtakes no such
+   * sign-in, as `overtaken` shows.
    */
   export function signsOut(
     options: machines.signsOut.Options,
   ): machines.signsOut.ReturnType {
-    const { at, connected, everywhere, local, signedIn, signOut, stored } =
-      options
-    if (!signOut) return false
-    if (!stored) return true
+    const { at, connected, local, logout, signedIn, signOut, stored } = options
+    if (!signOut && !logout) return false
+    if (!stored) return signOut
     // A message through the store's `connect` comes from an instance on the same store, so the
     // stored session is the sender's too, as on a shared store.
-    if (everywhere !== true || local !== true || connected === true)
-      return false
+    if (logout !== true || local !== true || connected === true) return false
     // A message without a time orders nothing, so the logout can follow any session.
-    return at === undefined || signedIn <= at
+    if (at === undefined) return true
+    return signedIn <= at
   }
 
   export declare namespace signsOut {
@@ -6674,10 +7252,13 @@ export namespace machines {
       at: number | undefined
       /** Whether the message came through the store's `connect`, from an instance on the same store. */
       connected: boolean | undefined
-      /** Whether the other tab's sign-out ended the Tempo ID session too. */
-      everywhere: boolean | undefined
       /** Whether the store holds only this tab's values, as `Store.memory` does. */
       local: boolean | undefined
+      /**
+       * Whether the message reports the end of the other tab's logout, which succeeded or received
+       * no answer.
+       */
+      logout: boolean | undefined
       /**
        * When a sign-in last committed the instance's session, in milliseconds since the epoch. A
        * refresh and a restore, such as `authorize`, keep it, since a logout after either revokes

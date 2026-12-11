@@ -16,7 +16,7 @@
  * ```
  * @module
  */
-import { type Challenge, Credential, Expires, Receipt } from 'mppx'
+import { Challenge, Credential, Expires, Receipt } from 'mppx'
 import { Mppx, Transport as MppxTransport, tempo } from 'mppx/client'
 import * as TempoId from 'mppx/extensions/identity/tempo'
 import { McpClient } from 'mppx/mcp/client'
@@ -29,12 +29,21 @@ import {
   custom,
   formatUnits,
   parseUnits,
-  TransactionReceiptNotFoundError,
   UnknownRpcError,
 } from 'viem'
-import { getTransactionReceipt } from 'viem/actions'
+import {
+  getBlockNumber,
+  getContractEvents,
+  getTransactionReceipt,
+} from 'viem/actions'
 import { tempoModerato } from 'viem/chains'
-import { type Account, Actions, ExecutionError } from 'viem/tempo'
+import {
+  Abis,
+  type Account,
+  Actions,
+  Addresses,
+  ExecutionError,
+} from 'viem/tempo'
 import * as AccountActions from '../actions/account.js'
 import * as Guest from '../actions/guest.js'
 import * as AccessKey from '../internal/AccessKey.js'
@@ -324,6 +333,15 @@ const turnOf = Symbol('turn')
 const limitSpent = Symbol('limitSpent')
 
 /**
+ * The number of blocks, up to the latest one that the charge reads, whose logs a charge reads for
+ * another transaction's registration of its access key. That registration lands during the charge,
+ * after the fill found no registration, so the window spans minutes beyond the charge's 25 second
+ * validity. The log read ends at its node's own latest block, which can be above the height that the
+ * charge read, so the window leaves 100 blocks of a provider's cap of 1,000 to the blocks above it.
+ */
+const registrationBlocks = 900n
+
+/**
  * The property of a request's `init` that marks its second send, after the chain refused the key
  * authorization of the first send for good. Each request sends once more at most.
  */
@@ -332,10 +350,22 @@ const resent = Symbol('resent')
 /** The symbol of mppx's fetch wrapper, which names the fetch it wraps. */
 const wrapper = Symbol.for('mppx.fetch.wrapper')
 
+/** A challenge of one request of a payer, which its `onChallenge` reads. */
+type Challenged = {
+  /** The credential of the challenge's charge, once the access key creates one. */
+  credential?: Promise<string> | undefined
+  /** The signal of the request. Absent for a request without one. */
+  signal: AbortSignal | undefined
+}
+
 /** The turn of one request of a payer, which `viem.Registrations['turn']` returns. */
 type Turn = {
-  /** The IDs of the challenges whose signals the request recorded in the payer's `requests`. */
-  challenges?: string[] | undefined
+  /**
+   * The challenges of the request, by their serialized form. A retry of the same challenge reuses
+   * its credential, as mppx's own credential does. A challenge of the same ID with another field,
+   * such as another amount, receives a new credential.
+   */
+  challenges?: Map<string, Challenged> | undefined
   /** The amount and token of the latest charge that the access key pays. Absent before one. */
   charge?: { amount: bigint; token: Address.Address } | undefined
   /** The latest credential that the request sent. Absent before its signature. */
@@ -490,17 +520,38 @@ export function mpp(options: mpp.Options = {}) {
       // The DPoP nonce of each origin of `identity.scope` that refused a proof with
       // `use_dpop_nonce` (RFC 9449 §9), so each later proof to it holds the current nonce.
       const nonces = new Map<string, string>()
+      // The unpaid DPoP requests of the prover that can go again, each with the read of the access
+      // token of its resend. mppx resends a refused request once, so the wrapper below sends one of
+      // them again at a `use_dpop_nonce` refusal, as `session.fetch` does, and the resend of mppx
+      // stays for a refusal of the access token.
+      const resends = new WeakMap<Request, () => Promise<string | undefined>>()
+      // The requests of the prover that the wrapper sent again, so mppx sends none of them again
+      // at another `use_dpop_nonce` refusal.
+      const nonceResent = new WeakSet<Request>()
       // After a `use_dpop_nonce` refusal, each `DPoP-Nonce` header of the API names the nonce of
       // the next proof (RFC 9449 §8.2), also on a success, as `session.fetch` reads it.
       // mppx unwraps a payment-aware fetch, which would pay a 402 with its own signer, so this
       // wrapper unwraps it too, at each request, as it reads `globalThis.fetch`.
       const fetch_identity = scope
-        ? async (input: RequestInfo | URL, init?: RequestInit) => {
-            const response = await unwrap(fetch ?? globalThis.fetch)(
-              input,
-              init,
-            )
+        ? async function identity(
+            input: RequestInfo | URL,
+            init?: RequestInit,
+          ): Promise<Response> {
             const request = input instanceof Request ? input : undefined
+            // An `init` with headers or a body replaces those of the request, so only a request
+            // without them goes again.
+            let copy =
+              request && resends.has(request) && !init?.body && !init?.headers
+                ? (request.clone() as Request)
+                : undefined
+            // The clone of whatwg-fetch, React Native's `Request`, reads the body of the request when
+            // it is empty, so the copy goes out instead, and goes out once.
+            let sent: RequestInfo | URL = input
+            if (copy && request!.bodyUsed) {
+              sent = copy
+              copy = undefined
+            }
+            const response = await unwrap(fetch ?? globalThis.fetch)(sent, init)
             const headers = new Headers(init?.headers ?? request?.headers)
             const next = response.headers.get('dpop-nonce')
             if (!next || !proves(headers)) return response
@@ -512,9 +563,37 @@ export function mpp(options: mpp.Options = {}) {
             } catch {
               return response
             }
-            if (nonces.has(origin) || Api.dpopNonce(response))
+            const nonce = Api.dpopNonce(response)
+            if (nonces.has(origin) || nonce !== undefined)
               nonces.set(origin, next)
-            return response
+            if (!copy || nonce === undefined) return response
+            // The resend reads the session's current token, as the prover does: an ended session
+            // throws, and a session of another user returns the refusal. A throw cancels the body of
+            // the refusal, which no caller receives.
+            const accessToken = await resends.get(request!)!().catch(
+              (error: unknown) => {
+                response.body?.cancel().catch(() => {})
+                throw error
+              },
+            )
+            if (!accessToken) return response
+            nonceResent.add(request!)
+            // The resend holds a new proof with the nonce, and goes out once, since the copy is no
+            // request that the prover returned. The cancel goes unawaited, since a tee of the body
+            // that the app's fetch keeps unread holds it open.
+            response.body?.cancel().catch(() => {})
+            const resent = new Headers(copy.headers)
+            const tokenHeaders = await Api.tokenHeaders(instance.config, {
+              accessToken,
+              method: copy.method,
+              nonce,
+              url: copy.url,
+            })
+            for (const [key, value] of Object.entries(tokenHeaders))
+              resent.set(key, value)
+            // One request holds the headers of the resend, with no `init` headers over it, so an edit
+            // of the transport to the request it receives holds on the resend too.
+            return identity(new Request(copy, { headers: resent }), init)
           }
         : fetch
       instance.session.subscribe((next, before) => {
@@ -796,6 +875,11 @@ export function mpp(options: mpp.Options = {}) {
             type: parameters.keyType,
             witness: parameters.witness,
           },
+          // mppx reads only the key authorization, so the request names no resource and asks for no
+          // refresh token, which nothing would keep or revoke. Without a resource, the request asks
+          // only for the scopes that need none, which the instance's scope always holds.
+          resource: [],
+          scope: 'openid email',
         })
         // mppx refuses a configurable signature with a generic error, so the payer names the fault.
         const { signature } = KeyAuthorization.fromRpc(
@@ -875,20 +959,43 @@ export function mpp(options: mpp.Options = {}) {
             })
             if (accessToken === undefined) return request
             const proved = await from(accessToken).prove(request, attempt)
+            if (!proves(proved.headers)) return proved
             // An API that requires a DPoP nonce refuses a proof without it, so a proof to an origin
             // that named one holds it. mppx signs proofs without a nonce.
             const nonce = nonces.get(new URL(request.url).origin)
-            if (nonce === undefined || !proves(proved.headers)) return proved
             const headers = new Headers(proved.headers)
-            const tokenHeaders = await Api.tokenHeaders(instance.config, {
-              accessToken,
-              method: request.method,
-              nonce,
-              url: request.url,
-            })
-            for (const [key, value] of Object.entries(tokenHeaders))
-              headers.set(key, value)
-            return new Request(proved, { headers })
+            if (nonce !== undefined) {
+              const tokenHeaders = await Api.tokenHeaders(instance.config, {
+                accessToken,
+                method: request.method,
+                nonce,
+                url: request.url,
+              })
+              for (const [key, value] of Object.entries(tokenHeaders))
+                headers.set(key, value)
+            }
+            const result =
+              nonce === undefined ? proved : new Request(proved, { headers })
+            const owner = context.session.get()
+            // A paid request never goes again, since its credential can pay once only. mppx also counts
+            // an x402 header as a payment.
+            if (
+              options.resend !== false &&
+              !attempt.challenge &&
+              !paid(request) &&
+              !x402(request) &&
+              owner
+            ) {
+              const subject = Session.subject(owner)
+              resends.set(result, async () => {
+                const token = await read()
+                const latest = context.session.get()
+                if (!latest || Session.subject(latest) !== subject)
+                  return undefined
+                return token
+              })
+            }
+            return result
           },
           // The endpoint refused a live access token, such as one that expired at the endpoint
           // first. One refresh separates that case from a Tempo ID session that ended elsewhere, as
@@ -901,6 +1008,8 @@ export function mpp(options: mpp.Options = {}) {
               : undefined
             if (nonce !== undefined) {
               nonces.set(new URL(request.url).origin, nonce)
+              // The wrapper sent this request again with a nonce already.
+              if (nonceResent.has(request)) return undefined
               if (request.signal.aborted) throw Retry.aborted(request.signal)
               return {}
             }
@@ -968,6 +1077,7 @@ export function mpp(options: mpp.Options = {}) {
           maxDeposit: overrides.maxDeposit ?? options.maxDeposit,
           mode: overrides.mode ?? options.mode,
           orderChallenges: overrides.orderChallenges ?? options.orderChallenges,
+          resolveAccount: overrides.resolveAccount ?? options.resolveAccount,
         }
         // A named Tempo Account without a session, such as a backend session's, holds no access
         // key, so only the dialog's approval of a subscription pays for it.
@@ -1230,14 +1340,15 @@ export function mpp(options: mpp.Options = {}) {
               pay(transfer, { chainId, signal: signing.signal })
           : undefined
         // A payer of an app's own access key is not cached, since the session's access key does not
-        // name it. Nor is a payer of a call's own `autoSwap` or `orderChallenges`, which no name
-        // holds, a payer whose access key runs a check, a payer whose payment page closes at a
-        // request's abort, or a payer of an untyped `maxAmount` that is not a string, whose name
-        // could match a valid payer's.
+        // name it. Nor is a payer of a call's own `autoSwap`, `orderChallenges`, or
+        // `resolveAccount`, which no name holds, a payer whose access key runs a check, a payer
+        // whose payment page closes at a request's abort, or a payer of an untyped `maxAmount` that
+        // is not a string, whose name could match a valid payer's.
         if (
           overrides.signer ||
           overrides.autoSwap !== undefined ||
           overrides.orderChallenges ||
+          overrides.resolveAccount ||
           signing.check ||
           (paged && signing.signal) ||
           (maxAmount !== undefined && typeof maxAmount !== 'string')
@@ -1351,15 +1462,36 @@ export function mpp(options: mpp.Options = {}) {
         }
       }
 
+      /**
+       * Loads the instance's stored session. Another instance on the store, such as another process
+       * of a server, signs in without a message to this one, so an instance without a session reads
+       * the store again before a payment refuses it. The first load reads the store already, so it
+       * reads no more. A failed read keeps the session empty. An abort of `signal` ends the wait
+       * for the second read. A session that the read adopts runs the sign-in hooks of plugins.
+       */
+      async function load(options: { signal?: AbortSignal | undefined } = {}) {
+        const loaded = context.session.status.get().status !== 'pending'
+        await context.session.load()
+        if (!loaded || context.session.get()) return
+        if (messaged(instance.config.store)) return
+        await Retry.abortable(
+          context.session.reload({ hooks: true }).catch(() => undefined),
+          { signal: options.signal },
+        )
+      }
+
       /** Returns the payer that resolves its access key at each call, as `payer` does. */
       function bind(overrides: mpp.Overrides = {}): mpp.Payer {
         return {
           // A missing session or access key rejects the request, as a failed fetch does. The
           // instance reads its stored session only at `load`, so a payment loads it first, as the
           // core actions do.
-          fetch: async (input, init) => {
+          fetch: async (input, request) => {
+            // The request sends, and decides whether it can send again, from one read of its
+            // `init`, so a getter that answers another body later decides nothing.
+            const init = request && membersOf(request)
             if (!overrides.session && !overrides.account)
-              await context.session.load()
+              await load({ signal: signalOf(input, init) })
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
               return payer(overrides, { resend: copyable(input, init) })
@@ -1414,7 +1546,7 @@ export function mpp(options: mpp.Options = {}) {
           mcp: (client) => ({
             async callTool(params, resultSchema, options) {
               if (!overrides.session && !overrides.account)
-                await context.session.load()
+                await load({ signal: options?.signal })
               return payer(overrides)
                 .mcp(client)
                 .callTool(params, resultSchema, options)
@@ -1435,7 +1567,7 @@ export function mpp(options: mpp.Options = {}) {
               // A session in memory before the load, such as after a read of the session since the
               // manager's creation, returns without a store read, so the first request reads it.
               const loaded = !context.session.get()
-              await context.session.load()
+              await load()
               return guarded({ loaded, maxDeposit, overrides, parameters })
             })
           },
@@ -1460,14 +1592,17 @@ export function mpp(options: mpp.Options = {}) {
         }
         // The calls of `close` in progress, whose final voucher the access key signs.
         const closing = { count: 0 }
+        // The voucher requests of the manager's streams that it answers. mppx answers one also during
+        // a `close`, so the check refuses its voucher once the access key expires.
+        const answering = { count: 0 }
         const manager = payer(overrides, {
           check: () => {
-            if (closing.count === 0) check()
+            if (closing.count === 0 || answering.count > 0) check()
           },
           // A session manager sends each request through one prover, which mppx reads at each send,
           // so the prover keeps no `retry`, and a streamed body has no copy in memory.
           resend: false,
-        }).session(parameters)
+        }).session(answered(parameters, { answering }))
         // The manager's getters read its own state, so the guard inherits them.
         return Object.create(manager, {
           close: {
@@ -1588,17 +1723,20 @@ export function mpp(options: mpp.Options = {}) {
           await context.session.reload().catch(() => undefined)
           check()
         }
-        // The calls of `close` in progress. Their final voucher signs the amount spent, and the
-        // manager refuses new vouchers while it closes, so the access key signs for them.
+        // The calls of `close` in progress. Their final voucher signs the amount spent, so the access
+        // key signs for them.
         const closing = { count: 0 }
+        // The voucher requests of the manager's streams that it answers. mppx answers one also during
+        // a `close`, so the check refuses its voucher once the session ends.
+        const answering = { count: 0 }
         const manager = payer(overrides, {
           check: () => {
-            if (closing.count === 0) check()
+            if (closing.count === 0 || answering.count > 0) check()
           },
           // A session manager sends each request through one prover, which mppx reads at each send,
           // so the prover keeps no `retry`, and a streamed body has no copy in memory.
           resend: false,
-        }).session(parameters)
+        }).session(answered(parameters, { answering }))
         // The manager keeps its access key, so only a deposit resolves a failure of its channel's
         // open or top-up, which the manager signs again at the next call.
         const funded = <value>(
@@ -1746,7 +1884,7 @@ export declare namespace mpp {
   /**
    * The settings of the payments, which the plugin's options set for every payer and a call
    * overrides. A call's settings win over the plugin's. The plugin passes `autoSwap` and
-   * `orderChallenges` to mppx as they are.
+   * `orderChallenges` to mppx as they are, and `resolveAccount` without its return value.
    */
   type Settings = {
     /**
@@ -1794,6 +1932,12 @@ export declare namespace mpp {
      * endpoint's order.
      */
     orderChallenges?: OrderChallenges | undefined
+    /**
+     * Reads the signing account and the operation of each Tempo charge, proof, and channel before
+     * the access key signs. A throw refuses the operation, as {@link ResolveAccount} describes. The
+     * payer signs with its own account, whatever the hook returns. Defaults to no hook.
+     */
+    resolveAccount?: ResolveAccount | undefined
     /**
      * Which failures of a payment show a screen of Tempo ID in a page, then pay again, with no
      * other action from the app: the deposit page in a frame for a balance below the payment, and
@@ -1881,6 +2025,83 @@ export declare namespace mpp {
     >['orderChallenges']
   >
 
+  /**
+   * Reads the account and the operation that mppx's Tempo charge and session methods sign, after the
+   * payer's checks, such as `maxAmount` and the access key's limits, and before the signature. A
+   * throw refuses the operation, except for the machine-token route below. The call that pays then
+   * rejects with the hook's error and signs nothing. An abort of the request rejects the call at
+   * once, also while the hook runs.
+   *
+   * mppx's own hook can return another account to sign. The payer ignores the return value, so the
+   * access key, or a guest session's root account, signs within the payer's checks. After the hook,
+   * the payer reads the session again, and refuses a signature for an expired challenge.
+   *
+   * The `operation` of each payment:
+   *
+   * | Payment                    | `operation`                                                     |
+   * | -------------------------- | --------------------------------------------------------------- |
+   * | A charge of zero, a proof  | `{ kind: 'signPaymentProof' }`                                  |
+   * | A charge                   | `{ kind: 'executeCalls', calls }`, without `calls` for `autoSwap` |
+   * | A session's channel        | `{ kind: 'authorizePaymentChannel', authority }`                |
+   *
+   * A channel's `authority` is present only if the payer reuses a channel that the signing account
+   * authorizes. If it is absent, mppx can open and fund a new channel.
+   *
+   * If an endpoint sets `machineTokenEnabled` on a charge, mppx first offers the machine-token route:
+   * the MACH approval and the swapper's `swapTo` call. If the hook throws there, mppx pays directly
+   * instead. If the route fails, such as for a low MACH balance, mppx reads the hook again for the
+   * direct payment.
+   *
+   * @example
+   * ```ts
+   * import { Accounts } from 'accounts'
+   * import { mpp } from 'accounts/mpp'
+   * import { machineTokenDeployments } from 'mppx/tempo'
+   *
+   * const accounts = Accounts.create({ plugins: [mpp()] })
+   * const swap = machineTokenDeployments[4217].swap.toLowerCase()
+   *
+   * // Pays a charge only through the machine-token route.
+   * await accounts
+   *   .mpp({
+   *     resolveAccount: ({ operation }) => {
+   *       if (operation.kind !== 'executeCalls') return
+   *       if (operation.calls?.some((call) => call.to.toLowerCase() === swap)) return
+   *       throw new Error('The charge offers no MACH payment. Pay without `--mach`.')
+   *     },
+   *   })
+   *   .fetch('https://api.example.com/fortune')
+   * ```
+   */
+  type ResolveAccount = (info: ResolveAccount.Info) => void | Promise<void>
+
+  namespace ResolveAccount {
+    /** The account and the operation that the payer signs. */
+    type Info = {
+      /** The Tempo Account that signs: the access key's account, or a guest session's root account. */
+      account: Address.Address
+      /** The chain of the operation. */
+      chainId: number
+      /**
+       * What the account signs, as mppx's `ResolveAccountOperation` describes. The hook reads a
+       * copy, so a change to it changes nothing that the account signs.
+       */
+      operation: Operation
+      /**
+       * The signal of the request that pays, which aborts once the request aborts. Absent for a
+       * session's channel, and for a request without a signal.
+       */
+      signal?: AbortSignal | undefined
+    }
+
+    /** What the account signs, as mppx's `ResolveAccountOperation` describes. */
+    type Operation = Parameters<
+      NonNullable<
+        NonNullable<Parameters<typeof tempo.charge>[0]>['resolveAccount']
+      >
+    >[0]['operation']
+  }
+
   /** The overrides of a payer, for one call. */
   type Overrides = Settings & {
     /**
@@ -1914,9 +2135,11 @@ export declare namespace mpp {
      * each charge offer on another chain, and pays the first offer on the access key's chain. A 402
      * response without such an offer rejects before the access key signs. Without a fixed
      * `session`, it loads the instance's stored session first, and, outside a browser, reads the
-     * store again before the access key signs a charge. A browser's tabs, and the instances on a
-     * `local` store with `connect`, such as `Store.durableObject`, receive each sign-out as a message, and
-     * read nothing. If the session ends while the request waits for its 402 challenge, the access key
+     * store again before the access key signs a charge. An instance without a session there reads
+     * the store again before it refuses, so it pays with another process's later sign-in. A
+     * browser's tabs, and the instances on a `local` store with `connect`, such as
+     * `Store.durableObject`, receive each sign-out and sign-in as a message, and read nothing. If
+     * the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs
      * out and signs the same user in again before this one reads the store, such as at the message
      * of the sign-out, the change counts as a renewal, as for `session`.
@@ -2097,8 +2320,14 @@ export declare namespace mpp {
     session: (
       parameters?: Omit<
         Parameters<typeof tempo.session.manager>[0],
-        'account' | 'client' | 'getClient'
-      >,
+        'account' | 'client' | 'getClient' | 'resolveAccount'
+      > & {
+        /**
+         * Reads the signing account of each channel, and replaces the payer's
+         * {@link Settings.resolveAccount}. The manager ignores its return value.
+         */
+        resolveAccount?: ResolveAccount | undefined
+      },
     ) => SessionManager
   }
 
@@ -2196,6 +2425,13 @@ function owns(
   )
 }
 
+/** Returns whether `request` carries an x402 payment header, which mppx counts as paid. */
+function x402(request: Request) {
+  return (
+    request.headers.has('payment-signature') || request.headers.has('x-payment')
+  )
+}
+
 /** Returns whether a header of `request` carries a Payment credential. */
 function paid(request: Request) {
   for (const [, value] of request.headers)
@@ -2230,6 +2466,114 @@ function messaged(store: Store.Store | undefined) {
   if (typeof document !== 'undefined')
     return typeof BroadcastChannel !== 'undefined'
   return store?.local === true && store.connect !== undefined
+}
+
+/**
+ * Returns `parameters` of a session manager whose WebSocket counts in `answering` each voucher
+ * request of the endpoint while mppx answers it, so the manager's check reads which signatures
+ * answer one. Without a WebSocket implementation, the manager opens no stream, so it returns
+ * `parameters` as they are.
+ */
+function answered(
+  parameters: Parameters<mpp.Payer['session']>[0],
+  options: { answering: { count: number } },
+): Parameters<mpp.Payer['session']>[0] {
+  const { answering } = options
+  const WebSocket = parameters?.webSocket ?? globalThis.WebSocket
+  if (!WebSocket) return parameters
+  const requests = (event: Event) => {
+    const { data } = event as MessageEvent
+    if (typeof data !== 'string') return false
+    try {
+      return (
+        (JSON.parse(data) as { mpp?: unknown } | null)?.mpp ===
+        'payment-need-voucher'
+      )
+    } catch {
+      return false
+    }
+  }
+  // A socket identifies each registration of a listener by the listener and its `capture` flag.
+  const phase = (options: EventListenerOptions | boolean | undefined) =>
+    (typeof options === 'boolean' ? options : options?.capture)
+      ? 'capture'
+      : 'bubble'
+  // mppx's `webSocket` option takes a constructor, which it calls with `new`, so a subclass wraps
+  // the listeners of each socket.
+  const webSocket = class extends WebSocket {
+    // The wrapper of each function listener of `message`, by its phase. A second addition reuses
+    // it, so the socket runs the listener once, and a removal removes it.
+    readonly #wrappers = {
+      bubble: new WeakMap<EventListener, EventListener>(),
+      capture: new WeakMap<EventListener, EventListener>(),
+    }
+
+    override addEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: AddEventListenerOptions | boolean,
+    ) {
+      if (type !== 'message' || typeof listener !== 'function')
+        return super.addEventListener(type, listener, options)
+      const wrappers = this.#wrappers[phase(options)]
+      const answer = listener as (this: WebSocket, event: Event) => unknown
+      const done = () => {
+        answering.count -= 1
+      }
+      const wrapper =
+        wrappers.get(listener) ??
+        ((event: Event) => {
+          if (!requests(event)) return answer.call(this, event)
+          answering.count += 1
+          // mppx answers a voucher request in an async listener, which signs before it settles.
+          try {
+            void Promise.resolve(answer.call(this, event)).then(done, done)
+          } catch (error) {
+            done()
+            throw error
+          }
+        })
+      wrappers.set(listener, wrapper)
+
+      return super.addEventListener(type, wrapper, options)
+    }
+
+    override removeEventListener(
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: EventListenerOptions | boolean,
+    ) {
+      const wrapper =
+        type === 'message' && typeof listener === 'function'
+          ? this.#wrappers[phase(options)].get(listener)
+          : undefined
+      return super.removeEventListener(type, wrapper ?? listener, options)
+    }
+  }
+  if (!parameters) return { webSocket }
+  const source = parameters
+  // The payer reads some options by name, also an inherited or non-enumerable one, and spreads the
+  // rest into the manager's. So each option but `webSocket` reads from `parameters` itself, with
+  // it as the receiver of a getter, and the payer and the manager's guard read the same value. The
+  // proxy's own target is empty, so a frozen `parameters` holds no property that it must report.
+  const own = (key: PropertyKey) => key === 'webSocket'
+  return new Proxy(Object.create(null) as typeof source, {
+    get: (_, key) => (own(key) ? webSocket : Reflect.get(source, key, source)),
+    getOwnPropertyDescriptor(_, key) {
+      if (own(key))
+        return {
+          configurable: true,
+          enumerable: true,
+          value: webSocket,
+          writable: true,
+        }
+      const descriptor = Reflect.getOwnPropertyDescriptor(source, key)
+      return descriptor && { ...descriptor, configurable: true }
+    },
+    getPrototypeOf: () => Reflect.getPrototypeOf(source),
+    has: (_, key) => own(key) || Reflect.has(source, key),
+    ownKeys: () => [...new Set([...Reflect.ownKeys(source), 'webSocket'])],
+  })
 }
 
 /**
@@ -2435,6 +2779,7 @@ function create(options: {
         transfer: Charge.Transfer,
       ) => Promise<{ account: Address.Address; hash: Hex.Hex }>)
     | undefined
+  resolveAccount: mpp.ResolveAccount | undefined
   /** Signs a subscription's access key for the Tempo Account. Absent, the payer pays no subscription. */
   subscribe:
     | ((parameters: mpp.Subscription) => Promise<mpp.Subscription.ReturnType>)
@@ -2470,6 +2815,7 @@ function create(options: {
     mode,
     orderChallenges,
     pay,
+    resolveAccount,
     subscribe,
     turn,
     verify,
@@ -2477,6 +2823,9 @@ function create(options: {
   // The access key of `account`, whose registration and limits the chain holds. A guest session's
   // root account holds none.
   const keyed = account?.source === 'accessKey' ? account : undefined
+  // The request's signal of each account that `signer` returns, which mppx passes to
+  // `resolveAccount` as its `account`.
+  const signals = new WeakMap<object, AbortSignal>()
   // A payer of the payment page alone holds no access key. `check` pays each of its charges or
   // refuses it, so the method signs nothing.
   const charge =
@@ -2489,6 +2838,9 @@ function create(options: {
             ...(autoSwap !== undefined ? { autoSwap } : {}),
             ...(clientId !== undefined ? { clientId } : {}),
             ...(mode ? { mode } : {}),
+            ...(resolveAccount
+              ? { resolveAccount: resolved(resolveAccount) }
+              : {}),
           }),
         ] as const)
       : ([] as readonly ReturnType<typeof tempo.charge>[])
@@ -2601,12 +2953,89 @@ function create(options: {
     return undefined
   }
 
-  // The request of each challenge in progress, by the challenge's ID, which `onChallenge` reads:
-  // its signal, and the credential of its charge once the access key creates one.
-  const requests = new Map<
-    string,
-    { credential?: Promise<string> | undefined; signal: AbortSignal }
-  >()
+  /**
+   * Returns `account` for the credential of `options.challenge`, which reads `options.signal` and
+   * the challenge's expiry before each signature and after it. mppx awaits `resolveAccount` and
+   * prepares a charge's transaction, such as with RPC reads, before the signature, so an abort or
+   * the expiry during either signs nothing. The account is the request's own, so another request's
+   * abort refuses no signature.
+   */
+  function signer(
+    account: Account.AccessKeyAccount | Account.RootAccount,
+    options: {
+      challenge: Challenge.Challenge
+      signal?: AbortSignal | undefined
+    },
+  ) {
+    const { challenge, signal } = options
+    const signing = checked(account, {
+      check: () => {
+        signal?.throwIfAborted()
+        if (challenge.expires) Expires.assert(challenge.expires, challenge.id)
+      },
+    })
+    if (signal) signals.set(signing, signal)
+    return signing
+  }
+
+  /**
+   * Returns mppx's `resolveAccount` for the payer's hook. mppx's own hook can return another
+   * account, which would sign outside the access key's checks, so the returned hook returns
+   * `undefined`, and mppx signs with the payer's account. The hook reads a copy of the operation,
+   * so it changes no call that the account signs.
+   */
+  function resolved(
+    hook: mpp.ResolveAccount,
+  ): NonNullable<
+    NonNullable<Parameters<typeof tempo.charge>[0]>['resolveAccount']
+  > {
+    return async (info) => {
+      const signal = signals.get(info.account)
+      const operation = ((): mpp.ResolveAccount.Operation => {
+        const { operation } = info
+        if (operation.kind === 'executeCalls')
+          return {
+            ...operation,
+            ...(operation.calls
+              ? { calls: operation.calls.map((call) => ({ ...call })) }
+              : {}),
+          }
+        // mppx reuses a channel only if the account can sign its vouchers, else it opens a new one,
+        // so the hook reads the authority of a channel that the account reuses only.
+        const authority =
+          (info.account as { accessKeyAddress?: Address.Address })
+            .accessKeyAddress ?? info.account.address
+        if (
+          operation.kind === 'authorizePaymentChannel' &&
+          operation.authority &&
+          !Address.isEqual(operation.authority, authority)
+        )
+          return { kind: operation.kind }
+        return { ...operation }
+      })()
+      // A hook can wait on the user, such as for a confirmation, so an abort rejects at once.
+      await Retry.abortable(
+        (async () =>
+          hook({
+            account: info.account.address,
+            chainId: info.chainId,
+            operation,
+            ...(signal ? { signal } : {}),
+          }))(),
+        { signal },
+      )
+      // Another instance can sign out while the hook runs, so the store read runs again.
+      await verify?.({ signal })
+      return undefined
+    }
+  }
+
+  // The request of each challenge in progress, which `onChallenge` reads, by the challenge's
+  // `createCredential`, which mppx creates for each challenge of each request and passes to both
+  // `onChallengeReceived` and `onChallenge`. The endpoint names the challenge's ID, so
+  // concurrent requests can receive challenges of the same ID, and each reads only its own.
+  // The challenge's entry is removed with `createCredential` once the request settles.
+  const requests = new WeakMap<object, Challenged>()
   const http = MppxTransport.http()
   const mppx = Mppx.create({
     ...(fetch ? { fetch } : {}),
@@ -2660,7 +3089,7 @@ function create(options: {
     ],
     // mppx passes no signal to `onChallenge`, so each request's signal comes from its event.
     onChallenge: async (challenge, { createCredential }) => {
-      const request = requests.get(challenge.id)
+      const request = requests.get(createCredential)
       const paid = await check(challenge, { signal: request?.signal })
       // A subscription's credential is the Tempo Account's own signature, which no access key signs.
       if (
@@ -2670,15 +3099,13 @@ function create(options: {
         challenge.intent !== 'charge'
       )
         return paid
-      // mppx creates a charge's credential without the request's signal, and prepares its
-      // transaction, such as with RPC reads, before the access key signs it, and in `push` mode
-      // sends it. So the access key reads the signal before each signature and after it, and an
-      // abort during the preparation signs and sends nothing. The account is the request's own,
-      // so another request's abort refuses no signature. A retry of the same challenge reuses its
-      // credential, as mppx's own credential does.
-      const { signal } = request
+      // mppx creates a charge's credential without the request's signal, and in `push` mode sends
+      // its transaction, so the request's own account reads the signal and the expiry, as `signer`
+      // describes. A retry of the same challenge reuses its credential, as mppx's own credential
+      // does, and an abort refuses the reuse too.
+      request.signal?.throwIfAborted()
       request.credential ??= createCredential({
-        account: checked(account, { check: () => signal.throwIfAborted() }),
+        account: signer(account, { challenge, signal: request.signal }),
       })
       return request.credential
     },
@@ -2712,9 +3139,13 @@ function create(options: {
     const signal = signalOf(payload.input, payload.init)
     // A selected offer's failure keeps its own error, so the request reads no other chain.
     if (call) call.offers = undefined
-    if (call && signal) {
-      requests.set(payload.challenge.id, { signal })
-      ;(call.challenges ??= []).push(payload.challenge.id)
+    if (call) {
+      // The endpoint chooses the challenge's ID, so only an identical challenge reuses an entry.
+      const key = Challenge.serialize(payload.challenge)
+      const challenges = (call.challenges ??= new Map())
+      const request = challenges.get(key) ?? { signal }
+      challenges.set(key, request)
+      requests.set(payload.createCredential, request)
     }
     if (!keyed || !call) return undefined
     const { intent, request } = payload.challenge
@@ -2805,8 +3236,7 @@ function create(options: {
 
   /**
    * Returns the receipt read of the transaction of a charge's credential, which reads the chain at
-   * most once, so `superseded` and `reverted` share one read. Returns `undefined` for a
-   * credential that names no transaction.
+   * most once. Returns `undefined` for a credential that names no transaction.
    */
   function receiptOf(serialized: string): Inclusion | undefined {
     const signed = transaction(serialized)
@@ -2816,12 +3246,11 @@ function create(options: {
     const receipt: Inclusion = {
       read() {
         pending ??= getTransactionReceipt(client, { hash: signed.hash }).then(
-          (value) => (receipt.settled = { receipt: value }),
-          (error: unknown) => (receipt.settled = { error }),
+          (value) => ({ receipt: value }),
+          (error: unknown) => ({ error }),
         )
         return pending
       },
-      settled: undefined,
     }
     return receipt
   }
@@ -2829,36 +3258,54 @@ function create(options: {
   /**
    * Returns whether the chain refuses the signed transaction of `serialized` for good, since it
    * attaches the key authorization of an access key that another sender registered, such as a
-   * charge of another instance on the same `store`. Records the registration then, so the next
-   * charge attaches no key authorization. Returns `false` after a failed read.
+   * charge of another instance on the same `store`. Only a `KeyAuthorized` log of another
+   * transaction in the last {@link registrationBlocks} blocks proves it. Records the registration
+   * then, so the next charge attaches no key authorization. Returns `false` after a failed read.
    */
-  async function superseded(serialized: string, receipt: Inclusion) {
+  async function superseded(serialized: string) {
     if (!keyed) return false
     const signed = transaction(serialized)
     if (!signed?.keyAuthorization) return false
 
     const client = getClient({ chainId })
     const { accessKeyAddress } = keyed
-    const registered = await Actions.accessKey
-      .getMetadata(client, {
-        accessKey: accessKeyAddress,
-        account: keyed.address,
-      })
-      .then(
-        (metadata) =>
-          !metadata.isRevoked &&
-          Address.isEqual(metadata.address, accessKeyAddress),
-        () => false,
-      )
-    if (!registered) return false
-    // The receipt read follows the registration read, so a transaction of this request that
-    // registered the access key shows its receipt. Once the chain holds the access key, a
-    // transaction that attaches its key authorization never lands.
-    const read = await receipt.read()
-    const included =
-      'receipt' in read ||
-      !(read.error instanceof TransactionReceiptNotFoundError)
-    if (included) return false
+    // The height starts the log read only, so it runs beside the registration read. Viem's cached
+    // height can be below the registration's block, so the read skips the cache.
+    const [registered, latest] = await Promise.all([
+      Actions.accessKey
+        .getMetadata(client, {
+          accessKey: accessKeyAddress,
+          account: keyed.address,
+        })
+        .then(
+          (metadata) =>
+            !metadata.isRevoked &&
+            Address.isEqual(metadata.address, accessKeyAddress),
+          () => false,
+        ),
+      getBlockNumber(client, { cacheTime: 0 }).catch(() => undefined),
+    ])
+    if (!registered || latest === undefined) return false
+    // A missing receipt proves nothing, since the receipt read can reach a node behind the one of
+    // the registration read. A log of the registration names its transaction on any node. Once the
+    // chain holds the access key, a transaction that attaches its key authorization never lands.
+    // The log read names no upper block, so its node reads up to its own latest block, and a lower
+    // height of another node drops no registration.
+    const logs = await getContractEvents(client, {
+      abi: Abis.accountKeychain,
+      address: Addresses.accountKeychain,
+      args: { account: keyed.address, publicKey: accessKeyAddress },
+      eventName: 'KeyAuthorized',
+      fromBlock:
+        latest >= registrationBlocks ? latest - registrationBlocks + 1n : 0n,
+    }).catch(() => undefined)
+    // A node can answer a malformed log, which proves nothing.
+    const other = logs?.some(
+      (log) =>
+        typeof log.transactionHash === 'string' &&
+        log.transactionHash.toLowerCase() !== signed.hash.toLowerCase(),
+    )
+    if (!other) return false
     landed(signed.serialized, () => Promise.resolve(true))
     return true
   }
@@ -2867,8 +3314,7 @@ function create(options: {
    * Returns {@link LimitError} for a charge whose transaction landed and reverted since the limit
    * that remains no longer covers it, such as after a concurrent charge of the same access key
    * spent the limit between the fill and the broadcast. Only a failed response reads the receipt and
-   * the limit, in parallel. A receipt that `superseded` read is not read again, and a successful one
-   * reads no limit. Returns `undefined` for a transaction that succeeded or that the chain
+   * the limit, in parallel. Returns `undefined` for a transaction that succeeded or that the chain
    * holds no receipt of, for another credential, and after a failed read.
    */
   async function reverted(
@@ -2877,7 +3323,6 @@ function create(options: {
   ) {
     // Without signed limits, the access key spends any amount, so a revert is not of a limit.
     if (!keyed || !charge || !limits) return undefined
-    if (receipt.settled && !failed(receipt.settled)) return undefined
     const client = getClient({ chainId })
     const [settled, read] = await Promise.all([
       receipt.read(),
@@ -3017,9 +3462,11 @@ function create(options: {
   }
 
   const created: mpp.Payer = {
-    async fetch(input, init) {
+    async fetch(input, request) {
       // No charge makes a malformed `maxAmount` valid, so the payer refuses it before any request.
       if (maxAmount !== undefined) assertMaxAmount(maxAmount)
+      // The charge sends, and decides whether it can send again, from one read of its `init`.
+      const init = request && membersOf(request)
       const call: Turn = {}
       const tracked = { ...init, [turnOf]: call }
       // A credential that the endpoint did not answer with success can still land, such as a
@@ -3038,11 +3485,6 @@ function create(options: {
             refusal(error)
           )
         })
-        .finally(() => {
-          // The request of each challenge stays until the request settles, since a retry of the
-          // same challenge reuses its credential.
-          for (const id of call.challenges ?? []) requests.delete(id)
-        })
       if (response.ok || !call.sent) {
         call.end?.()
         return response
@@ -3058,12 +3500,14 @@ function create(options: {
         // sends again.
         call.credentials === 1 &&
         resendable(input, init) &&
-        receipt &&
-        (await superseded(call.credential, receipt))
+        (await superseded(call.credential))
       ) {
         // The failed response is not the app's, so its body buffers nothing.
         void response.body?.cancel().catch(() => undefined)
-        return created.fetch(input, { ...init, [resent]: true } as RequestInit)
+        return created.fetch(input, {
+          ...init,
+          [resent]: true,
+        } as RequestInit)
       }
       // A concurrent charge of the access key can spend the limit after this charge's fill, so its
       // transaction lands and reverts, and the endpoint fails. The charge then rejects as one above
@@ -3086,12 +3530,9 @@ function create(options: {
           let credential: string | undefined
           // The charge of the call, which a spent limit's refusal names.
           let current: ReturnType<typeof charged>
-          // mppx creates the credential without the call's signal, so the access key reads it before
-          // each signature, and an abort during the charge's preparation signs and sends nothing.
+          // mppx creates the credential without the call's signal, so the call's own account reads
+          // it and the expiry, as `signer` describes.
           const signal = options?.signal
-          const signer = signal
-            ? checked(account, { check: () => signal.throwIfAborted() })
-            : undefined
           // mppx replaces the `callTool` of the client that it wraps, so it wraps a copy of the
           // method, and the app's client stays unchanged.
           const paid = McpClient.wrap(
@@ -3103,14 +3544,16 @@ function create(options: {
                   parameters: Parameters<typeof method.createCredential>[0],
                 ) => {
                   signal?.throwIfAborted()
-                  return (credential = await method.createCredential(
-                    signer
-                      ? {
-                          ...parameters,
-                          context: { ...parameters.context, account: signer },
-                        }
-                      : parameters,
-                  ))
+                  return (credential = await method.createCredential({
+                    ...parameters,
+                    context: {
+                      ...parameters.context,
+                      account: signer(account, {
+                        challenge: parameters.challenge,
+                        signal,
+                      }),
+                    },
+                  }))
                 },
               })),
               // A tool offers only charges, which the payer's order takes as for `fetch`, so an empty
@@ -3156,6 +3599,7 @@ function create(options: {
           `The session excludes payer chain ${chainId}. Include chain ${chainId} in allowedChainIds.`,
         )
       const deposit = maxDepositOf(parameters, { fallback: maxDeposit })
+      const resolver = parameters.resolveAccount ?? resolveAccount
       const order: NonNullable<
         Mppx.create.Config<
           readonly [ReturnType<typeof tempo.session>]
@@ -3229,6 +3673,8 @@ function create(options: {
         account,
         allowedChainIds: [chainId],
         getClient,
+        // The wrapped hook replaces the raw hook of `parameters`, so no hook selects another signer.
+        resolveAccount: resolver ? resolved(resolver) : undefined,
       })
       return Object.create(manager, {
         fetch: {
@@ -3275,8 +3721,6 @@ function create(options: {
 type Inclusion = {
   /** Reads the receipt, once. A later call returns the same read. */
   read: () => Promise<Inclusion.Settled>
-  /** The settled read. Absent before the read settles. */
-  settled: Inclusion.Settled | undefined
 }
 
 declare namespace Inclusion {
@@ -3329,6 +3773,117 @@ function copyable(input: RequestInfo | URL, init?: { body?: unknown }) {
   if (init?.body !== undefined && init.body !== null)
     return Api.resendable(init.body as RequestInit['body'])
   return !(input instanceof Request && input.body instanceof ReadableStream)
+}
+
+/**
+ * The members of a `RequestInit` that `Request` or the runtime's `fetch` reads, also where a proxy
+ * lists none of them. A read of one that throws rejects the request, as `fetch` does, so a
+ * `dispatcher` that throws never sends through the default one. They read in the order of the
+ * dictionary that `Request` reads, as a getter can answer from a member read before it.
+ */
+const requestMembers = [
+  'body',
+  'cache',
+  'credentials',
+  'dispatcher',
+  'duplex',
+  'headers',
+  'integrity',
+  'keepalive',
+  'method',
+  'mode',
+  'priority',
+  'redirect',
+  'referrer',
+  'referrerPolicy',
+  'signal',
+  'window',
+] as const
+
+/**
+ * Returns the members of `init` for a copy of it. A spread drops inherited and non-enumerable
+ * members, such as the `method` and `body` of the request, or a refusal of a payment method in
+ * `Accept-Payment`. The copy reads each member that `Request` reads once, as `fetch` does, so a
+ * getter that answers differently on each read gives the copy one value. It also takes each other
+ * member that a spread takes, and each other data member of `init` and its prototypes, such as the
+ * `cf` option of the runtime's `fetch`. It calls no inherited getter outside
+ * them, since `fetch` reads none, and a getter of a `Request` subclass can throw.
+ */
+function membersOf(init: RequestInit | undefined): RequestInit {
+  const members: Record<PropertyKey, unknown> = {}
+  if (!init) return members
+
+  const read = new Set<PropertyKey>()
+  // The members that read `undefined`, which the copy keeps only where `init` holds them.
+  const absent = new Set<PropertyKey>()
+  // A key such as `__proto__` is a member of the copy, not its prototype.
+  const define = (key: PropertyKey, value: unknown) =>
+    Object.defineProperty(members, key, {
+      configurable: true,
+      enumerable: true,
+      value,
+      writable: true,
+    })
+  const copy = (key: PropertyKey, value: unknown) => {
+    read.add(key)
+    if (value === undefined) absent.add(key)
+    else define(key, value)
+  }
+  for (const key of requestMembers)
+    // A getter reads with `init` as its receiver, as `Request` reads it.
+    copy(key, (init as Record<PropertyKey, unknown>)[key])
+  // A proxy can give a cycle of prototypes, so the walk visits each object once.
+  const visited = new Set<object>()
+  for (
+    let object: object | null = init;
+    object && object !== Object.prototype && !visited.has(object);
+    object = prototypeOf(object)
+  ) {
+    visited.add(object)
+    for (const key of Reflect.ownKeys(object)) {
+      if (key === 'constructor') continue
+      const own = object === init
+      if (read.has(key)) {
+        // An own member of `init` that reads `undefined` stays in the copy, as a spread keeps it,
+        // so it shadows a member of `Object.prototype`, such as a `dispatcher` that `Request`
+        // would read there.
+        if (
+          own &&
+          absent.has(key) &&
+          Reflect.getOwnPropertyDescriptor(object, key)?.enumerable
+        )
+          define(key, undefined)
+        continue
+      }
+      const descriptor = Reflect.getOwnPropertyDescriptor(object, key)
+      // A spread reads each own enumerable member of `init`, a getter too.
+      if (own && descriptor?.enumerable) {
+        const value = (init as Record<PropertyKey, unknown>)[key]
+        copy(key, value)
+        if (value === undefined) define(key, undefined)
+      }
+      // A nearer accessor shadows a data member of a farther prototype.
+      else if (!descriptor || !('value' in descriptor)) read.add(key)
+      // A data member reads through `init`, so a proxy can answer it as `fetch` would read it. The
+      // copy skips one that throws, since `fetch` reads no inherited member outside `Request`'s.
+      else {
+        read.add(key)
+        try {
+          copy(key, (init as Record<PropertyKey, unknown>)[key])
+        } catch {}
+      }
+    }
+  }
+  return members
+}
+
+/** Returns the prototype of `object`, or `null` when a proxy refuses to give it. */
+function prototypeOf(object: object): object | null {
+  try {
+    return Object.getPrototypeOf(object)
+  } catch {
+    return null
+  }
 }
 
 /**

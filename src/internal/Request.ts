@@ -81,6 +81,7 @@ export async function authorizeUrl(
         }
       : {}),
     redirectUri,
+    ...(options.responseMode ? { responseMode: options.responseMode } : {}),
     silent: options.prompt === 'none',
     // `Bytes.random` needs only `crypto.getRandomValues`, which React Native polyfills.
     state: Base64.fromBytes(Bytes.random(16), base64url),
@@ -288,9 +289,9 @@ export function request(
  * expiry of 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
  * `invalid_field` for a negative limit, `invalid_period` for a period, as a number or a duration,
  * that is not a whole number of seconds from 0 to `Number.MAX_SAFE_INTEGER`, `duplicate_limit` for
- * two limits on one token, `duplicate_scope` for two scopes of one call on a target, and
+ * two limits on one token, `duplicate_scope` for two scopes of one call on a target,
  * `invalid_recipients` for the zero address or a repeated address in `spenders` or a scope's
- * `recipients`. A dialog calls it before its popup opens, so a refused request opens no window.
+ * `recipients`, and `scope_without_limit` for a scope on a listed token that the limits leave out. A dialog calls it before its popup opens, so a refused request opens no window.
  */
 export function permissions(
   auth: Pick<Config, 'chainId'>,
@@ -447,6 +448,30 @@ export function permissions(
       field: `accessKey.scopes.${repeated.index}.selector`,
       message: `Duplicate scope for ${repeated.scope.selector ?? 'any call'} on ${repeated.scope.address}. Name each call on a target once.`,
       reason: 'duplicate_scope',
+      status: 0,
+    })
+  // Tempo ID refuses a scope on a token that it lists when the limits leave the token out, since
+  // the call moves that token. A page's sign-in shows the refusal only in a popup after a click, and
+  // its callback holds no `reason`, so it is refused before any request.
+  const isListed = resolved.limits
+    ? Permissions.listed({ chainId: resolved.chainId })
+    : undefined
+  const unlimited = isListed
+    ? scopes.findIndex(
+        (scope) =>
+          Address.validate(scope.address, { strict: false }) &&
+          !resolved.limits!.some((limit) =>
+            Address.isEqual(limit.token, scope.address),
+          ) &&
+          isListed(scope.address),
+      )
+    : -1
+  if (unlimited !== -1)
+    throw new RequestError({
+      code: 'invalid_authorization_details',
+      field: `accessKey.scopes.${unlimited}.address`,
+      message: `Scope on ${scopes[unlimited]!.address} has no limit. Add a limit for it, or remove the scope.`,
+      reason: 'scope_without_limit',
       status: 0,
     })
   // Tempo ID refuses the zero address or a repeated address among the recipients of a scope, which

@@ -73,6 +73,32 @@ declare namespace run {
 }
 
 describe('Store.durableObject', () => {
+  test('behavior: keeps a value that a write sets while the alarm runs', async () => {
+    const { result } = await run([
+      "await store.setItem('key', 'old', { expiresAt: Date.now() - 1 })",
+      "await Promise.all([store.alarm(), store.setItem('key', 'new', { expiresAt: Date.now() + 60_000 })])",
+      "return Response.json({ value: (await store.getItem('key')) ?? null })",
+    ])
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "value": "new",
+      }
+    `)
+  })
+
+  test('behavior: keeps a value without an expiry that a write sets while the alarm runs', async () => {
+    const { result } = await run([
+      "await store.setItem('key', 'old', { expiresAt: Date.now() - 1 })",
+      "await Promise.all([store.alarm(), store.setItem('key', 'new')])",
+      "return Response.json({ value: (await store.getItem('key')) ?? null })",
+    ])
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "value": "new",
+      }
+    `)
+  })
+
   test('behavior: restores a session in a Worker without `WeakRef`', async () => {
     const { result } = await run(
       [
