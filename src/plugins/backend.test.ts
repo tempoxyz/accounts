@@ -5,7 +5,9 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
+import * as Esbuild from 'esbuild'
 import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
+import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Address, Base64, Secp256k1 } from 'ox'
@@ -36,6 +38,32 @@ describe('backend', () => {
     expect(await store.getItem(`tempo-id:session:${id}`)).toMatchInlineSnapshot(
       `undefined`,
     )
+  })
+
+  test('rejects a session grant with invalid_target and status 0, before any request, for an instance with resource', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      clientSecret: 'secret',
+      plugins: [backend({ store: Store.memory() })],
+      resource: 'https://api.example.com',
+      url: 'http://127.0.0.1:9',
+    })
+
+    // Nothing listens at the URL, so a request would reject with a network error instead.
+    const error = await accounts.backend
+      .exchange({ grant: 'grant' })
+      .then(() => undefined)
+      .catch((error: Accounts.RequestError) => error)
+
+    expect({
+      reason: error?.reason,
+      status: error?.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "reason": "invalid_target",
+        "status": 0,
+      }
+    `)
   })
 
   test('returns a session whose access key holds', async () => {
@@ -89,7 +117,7 @@ describe('backend', () => {
     const account = TempoAccount.deserialize({
       address: signedIn.accessKey!.account,
       keys: [],
-      owner: 'secp256k1',
+      owner: 'webAuthn',
       realm: { id: 'default', name: 'Tempo' },
     })
 
@@ -228,6 +256,696 @@ describe('backend', () => {
       first.id,
       second.id,
     ])
+  })
+
+  test('removes an ended session from the index of its sid, and the index with its last session', async () => {
+    const store = Store.memory()
+    const accounts = instance({ store })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const first = await accounts.backend.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+    const second = await accounts.backend.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+
+    await accounts.backend.end({ id: first.id, revoke: false })
+    const index = (await store.getItem('tempo-id:sid:sid_1')) as {
+      entries: { id: string }[]
+    }
+    await accounts.backend.end({ id: second.id, revoke: false })
+    const removed = await store.getItem('tempo-id:sid:sid_1')
+
+    expect({
+      index: index.entries.map((entry) => entry.id === second.id),
+      removed,
+    }).toMatchInlineSnapshot(`
+      {
+        "index": [
+          true,
+        ],
+        "removed": undefined,
+      }
+    `)
+  })
+
+  test('keeps an ended session in the index of its sid when its deletion fails, so a logout token still finds it', async () => {
+    // The database refuses to delete a session while the refusal is on, and writes the index of its `sid`.
+    const database = new PGlite()
+    await database.exec(
+      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) then raise exception 'refused'; end if; return old; end $$; create trigger refuse before delete on tempo_id_store for each row when (old.key like 'tempo-id:session:%') execute function refuse();",
+    )
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const sessions = BackendSessions.create(
+      Accounts.from({ clientId: 'https://app.example.com' }),
+      { store },
+    )
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const { id } = await sessions.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+    await sessions.link({ id, sid: 'sid_1' })
+
+    await database.exec('update refusal set on_ = true')
+    const failed = await sessions.end({ id, revoke: false }).then(
+      () => false,
+      () => true,
+    )
+    await database.exec('update refusal set on_ = false')
+    // A logout token closes the index of its `sid` after every update in progress, and ends each session it names.
+    const entries = await sessions.close({ sid: 'sid_1' })
+    for (const entry of entries)
+      await sessions.end({ id: entry.id, revoke: false, sid: 'sid_1' })
+
+    expect({
+      ended: await sessions.get({ id }),
+      failed,
+      found: entries.map((entry) => entry.id).includes(id),
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": undefined,
+        "failed": true,
+        "found": true,
+      }
+    `)
+  })
+
+  test('resolves an end whose write of the index fails after the session is gone, and a logout token still finds its entry', async () => {
+    // The database refuses every write of the index of a `sid` while the refusal is on.
+    const database = new PGlite()
+    await database.exec(
+      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) and (case when tg_op = 'DELETE' then old.key else new.key end) like 'tempo-id:sid:%' then raise exception 'refused'; end if; if tg_op = 'DELETE' then return old; end if; return new; end $$; create trigger refuse before insert or update or delete on tempo_id_store for each row execute function refuse();",
+    )
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const sessions = BackendSessions.create(
+      Accounts.from({ clientId: 'https://app.example.com' }),
+      { store },
+    )
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const { id } = await sessions.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+    await sessions.link({ id, sid: 'sid_1' })
+
+    await database.exec('update refusal set on_ = true')
+    const failed = await sessions.end({ id, revoke: false }).then(
+      () => false,
+      () => true,
+    )
+    await database.exec('update refusal set on_ = false')
+    const entries = await sessions.close({ sid: 'sid_1' })
+
+    expect({
+      ended: await sessions.get({ id }),
+      failed,
+      found: entries.map((entry) => entry.id).includes(id),
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": undefined,
+        "failed": false,
+        "found": true,
+      }
+    `)
+  })
+
+  test.each(['lock', 'update'] as const)(
+    'keeps the entry of a session that another instance saves and links under the ID of an ended session of its sid, with tokens of the same second, on a store with %s',
+    async (kind) => {
+      const base =
+        kind === 'lock'
+          ? Store.memory()
+          : await (async () => {
+              const database = new PGlite()
+              await database.exec(
+                'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
+              )
+              return Store.postgres({
+                query: (text, values) => database.query(text, [...values]),
+              })
+            })()
+      const config = Accounts.from({ clientId: 'https://app.example.com' })
+      const other = BackendSessions.create(config, { store: base })
+      const part = (value: unknown) =>
+        Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+      const idToken = [
+        part({ alg: 'RS256' }),
+        part({ sid: 'sid_1' }),
+        'signature',
+      ].join('.')
+      // Both sessions hold tokens that Tempo ID issued in the same second.
+      const accessToken = [
+        part({ alg: 'RS256' }),
+        part({ iat: Math.floor(Date.now() / 1000) }),
+        'signature',
+      ].join('.')
+      const id = 'session_1'
+      const replaced: Promise<unknown>[] = []
+      // Another instance on the store saves and links a session under the ID once the end deletes the
+      // ended one, before the end writes the index.
+      const store = Store.from({
+        ...base,
+        async removeItem(key) {
+          await base.removeItem(key)
+          if (key !== `tempo-id:session:${id}` || replaced.length > 0) return
+          const replacement = {
+            ...session({ expiry: 60 }),
+            accessToken,
+            idToken,
+          }
+          replaced.push(
+            other.save({ id, session: replacement }).then(() =>
+              other.link({
+                expiresAt: BackendSessions.expiresAt(replacement),
+                id,
+                issuedAt: BackendSessions.issuedAt(accessToken),
+                sid: 'sid_1',
+              }),
+            ),
+          )
+          await replaced[0]
+        },
+      })
+      const sessions = BackendSessions.create(config, { store })
+      await sessions.save({
+        id,
+        session: { ...session({ expiry: 60 }), accessToken, idToken },
+      })
+      await sessions.link({
+        id,
+        issuedAt: BackendSessions.issuedAt(accessToken),
+        sid: 'sid_1',
+      })
+
+      await sessions.end({ id, revoke: false })
+      const entries = await sessions.close({ sid: 'sid_1' })
+
+      expect({
+        found: entries.map((entry) => entry.id).includes(id),
+        kept: (await sessions.get({ id }))?.id === id,
+        replaced: replaced.length,
+      }).toMatchInlineSnapshot(`
+      {
+        "found": true,
+        "kept": true,
+        "replaced": 1,
+      }
+    `)
+    },
+  )
+
+  test.each(['lock', 'update'] as const)(
+    'keeps the replacement entry in the index without a gap, so a logout token right after the end still finds it, on a store with %s',
+    async (kind) => {
+      const base =
+        kind === 'lock'
+          ? Store.memory()
+          : await (async () => {
+              const database = new PGlite()
+              onTestFinished(() => database.close())
+              await database.exec(
+                'create table tempo_id_store (key text primary key, value text not null, expires_at bigint)',
+              )
+              return Store.postgres({
+                query: (text, values) => database.query(text, [...values]),
+              })
+            })()
+      const config = Accounts.from({ clientId: 'https://app.example.com' })
+      const other = BackendSessions.create(config, { store: base })
+      const third = BackendSessions.create(config, { store: base })
+      const part = (value: unknown) =>
+        Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+      const idToken = [
+        part({ alg: 'RS256' }),
+        part({ sid: 'sid_1' }),
+        'signature',
+      ].join('.')
+      // Both sessions hold tokens that Tempo ID issued in the same second.
+      const accessToken = [
+        part({ alg: 'RS256' }),
+        part({ iat: Math.floor(Date.now() / 1000) }),
+        'signature',
+      ].join('.')
+      const id = 'session_1'
+      const closes: (readonly BackendSessions.Entry[])[] = []
+      let replaced = false
+      // Another instance saves and links a session under the ID once the end deletes the ended one.
+      // A third instance closes the index at a logout token right after the end's index write.
+      const store = Store.from({
+        ...base,
+        async removeItem(key) {
+          await base.removeItem(key)
+          if (key !== `tempo-id:session:${id}` || replaced) return
+          replaced = true
+          const replacement = {
+            ...session({ expiry: 60 }),
+            accessToken,
+            idToken,
+          }
+          await other.save({ id, session: replacement })
+          await other.link({
+            expiresAt: BackendSessions.expiresAt(replacement),
+            id,
+            issuedAt: BackendSessions.issuedAt(accessToken),
+            sid: 'sid_1',
+          })
+        },
+        ...(base.update
+          ? {
+              async update(key, fn) {
+                const result = await base.update!(key, fn)
+                if (
+                  key === 'tempo-id:sid:sid_1' &&
+                  replaced &&
+                  closes.length === 0
+                )
+                  closes.push(await third.close({ sid: 'sid_1' }))
+                return result
+              },
+            }
+          : {
+              async lock(key, fn) {
+                const result = await base.lock!(key, fn)
+                if (
+                  key === 'tempo-id:sid:sid_1' &&
+                  replaced &&
+                  closes.length === 0
+                )
+                  closes.push(await third.close({ sid: 'sid_1' }))
+                return result
+              },
+            }),
+      })
+      const sessions = BackendSessions.create(config, { store })
+      await sessions.save({
+        id,
+        session: { ...session({ expiry: 60 }), accessToken, idToken },
+      })
+      await sessions.link({
+        id,
+        issuedAt: BackendSessions.issuedAt(accessToken),
+        sid: 'sid_1',
+      })
+
+      await sessions.end({ id, revoke: false })
+      if (closes.length === 0) closes.push(await third.close({ sid: 'sid_1' }))
+      for (const entry of closes[0]!)
+        await third.end({ id: entry.id, revoke: false, sid: 'sid_1' })
+
+      expect({
+        ended: await sessions.get({ id }),
+        found: closes[0]?.some((entry) => entry.id === id),
+      }).toMatchInlineSnapshot(`
+        {
+          "ended": undefined,
+          "found": true,
+        }
+      `)
+    },
+  )
+
+  test('keeps a same-ID replacement in the sid index when the end fails to write the index, so a later logout token still ends it', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) and (case when tg_op = 'DELETE' then old.key else new.key end) like 'tempo-id:sid:%' then raise exception 'refused'; end if; if tg_op = 'DELETE' then return old; end if; return new; end $$; create trigger refuse before insert or update or delete on tempo_id_store for each row execute function refuse();",
+    )
+    const base = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const config = Accounts.from({ clientId: 'https://app.example.com' })
+    const other = BackendSessions.create(config, { store: base })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const accessToken = [
+      part({ alg: 'RS256' }),
+      part({ iat: Math.floor(Date.now() / 1000) }),
+      'signature',
+    ].join('.')
+    const id = 'session_1'
+    let replaced = false
+    // Another instance saves and links a replacement once the end deletes the ended session, and
+    // the database then refuses the end's index write.
+    const store = Store.from({
+      ...base,
+      async removeItem(key) {
+        await base.removeItem(key)
+        if (key !== `tempo-id:session:${id}` || replaced) return
+        replaced = true
+        const replacement = {
+          ...session({ expiry: 60 }),
+          accessToken,
+          idToken,
+        }
+        await other.save({ id, session: replacement })
+        await other.link({
+          expiresAt: BackendSessions.expiresAt(replacement),
+          id,
+          issuedAt: BackendSessions.issuedAt(accessToken),
+          sid: 'sid_1',
+        })
+        await database.exec('update refusal set on_ = true')
+      },
+    })
+    const sessions = BackendSessions.create(config, { store })
+    await sessions.save({
+      id,
+      session: { ...session({ expiry: 60 }), accessToken, idToken },
+    })
+    await sessions.link({
+      id,
+      issuedAt: BackendSessions.issuedAt(accessToken),
+      sid: 'sid_1',
+    })
+
+    await sessions.end({ id, revoke: false })
+    await database.exec('update refusal set on_ = false')
+    const entries = await other.close({ sid: 'sid_1' })
+    for (const entry of entries)
+      await other.end({ id: entry.id, revoke: false, sid: 'sid_1' })
+
+    expect({
+      ended: await sessions.get({ id }),
+      found: entries.some((entry) => entry.id === id),
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": undefined,
+        "found": true,
+      }
+    `)
+  })
+
+  test('keeps a different-sid session written under the same ID on a lock-only store when logout closes the old sid during the end', async () => {
+    const base = Store.memory()
+    const config = Accounts.from({ clientId: 'https://app.example.com' })
+    const other = BackendSessions.create(config, { store: base })
+    const third = BackendSessions.create(config, { store: base })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken1 = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const idToken2 = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_2' }),
+      'signature',
+    ].join('.')
+    const accessToken = [
+      part({ alg: 'RS256' }),
+      part({ iat: Math.floor(Date.now() / 1000) }),
+      'signature',
+    ].join('.')
+    const otherAccessToken = [
+      part({ alg: 'RS256' }),
+      part({ iat: Math.floor(Date.now() / 1000) }),
+      'other',
+    ].join('.')
+    const id = 'session_1'
+    let interleaved = false
+    let sessionRemovals = 0
+    // After the end deletes the ended session, logout closes `sid_1`, a second instance saves a
+    // `sid_1` session, and a third instance overwrites the ID with a `sid_2` session before the
+    // end updates the index.
+    const store = Store.from({
+      ...base,
+      async removeItem(key) {
+        if (key === `tempo-id:session:${id}`) sessionRemovals += 1
+        await base.removeItem(key)
+        if (key !== `tempo-id:session:${id}` || interleaved) return
+        interleaved = true
+        await third.close({ sid: 'sid_1' })
+        await other.save({
+          id,
+          session: {
+            ...session({ expiry: 60 }),
+            accessToken,
+            idToken: idToken1,
+          },
+        })
+        await other.link({
+          id,
+          issuedAt: BackendSessions.issuedAt(accessToken),
+          sid: 'sid_1',
+        })
+        await other.save({
+          id,
+          session: {
+            ...session({ expiry: 60 }),
+            accessToken: otherAccessToken,
+            idToken: idToken2,
+          },
+        })
+      },
+    })
+    const sessions = BackendSessions.create(config, { store })
+    await sessions.save({
+      id,
+      session: { ...session({ expiry: 60 }), accessToken, idToken: idToken1 },
+    })
+    await sessions.link({
+      id,
+      issuedAt: BackendSessions.issuedAt(accessToken),
+      sid: 'sid_1',
+    })
+
+    await sessions.end({ id, revoke: false })
+    const kept = await sessions.get({ id })
+
+    expect({
+      interleaved,
+      kept:
+        !!kept &&
+        kept.method === 'tempo-id' &&
+        kept.sid === 'sid_2' &&
+        kept.accessToken === otherAccessToken,
+      sessionRemovals,
+    }).toMatchInlineSnapshot(`
+      {
+        "interleaved": true,
+        "kept": true,
+        "sessionRemovals": 1,
+      }
+    `)
+  })
+
+  test('keeps an untagged replacement entry that an earlier release writes under the ID after the end deletes the ended session', async () => {
+    const base = Store.memory()
+    const config = Accounts.from({ clientId: 'https://app.example.com' })
+    const other = BackendSessions.create(config, { store: base })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const accessToken = [
+      part({ alg: 'RS256' }),
+      part({ iat: Math.floor(Date.now() / 1000) }),
+      'signature',
+    ].join('.')
+    const id = 'session_1'
+    let replaced = false
+    const store = Store.from({
+      ...base,
+      async removeItem(key) {
+        await base.removeItem(key)
+        if (key !== `tempo-id:session:${id}` || replaced) return
+        replaced = true
+        const replacement = {
+          ...session({ expiry: 60 }),
+          accessToken,
+          idToken,
+        }
+        await other.save({ id, session: replacement })
+        // An earlier release writes no `tag` on its entry.
+        await base.setItem('tempo-id:sid:sid_1', {
+          entries: [
+            {
+              expiresAt: BackendSessions.expiresAt(replacement),
+              id,
+              issuedAt: BackendSessions.issuedAt(accessToken),
+            },
+          ],
+        })
+      },
+    })
+    const sessions = BackendSessions.create(config, { store })
+    await sessions.save({
+      id,
+      session: { ...session({ expiry: 60 }), accessToken, idToken },
+    })
+    await sessions.link({
+      id,
+      issuedAt: BackendSessions.issuedAt(accessToken),
+      sid: 'sid_1',
+    })
+
+    await sessions.end({ id, revoke: false })
+    const entries = await sessions.close({ sid: 'sid_1' })
+
+    expect({
+      found: entries.some((entry) => entry.id === id),
+      kept: (await sessions.get({ id }))?.id === id,
+    }).toMatchInlineSnapshot(`
+      {
+        "found": true,
+        "kept": true,
+      }
+    `)
+  })
+
+  test('writes no index at an end on a store without lock or update, so a link of another instance at the same time stays, and the entry stays for a logout token', async () => {
+    const memory = Store.memory()
+    const writes: string[] = []
+    const store = Store.from({
+      getItem: (key) => memory.getItem(key),
+      removeItem: (key) => {
+        if (key.startsWith('tempo-id:sid:')) writes.push(`removeItem ${key}`)
+        return memory.removeItem(key)
+      },
+      setItem: (key, value, options) => {
+        if (key.startsWith('tempo-id:sid:')) writes.push(`setItem ${key}`)
+        return memory.setItem(key, value, options)
+      },
+    })
+    const accounts = instance({ store })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+    writes.length = 0
+
+    await accounts.backend.end({ id, revoke: false })
+    const index = (await memory.getItem('tempo-id:sid:sid_1')) as {
+      entries: { id: string }[]
+    }
+
+    expect({
+      ended: await accounts.backend.get({ id }),
+      entries: index.entries.map((entry) => entry.id === id),
+      writes,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": undefined,
+        "entries": [
+          true,
+        ],
+        "writes": [],
+      }
+    `)
+  })
+
+  test("returns the disconnection's remaining access keys when the write of the index fails after the session is gone", async () => {
+    const requests: string[] = []
+    const server = Http.createServer((request, response) => {
+      requests.push(`${request.method} ${request.url}`)
+      response.writeHead(200, { 'content-type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          remaining: [
+            {
+              address: '0x0000000000000000000000000000000000000002',
+              reason: 'webauthn_required',
+            },
+          ],
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    // The database refuses each write of the index of a `sid` while the refusal is on.
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    await database.exec(
+      "create table tempo_id_store (key text primary key, value text not null, expires_at bigint); create table refusal (on_ boolean not null); insert into refusal values (false); create function refuse() returns trigger language plpgsql as $$ begin if (select on_ from refusal) and (case when tg_op = 'DELETE' then old.key else new.key end) like 'tempo-id:sid:%' then raise exception 'refused'; end if; if tg_op = 'DELETE' then return old; end if; return new; end $$; create trigger refuse before insert or update or delete on tempo_id_store for each row execute function refuse();",
+    )
+    const store = Store.postgres({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store })],
+      url: `http://127.0.0.1:${port}`,
+    })
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const idToken = [
+      part({ alg: 'RS256' }),
+      part({ sid: 'sid_1' }),
+      'signature',
+    ].join('.')
+    const { id } = await accounts.backend.save({
+      session: { ...session({ expiry: 60 }), idToken },
+    })
+    await database.exec('update refusal set on_ = true')
+
+    const report = await accounts.backend.disconnect({ id })
+    const index = (await store.getItem('tempo-id:sid:sid_1')) as {
+      entries: { id: string }[]
+    }
+
+    expect({
+      ended: await accounts.backend.get({ id }),
+      entries: index.entries.map((entry) => entry.id === id),
+      report,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "ended": undefined,
+        "entries": [
+          true,
+        ],
+        "report": {
+          "remaining": [
+            {
+              "address": "0x0000000000000000000000000000000000000002",
+              "reason": "webauthn_required",
+            },
+          ],
+        },
+        "requests": [
+          "POST /v1/connection/disconnect",
+        ],
+      }
+    `)
   })
 
   test('ends a session with sid only while the session names that sid, so a session that replaced it under its ID stays', async () => {
@@ -464,7 +1182,9 @@ describe('backend', () => {
       entries: { expiresAt?: number; id: string }[]
     }
 
-    expect(index.entries).toEqual([
+    expect(
+      index.entries.map(({ expiresAt, id }) => ({ expiresAt, id })),
+    ).toEqual([
       { expiresAt: later, id: 'first' },
       { expiresAt: undefined, id: 'lasting' },
     ])
@@ -788,6 +1508,64 @@ describe('backend', () => {
     )
   })
 
+  test('drops the access token at a redirect to another origin in a runtime whose fetch keeps it', async () => {
+    const requests: string[] = []
+    const record = (request: Http.IncomingMessage) =>
+      requests.push(
+        `${request.method} ${request.url} authorization=${request.headers.authorization ?? '-'}`,
+      )
+    // Two ports of one host are two origins.
+    const other = await listen((request, response) => {
+      record(request)
+      response.end('other')
+    })
+    const api = await listen((request, response) => {
+      record(request)
+      response.writeHead(302, { location: `${other}/other` })
+      response.end()
+    })
+    // Workers before the compatibility date 2025-09-01 keep `Authorization` at another origin.
+    const miniflare = await worker([
+      "import * as Accounts from '../Accounts.ts'",
+      "import * as Store from '../Store.ts'",
+      "import { backend } from './backend.ts'",
+      'export default {',
+      '  async fetch(request) {',
+      '    const accounts = Accounts.create({',
+      "      clientId: 'https://app.example.com',",
+      '      plugins: [backend({ store: Store.memory() })],',
+      "      url: 'http://127.0.0.1:9',",
+      '    })',
+      '    const { session, url } = await request.json()',
+      '    const { id } = await accounts.backend.save({ session })',
+      '    const response = await accounts.backend.fetch({ id, url })',
+      '    return new Response(`${response.status} ${await response.text()}`)',
+      '  },',
+      '}',
+    ])
+
+    const response = await miniflare.dispatchFetch('http://localhost/', {
+      body: JSON.stringify({
+        session: session({ expiry: 3600 }),
+        url: `${api}/me`,
+      }),
+      method: 'POST',
+    })
+
+    expect({
+      requests,
+      response: await response.text(),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "GET /me authorization=Bearer access-token",
+          "GET /other authorization=-",
+        ],
+        "response": "200 other",
+      }
+    `)
+  }, 30_000)
+
   test('rejects with invalid_dpop_proof, and sends no request, for a session whose tokens another DPoP key binds', async () => {
     const accounts = Accounts.create({
       clientId: 'https://app.example.com',
@@ -1035,6 +1813,83 @@ describe('backend', () => {
         "message": "Invalid URL: the URL is malformed. Pass a valid absolute URL.",
       }
     `)
+  })
+
+  test('returns the refusal, and does not resend, when backend.fetch sees another resource audience on retry', async () => {
+    const jwt = (aud: readonly string[], jti: string) =>
+      [
+        { alg: 'RS256', typ: 'at+jwt' },
+        { aud, jti, sub: 'user_1' },
+      ]
+        .map((part) =>
+          Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+        )
+        .concat('signature')
+        .join('.')
+    const tokenA = jwt(['https://mcp-a.example/mcp'], 'a-1')
+    const tokenB = jwt(['https://mcp-b.example/mcp'], 'b-1')
+    const store = Store.memory()
+    const sent: string[] = []
+    let id = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      sent.push(String(request.headers.authorization ?? ''))
+      // Overwrite the session ID with a token for another resource while the first request runs.
+      accounts.backend
+        .save({
+          id,
+          session: {
+            ...session({ expiry: 3600, refreshToken: 'refresh-b' }),
+            accessToken: tokenB,
+          },
+        })
+        .then(() => {
+          response.writeHead(401, {
+            'content-type': 'application/json',
+            'www-authenticate': 'Bearer error="invalid_token"',
+          })
+          response.end('{"error":"invalid_token"}')
+        })
+        .catch(() => {
+          response.writeHead(500).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store })],
+      url: origin,
+    })
+    ;({ id } = await accounts.backend.save({
+      session: {
+        ...session({ expiry: 3600, refreshToken: 'refresh-a' }),
+        accessToken: tokenA,
+      },
+    }))
+
+    try {
+      const response = await accounts.backend.fetch({
+        id,
+        init: { body: '{}', method: 'POST' },
+        url: `${origin}/mcp`,
+      })
+
+      expect({
+        requests: sent.length,
+        sentTokenB: sent.some((line) => line.includes(tokenB)),
+        status: response?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "requests": 1,
+          "sentTokenB": false,
+          "status": 401,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 
   test('rejects fetch at the abort while it reads the JSON body of a 401 without a challenge', async () => {
@@ -1387,6 +2242,94 @@ describe('backend', () => {
     expect(new URL(url).searchParams.get('guest')).toMatchInlineSnapshot(`null`)
   })
 
+  test('complete redeems the callback of a sealed start through `sealed` once, also on another instance of the store, with no pending entry', async () => {
+    const store = Store.memory()
+    // Two instances share the store, as replicas or a restarted object do.
+    const [first, second] = [0, 1].map(() =>
+      Accounts.create({
+        clientId: 'https://app.example.com',
+        plugins: [
+          backend({ secret: 'a-secret-of-at-least-32-characters!', store }),
+        ],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id, sealed, url } = await first!.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    // The browser sends the callback twice, such as at a reload, with the same cookie.
+    const errors = []
+    for (const accounts of [first!, second!])
+      errors.push(
+        await accounts.backend
+          .complete({
+            id,
+            sealed,
+            url: `https://app.example.com/callback?code=1&state=${state}`,
+          })
+          .then(
+            () => undefined,
+            (error: Accounts.RequestError) => [error.name, error.code],
+          ),
+      )
+
+    expect({
+      errors,
+      stored: await store.getItem(`tempo-id:pending:${id}`),
+    }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          [
+            "Accounts.RequestError",
+            "server_error",
+          ],
+          [
+            "Accounts.PendingNotFoundError",
+            undefined,
+          ],
+        ],
+        "stored": undefined,
+      }
+    `)
+  })
+
+  test('complete redeems no sealed start of another app with the same secret, and sends no request', async () => {
+    const secret = 'a-secret-of-at-least-32-characters!'
+    const [first, second] = [
+      'https://a.example.com',
+      'https://b.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ secret, store: Store.memory() })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id, sealed, url } = await first!.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://a.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    const error = await second!.backend
+      .complete({
+        id,
+        sealed,
+        url: `https://a.example.com/callback?code=1&state=${state}`,
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.PendingNotFoundError"`)
+  })
+
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -1452,6 +2395,68 @@ describe('backend', () => {
     `)
   })
 
+  test("complete redeems no callback of another app's redirect in a shared store, sends no request, and keeps the redirect for its own instance", async () => {
+    const store = Store.memory()
+    const requests: string[] = []
+    const [own, other] = ['https://a.example.com', 'https://b.example.com'].map(
+      (clientId) =>
+        Accounts.create({
+          clientId,
+          fetch: (input, init) => {
+            requests.push(`${clientId} ${new URL(String(input)).pathname}`)
+            return globalThis.fetch(input, init)
+          },
+          plugins: [backend({ store })],
+          url: 'http://127.0.0.1:9',
+        }),
+    )
+    const { id, url } = await own!.backend.start({
+      accessKey: false,
+      par: false,
+      redirectUri: 'https://a.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+
+    const errors = []
+    for (const query of [
+      `error=access_denied&state=${state}`,
+      `code=1&state=${state}`,
+    ])
+      errors.push(
+        await other!.backend
+          .complete({ id, url: `https://b.example.com/callback?${query}` })
+          .then(
+            () => undefined,
+            (error: Error) => error.name,
+          ),
+      )
+    const kept = (await store.getItem(`tempo-id:pending:${id}`)) !== undefined
+    // Nothing listens at the URL, so the redemption of its own instance rejects without a response.
+    const ownError = await own!.backend
+      .complete({
+        id,
+        url: `https://a.example.com/callback?code=1&state=${state}`,
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error.name,
+      )
+
+    expect({ errors, kept, ownError, requests }).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "Accounts.PendingNotFoundError",
+          "Accounts.PendingNotFoundError",
+        ],
+        "kept": true,
+        "ownError": "Accounts.RequestError",
+        "requests": [
+          "https://a.example.com /oauth2/token",
+        ],
+      }
+    `)
+  })
+
   test('complete redeems the code of a redirect in progress that names no Tempo ID issuer', async () => {
     const store = Store.memory()
     const requests: string[] = []
@@ -1490,6 +2495,130 @@ describe('backend', () => {
         "requests": [
           "/oauth2/token",
         ],
+      }
+    `)
+  })
+
+  test('get reads no session that an instance of another client ID stored in a shared store, and keeps it', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ store })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const { id } = await own!.backend.save({
+      session: session({ expiry: 60 }),
+    })
+    const request = (origin: string) =>
+      new Request(`${origin}/me`, {
+        headers: { cookie: `__Host-tempo-id.sid=${id}` },
+      })
+
+    const read = await other!.session.get(request('https://other.example.com'))
+    const kept = await own!.session.get(request('https://app.example.com'))
+
+    expect({
+      kept: kept?.method === 'tempo-id' && kept.user.id,
+      read,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "user_1",
+        "read": undefined,
+      }
+    `)
+  })
+
+  test("get sends no refresh of a session that another Tempo ID deployment's instance stored in a shared store, and keeps it", async () => {
+    const store = Store.memory()
+    const requests: string[] = []
+    const own = instance({ store })
+    const other = Accounts.create({
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        requests.push(new URL(String(input)).origin)
+        return globalThis.fetch(input, init)
+      },
+      plugins: [backend({ store })],
+      url: 'http://127.0.0.2:9',
+    })
+    // The access token expires within the refresh margin, so a read refreshes it.
+    const { id } = await own.backend.save({
+      session: session({
+        expiresAt: Date.now() + 10_000,
+        expiry: 60,
+        refreshToken: 'refresh-token',
+      }),
+    })
+
+    const read = await other.backend.get({ id })
+    const kept = (await store.getItem(`tempo-id:session:${id}`)) as
+      | { refreshToken?: string | undefined }
+      | undefined
+
+    expect({
+      kept: kept?.refreshToken,
+      read,
+      requests,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "refresh-token",
+        "read": undefined,
+        "requests": [],
+      }
+    `)
+  })
+
+  test('get reads a session of an earlier release only at the client ID of its access token, also with a `clientId` that the app added', async () => {
+    const store = Store.memory()
+    const [own, other] = [
+      'https://app.example.com',
+      'https://other.example.com',
+    ].map((clientId) =>
+      Accounts.create({
+        clientId,
+        plugins: [backend({ store })],
+        url: 'http://127.0.0.1:9',
+      }),
+    )
+    const part = (value: unknown) =>
+      Base64.fromString(JSON.stringify(value), { pad: false, url: true })
+    const { id } = await own!.backend.save({
+      session: {
+        ...session({ expiry: 60 }),
+        accessToken: [
+          part({ alg: 'RS256', typ: 'at+jwt' }),
+          part({ client_id: 'https://app.example.com', sub: 'user_1' }),
+          'signature',
+        ].join('.'),
+      },
+    })
+    // An earlier release records no owner beside the session, and keeps each property that the app
+    // added to it, such as its own `clientId`.
+    const { owner: _, ...earlier } = (await store.getItem(
+      `tempo-id:session:${id}`,
+    )) as Record<string, unknown>
+    await store.setItem(`tempo-id:session:${id}`, {
+      ...earlier,
+      clientId: 'tenant_1',
+    })
+
+    const [read, kept] = await Promise.all([
+      other!.backend.get({ id }),
+      own!.backend.get({ id }),
+    ])
+
+    expect({
+      kept: kept?.method === 'tempo-id' && kept.user.id,
+      read,
+    }).toMatchInlineSnapshot(`
+      {
+        "kept": "user_1",
+        "read": undefined,
       }
     `)
   })
@@ -1559,6 +2688,61 @@ describe('backend', () => {
         "field": "url",
         "name": "Accounts.RequestError",
         "quoted": false,
+      }
+    `)
+  })
+
+  test('refuses a relative callback URL and a non-session ID before calling sessions.complete', async () => {
+    const calls: string[] = []
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          sessions: (app) => {
+            const real = BackendSessions.create(Accounts.from(app), {
+              shared: true,
+              store,
+            })
+            return {
+              ...real,
+              complete: (options) => {
+                calls.push(options.id)
+                return real.complete(options)
+              },
+            }
+          },
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const badUrl = await accounts.backend
+      .complete({ id: 'unknown-session', url: '/callback?code=1&state=s' })
+      .catch((error: Accounts.RequestError) => ({
+        code: error.code,
+        field: error.field,
+        name: error.name,
+        status: error.status,
+      }))
+    const badId = await accounts.backend
+      .complete({
+        id: 'bad id',
+        url: 'https://app.example.com/callback?code=1&state=s',
+      })
+      .catch((error: Error) => error.name)
+
+    expect({ badId, badUrl, calls }).toMatchInlineSnapshot(`
+      {
+        "badId": "Accounts.PendingNotFoundError",
+        "badUrl": {
+          "code": "invalid_request",
+          "field": "url",
+          "name": "Accounts.RequestError",
+          "status": 400,
+        },
+        "calls": [],
       }
     `)
   })
@@ -1639,6 +2823,48 @@ describe('backend', () => {
     expect(search.get('prompt')).toMatchInlineSnapshot(`"login"`)
   })
 
+  test('requests no default access key with prompt=none, and rejects an explicit one before it stores a pending sign-in', async () => {
+    const store = Store.memory()
+    const accounts = instance({ store })
+
+    const { url } = await accounts.backend.start({
+      par: false,
+      prompt: 'none',
+      redirectUri,
+    })
+    const error = await accounts.backend
+      .start({
+        accessKey: { expiry: 3600 },
+        id: 'session_1',
+        par: false,
+        prompt: 'none',
+        redirectUri,
+      })
+      .then(
+        (started) => started.url,
+        (error: unknown) => error,
+      )
+
+    expect([...new URL(url).searchParams.keys()]).toMatchInlineSnapshot(`
+      [
+        "client_id",
+        "code_challenge",
+        "code_challenge_method",
+        "prompt",
+        "redirect_uri",
+        "response_type",
+        "scope",
+        "state",
+      ]
+    `)
+    expect(error).toMatchInlineSnapshot(
+      `[Error: Invalid \`accessKey\`: \`prompt: "none"\` shows no approval page, so it requests no access key. Remove \`accessKey\`, or remove \`prompt\`.]`,
+    )
+    expect(
+      await store.getItem('tempo-id:pending:session_1'),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('throws RedirectUriRequiredError from start without a redirect URI outside a page, and stores no pending sign-in', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -1657,6 +2883,132 @@ describe('backend', () => {
     expect(
       await store.getItem('tempo-id:pending:session_1'),
     ).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('disconnect throws Accounts.RequestError with status 0 without a response and keeps the session', async () => {
+    const store = Store.memory()
+    const accounts = instance({ store })
+    const { id } = await accounts.backend.save({
+      session: session({ expiry: 3600 }),
+    })
+
+    const error = await accounts.backend
+      .disconnect({ id })
+      .catch((caught: unknown) =>
+        caught instanceof Accounts.RequestError
+          ? {
+              caused: caught.cause instanceof Error,
+              code: caught.code,
+              name: caught.name,
+              status: caught.status,
+            }
+          : { name: (caught as Error).name },
+      )
+    const kept = await accounts.backend.get({ id })
+
+    expect({ error, kept: kept !== undefined }).toMatchInlineSnapshot(`
+      {
+        "error": {
+          "caused": true,
+          "code": "server_error",
+          "name": "Accounts.RequestError",
+          "status": 0,
+        },
+        "kept": true,
+      }
+    `)
+  })
+
+  test('disconnect reads Authorization case-insensitively to keep a newer session', async () => {
+    const token = (iat: number) =>
+      [
+        'e30',
+        Base64.fromString(JSON.stringify({ iat }), { pad: false, url: true }),
+        'sig',
+      ].join('.')
+    const olderToken = token(1_800_000_000)
+    const newerToken = token(1_800_000_010)
+    const store = Store.memory()
+    let id = ''
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      // Replace the session under the same ID with newer tokens while disconnect is in flight.
+      accounts.backend
+        .save({
+          id,
+          session: {
+            ...session({ expiry: 3600 }),
+            accessToken: newerToken,
+          },
+        })
+        .then(() => {
+          response.writeHead(200, { 'content-type': 'application/json' })
+          response.end(JSON.stringify({ remaining: [] }))
+        })
+        .catch(() => {
+          response.writeHead(500).end()
+        })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    onTestFinished(
+      () => new Promise<void>((resolve) => server.close(() => resolve())),
+    )
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          sessions: (app) => {
+            const real = BackendSessions.create(Accounts.from(app), {
+              shared: true,
+              store,
+            })
+            return {
+              complete: (options) => real.complete(options),
+              end: (options) => real.end(options),
+              get: (options) => real.get(options),
+              async headers(options) {
+                const headers = await real.headers(options)
+                if (!headers) return undefined
+                const { authorization, ...rest } = headers
+                return authorization
+                  ? { ...rest, Authorization: authorization }
+                  : rest
+              },
+              issue: (options) => real.issue(options),
+              save: (options) => real.save(options),
+              start: (options) => real.start(options),
+              take: (options) => real.take(options),
+            }
+          },
+        }),
+      ],
+      url,
+    })
+    ;({ id } = await accounts.backend.save({
+      session: {
+        ...session({ expiry: 3600 }),
+        accessToken: olderToken,
+      },
+    }))
+
+    const result = await accounts.backend.disconnect({ id })
+    const kept = await accounts.backend.get({ id })
+
+    expect({
+      keptNewer:
+        !!kept && 'accessToken' in kept && kept.accessToken === newerToken,
+      result,
+    }).toMatchInlineSnapshot(`
+      {
+        "keptNewer": true,
+        "result": {
+          "remaining": [],
+        },
+      }
+    `)
   })
 })
 
@@ -1711,6 +3063,74 @@ describe('session.get', () => {
           0,
         ],
       ]
+    `)
+  })
+
+  test('consumes a matching sealed refusal so a resubmitted seal with a code sends no token request', async () => {
+    let fetches = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      clientSecret: 'secret',
+      fetch(...args) {
+        fetches += 1
+        return globalThis.fetch(...args)
+      },
+      plugins: [
+        backend({
+          secret: 'a-secret-of-at-least-32-characters!',
+          store: Store.memory(),
+        }),
+      ],
+      redirectUri: 'https://app.example.com/callback',
+      url: 'http://127.0.0.1:9',
+    })
+
+    const started = await accounts.backend.start({
+      accessKey: false,
+      par: false,
+      prompt: 'none',
+    })
+    const state = new URL(started.url).searchParams.get('state')!
+
+    const mismatched = await accounts.backend
+      .complete({
+        id: started.id,
+        sealed: started.sealed,
+        url: 'https://app.example.com/callback?code=1&state=wrong',
+      })
+      .catch((error: unknown) => error)
+    const refused = await accounts.backend
+      .complete({
+        id: started.id,
+        sealed: started.sealed,
+        url: `https://app.example.com/callback?error=login_required&state=${state}`,
+      })
+      .catch((error: unknown) => error)
+    const replayed = await accounts.backend
+      .complete({
+        id: started.id,
+        sealed: started.sealed,
+        url: `https://app.example.com/callback?code=1&state=${state}`,
+      })
+      .catch((error: unknown) => error)
+
+    expect({
+      fetches,
+      mismatched:
+        mismatched instanceof Accounts.RequestError
+          ? `${mismatched.code} ${mismatched.field}`
+          : mismatched,
+      refused:
+        refused instanceof Accounts.RequestError ? refused.code : refused,
+      replayed: replayed instanceof Accounts.PendingNotFoundError,
+    }).toMatchInlineSnapshot(`
+      {
+        "fetches": 0,
+        "mismatched": "invalid_request state",
+        "refused": "login_required",
+        "replayed": true,
+      }
     `)
   })
 })
@@ -1772,4 +3192,45 @@ function session(options: {
     ...(options.refreshToken ? { refreshToken: options.refreshToken } : {}),
     user: { email: 'user@example.com', id: 'user_1' },
   })
+}
+
+/** Starts a server on a free port of `127.0.0.1` until the test ends, and returns its origin. */
+async function listen(handler: Http.RequestListener) {
+  const server = Http.createServer(handler)
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  onTestFinished(
+    () => new Promise<void>((resolve) => server.close(() => resolve())),
+  )
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+}
+
+/**
+ * Runs the module of `lines` in Workers at the compatibility date 2025-01-01 until the test ends.
+ * Imports resolve from this folder.
+ */
+async function worker(lines: readonly string[]) {
+  const output = await Esbuild.build({
+    bundle: true,
+    conditions: ['workerd', 'worker', 'browser'],
+    external: ['cloudflare:workers'],
+    format: 'esm',
+    logLevel: 'silent',
+    platform: 'browser',
+    stdin: {
+      contents: lines.join('\n'),
+      loader: 'ts',
+      resolveDir: import.meta.dirname,
+    },
+    write: false,
+  })
+  const miniflare = new Miniflare(
+    convertV4MiniflareOptions({
+      compatibilityDate: '2025-01-01',
+      compatibilityFlags: ['nodejs_compat'],
+      modules: true,
+      script: output.outputFiles[0]!.text,
+    }),
+  )
+  onTestFinished(() => miniflare.dispose())
+  return miniflare
 }

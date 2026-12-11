@@ -8,8 +8,10 @@
  * @module
  */
 import { Address, Value } from 'ox'
+import { TokenId } from 'ox/tempo'
 import { decodeFunctionData, formatUnits, type Hex, type Transport } from 'viem'
 import { Abis, ExecutionError } from 'viem/tempo'
+import { type ActorRefFrom, assign, createActor, setup, waitFor } from 'xstate'
 import * as FeeAllowance from '../FeeAllowance.js'
 
 /** What a failure needs before its transaction can send again. */
@@ -57,8 +59,43 @@ export type Spend = {
   token: Address.Address
 }
 
+/**
+ * Ends a hold of {@link resends}, such as that of a send after a fix. A second call changes
+ * nothing. Passing unconfirmed transaction hashes records their pending spend until confirmed.
+ */
+export type Release = (pending?: readonly Hex[]) => void
+
+/**
+ * The hold returned by a retry fix: either the release callback alone, or an object that also
+ * binds the next send to a specific account (such as the access key that the fix granted).
+ */
+export type Held =
+  | Release
+  | {
+      /** The bound account that the next send uses, such as the access key that a fix granted. */
+      account?: unknown
+      /** Ends the hold once the next send settles. */
+      release: Release
+    }
+
+/** An unconfirmed async send recorded on an access key until its transaction receipt lands. */
+export type PendingSpend = {
+  /** The spend amount in base units, when known. Absent for an opaque call. */
+  amount?: bigint | undefined
+  /** When the unconfirmed send was recorded, in milliseconds. */
+  at: number
+  /** The transaction hash returned by `eth_sendRawTransaction`. */
+  hash: Hex
+  /** The token address of the spend, when known. */
+  token?: Address.Address | undefined
+}
+
 /** The transactions that one transport of a retry sent, which the calls of its clients read. */
 type Sent = {
+  /** Returns the total count of async transactions whose hash the node returned. */
+  asyncCount: () => number
+  /** Returns the async transaction hashes returned since `index`. */
+  asyncSince: (index: number) => readonly Hex[]
   /** The transactions that wait for the node's answer. */
   pending: ReadonlySet<Promise<unknown>>
   /** Returns the count of the transactions that the node took, or may have taken. */
@@ -87,6 +124,9 @@ const takes = new Set(['eth_sendRawTransaction', 'eth_sendRawTransactionSync'])
 
 /** The kind of each recognized error name. */
 const kinds = {
+  // The chain's clock passed the expiry of an access key that the transaction authorizes, such as
+  // on a device whose clock runs behind, so the device reads the access key as live.
+  ExpiryInPast: 'accessKey',
   InsufficientBalance: 'balance',
   InsufficientFeeTokenBalance: 'balance',
   KeyAlreadyRevoked: 'accessKey',
@@ -163,6 +203,9 @@ export function create(): create.ReturnType {
     // The count of the transactions that the node took, or may have taken, through the transport. A
     // wrapped call reads it at its start and at its failure, so it retries only without a change.
     let taken = 0
+    // Async transaction hashes returned by `eth_sendRawTransaction` before block inclusion.
+    const asyncHashes: Hex[] = []
+    let asyncBase = 0
     // The transactions that the transport sent, and that wait for the node's answer.
     const pending = new Set<Promise<unknown>>()
 
@@ -176,7 +219,20 @@ export function create(): create.ReturnType {
         const [args] = request
         try {
           const result = await instance.request(...request)
-          if (takes.has(args.method)) taken++
+          if (takes.has(args.method)) {
+            taken++
+            if (
+              args.method === 'eth_sendRawTransaction' &&
+              typeof result === 'string' &&
+              /^0x[0-9a-f]{64}$/i.test(result)
+            ) {
+              asyncHashes.push(result as Hex)
+              if (asyncHashes.length > 128) {
+                asyncHashes.shift()
+                asyncBase++
+              }
+            }
+          }
           return result
         } catch (error) {
           const refusal =
@@ -203,7 +259,12 @@ export function create(): create.ReturnType {
         },
       } as ReturnType<Transport>
     }
-    transports.set(wrapped, { pending, taken: () => taken })
+    transports.set(wrapped, {
+      asyncCount: () => asyncBase + asyncHashes.length,
+      asyncSince: (index) => asyncHashes.slice(Math.max(0, index - asyncBase)),
+      pending,
+      taken: () => taken,
+    })
     return wrapped
   }
 
@@ -227,11 +288,22 @@ export function create(): create.ReturnType {
       let state: unknown
       // The count of taken transactions that the latest send started with.
       let started = sent?.taken()
+      // The count of async transaction hashes that the latest send started with.
+      let startedAsync = sent?.asyncCount() ?? 0
       return attempt(
-        () => {
+        (account) => {
           state = snapshot()
           started = sent?.taken()
-          const result: unknown = Reflect.apply(fn, self, args)
+          startedAsync = sent?.asyncCount() ?? 0
+          const nextArgs =
+            account === undefined
+              ? args
+              : args.length === 0
+                ? [{ account }]
+                : args[0] && typeof args[0] === 'object'
+                  ? [{ ...(args[0] as object), account }, ...args.slice(1)]
+                  : args
+          const result: unknown = Reflect.apply(fn, self, nextArgs)
           if (!(result instanceof Promise)) return result
           return result.catch(async (error: unknown) => {
             // An action can send its transactions at once, so a failure of one can arrive before
@@ -248,6 +320,12 @@ export function create(): create.ReturnType {
             sent && sent.taken() === started ? classify(error) : undefined,
           enabled,
           fix: (failure, error) => fix(failure, error, args[0], state),
+          // Only the hashes that the call returned are its own: other calls of the client send
+          // through the same transport at the same time.
+          pending: (result) =>
+            sent
+              ?.asyncSince(startedAsync)
+              .filter((hash) => returned(result, hash)),
           signal,
           surface,
         },
@@ -360,16 +438,17 @@ export declare namespace wrap {
      */
     follows?: ((account: unknown) => boolean) | undefined
     /**
-     * Shows the screen that resolves `failure`, and resolves once the transaction can send again.
-     * Rejects when the user closes it. `parameters` is the call's first argument, such as a
-     * transfer's `amount` and `token`, and `state` is what `snapshot` returned when the call started.
+     * Shows the screen that resolves `failure`, and resolves once the transaction can send again,
+     * with the end of its hold of the send, as {@link attempt} reads it. Rejects when the user
+     * closes it. `parameters` is the call's first argument, such as a transfer's `amount` and
+     * `token`, and `state` is what `snapshot` returned when the call started.
      */
     fix: (
       failure: Failure,
       error: unknown,
       parameters: unknown,
       state: unknown,
-    ) => Promise<void>
+    ) => Promise<Held | undefined | void>
     /** Rejects a call that waits for a fix with the signal's reason, before it sends again. */
     signal: AbortSignal | undefined
     /** The members of the target that are its settings, not its actions. */
@@ -392,7 +471,8 @@ export declare namespace wrap {
 /**
  * Calls `send`, and after a rejection with a failure of an enabled kind, runs `options.fix`, then
  * calls `send` again. Each kind retries once, so a second failure of the kind rejects. A result that
- * is no promise returns as it is.
+ * is no promise returns as it is. The fix can resolve with the end of its hold of the next send,
+ * which runs once that send settles, before a fix of its own failure, or at once if it never sends.
  *
  * @example
  * ```ts
@@ -400,25 +480,63 @@ export declare namespace wrap {
  * ```
  */
 export function attempt<value>(
-  send: () => value,
+  send: (account?: unknown) => value,
   options: attempt.Options,
 ): value {
-  const { classify, enabled, fix, signal, surface } = options
+  const { classify, enabled, fix, pending, signal, surface } = options
 
-  /** Calls `send`, and retries after a failure of a kind outside `tried`. */
-  function call(tried: ReadonlySet<Kind>): unknown {
-    const result = send()
+  function endOf(held: Held | undefined | void): Release | undefined {
+    return typeof held === 'function' ? held : held?.release
+  }
+
+  /**
+   * Calls `send`, and retries after a failure of a kind outside `tried`. `release` ends the hold of
+   * the fix that let `send` run again, once its send settles.
+   */
+  function call(tried: ReadonlySet<Kind>, held?: Held | void): unknown {
+    const release = endOf(held)
+    const account = typeof held === 'function' ? undefined : held?.account
+    let result: unknown
+    try {
+      result = send(account)
+    } finally {
+      if (!(result instanceof Promise)) release?.()
+    }
     if (!(result instanceof Promise)) return result
-    return result.catch(async (error: unknown) => {
-      const failure = classify(error)
-      if (!failure || tried.has(failure.kind) || !enabled(failure.kind))
-        throw surface ? surface(error) : error
-      // A fix that another call started serves this one too, so this call's signal ends its own
-      // wait, and stops its own send.
-      await abortable(fix(failure, error), { signal })
-      if (signal?.aborted) throw aborted(signal)
-      return call(new Set([...tried, failure.kind]))
-    })
+    return result
+      .then(
+        (value) => {
+          release?.(pending?.(value))
+          return value
+        },
+        (error: unknown) => {
+          release?.()
+          throw error
+        },
+      )
+      .catch(async (error: unknown) => {
+        const failure = classify(error)
+        if (!failure || tried.has(failure.kind) || !enabled(failure.kind))
+          throw surface ? surface(error) : error
+        // A fix that another call started serves this one too, so this call's signal ends its own
+        // wait, and stops its own send. A fix that resolves after the abort holds a send that never
+        // follows, so its hold ends.
+        const fixing = fix(failure, error)
+        const nextHeld = await abortable(fixing, { signal }).catch(
+          (reason: unknown) => {
+            void fixing.then(
+              (late) => endOf(late)?.(),
+              () => undefined,
+            )
+            throw reason
+          },
+        )
+        if (signal?.aborted) {
+          endOf(nextHeld)?.()
+          throw aborted(signal)
+        }
+        return call(new Set([...tried, failure.kind]), nextHeld)
+      })
   }
 
   return call(new Set()) as value
@@ -431,10 +549,15 @@ export declare namespace attempt {
     /** Returns whether a failure of `kind` retries. */
     enabled: (kind: Kind) => boolean
     /**
-     * Shows the screen that resolves `failure`, and resolves once `send` can run again. Rejects when
-     * the user closes it.
+     * Shows the screen that resolves `failure`, and resolves once `send` can run again, with the end
+     * of its hold of that send. Absent, the fix holds nothing. Rejects when the user closes it.
      */
-    fix: (failure: Failure, error: unknown) => Promise<void>
+    fix: (failure: Failure, error: unknown) => Promise<Held | undefined | void>
+    /**
+     * Returns the unconfirmed async transaction hashes that the latest attempt sent and resolved
+     * with, as `result`, if any.
+     */
+    pending?: ((result: unknown) => readonly Hex[] | undefined) | undefined
     /** Rejects a call that waits for a fix with the signal's reason, before it sends again. */
     signal: AbortSignal | undefined
     /**
@@ -551,6 +674,37 @@ type Call = {
 }
 
 /**
+ * Returns whether the limit of `token` pays the network fee of a call besides its spend: whether
+ * `options.feeToken` is `token`, or, without a fee token, what `options.pays` reads, such as
+ * whether `token` is a `USD` stablecoin. A call with a fee token reads nothing.
+ *
+ * @example
+ * ```ts
+ * const charged = await Retry.charges(token, {
+ *   feeToken: undefined,
+ *   pays: () => Promise.resolve(true),
+ * }) // true
+ * ```
+ */
+export async function charges(
+  token: Address.Address,
+  options: charges.Options,
+): Promise<boolean> {
+  const { feeToken, pays } = options
+  if (feeToken) return Address.isEqual(feeToken, token)
+  return await pays()
+}
+
+export declare namespace charges {
+  type Options = {
+    /** The token that pays the call's fees, such as its `feeToken`. Absent without one. */
+    feeToken: Address.Address | undefined
+    /** Reads whether `token` pays network fees, for a call without a fee token. */
+    pays: () => Promise<boolean>
+  }
+}
+
+/**
  * Returns the limits of `authorization` whose spending counts toward the refusal of
  * `options.refused`. Each transaction spends part of a limit that pays only network fees, so such a
  * limit counts for no refusal that names a spend. It counts for a refusal of the fee payment, and
@@ -624,6 +778,181 @@ export declare namespace within {
 }
 
 /**
+ * Returns the amount that a new access key's limit adds to the old limit of the token of `spend`,
+ * which a spending limit refused. A new access key holds no spend, so only the whole limit decides.
+ * A spend above the whole limit leaves the old limit for the fee, so with `band` the raise adds the part
+ * of the fee allowance that the old limit lacks.
+ *
+ * | `within`    | `band`  | Returns                            |
+ * | ----------- | ------- | ---------------------------------- |
+ * | `false`     | `false` | `spend`                            |
+ * | `false`     | `true`  | `spend` and the allowance beyond `limits` |
+ * | `true`      | `true`  | {@link fees} of the token of `spend` |
+ * | `true`      | `false` | `undefined`                        |
+ * | `undefined` | any     | `undefined`                        |
+ *
+ * @example
+ * ```ts
+ * const raise = Retry.raise({ amount: 2_000_000n, token }, { band: false, within: false })
+ * // { amount: 2000000n, token }
+ * ```
+ */
+export function raise(spend: Spend, options: raise.Options): Spend | undefined {
+  const { band, limits, within } = options
+  if (within === false) {
+    const entry = limits?.find((limit) =>
+      Address.isEqual(limit.token, spend.token),
+    )
+    const rest = entry && band ? fees - BigInt(entry.limit) : 0n
+    return rest > 0n
+      ? { amount: spend.amount + rest, token: spend.token }
+      : spend
+  }
+  if (within === true && band) return { amount: fees, token: spend.token }
+  return undefined
+}
+
+export declare namespace raise {
+  type Options = {
+    /**
+     * Whether the fee allowance takes the spend above the whole limit, whose token pays the fee. A
+     * sponsor or another token can pay the fee instead.
+     */
+    band: boolean
+    /** The whole limits of the access key that the spending limit refused. */
+    limits?:
+      | readonly { limit: bigint | `0x${string}`; token: `0x${string}` }[]
+      | undefined
+    /** Whether the whole limit holds the spend, as {@link within} returns it. */
+    within: boolean | undefined
+  }
+}
+
+/**
+ * Returns the address of the fee token that the transaction request of `parameters` picks:
+ * `parameters.feeToken`, else `parameters.chain?.feeToken` when `parameters.chain` is passed
+ * (which overrides the client's chain in Viem), else `options.fallback`. Returns `undefined` when
+ * the resolved value names no token.
+ *
+ * @example
+ * ```ts
+ * const token = Retry.feeToken(parameters, { fallback })
+ * ```
+ */
+export function feeToken(
+  parameters: unknown,
+  options: feeToken.Options = {},
+): `0x${string}` | undefined {
+  const request =
+    parameters && typeof parameters === 'object'
+      ? (parameters as {
+          chain?: { feeToken?: unknown } | null | undefined
+          feeToken?: unknown
+        })
+      : undefined
+  const chainToken =
+    request?.chain !== undefined ? request.chain?.feeToken : options.fallback
+  // Viem's chain hook (`if (!request.feeToken && request.chain?.feeToken)`) replaces a falsy
+  // `feeToken` such as `0n` with a truthy chain fee token before filling or signing.
+  const token = request?.feeToken || chainToken || request?.feeToken
+  if (typeof token === 'bigint') return TokenId.toAddress(token)
+  if (typeof token === 'string' && Address.validate(token)) return token
+  return undefined
+}
+
+export declare namespace feeToken {
+  type Options = {
+    /** The fee token of the client, plugin options, or default chain. */
+    fallback?: unknown
+  }
+}
+
+/**
+ * Returns `limits` with the limit of `options.token` that the access key has left. The chain's
+ * remaining limit counts the spend of earlier sends, the reset of a periodic limit, and an update
+ * of the limit. Without `options.remaining`, such as for an access key that the chain does not
+ * hold yet, returns `limits` as they are.
+ *
+ * @example
+ * ```ts
+ * const limits = Retry.rest([{ limit: 3_000_000n, token }], { remaining: 1_000_000n, token })
+ * // [{ limit: 1000000n, token }]
+ * ```
+ */
+export function rest<const limit extends rest.Limit>(
+  limits: readonly limit[] | undefined,
+  options: rest.Options,
+): readonly (limit | rest.Limit)[] | undefined {
+  const { remaining, token } = options
+  if (remaining === undefined) return limits
+  return limits?.map((entry) =>
+    Address.isEqual(entry.token, token)
+      ? { ...entry, limit: remaining }
+      : entry,
+  )
+}
+
+export declare namespace rest {
+  type Limit = { limit: bigint | `0x${string}`; token: `0x${string}` }
+
+  type Options = {
+    /**
+     * The limit of `token` that the chain holds for the access key, in base units. Absent for an
+     * access key that the chain does not hold.
+     */
+    remaining: bigint | undefined
+    /** The token's address. */
+    token: Address.Address
+  }
+}
+
+/**
+ * Returns whether a relay or another fee payer sponsors the transaction of `parameters`, so the
+ * sender's access key limit pays no network fee. A `feePayer` equal to `options.account` is the
+ * sender itself and is not externally sponsored.
+ *
+ * @example
+ * ```ts
+ * const free = Retry.sponsored(parameters, {
+ *   account: '0x0000000000000000000000000000000000000001',
+ *   relayed: false,
+ * })
+ * ```
+ */
+export function sponsored(
+  parameters: unknown,
+  options: sponsored.Options,
+): boolean {
+  if (options.relayed) return true
+  if (!parameters || typeof parameters !== 'object') return false
+  const { feePayer, feePayerSignature } = parameters as {
+    feePayer?: unknown
+    feePayerSignature?: unknown
+  }
+  if (feePayer === true || feePayerSignature !== undefined) return true
+  const address =
+    typeof feePayer === 'string'
+      ? feePayer
+      : feePayer && typeof feePayer === 'object' && 'address' in feePayer
+        ? feePayer.address
+        : undefined
+  return (
+    typeof address === 'string' &&
+    Address.validate(address) &&
+    !Address.isEqual(address, options.account)
+  )
+}
+
+export declare namespace sponsored {
+  type Options = {
+    /** The sender account's address. */
+    account: `0x${string}`
+    /** Whether the plugin's relay route sponsors the call's transactions. */
+    relayed: boolean
+  }
+}
+
+/**
  * Returns what a retry does with the headless renewal of an expired access key, and whether the retry
  * revokes the renewal's refresh token. A sign-in or a sign-out that replaced the chain's access key
  * during the renewal supersedes it, and the renewal's own change ends its tokens. Another retry's
@@ -686,6 +1015,335 @@ export declare namespace renewal {
     action: 'abort' | 'commit' | 'fallback' | 'supersede'
     /** Whether the retry revokes the renewal's refresh token itself. */
     revoke: boolean
+  }
+}
+
+/**
+ * Creates the record of the sends that a retry lets each access key send again, by the access key's
+ * address: each holds from the check that lets it send until the send settles. The checks of one
+ * access key run one at a time, so a check reads the chain after the sends of the checks before it.
+ *
+ * @example
+ * ```ts
+ * const resends = Retry.resends()
+ * const release = await resends.check(keyId, async () => {
+ *   await resends.settled(keyId, { timeout: 30_000 })
+ *   return resends.hold(keyId)
+ * })
+ * ```
+ */
+/** How long an unconfirmed async spend stays tracked before expiring, in milliseconds. */
+const pendingLimit = 5 * 60_000
+
+/** Per-access-key resend coordinator machine: manages holds, queued checks, and pending async spends. */
+const resendMachine = setup({
+  actions: {
+    cancelCheck: assign(({ context, event }) => {
+      if (event.type !== 'check.cancel') return {}
+      return { queue: context.queue.filter((entry) => entry !== event.id) }
+    }),
+    clearPending: assign(({ context, event }) => {
+      if (event.type !== 'pending.clear') return {}
+      const cleared = new Set(event.hashes.map((hash) => hash.toLowerCase()))
+      return {
+        pending: context.pending.filter(
+          (entry) => !cleared.has(entry.hash.toLowerCase()),
+        ),
+      }
+    }),
+    endHold: assign(({ context, event }) => {
+      if (event.type !== 'hold.end') return {}
+      const held = context.holds.find((entry) => entry.id === event.id)
+      if (!held) return {}
+      const holds = context.holds.filter((entry) => entry.id !== event.id)
+      if (!event.hashes?.length) return { holds }
+      const live = context.pending.filter(
+        (entry) => event.at - entry.at < pendingLimit,
+      )
+      const seen = new Set(live.map((entry) => entry.hash.toLowerCase()))
+      const added: PendingSpend[] = []
+      for (const hash of event.hashes) {
+        if (seen.has(hash.toLowerCase())) continue
+        seen.add(hash.toLowerCase())
+        added.push({
+          ...(held.spend
+            ? { amount: held.spend.amount, token: held.spend.token }
+            : {}),
+          at: event.at,
+          hash,
+        })
+      }
+      return {
+        holds,
+        pending: [...live, ...added].slice(-32),
+      }
+    }),
+    enqueueCheck: assign(({ context, event }) => {
+      if (event.type !== 'check.enqueue') return {}
+      if (context.active === undefined) return { active: event.id }
+      return { queue: [...context.queue, event.id] }
+    }),
+    finishCheck: assign(({ context, event }) => {
+      if (event.type !== 'check.finish' || context.active !== event.id)
+        return {}
+      const [next, ...rest] = context.queue
+      return { active: next, queue: rest }
+    }),
+    startHold: assign(({ context, event }) => {
+      if (event.type !== 'hold.start') return {}
+      return {
+        holds: [...context.holds, { id: event.id, spend: event.spend }],
+      }
+    }),
+  },
+  guards: {
+    becomesIdleAfterCancel: ({ context, event }) =>
+      event.type === 'check.cancel' &&
+      context.holds.length === 0 &&
+      context.active === undefined &&
+      context.queue.every((entry) => entry === event.id),
+    becomesIdleAfterFinish: ({ context, event }) =>
+      event.type === 'check.finish' &&
+      context.active === event.id &&
+      context.holds.length === 0 &&
+      context.queue.length === 0,
+    becomesIdleAfterHoldEnd: ({ context, event }) =>
+      event.type === 'hold.end' &&
+      context.active === undefined &&
+      context.queue.length === 0 &&
+      context.holds.every((entry) => entry.id === event.id),
+  },
+  types: {
+    context: {} as {
+      active: string | undefined
+      holds: readonly { id: string; spend?: Spend | undefined }[]
+      pending: readonly PendingSpend[]
+      queue: readonly string[]
+    },
+    events: {} as
+      | { id: string; type: 'check.cancel' }
+      | { id: string; type: 'check.enqueue' }
+      | { id: string; type: 'check.finish' }
+      | {
+          at: number
+          hashes?: readonly Hex[] | undefined
+          id: string
+          type: 'hold.end'
+        }
+      | { id: string; spend?: Spend | undefined; type: 'hold.start' }
+      | { hashes: readonly Hex[]; type: 'pending.clear' },
+  },
+}).createMachine({
+  context: { active: undefined, holds: [], pending: [], queue: [] },
+  id: 'resends',
+  initial: 'idle',
+  states: {
+    active: {
+      on: {
+        'check.cancel': [
+          {
+            actions: 'cancelCheck',
+            guard: 'becomesIdleAfterCancel',
+            target: 'idle',
+          },
+          { actions: 'cancelCheck' },
+        ],
+        'check.enqueue': { actions: 'enqueueCheck' },
+        'check.finish': [
+          {
+            actions: 'finishCheck',
+            guard: 'becomesIdleAfterFinish',
+            target: 'idle',
+          },
+          { actions: 'finishCheck' },
+        ],
+        'hold.end': [
+          {
+            actions: 'endHold',
+            guard: 'becomesIdleAfterHoldEnd',
+            target: 'idle',
+          },
+          { actions: 'endHold' },
+        ],
+        'hold.start': { actions: 'startHold' },
+        'pending.clear': { actions: 'clearPending' },
+      },
+    },
+    idle: {
+      on: {
+        'check.enqueue': { actions: 'enqueueCheck', target: 'active' },
+        'hold.start': { actions: 'startHold', target: 'active' },
+        'pending.clear': { actions: 'clearPending' },
+      },
+    },
+  },
+})
+
+type ResendActor = ActorRefFrom<typeof resendMachine>
+
+export function resends(): resends.ReturnType {
+  const actors = new Map<string, ResendActor>()
+  // Ids of checks and holds. React Native's shim provides `getRandomValues` only, not `randomUUID`.
+  let ids = 0
+
+  function actorOf(key: string): ResendActor {
+    let actor = actors.get(key)
+    if (!actor) {
+      actor = createActor(resendMachine).start()
+      actors.set(key, actor)
+    }
+    return actor
+  }
+
+  function cleanup(key: string, actor: ResendActor) {
+    const snapshot = actor.getSnapshot()
+    if (snapshot.matches('idle') && snapshot.context.pending.length === 0) {
+      actor.stop()
+      if (actors.get(key) === actor) actors.delete(key)
+    }
+  }
+
+  async function check<value>(
+    accessKey: string,
+    fn: (signal: AbortSignal) => Promise<value>,
+    options: resends.CheckOptions = {},
+  ): Promise<value> {
+    const { signal, timeout } = options
+    if (signal?.aborted) throw aborted(signal)
+    const key = accessKey.toLowerCase()
+    const actor = actorOf(key)
+    const id = String(++ids)
+    actor.send({ id, type: 'check.enqueue' })
+    if (actor.getSnapshot().context.active !== id) {
+      try {
+        await waitFor(
+          actor,
+          (snapshot) => snapshot.context.active === id,
+          signal ? { signal } : undefined,
+        )
+      } catch {
+        actor.send({ id, type: 'check.cancel' })
+        cleanup(key, actor)
+        if (signal?.aborted) throw aborted(signal)
+        throw new Error('The check wait ended.')
+      }
+    }
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(aborted(signal!))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer =
+      timeout !== undefined
+        ? setTimeout(
+            () => controller.abort(new Error('The check timed out.')),
+            timeout,
+          )
+        : undefined
+    if (signal?.aborted) onAbort()
+    try {
+      const running = fn(controller.signal)
+      // Prevent an unhandled rejection if abort or timeout settles the race before `running` rejects.
+      void running.catch(() => undefined)
+      return await abortable(running, {
+        signal: controller.signal,
+      })
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      actor.send({ id, type: 'check.finish' })
+      cleanup(key, actor)
+    }
+  }
+
+  function confirm(accessKey: string, hashes: readonly Hex[]) {
+    if (!hashes.length) return
+    const key = accessKey.toLowerCase()
+    const actor = actors.get(key)
+    if (!actor) return
+    actor.send({ hashes, type: 'pending.clear' })
+    cleanup(key, actor)
+  }
+
+  function hold(accessKey: string, options?: resends.HoldOptions): Release {
+    const key = accessKey.toLowerCase()
+    const actor = actorOf(key)
+    const id = String(++ids)
+    actor.send({ id, spend: options?.spend, type: 'hold.start' })
+    return (hashes) => {
+      actor.send({ at: Date.now(), hashes, id, type: 'hold.end' })
+      cleanup(key, actor)
+    }
+  }
+
+  function pending(accessKey: string): readonly PendingSpend[] {
+    const key = accessKey.toLowerCase()
+    const actor = actors.get(key)
+    if (!actor) return []
+    const now = Date.now()
+    return actor
+      .getSnapshot()
+      .context.pending.filter((entry) => now - entry.at < pendingLimit)
+  }
+
+  async function settled(
+    accessKey: string,
+    options: { signal?: AbortSignal | undefined; timeout: number },
+  ) {
+    const { signal, timeout } = options
+    const key = accessKey.toLowerCase()
+    const actor = actors.get(key)
+    if (!actor || actor.getSnapshot().context.holds.length === 0) return true
+    if (signal?.aborted) return false
+    return await waitFor(
+      actor,
+      (snapshot) => snapshot.context.holds.length === 0,
+      signal ? { signal, timeout } : { timeout },
+    ).then(
+      () => true,
+      () => false,
+    )
+  }
+
+  return { check, confirm, hold, pending, settled }
+}
+
+export declare namespace resends {
+  type CheckOptions = {
+    /** Aborts waiting for the queue or running the check. */
+    signal?: AbortSignal | undefined
+    /** Bounds how long the check runs once active, in milliseconds. */
+    timeout?: number | undefined
+  }
+
+  type HoldOptions = {
+    /** The spend of the held send, when known. */
+    spend?: Spend | undefined
+  }
+
+  type ReturnType = {
+    /**
+     * Runs `fn` once each earlier check of `accessKey` settled, and returns its result. A hold that
+     * `fn` takes counts for each later check. Aborting `options.signal` leaves the queue at once.
+     */
+    check: <value>(
+      accessKey: string,
+      fn: (signal: AbortSignal) => Promise<value>,
+      options?: CheckOptions,
+    ) => Promise<value>
+    /** Removes confirmed transaction hashes from the access key's pending async spends. */
+    confirm: (accessKey: string, hashes: readonly Hex[]) => void
+    /** Holds a send of `accessKey` until the returned function ends the hold. */
+    hold: (accessKey: string, options?: HoldOptions) => Release
+    /** Returns unconfirmed async sends recorded on `accessKey`. */
+    pending: (accessKey: string) => readonly PendingSpend[]
+    /**
+     * Resolves with `true` once no send of `accessKey` holds it, also one that a hold during the
+     * wait added. Resolves with `false` once `options.timeout` passes, in milliseconds, or once
+     * `options.signal` aborts.
+     */
+    settled: (
+      accessKey: string,
+      options: { signal?: AbortSignal | undefined; timeout: number },
+    ) => Promise<boolean>
   }
 }
 
@@ -767,6 +1425,18 @@ declare namespace follows {
  * if (signal.aborted) throw Retry.aborted(signal)
  * ```
  */
+/**
+ * Returns whether a call resolved with `hash`: as its result, or as a value of its result, such as
+ * the `hash` of a token action's result.
+ */
+function returned(result: unknown, hash: Hex): boolean {
+  const matches = (value: unknown) =>
+    typeof value === 'string' && value.toLowerCase() === hash.toLowerCase()
+  if (matches(result)) return true
+  if (!result || typeof result !== 'object') return false
+  return Object.values(result).some(matches)
+}
+
 export function aborted(signal: AbortSignal): unknown {
   if (signal.reason !== undefined) return signal.reason
   return Object.assign(new Error('The operation was aborted.'), {

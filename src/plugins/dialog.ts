@@ -4,15 +4,16 @@
  */
 /* istanbul ignore file -- Each action needs a browser window, for the dialog or the popup. */
 import * as Accounts from '../Accounts.js'
-import * as AccountActions from '../actions/account.js'
+import type * as AccountActions from '../actions/account.js'
 import * as DialogActions from '../actions/dialog.js'
 import * as Api from '../internal/Api.js'
+import * as PopupWindow from '../internal/PopupWindow.js'
 import * as FrameTrust from '../internal/FrameTrust.js'
 import type * as Funding from '../internal/Funding.js'
 import * as Handler from '../internal/Handler.js'
+import * as Mount from '../internal/Mount.js'
 import type { PageSession } from '../internal/handlers/Backend.js'
 import * as Popup from '../internal/Popup.js'
-import { pushes } from '../internal/Request.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
@@ -78,6 +79,28 @@ const heldFor = 10_000
  */
 export function dialog<const options extends dialog.Options = {}>(
   options: options = {} as options,
+) {
+  return create(options)
+}
+
+/**
+ * Pre-computed state handed synchronously from the lazy default-dialog wrapper into the loaded
+ * `dialog` plugin without mutating or cloning the caller's parameters object.
+ */
+export type Handoff = {
+  /** Pre-resolved access key for `signIn`, avoiding re-running an `accessKey` callback. */
+  accessKey?: { value: ReturnType<typeof SignIn.accessKey> } | undefined
+  /** Popup opened synchronously in the user gesture while the default dialog chunk loaded. */
+  reserved?: PopupWindow.Reserved | undefined
+}
+
+/**
+ * Creates the `dialog` plugin with an optional instance-private handoff from the lazy
+ * default-dialog wrapper.
+ */
+export function create<const options extends dialog.Options = {}>(
+  options: options = {} as options,
+  takeHandoff?: () => Handoff | undefined,
 ) {
   const { backend, crossOriginOpenerPolicy, par, preload = true } = options
   const popup = options.mode === 'popup'
@@ -226,7 +249,7 @@ export function dialog<const options extends dialog.Options = {}>(
       }
       /**
        * Drops the private key of the session's access key that an approval revoked, and keeps the
-       * access key as data, as `accessKey.revoke` of the `viem` plugin does. So the next transaction
+       * access key as data. So the next transaction
        * sends the node nothing that it refuses, and the store keeps no private key that signs
        * nothing. The access key keeps its `lifetime`, so no renewal requests a longer one. After its
        * expiry, the renewal refuses it with `missing_key`, since the session keeps no signer of it.
@@ -296,24 +319,34 @@ export function dialog<const options extends dialog.Options = {}>(
       async function signIn(
         parameters: dialog.signIn.Parameters<options> = {},
       ): Promise<unknown> {
+        const handoff = takeHandoff?.()
+        const reserved = handoff?.reserved ?? PopupWindow.read(parameters)
+        let handed = false
         if (backend !== undefined) {
-          const { method, mode, signal } = parameters as dialog.signIn.Backend
-          // The sign-in changes the backend's session, so the preload releases its read, and a later
-          // `session` reads it again.
-          preloading.get(context.config)?.send({ type: 'signIn.start' })
-          // The machine cancels each `session` read, and refuses new ones until the sign-in ends.
-          const coordinator = backendOf(context, { backend })
-          coordinator.send({ type: 'signIn.start' })
+          let coordinator: machines.backend.Actor | undefined
           try {
-            return await DialogActions.signIn(config, {
-              backend,
-              crossOriginOpenerPolicy,
-              method,
-              mode: mode ?? (popup ? 'popup' : 'iframe'),
-              signal,
-            })
+            const { method, mode, signal } = parameters as dialog.signIn.Backend
+            // The sign-in changes the backend's session, so the preload releases its read, and a later
+            // `session` reads it again.
+            preloading.get(context.config)?.send({ type: 'signIn.start' })
+            // The machine cancels each `session` read, and refuses new ones until the sign-in ends.
+            coordinator = backendOf(context, { backend })
+            coordinator.send({ type: 'signIn.start' })
+            const next = PopupWindow.attach(
+              {
+                backend,
+                crossOriginOpenerPolicy,
+                method,
+                mode: mode ?? (popup ? 'popup' : 'iframe'),
+                signal,
+              },
+              reserved,
+            )
+            handed = true
+            return await DialogActions.signIn(config, next)
           } finally {
-            coordinator.send({ type: 'signIn.end' })
+            if (!handed) reserved?.popup.close()
+            coordinator?.send({ type: 'signIn.end' })
           }
         }
 
@@ -351,57 +384,69 @@ export function dialog<const options extends dialog.Options = {}>(
           // message arrives after the dialog or the popup opens.
           const source =
             page.challenge === undefined ? context.challenge() : undefined
-          const accessKey = SignIn.accessKey(context, page.accessKey, {
-            challenge: page.challenge !== undefined || source !== undefined,
-          })
+          const accessKey = handoff?.accessKey
+            ? handoff.accessKey.value
+            : SignIn.accessKey(context, page.accessKey, {
+                challenge: page.challenge !== undefined || source !== undefined,
+              })
           let message: string | undefined
-          const result = await DialogActions.signIn(config, {
-            accessKey,
-            challenge: source
-              ? async (signal) =>
-                  (message = await source.message({
-                    chainId: context.config.chainId,
-                    signal,
-                  }))
-              : page.challenge,
-            crossOriginOpenerPolicy,
-            // The plugin's challenge comes from the app's server, so the dialog shows at the click.
-            deferred: source !== undefined,
-            funding: page.funding,
-            // The guest key pair signs a plugin's challenge that accepts it, so an instance with
-            // `guest` offers a guest with it too. Otherwise, the request decides the offer itself.
-            ...(source?.guest ? { guest: true } : {}),
-            loginHint: page.loginHint,
-            mode: page.mode ?? (popup ? 'popup' : 'iframe'),
-            organization: page.organization,
-            resource: page.resource,
-            // Each ID token needs `openid` and `email`, so the call's scopes add to the instance's,
-            // as the device grant's do.
-            scope:
-              page.scope === undefined
-                ? undefined
-                : [
-                    ...new Set([
-                      ...context.config.scope.split(' '),
-                      ...page.scope.split(' '),
-                    ]),
-                  ]
-                    .filter(Boolean)
-                    .join(' '),
-            // A sign-out cancels only the wait for the approval. Tokens that Tempo ID issued before
-            // it reach the commit, whose cleanup of the overtaken change revokes them.
-            cancel: controller.signal,
-            signal: page.signal,
-          }).catch((error: unknown) => {
-            // A sign-in that a sign-out cancelled received no tokens, and that sign-out ended the
-            // session already, so it fails without the cleanup of an overtaken change, which would
-            // send a second logout after a sign-out with `everywhere`.
-            if (controller.signal.aborted && error === controller.signal.reason)
-              throw error
-            // The user selected "Continue as guest", which issues no tokens.
-            if (SignIn.guestSelected(context, error)) return undefined
-            return change.fail(error)
-          })
+          const next = PopupWindow.attach(
+            {
+              accessKey,
+              challenge: source
+                ? async (signal) =>
+                    (message = await source.message({
+                      chainId: context.config.chainId,
+                      signal,
+                    }))
+                : page.challenge,
+              crossOriginOpenerPolicy,
+              // The plugin's challenge comes from the app's server, so the dialog shows at the click.
+              deferred: source !== undefined,
+              funding: page.funding,
+              // The guest key pair signs a plugin's challenge that accepts it, so an instance with
+              // `guest` offers a guest with it too. Otherwise, the request decides the offer itself.
+              ...(source?.guest ? { guest: true } : {}),
+              loginHint: page.loginHint,
+              mode: page.mode ?? (popup ? 'popup' : 'iframe'),
+              organization: page.organization,
+              resource: page.resource,
+              // Each ID token needs `openid` and `email`, so the call's scopes add to the instance's,
+              // as the device grant's do.
+              scope:
+                page.scope === undefined
+                  ? undefined
+                  : [
+                      ...new Set([
+                        ...context.config.scope.split(' '),
+                        ...page.scope.split(' '),
+                      ]),
+                    ]
+                      .filter(Boolean)
+                      .join(' '),
+              // A sign-out cancels only the wait for the approval. Tokens that Tempo ID issued before
+              // it reach the commit, whose cleanup of the overtaken change revokes them.
+              cancel: controller.signal,
+              signal: page.signal,
+            },
+            reserved,
+          )
+          handed = true
+          const result = await DialogActions.signIn(config, next).catch(
+            (error: unknown) => {
+              // A sign-in that a sign-out cancelled received no tokens, and that sign-out ended the
+              // session already, so it fails without the cleanup of an overtaken change, which would
+              // send a second logout after a sign-out with `everywhere`.
+              if (
+                controller.signal.aborted &&
+                error === controller.signal.reason
+              )
+                throw error
+              // The user selected "Continue as guest", which issues no tokens.
+              if (SignIn.guestSelected(context, error)) return undefined
+              return change.fail(error)
+            },
+          )
           if (!result)
             return await SignIn.guest(context, {
               // The end of the sign-in aborts a request of the message that is still pending, so
@@ -455,6 +500,7 @@ export function dialog<const options extends dialog.Options = {}>(
           await change.commit(session)
           return auth ? { ...session, auth } : session
         } finally {
+          if (!handed) reserved?.popup.close()
           entries.delete(entry)
         }
       }
@@ -476,7 +522,7 @@ export function dialog<const options extends dialog.Options = {}>(
          * if (await accounts.dialog.callback()) return
          * ```
          */
-        callback: (): Promise<boolean> => DialogActions.callback(config),
+        callback: async (): Promise<boolean> => DialogActions.callback(config),
         /**
          * Revokes the app's own access key on Tempo ID's approval page, in the dialog or, with
          * `mode: 'popup'`, in a popup window. The account's owner signs on the page, a passkey
@@ -485,7 +531,7 @@ export function dialog<const options extends dialog.Options = {}>(
          * `accessKey`, `account`, and `chainId` for another of the app's access keys, such as one
          * that the app's server holds. Call it in a click handler, since a popup opens only within
          * the gesture. If the session holds the revoked access key, the call drops its private key
-         * and keeps it as data, as `accessKey.revoke` of the `viem` plugin does. On a page, a later
+         * and keeps it as data. On a page, a later
          * transfer then opens Tempo ID's payment page, and sends the node no transaction first.
          *
          * It runs `Actions.account.revokeAccessKey` with `mode: 'iframe'` or `mode: 'popup'`. A
@@ -529,19 +575,49 @@ export function dialog<const options extends dialog.Options = {}>(
         revokeAccessKey: async (
           parameters: dialog.revokeAccessKey.Parameters = {},
         ): Promise<dialog.revokeAccessKey.ReturnType> => {
-          const revoked = target(
-            context.session.get() ?? (await sessionOf(parameters)),
-            parameters,
-          )
-
-          const result = await AccountActions.revokeAccessKey(config, {
-            ...revoked,
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
-            signal: parameters.signal,
-          })
-          await drop(revoked)
-          return result
+          const existing =
+            takeHandoff?.()?.reserved ?? PopupWindow.read(parameters)
+          let reserved = existing
+          let handed = false
+          try {
+            const revoked = target(
+              context.session.get() ?? (await sessionOf(parameters)),
+              parameters,
+            )
+            const mode = modeOf(parameters.mode)
+            const redirectUri =
+              parameters.redirectUri ?? backendRedirectUri(config)
+            reserved ??= PopupWindow.reserve(config, {
+              mode,
+              redirectUri,
+              signal: parameters.signal,
+            })
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'revocation' }),
+              ),
+              parameters.signal,
+              undefined,
+              reserved
+                ? { noun: 'revocation', popup: reserved.popup }
+                : undefined,
+            )
+            const next = PopupWindow.attach(
+              {
+                ...revoked,
+                mode,
+                redirectUri,
+                signal: parameters.signal,
+              },
+              reserved,
+            )
+            handed = true
+            const result = await AccountActions.revokeAccessKey(config, next)
+            await drop(revoked)
+            return result
+          } finally {
+            if (!handed) reserved?.popup.close()
+          }
         },
         /**
          * Returns the session that the page shows, for a page that restores a returning user's
@@ -644,6 +720,9 @@ export function dialog<const options extends dialog.Options = {}>(
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
          *     [`duplicate_scope`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_scope)
          *     for two `accessKey.scopes` of one call on a target,
+         *     [`scope_without_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#scope_without_limit)
+         *     for an `accessKey.scopes` entry on a token that Tempo ID lists, such as pathUSD, when
+         *     `accessKey.limits` leaves the token out,
          *     [`invalid_recipients`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_recipients)
          *     for the zero address or a repeated address in `spenders` or a scope's `recipients`, or
          *     [`empty_limits`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#empty_limits)
@@ -656,6 +735,9 @@ export function dialog<const options extends dialog.Options = {}>(
          *     and `POST /oauth2/par` receives no response, such as offline.
          *   - With `invalid_request`, when the `state` of the callback or of the posted
          *     authorization does not match the pending sign-in. Start the sign-in again.
+         *   - With `invalid_request` and the `field` `response_mode`, when the frame or the popup
+         *     posts an authorization for a request that asked for a code. The call revokes the
+         *     posted refresh token. Start the sign-in again.
          *   - With the callback's `error` and status 0, for a callback without a `code`, such as
          *     `access_denied` when the user denies the approval page. An access key that Tempo ID
          *     refuses before sign-in returns its own `error`, such as
@@ -746,18 +828,31 @@ export function dialog<const options extends dialog.Options = {}>(
          * }
          * ```
          */
-        signMessage: (
+        signMessage: async (
           parameters: dialog.signMessage.Parameters,
-        ): Promise<dialog.signMessage.ReturnType> =>
-          DialogActions.signMessage(config, {
-            crossOriginOpenerPolicy,
-            message: parameters.message,
-            mode: parameters.mode ?? (popup ? 'popup' : 'iframe'),
-            // With `backend`, the sign-in takes the frame that the plugin preloads for its callback
-            // route, which is also the redirect URI that the app registers.
-            redirectUri: backendRedirectUri(config),
-            signal: parameters.signal,
-          }),
+        ): Promise<dialog.signMessage.ReturnType> => {
+          const reserved =
+            takeHandoff?.()?.reserved ?? PopupWindow.read(parameters)
+          let handed = false
+          try {
+            const next = PopupWindow.attach(
+              {
+                crossOriginOpenerPolicy,
+                message: parameters.message,
+                mode: parameters.mode ?? (popup ? 'popup' : 'iframe'),
+                // With `backend`, the sign-in takes the frame that the plugin preloads for its callback
+                // route, which is also the redirect URI that the app registers.
+                redirectUri: backendRedirectUri(config),
+                signal: parameters.signal,
+              },
+              reserved,
+            )
+            handed = true
+            return await DialogActions.signMessage(config, next)
+          } finally {
+            if (!handed) reserved?.popup.close()
+          }
+        },
         /**
          * Changes the limits, the scopes, or both of the app's own access key on Tempo ID's approval
          * page, in the dialog or a popup, and returns the hash of the transaction. Defaults to the
@@ -783,18 +878,67 @@ export function dialog<const options extends dialog.Options = {}>(
          */
         updateAccessKey: async (
           parameters: dialog.updateAccessKey.Parameters,
-        ): Promise<dialog.updateAccessKey.ReturnType> =>
-          AccountActions.updateAccessKey(config, {
-            ...target(
+        ): Promise<dialog.updateAccessKey.ReturnType> => {
+          const existing =
+            takeHandoff?.()?.reserved ?? PopupWindow.read(parameters)
+          let reserved = existing
+          let handed = false
+          try {
+            const updated = target(
               context.session.get() ?? (await sessionOf(parameters)),
               parameters,
-            ),
-            limits: parameters.limits,
-            mode: modeOf(parameters.mode),
-            redirectUri: parameters.redirectUri ?? backendRedirectUri(config),
-            scopes: parameters.scopes,
-            signal: parameters.signal,
-          }),
+            )
+            const mode = modeOf(parameters.mode)
+            const redirectUri =
+              parameters.redirectUri ?? backendRedirectUri(config)
+            const limits = parameters.limits ?? []
+            const validLimits =
+              limits.every((entry) => entry.limit >= 0n) &&
+              limits.every(
+                (entry, index) =>
+                  !limits
+                    .slice(0, index)
+                    .some(
+                      (earlier) =>
+                        earlier.token.toLowerCase() ===
+                        entry.token.toLowerCase(),
+                    ),
+              )
+            if (validLimits)
+              reserved ??= PopupWindow.reserve(config, {
+                mode,
+                redirectUri,
+                signal: parameters.signal,
+              })
+            else if (reserved) {
+              reserved.popup.close()
+              reserved = undefined
+            }
+            const AccountActions = await PopupWindow.until(
+              import('../actions/account.js').catch((error: unknown) =>
+                Api.unloaded(error, { noun: 'change' }),
+              ),
+              parameters.signal,
+              undefined,
+              reserved ? { noun: 'change', popup: reserved.popup } : undefined,
+            )
+            const next = PopupWindow.attach(
+              {
+                ...updated,
+                limits: parameters.limits,
+                mode,
+                redirectUri,
+                scopes: parameters.scopes,
+                signal: parameters.signal,
+              },
+              reserved,
+            )
+            handed = true
+            return await AccountActions.updateAccessKey(config, next)
+          } finally {
+            if (!handed) reserved?.popup.close()
+          }
+        },
       }
     },
     // The plugin adds no member. It follows the status of the context's session, whose subscriptions
@@ -865,9 +1009,9 @@ export function dialog<const options extends dialog.Options = {}>(
           // An authorization of the browser's Tempo ID session, such as the one of `react` or of a
           // `session.get` with `reauthorize` at mount, restores a session without one, and renews
           // an expired one without a sign-in, so the frame waits for an authorization that runs. The
-          // page starts it as it renders, after this read, so the frame waits for the page first.
-          await rendered()
-          await context.session.settled()
+          // page starts it as it renders, after this read, and can start it after a read of its
+          // own, so the frame waits for the page and for its reads first.
+          await Mount.settled(context.session)
           // Without an authorization, the instance can keep the expired session, which shows a
           // sign-in.
           const current = context.session.get()
@@ -1350,24 +1494,8 @@ function framed(config: Plugin.Context['config']) {
     new URL(redirectUri, window.location.origin).origin ===
       window.location.origin &&
     !Popup.http({ page: window.location.href, url: config.url }) &&
-    !pushes(config)
+    !(config.par ?? Boolean(config.clientSecret || config.clientAssertion))
   )
-}
-
-/**
- * Resolves once the page loaded and its main thread is idle, so the authorizations that the page
- * starts as it renders, such as a restore at mount, already run.
- */
-async function rendered() {
-  if (document.readyState !== 'complete')
-    await new Promise((resolve) =>
-      window.addEventListener('load', resolve, { once: true }),
-    )
-  await new Promise<void>((resolve) => {
-    if (typeof requestIdleCallback === 'function')
-      requestIdleCallback(() => resolve(), { timeout: 1_000 })
-    else setTimeout(resolve, 0)
-  })
 }
 
 /**

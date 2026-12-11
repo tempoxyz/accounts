@@ -14,9 +14,9 @@ import {
 } from 'ox/webauthn'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from '../internal/Authorization.js'
-import type * as AccessKey_public from '../internal/AccessKey.js'
 import type * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
+import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Headless from '../internal/Headless.js'
 import * as RegistrationOptions from '../internal/Registration.js'
 import { request } from '../internal/Request.js'
@@ -29,7 +29,8 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
  * is on one of the app's redirect URI origins, and a realm's passkeys cover the page and Tempo ID.
  * The handle of {@link prepare} requests options only where it returns `true`, so no options request
  * fails. Returns `false` from a server that does not report it, and where the browser cannot read
- * the response, such as on a page of no first-party app, which receives no CORS grant.
+ * the response, such as on a page of no first-party app, which receives no CORS grant. Never
+ * rejects, also for a `fetch` that throws before it returns a promise.
  *
  * @example
  * ```ts
@@ -37,12 +38,15 @@ import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
  * ```
  */
 export async function available(auth: Config): Promise<boolean> {
-  const response = await (auth.fetch ?? fetch)(
-    new URL(
-      `/v1/realms?${new URLSearchParams({ client_id: auth.clientId })}`,
-      auth.url,
-    ),
-  ).catch(() => undefined)
+  // A `fetch` can throw before it returns a promise, such as a wrapper that checks its input, so the
+  // call runs in an async function, whose rejection reads as no passkey.
+  const response = await (async () =>
+    (auth.fetch ?? fetch)(
+      new URL(
+        `/v1/realms?${new URLSearchParams({ client_id: auth.clientId })}`,
+        auth.url,
+      ),
+    ))().catch(() => undefined)
   // The browser refuses a response without a CORS grant, as to a page of no first-party app, where
   // the options request would fail too.
   if (!response) return false
@@ -70,8 +74,8 @@ const preparedLifetime = 4 * 60 * 1000
  * A ceremony that the user cancels leaves them unspent for the next sign-in. A sign-in that sends
  * its assertion spends their challenge, so after a refusal the handle prepares new options.
  *
- * `prepare` never throws. If Tempo ID refuses the options request, the handle's next `signIn` within 4
- * minutes, on the same chain, throws that refusal without a request. Any other failed request leaves no options. The
+ * `prepare` never throws. If Tempo ID refuses the options request, each `signIn` of the handle within
+ * 4 minutes, on the same chain, throws that refusal without a request. Any other failed request leaves no options. The
  * handle's `signIn` then requests them, and throws what {@link signIn} throws.
  *
  * @example
@@ -96,7 +100,7 @@ export function prepare<
       ? available(auth).catch(() => false)
       : Promise.resolve(options.available).catch(() => false)
   // Requests options only where passkeys sign in, so no request fails on a page without them. A
-  // refusal repeats for the same options, so the handle keeps it for the next sign-in, as long as
+  // refusal repeats for the same options, so the handle keeps it for the sign-ins, as long as
   // it keeps options.
   const ahead = () => {
     // The request names the chain of this copy, which a switch during the request leaves as it is,
@@ -128,9 +132,12 @@ export function prepare<
       const entry = await taken
       const fresh = entry && entry.expiresAt > Date.now() ? entry : undefined
       // Tempo ID refused the options ahead of the sign-in on the same chain, so another request
-      // returns the same refusal. A switch since then names another chain in the request.
-      if (fresh && 'error' in fresh && fresh.chainId === auth.chainId)
+      // returns the same refusal, and the handle keeps it for the sign-ins after this one. A switch
+      // since then names another chain in the request.
+      if (fresh && 'error' in fresh && fresh.chainId === auth.chainId) {
+        pending ??= taken
         throw fresh.error
+      }
       const prepared =
         fresh && 'options' in fresh
           ? fresh
@@ -242,19 +249,16 @@ export declare namespace prepare {
  * the authenticator creates the passkey, then the new passkey signs a proof challenge, so call it
  * from a click.
  *
- * With `existingAccessKey`, the access key of a sign-in on a cloud wallet's configurable account,
- * the passkey joins that account as a second owner on the access key's chain, through an update
- * that the cloud wallet signs. The access key keeps working. On a chain whose accounts are not
- * configurable, `existingAccessKey` sets nothing, and the passkey owns an account of its own.
- * `account` and `chain` name the account and chain instead.
+ * The new passkey owns an account of its own. `chain` names the chain of the address that the call
+ * returns.
  *
  * With `accessKey`, the proof's one assertion also signs the access key for the account that the
  * new passkey owns, as `signIn` does, and the call returns the authorization in `authorization`. On
  * a chain whose accounts are configurable, the access key's digest binds that account, so the call
  * derives the proof's challenge from the new passkey's public key. The access key fits the headless
- * ceiling, unless the app holds `tempo-id:sign`. Its options take no `account`, `chain`, or
- * `existingAccessKey`, and only they take `challenge`. A Tempo ID without `authorize` on the options
- * throws `server_error` after the passkey is stored.
+ * ceiling, unless the app holds `tempo-id:sign`. Its options take no `chain`, and only they take
+ * `challenge`. A Tempo ID without `authorize` on the options throws `server_error` after the
+ * passkey is stored.
  *
  * A user who holds 10 passkeys throws `passkey_limit`, and a page that the relying party does not
  * cover throws `passkey_not_permitted`.
@@ -272,7 +276,7 @@ export async function register<
   auth: Config,
   options: register.Options<accessKey> = {},
 ): Promise<register.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
-  const { createFn, existingAccessKey, getFn } = options
+  const { createFn, getFn } = options
   // Only the access key's registration selects the new passkey's account, which signs the challenge.
   if (options.challenge !== undefined && !options.accessKey)
     throw new RequestError({
@@ -285,16 +289,13 @@ export async function register<
   // Tempo ID reads a chain ID in `chain` as it reads a name. It decides whether the access key's chain
   // takes an owner, so the page reads no chain list.
   const { chain } = options
-  // The new passkey owns its own account, which the access key acts for, so it joins no account.
-  if (
-    options.accessKey &&
-    (existingAccessKey || options.account !== undefined || chain !== undefined)
-  )
+  // The access key's chain selects the new passkey's account, so `chain` names no other one.
+  if (options.accessKey && chain !== undefined)
     throw new RequestError({
       code: 'invalid_request',
       field: 'accessKey',
       message:
-        'Invalid options: `accessKey` signs for the account that the new passkey owns, which joins no account. Pass `accessKey` without `account`, `chain`, or `existingAccessKey`.',
+        'Invalid options: `accessKey` signs for the account that the new passkey owns on its own chain. Pass `accessKey` without `chain`.',
       status: 0,
     })
   // The options carry the authorization request, so the proof challenge is its access key's digest.
@@ -317,19 +318,6 @@ export async function register<
       : await RegistrationOptions.request(Api.answered(auth, unregistered), {
           authorize: headless?.authorize,
         })
-  // A server whose options carry no proof predates the access key on the verify request, and would
-  // register the passkey on an account of its own. The call refuses before any prompt instead.
-  if (
-    existingAccessKey &&
-    !prepared.proof &&
-    (options.account === undefined || chain === undefined)
-  )
-    throw new RequestError({
-      code: 'invalid_request',
-      field: 'existingAccessKey',
-      message: `Unsupported option: Tempo ID at ${auth.url} predates \`existingAccessKey\` on passkey registration. Pass \`account\` and \`chain\` in its place, or update Tempo ID.`,
-      status: 0,
-    })
   const deserialized = Registration.deserializeOptions(prepared.options)
   const passkey = await Registration.create(
     // ox reads `createFn` beside creation options at runtime, which its types admit only beside flat options.
@@ -419,18 +407,9 @@ export async function register<
       // The authorization's code redeems in the same request.
       ...(headless ? { headers: await Headless.redemption(auth) } : {}),
       json: {
-        ...(options.account ? { account: options.account } : {}),
         assertion,
         ...(chain !== undefined ? { chain } : {}),
         ...(single ? { credential } : {}),
-        ...(existingAccessKey
-          ? {
-              accessKey: {
-                account: existingAccessKey.account,
-                chainId: existingAccessKey.chainId,
-              },
-            }
-          : {}),
       },
     },
   )
@@ -483,10 +462,13 @@ export async function register<
             'Account mismatch: Tempo ID signed the access key for another account than the new passkey. The passkey is registered, so sign in with it.',
           status: response.status,
         })
-      const authorization = Api.authorization<ChainId<accessKey>>(signed, {
-        ...headless.accessKey!,
-        sentAt,
-      })
+      const authorization = ApiAccount.authorization<ChainId<accessKey>>(
+        signed,
+        {
+          ...headless.accessKey!,
+          sentAt,
+        },
+      )
       User.assertOrganization(authorization.user, options.organization)
       // The access key's lifetime counts from the request, so the ceremonies leave it whole.
       return Headless.withLifetime(authorization, {
@@ -515,7 +497,7 @@ export async function register<
   const listed = (() => {
     const read = (registered.tempo ?? []).map((entry) => {
       try {
-        return Api.tempoAccount(entry, { getFn })
+        return ApiAccount.tempoAccount(entry, { getFn })
       } catch {
         return undefined
       }
@@ -557,8 +539,7 @@ async function challenge(auth: Config, options: challenge.Options) {
       }),
     })
     const body = await Api.json<Api.Headless>(response)
-    const tokens =
-      'accessToken' in body.tokens ? body.tokens : Api.tokens(body.tokens)
+    const tokens = Api.headlessTokens(body.tokens)
     // The registration's tokens hold the session, so this grant's refresh token goes.
     if (tokens.refreshToken)
       await Api.revoke(auth, { refreshToken: tokens.refreshToken }).catch(
@@ -624,7 +605,7 @@ export declare namespace register {
   namespace Options {
     /**
      * The options of a registration that signs an access key for the account that the new passkey
-     * owns, which joins no account.
+     * owns.
      */
     type WithAccessKey<
       accessKey extends WithAccount | undefined = WithAccount | undefined,
@@ -635,7 +616,6 @@ export declare namespace register {
        * Within the headless ceiling, unless the app holds `tempo-id:sign`.
        */
       accessKey: NonNullable<accessKey>
-      account?: undefined
       chain?: undefined
       /**
        * A message that the new passkey's account signs on the access key's chain, as the
@@ -646,7 +626,6 @@ export declare namespace register {
        * `tempo-id:sign` scope.
        */
       challenge?: string | undefined
-      existingAccessKey?: undefined
       /**
        * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
        * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
@@ -657,36 +636,18 @@ export declare namespace register {
     }
 
     /**
-     * The options of a registration that authorizes no access key. Its passkey joins an account of
-     * the user's cloud wallet, or owns an account of its own.
+     * The options of a registration that authorizes no access key. Its passkey owns an account of
+     * its own.
      */
     type WithoutAccessKey = {
       accessKey?: undefined
       /**
-       * A configurable Tempo Account of the user's cloud wallet, which the passkey joins as a
-       * second owner on `chain`. Defaults to `existingAccessKey.account` on a chain whose accounts
-       * are configurable, else none, and the passkey owns an account of its own.
-       */
-      account?: `0x${string}` | undefined
-      /**
-       * The chain whose accounts are configurable, by its name in `GET /v1/chains`, such as
-       * `testnet`, or its ID. It selects where `account` is, and the chain of the address that the
-       * call returns. Defaults to the chain of `existingAccessKey` when its accounts are
-       * configurable, else the first such chain for `account`, and the passkey's own address
-       * otherwise. Tempo ID refuses an unknown chain with `invalid_field` at the last request,
-       * after both ceremonies.
+       * The chain of the address that the call returns, by its name in `GET /v1/chains`, such as
+       * `testnet`, or its ID. Defaults to the passkey's own address. Tempo ID refuses an unknown
+       * chain with `invalid_field` at the last request, after both ceremonies.
        */
       chain?: number | string | undefined
       challenge?: undefined
-      /**
-       * The access key of a sign-in on the cloud wallet's account, such as
-       * `authorization.accessKey`. Tempo ID reads its chain: on a chain whose accounts are
-       * configurable, the access key sets the default `account` and `chain`. Registration does not
-       * use the access key otherwise.
-       */
-      existingAccessKey?:
-        | Pick<AccessKey_public.AccessKey, 'account' | 'chainId'>
-        | undefined
       organization?: undefined
     }
   }
@@ -699,7 +660,7 @@ export declare namespace register {
     chainId extends number = number,
     hasAccessKey extends boolean = false,
   > = {
-    /** The address of the Tempo Account that the passkey owns: `account`, or its own on `chain`. */
+    /** The address of the Tempo Account that the passkey owns, on `chain`. */
     address: `0x${string}`
     /** The credential ID of the passkey, base64url. */
     id: string
@@ -853,11 +814,12 @@ function forget(options: { credentialId: string; rpId: string }) {
 function excluded(error: unknown, options: excluded.Options): never {
   const cause = (error as excluded.Wrapped | undefined)?.cause
 
-  // Chromium also rejects a creation with an `InvalidStateError` while another ceremony is pending.
+  // Earlier Chromium releases also reject a creation with an `InvalidStateError` while another
+  // ceremony is pending, which {@link Headless.closed} reads.
   if (
     options.excludes &&
     cause?.name === 'InvalidStateError' &&
-    !/pending/i.test(cause.message ?? '')
+    !/\bpending\b/i.test(cause.message ?? '')
   )
     throw Object.assign(
       new Error(
@@ -915,7 +877,7 @@ function refused(error: unknown) {
   )
 }
 
-/** A refusal of the options request ahead of a sign-in, which the next sign-in throws. */
+/** A refusal of the options request ahead of a sign-in, which each sign-in until it expires throws. */
 type Refusal = {
   /** The chain that the refused request named. */
   chainId: number
@@ -1030,18 +992,19 @@ async function verify(auth: Config, options: verify.Options) {
     authorize: prepared.authorize,
     body,
     lifetime: prepared.lifetime,
-    request: prepared.request,
+    // A prepared sign-in takes its ceremony at `signIn`, so the passkey step runs the same one.
+    request: getFn ? { ...prepared.request, getFn } : prepared.request,
     sentAt,
   })
   // A response without the accounts, as from a server that predates them or where
-  // `POST /v1/account` refuses them, leaves `account` out. Tempo ID lists the authorization's
+  // `GET /v1/account` refuses them, leaves `account` out. Tempo ID lists the authorization's
   // account first.
   if (!body.tempo) return authorization
   const [first] = body.tempo
   // An account that the client cannot rebuild stays out, so the sign-in still sets its session.
   const account = (() => {
     try {
-      return first ? Api.tempoAccount(first, { getFn }) : undefined
+      return first ? ApiAccount.tempoAccount(first, { getFn }) : undefined
     } catch {
       return undefined
     }

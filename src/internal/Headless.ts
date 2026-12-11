@@ -3,13 +3,14 @@
  * `Actions.passkey.signIn`.
  * @module
  */
-import { KeyAuthorization } from 'ox/tempo'
-import { Authentication, type Types } from 'ox/webauthn'
+import type { Authentication, Types } from 'ox/webauthn'
 import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import type { WithAccount } from '../Permissions.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
+import * as Login from './Login.js'
 import { request } from './Request.js'
 import type { Tokens } from './Tokens.js'
 import * as User from './User.js'
@@ -28,9 +29,8 @@ export type Result = (Authorization | Api.WithoutAccessKey) & {
 }
 
 /**
- * Sends `POST /v1/account`, which creates the user's first Tempo Account, then
- * `POST /v1/authorize`. A sign-in without an access key skips the account. Each refusal is marked
- * `signedIn`. An authorization for a user other than `userId` throws `session_changed`.
+ * Sends `POST /v1/authorize`. Each refusal is marked `signedIn`. An authorization for a user other
+ * than `userId` throws `session_changed`.
  */
 export async function authorize(
   auth: Config,
@@ -40,12 +40,6 @@ export async function authorize(
   // The user is signed in already, so every failure from here on, access key generation included, is marked.
   try {
     const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
-    if (resolved)
-      await Api.json(
-        await Api.post(auth, '/v1/account', {
-          json: { client_id: auth.clientId },
-        }),
-      )
     const json = request(auth, {
       accessKey: resolved &&
         accessKey && { ...accessKey, account: resolved.signer },
@@ -62,7 +56,7 @@ export async function authorize(
       body,
       fn: () => {
         const authorization = resolved
-          ? Api.authorization(body, {
+          ? ApiAccount.authorization(body, {
               ...resolved,
               challenged: challenge !== undefined,
               sentAt,
@@ -142,7 +136,7 @@ export async function complete(
       body: signed,
       fn: () => {
         const authorization = resolved
-          ? Api.authorization(signed, {
+          ? ApiAccount.authorization(signed, {
               ...resolved,
               challenged: options.request.challenge !== undefined,
               sentAt,
@@ -270,9 +264,8 @@ export function withLifetime<
 >(authorization: authorization, options: withLifetime.Options): authorization {
   const { lifetime: span } = options
   if (!span || !('accessKey' in authorization)) return authorization
-  const granted = KeyAuthorization.fromRpc(
-    authorization.accessKey.keyAuthorization,
-  ).expiry
+  const { expiry: raw } = authorization.accessKey.keyAuthorization
+  const granted = raw != null ? Number(raw) : undefined
   if (!granted || granted < span.expiry) return authorization
   return {
     ...authorization,
@@ -349,7 +342,8 @@ export async function post(
   const { getFn, json, passkey = true } = options
   const sentAt = Date.now()
   const response = await Api.post(auth, '/v1/authorize', {
-    headers: await redemption(auth),
+    // The states of the page's handoffs take the session that a handoff's finish kept pending.
+    headers: { ...(await redemption(auth)), ...Login.header(auth.url) },
     json: {
       ...json,
       ...(passkey && steps(json, { getFn }) ? { passkey: true } : {}),
@@ -386,19 +380,38 @@ export declare namespace post {
 }
 
 /**
- * Throws an `AbortError` for a ceremony that the user closed, as for a closed dialog, else the
- * ceremony's error. The browser rejects a closed or timed-out prompt with a `NotAllowedError`, which
- * ox wraps. The `AbortError` holds ox's error as its `cause`. It is an `Error`, since Hermes has no
+ * Throws an `AbortError` for a ceremony that the user closed, as for a closed dialog, or that the
+ * browser refused while another ceremony of the page is pending, else the ceremony's error. The
+ * browser rejects a closed or timed-out prompt with a `NotAllowedError`, which ox wraps. The
+ * `AbortError` holds ox's error as its `cause`. It is an `Error`, since Hermes has no
  * `DOMException`.
  */
 export function closed(error: unknown): never {
-  const name = (error as { cause?: { name?: unknown } } | undefined)?.cause
-    ?.name
+  const cause = (
+    error as
+      | { cause?: { message?: unknown; name?: unknown } | undefined }
+      | undefined
+  )?.cause
+  const name = cause?.name
   if (name === 'NotAllowedError' || name === 'AbortError')
     throw Object.assign(new Error('The user closed the passkey prompt.'), {
       cause: error,
       name: 'AbortError',
     })
+  // The browser runs one ceremony at a time. Chromium refuses another with an `OperationError`, and
+  // earlier releases with an `InvalidStateError`, whose message names the pending request. The
+  // pending prompt continues, so the app ignores the refusal as it ignores a closed prompt.
+  if (
+    (name === 'OperationError' || name === 'InvalidStateError') &&
+    typeof cause?.message === 'string' &&
+    /\bpending\b/i.test(cause.message)
+  )
+    throw Object.assign(
+      new Error(
+        'Another passkey prompt is pending on the page. Complete or close it, then try again.',
+      ),
+      { cause: error, name: 'AbortError' },
+    )
   throw error
 }
 
@@ -414,6 +427,7 @@ export async function sign(
   options: sign.Options,
 ): Promise<sign.ReturnType> {
   const { getFn, json, step } = options
+  const { Authentication } = await import('./WebAuthn.js')
   const deserialized = Authentication.deserializeOptions(step.next.options)
   const signed = await Authentication.sign(
     // ox reads `getFn` beside request options at runtime, which its types admit only beside a challenge.

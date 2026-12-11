@@ -73,6 +73,32 @@ declare namespace run {
 }
 
 describe('Store.durableObject', () => {
+  test('behavior: keeps a value that a write sets while the alarm runs', async () => {
+    const { result } = await run([
+      "await store.setItem('key', 'old', { expiresAt: Date.now() - 1 })",
+      "await Promise.all([store.alarm(), store.setItem('key', 'new', { expiresAt: Date.now() + 60_000 })])",
+      "return Response.json({ value: (await store.getItem('key')) ?? null })",
+    ])
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "value": "new",
+      }
+    `)
+  })
+
+  test('behavior: keeps a value without an expiry that a write sets while the alarm runs', async () => {
+    const { result } = await run([
+      "await store.setItem('key', 'old', { expiresAt: Date.now() - 1 })",
+      "await Promise.all([store.alarm(), store.setItem('key', 'new')])",
+      "return Response.json({ value: (await store.getItem('key')) ?? null })",
+    ])
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "value": "new",
+      }
+    `)
+  })
+
   test('behavior: restores a session in a Worker without `WeakRef`', async () => {
     const { result } = await run(
       [
@@ -97,6 +123,54 @@ describe('Store.durableObject', () => {
         "status": "signedIn",
         "user": "user_1",
         "weakRef": "undefined",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: the first guest session creates the guest account, whose key pair the store keeps and signs with', async () => {
+    const { result } = await run([
+      "const Guest = await import('../actions/guest.ts')",
+      'const accounts = Accounts.create({',
+      '  chain: 4217,',
+      "  clientId: 'cli:guest-example',",
+      '  store,',
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const session = await Guest.session(accounts.config).catch((error) => error)',
+      "if (session instanceof Error) return Response.json({ error: session.name + ': ' + session.message })",
+      'const restored = await Guest.session(accounts.config)',
+      "const signature = await Guest.account(accounts.config, { session }).sign({ hash: '0x' + '11'.repeat(32) })",
+      'return Response.json({ restored: restored.address === session.address, signature: typeof signature })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "restored": true,
+        "signature": "string",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: a guest session on the storage of a store that other parties read rejects with `DataCloneError`, and keeps no P256 private key', async () => {
+    const { result } = await run([
+      "const Guest = await import('../actions/guest.ts')",
+      "const Store = await import('../Store.ts')",
+      'const shared = Store.from({ ...store, local: false })',
+      'const accounts = Accounts.create({',
+      '  chain: 4217,',
+      "  clientId: 'cli:guest-example',",
+      '  store: shared,',
+      "  url: 'http://127.0.0.1:9',",
+      '})',
+      'const error = await Guest.session(accounts.config).then(() => undefined, (error) => error)',
+      'const entries = [...(await this.ctx.storage.list()).values()]',
+      'return Response.json({ error: error?.name, p256: JSON.stringify(entries).includes("p256") })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "error": "DataCloneError",
+        "p256": false,
       }
     `)
   }, 30_000)
@@ -148,6 +222,237 @@ describe('Store.durableObject', () => {
             "second",
             "signedOut",
           ],
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('perf: setItem writes the value and its expiry in one round, and sets the alarm in a second', async () => {
+    const { result } = await run([
+      'const storage = this.ctx.storage',
+      // A round starts when a call starts while no other call runs.
+      'let running = 0',
+      'let rounds = 0',
+      'const count = (fn) => (...args) => {',
+      '  if (running === 0) rounds++',
+      '  running++',
+      '  return fn(...args).finally(() => running--)',
+      '}',
+      'const counted = DurableObjectStore.create({',
+      '  delete: count((keys) => storage.delete(keys)),',
+      '  get: count((key) => storage.get(key)),',
+      '  getAlarm: count(() => storage.getAlarm()),',
+      '  list: count((options) => storage.list(options)),',
+      '  put: count((...args) => storage.put(...args)),',
+      '  setAlarm: count((time) => storage.setAlarm(time)),',
+      '})',
+      'const expiresAt = Date.now() + 3_600_000',
+      "await counted.setItem('a', 'expiring', { expiresAt })",
+      'const expiring = rounds',
+      'rounds = 0',
+      "await counted.setItem('a', 'kept')",
+      'const kept = rounds',
+      'const keys = [...(await storage.list()).keys()]',
+      'return Response.json({',
+      '  alarm: (await storage.getAlarm()) === expiresAt,',
+      '  keys,',
+      '  rounds: { expiring, kept },',
+      "  value: await counted.getItem('a'),",
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+        "keys": [
+          "value:a",
+        ],
+        "rounds": {
+          "expiring": 2,
+          "kept": 2,
+        },
+        "value": "kept",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: setItem of a value that the storage refuses keeps the earlier value and its expiry', async () => {
+    const { result } = await run([
+      'const expiresAt = Date.now() + 3_600_000',
+      "await store.setItem('a', 'first', { expiresAt })",
+      'const refused = async (options) => {',
+      "  try { await store.setItem('a', () => {}, options) } catch (error) { return error.name }",
+      '}',
+      'const errors = [await refused({ expiresAt: expiresAt + 1 }), await refused(undefined)]',
+      'return Response.json({',
+      '  errors,',
+      "  expiry: (await this.ctx.storage.get('expires:a')) === expiresAt,",
+      "  value: await store.getItem('a'),",
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "errors": [
+          "DataCloneError",
+          "DataCloneError",
+        ],
+        "expiry": true,
+        "value": "first",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: setItem of an earlier expiry whose value the storage refuses keeps the alarm', async () => {
+    const { result } = await run([
+      'const expiresAt = Date.now() + 3_600_000',
+      "await store.setItem('a', 'first', { expiresAt })",
+      'let error',
+      "try { await store.setItem('b', () => {}, { expiresAt: expiresAt - 60_000 }) } catch (e) { error = e.name }",
+      'return Response.json({',
+      '  alarm: (await this.ctx.storage.getAlarm()) === expiresAt,',
+      '  error,',
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+        "error": "DataCloneError",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: overlapping setItem calls of a key keep the expiry of the last value', async () => {
+    const { result } = await run([
+      'const expiresAt = Date.now() + 3_600_000',
+      'await Promise.all([',
+      "  store.setItem('a', 'kept'),",
+      "  store.setItem('a', 'expiring', { expiresAt }),",
+      '])',
+      'return Response.json({',
+      "  expiry: (await this.ctx.storage.get('expires:a')) === expiresAt,",
+      "  value: await store.getItem('a'),",
+      '})',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "expiry": true,
+        "value": "expiring",
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: removeItem after an overlapping setItem of a key removes the value', async () => {
+    const { result } = await run([
+      "const pending = store.setItem('a', 'value')",
+      "await store.removeItem('a')",
+      'await pending',
+      "return Response.json({ value: (await store.getItem('a')) ?? null })",
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "value": null,
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: overlapping setItem calls of two keys keep the alarm at the earlier expiry', async () => {
+    const { result } = await run([
+      'const early = Date.now() + 3_600_000',
+      'const late = early + 86_400_000',
+      'const pending = [',
+      "  store.setItem('early', 'early', { expiresAt: early }),",
+      "  store.setItem('late', 'late', { expiresAt: late }),",
+      ']',
+      'await Promise.all(pending)',
+      'return Response.json({ alarm: (await this.ctx.storage.getAlarm()) === early })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: alarm deletes every expired entry in one call to the storage, and keeps the alarm of the live one', async () => {
+    const { result } = await run([
+      'const deletes = []',
+      'const storage = this.ctx.storage',
+      'const counted = DurableObjectStore.create({',
+      '  delete: (keys) => (deletes.push(keys.length), storage.delete(keys)),',
+      '  get: (key) => storage.get(key),',
+      '  getAlarm: () => storage.getAlarm(),',
+      '  list: (options) => storage.list(options),',
+      '  put: (...args) => storage.put(...args),',
+      '  setAlarm: (time) => storage.setAlarm(time),',
+      '})',
+      'const expiresAt = Date.now() - 1',
+      // The entries are written without an alarm, so only this call of `alarm` deletes them.
+      "for (const key of ['a', 'b', 'c']) {",
+      "  await storage.put('value:' + key, { expiresAt, value: key })",
+      "  await storage.put('expires:' + key, expiresAt)",
+      '}',
+      'const live = Date.now() + 3_600_000',
+      "await storage.put('value:live', { expiresAt: live, value: 'live' })",
+      "await storage.put('expires:live', live)",
+      'await counted.alarm()',
+      'const keys = [...(await storage.list()).keys()]',
+      'return Response.json({ alarm: (await storage.getAlarm()) === live, deletes, keys })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": true,
+        "deletes": [
+          6,
+        ],
+        "keys": [
+          "expires:live",
+          "value:live",
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: alarm whose deletion fails throws without setting the alarm of the live entry', async () => {
+    const { result } = await run([
+      'const storage = this.ctx.storage',
+      'const failing = DurableObjectStore.create({',
+      "  delete: () => Promise.reject(new Error('delete failed')),",
+      '  get: (key) => storage.get(key),',
+      '  getAlarm: () => storage.getAlarm(),',
+      '  list: (options) => storage.list(options),',
+      '  put: (...args) => storage.put(...args),',
+      '  setAlarm: (time) => storage.setAlarm(time),',
+      '})',
+      'const expiresAt = Date.now() - 1',
+      // The entries are written without an alarm, so only this call of `alarm` sets one.
+      "await storage.put('value:expired', { expiresAt, value: 'expired' })",
+      "await storage.put('expires:expired', expiresAt)",
+      'const live = Date.now() + 3_600_000',
+      "await storage.put('value:live', { expiresAt: live, value: 'live' })",
+      "await storage.put('expires:live', live)",
+      'const error = await failing.alarm().then(',
+      '  () => undefined,',
+      '  (error) => error.message,',
+      ')',
+      'const keys = [...(await storage.list()).keys()]',
+      'return Response.json({ alarm: await storage.getAlarm(), error, keys })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "alarm": null,
+        "error": "delete failed",
+        "keys": [
+          "expires:expired",
+          "expires:live",
+          "value:expired",
+          "value:live",
         ],
       }
     `)

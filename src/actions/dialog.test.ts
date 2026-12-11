@@ -23,8 +23,10 @@ describe('machines.dialog', () => {
             : []),
           { type: 'replace' as const },
           { type: 'start' as const },
-          { reuse: true, type: 'take' as const },
-          { reuse: false, type: 'take' as const },
+          { failed: false, fits: true, type: 'take' as const },
+          { failed: false, fits: false, type: 'take' as const },
+          { failed: true, fits: true, type: 'take' as const },
+          { failed: true, fits: false, type: 'take' as const },
           {
             call: snapshot.context.call ?? 0,
             kept: undefined,
@@ -42,6 +44,7 @@ describe('machines.dialog', () => {
             snapshot.value,
             snapshot.context.entry?.redirectUri,
             snapshot.context.queued?.redirectUri,
+            snapshot.context.reloaded,
           ]),
       })
 
@@ -162,9 +165,9 @@ describe('machines.dialog', () => {
 
       actor.send({ entry: entry('a'), type: 'preload' })
       actor.send({ entry: entry('b'), type: 'preload' })
-      actor.send({ reuse: false, type: 'take' })
+      actor.send({ failed: false, fits: false, type: 'take' })
       actor.send({ entry: entry('c'), type: 'preload' })
-      actor.send({ reuse: true, type: 'take' })
+      actor.send({ failed: false, fits: true, type: 'take' })
       actor.send({ entry: entry('d'), type: 'preload' })
       actor.send({ type: 'discard' })
 
@@ -196,6 +199,76 @@ describe('machines.dialog', () => {
         call: 'idle',
         frame: 'preloaded',
       })
+    })
+    test('replaces the first frame that failed to load, and shows each later failed frame', () => {
+      const closed: (string | undefined)[] = []
+      const taken: boolean[] = []
+      const actor = createActor(
+        machines.dialog.provide({
+          actions: {
+            close: ({ context }) => closed.push(context.entry?.redirectUri),
+          },
+        }),
+      ).start()
+      actor.on('taken', (event) => taken.push(event.reuse))
+
+      actor.send({ entry: entry('a'), type: 'preload' })
+      actor.send({ failed: true, fits: true, type: 'take' })
+      const reloaded = machines.reloaded(actor.getSnapshot())
+      actor.send({ entry: entry('b'), type: 'preload' })
+      actor.send({ failed: true, fits: true, type: 'take' })
+      actor.send({ entry: entry('c'), type: 'preload' })
+      actor.send({ failed: true, fits: false, type: 'take' })
+
+      expect(reloaded).toMatchInlineSnapshot(`true`)
+      expect(closed).toMatchInlineSnapshot(`
+        [
+          "a",
+          "c",
+        ]
+      `)
+      expect(taken).toMatchInlineSnapshot(`
+        [
+          false,
+          true,
+          false,
+        ]
+      `)
+    })
+    test('keeps the replacement of a failed frame for a sign-in that would show it', () => {
+      const closed: (string | undefined)[] = []
+      const taken: boolean[] = []
+      const actor = createActor(
+        machines.dialog.provide({
+          actions: {
+            close: ({ context }) => closed.push(context.entry?.redirectUri),
+          },
+        }),
+      ).start()
+      actor.on('taken', (event) => taken.push(event.reuse))
+
+      actor.send({ entry: entry('a'), type: 'preload' })
+      actor.send({ failed: true, fits: false, type: 'take' })
+      const after = machines.reloaded(actor.getSnapshot())
+      actor.send({ entry: entry('b'), type: 'preload' })
+      actor.send({ failed: true, fits: true, type: 'take' })
+
+      expect(after).toMatchInlineSnapshot(`false`)
+      expect(machines.reloaded(actor.getSnapshot())).toMatchInlineSnapshot(
+        `true`,
+      )
+      expect(closed).toMatchInlineSnapshot(`
+        [
+          "a",
+          "b",
+        ]
+      `)
+      expect(taken).toMatchInlineSnapshot(`
+        [
+          false,
+          false,
+        ]
+      `)
     })
   })
 
@@ -232,6 +305,83 @@ describe('machines.dialog', () => {
         })
 
         expect(result).toEqual(row.expected)
+      })
+  })
+
+  describe('prompts', () => {
+    const openWindow = {} as Window
+    const rows = [
+      {
+        expected: true,
+        name: 'offers Continue for an implicit popup fallback after activation expires with no reservation',
+        options: {
+          activated: false,
+          mode: 'popup' as const,
+          requested: undefined,
+          reserved: undefined,
+          retried: false,
+        },
+      },
+      {
+        expected: false,
+        name: 'uses an already-opened reserved popup even after activation expires',
+        options: {
+          activated: false,
+          mode: 'popup' as const,
+          requested: undefined,
+          reserved: { popup: openWindow },
+          retried: false,
+        },
+      },
+      {
+        expected: false,
+        name: 'does not offer Continue for an explicit popup request with no reservation',
+        options: {
+          activated: false,
+          mode: 'popup' as const,
+          requested: 'popup' as const,
+          reserved: undefined,
+          retried: false,
+        },
+      },
+      {
+        expected: true,
+        name: 'offers Continue for a retried explicit popup request after activation expires',
+        options: {
+          activated: false,
+          mode: 'popup' as const,
+          requested: 'popup' as const,
+          reserved: undefined,
+          retried: true,
+        },
+      },
+      {
+        expected: false,
+        name: 'does not offer Continue when activation is still active with no reservation',
+        options: {
+          activated: true,
+          mode: 'popup' as const,
+          requested: undefined,
+          reserved: undefined,
+          retried: false,
+        },
+      },
+      {
+        expected: false,
+        name: 'does not offer Continue when the resolved mode is iframe',
+        options: {
+          activated: false,
+          mode: 'iframe' as const,
+          requested: undefined,
+          reserved: undefined,
+          retried: false,
+        },
+      },
+    ] as const
+
+    for (const row of rows)
+      test(row.name, () => {
+        expect(machines.prompts(row.options)).toBe(row.expected)
       })
   })
 

@@ -46,6 +46,16 @@ type Base = {
   organization?: string | undefined
   /** Where Tempo ID redirects back to. The code exchange repeats it. */
   redirectUri: string
+  /**
+   * `web_message` when the request asked Tempo ID's page to post the authorization, which
+   * `Actions.redirect.handleResult` then completes. Absent when the callback carries a code.
+   */
+  responseMode?: 'web_message' | undefined
+  /**
+   * `true` when the redirect requested `prompt=none`, `false` for an interactive redirect, or
+   * absent in a redirect of an earlier version.
+   */
+  silent?: boolean | undefined
   /** The value that the callback must echo, so a forged callback fails. */
   state: string
   /** The PKCE verifier that redeems the code. */

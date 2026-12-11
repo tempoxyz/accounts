@@ -15,6 +15,8 @@ import {
   hexToBytes,
   http,
   keccak256,
+  pad,
+  stringToHex,
   type Transport,
 } from 'viem'
 import { generatePrivateKey, privateKeyToAccount, sign } from 'viem/accounts'
@@ -743,6 +745,55 @@ describe('siwe.complete', () => {
     `)
   })
 
+  test("refuses an access key's keychain envelope that does not parse before any request", async () => {
+    // No node listens, so a refusal before any request leaves `sent` empty.
+    const { sent, transport } = closed()
+    const { accounts } = instance({ transport })
+    const account = privateKeyToAccount(generatePrivateKey())
+    const attempt = async (typeId: '0x03' | '0x04', clientDataJSON: string) => {
+      const { id, message } = await start(accounts)
+      // A WebAuthn signature whose client data ends with JSON whitespace, which the chain parses.
+      const inner = concat([
+        '0x02',
+        pad('0x', { size: 37 }),
+        stringToHex(clientDataJSON),
+        pad('0x01', { size: 32 }),
+        pad('0x01', { size: 32 }),
+        pad('0x01', { size: 32 }),
+        pad('0x01', { size: 32 }),
+      ])
+      return accounts.siwe
+        .complete({
+          address: account.address,
+          id,
+          message,
+          signature: concat([typeId, account.address, inner]),
+        })
+        .then(reason, reason)
+    }
+    const clientDataJSON = '{"type":"webauthn.get","challenge":"x"}'
+
+    const results = {
+      'v1 with a trailing space': await attempt('0x03', `${clientDataJSON} `),
+      'v2 with a trailing newline': await attempt(
+        '0x04',
+        `${clientDataJSON}\n`,
+      ),
+      'v2 with a trailing space': await attempt('0x04', `${clientDataJSON} `),
+    }
+
+    expect({ results, sent }).toMatchInlineSnapshot(`
+      {
+        "results": {
+          "v1 with a trailing space": "signer",
+          "v2 with a trailing newline": "signer",
+          "v2 with a trailing space": "signer",
+        },
+        "sent": [],
+      }
+    `)
+  })
+
   test("refuses an access key's pre-authorized signature before any request, also in a wrapper and one that does not parse", async () => {
     // The chain answers each call with `true`, as an account's code that accepts any signature.
     const { sent, transport } = node({ answer: () => one })
@@ -904,6 +955,51 @@ describe('siwe.complete', () => {
       {
         "result": "signer",
         "sent": [
+          "eth_call",
+        ],
+      }
+    `)
+  })
+
+  test("sends a signature of another chain that starts with the byte of a keychain envelope to the account's code", async () => {
+    const { sent, transport } = closed()
+    const accounts = Accounts.create({
+      chain: 4217,
+      clientId: origin,
+      plugins: [
+        backend({ store: Store.memory() }),
+        siwe({ chains: [mainnet.id] }),
+        viem({ chain: mainnet, transport }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+    const account = privateKeyToAccount(generatePrivateKey())
+    const attempt = async (typeId: '0x03' | '0x04') => {
+      const { id, message } = await accounts.siwe.start({
+        address: account.address,
+        chainId: mainnet.id,
+        request: new Request(`${origin}/api/siwe/challenge`),
+      })
+      return accounts.siwe
+        .complete({
+          address: account.address,
+          id,
+          message,
+          signature: concat([typeId, `0x${'11'.repeat(100)}`]),
+        })
+        .then(reason, reason)
+    }
+
+    const results = [await attempt('0x03'), await attempt('0x04')]
+
+    expect({ results, sent }).toMatchInlineSnapshot(`
+      {
+        "results": [
+          "signer",
+          "signer",
+        ],
+        "sent": [
+          "eth_call",
           "eth_call",
         ],
       }

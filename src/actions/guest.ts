@@ -16,19 +16,59 @@ import {
   WebCryptoP256,
 } from 'ox'
 import { SignatureEnvelope, TokenId, TxEnvelopeTempo } from 'ox/tempo'
-import { type Client, parseUnits, TransactionReceiptNotFoundError } from 'viem'
+import {
+  type Chain,
+  type Client,
+  createClient,
+  defineChain,
+  http,
+  parseUnits,
+  TransactionReceiptNotFoundError,
+  type Transport,
+} from 'viem'
 import { getTransactionReceipt } from 'viem/actions'
 import type { Account } from 'viem/tempo'
 import { token as TokenActions } from 'viem/tempo/actions'
 import { type Config, RequestError, SignedOutError } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
 import * as GuestKey from '../internal/GuestKey.js'
-import * as Payment from '../internal/Payment.js'
+import * as Payment from '../internal/PaymentFields.js'
 import * as Permissions from '../Permissions.js'
 import * as Session from '../Session.js'
 import type { Store } from '../Store.js'
 
 export { account } from '../internal/GuestKey.js'
+
+/** Creates a plain Viem RPC client for reading the receipt of a guest transfer. */
+export function client(options: {
+  chain: Chain
+  transport: Transport
+}): Client {
+  return createClient(options)
+}
+
+/** Default RPC URLs of Tempo chains for reading a guest transfer receipt without the `viem` plugin. */
+const defaultRpcUrls: Readonly<Record<number, string>> = {
+  1337: 'http://localhost:8545',
+  4217: 'https://rpc.tempo.xyz',
+  31318: 'https://rpc.devnet.tempoxyz.dev',
+  42431: 'https://rpc.moderato.tempo.xyz',
+}
+
+/** Creates a plain Viem RPC client for a Tempo chain when the instance has no `viem` plugin. */
+export function defaultClient(chainId: number): Client | undefined {
+  const url = defaultRpcUrls[chainId]
+  if (!url) return undefined
+  return createClient({
+    chain: defineChain({
+      id: chainId,
+      name: 'Tempo',
+      nativeCurrency: { decimals: 6, name: 'USD', symbol: 'USD' },
+      rpcUrls: { default: { http: [url] } },
+    }),
+    transport: http(url),
+  })
+}
 
 /**
  * A guest payment whose outcome the call did not decide before it stopped: its transfer can still
@@ -1659,30 +1699,52 @@ async function create(
   const { check, key } = options
   const held = await GuestKey.read(store, { key })
   if (held) return held
-  const value: P256Entry | WebCryptoP256.createKeyPair.ReturnType = store.json
-    ? { privateKey: P256.randomPrivateKey(), type: 'p256' }
-    : await WebCryptoP256.createKeyPair()
+  const p256 = (): P256Entry => ({
+    privateKey: P256.randomPrivateKey(),
+    type: 'p256',
+  })
+  const value = store.json ? p256() : await WebCryptoP256.createKeyPair()
   // A holder that lost the lock to another process, such as after a pause past a stale lock,
   // writes nothing, and runs again, so it reads the other process's key pair.
   await check?.()
-  // The first key pair lands only on an empty entry, so a key pair that another process saved,
-  // whose guest account it may have shown for funding, stays.
-  if (store.update) {
-    const stored = await store.update(key, (current) =>
-      current === undefined || current === null
-        ? { result: value as unknown, value }
-        : { result: current, value: current },
+
+  /** Saves `value` as the first key pair, and returns the key pair that the entry holds. */
+  async function save(
+    value: P256Entry | WebCryptoP256.createKeyPair.ReturnType,
+  ) {
+    // The first key pair lands only on an empty entry, so a key pair that another process saved,
+    // whose guest account it may have shown for funding, stays.
+    if (store.update) {
+      const stored = await store.update(key, (current) =>
+        current === undefined || current === null
+          ? { result: value as unknown, value }
+          : { result: current, value: current },
+      )
+      return GuestKey.decode(stored)
+    }
+    // Only this process reads a `local` store, such as the `expo` preset's, and the lock spans the
+    // process, so no other caller saved a key pair since the read.
+    if (!store.local) {
+      const again = await GuestKey.read(store, { key })
+      if (again) return again
+    }
+    await store.setItem(key, value)
+    return GuestKey.decode(value)
+  }
+
+  return await save(value).catch(async (error: unknown) => {
+    // A store of structured clones without `CryptoKey`, such as a Durable Object's storage, refuses
+    // the WebCrypto key pair and writes nothing. It then keeps a P256 private key, but only when no
+    // other party reads it: a `local` or `private` store, as `Store.durableObject` is.
+    if (
+      store.json ||
+      (error as { name?: unknown } | null | undefined)?.name !==
+        'DataCloneError'
     )
-    return GuestKey.decode(stored)
-  }
-  // Only this process reads a `local` store, such as the `expo` preset's, and the lock spans the
-  // process, so no other caller saved a key pair since the read.
-  if (!store.local) {
-    const again = await GuestKey.read(store, { key })
-    if (again) return again
-  }
-  await store.setItem(key, value)
-  return GuestKey.decode(value)
+      throw error
+    if (!store.local && !store.private) throw error
+    return await save(p256())
+  })
 }
 
 declare namespace create {

@@ -172,11 +172,7 @@ export const accounts = Accounts.create({
 
 It returns the revoking transaction's hash, or `null` for an access key revoked already. A Cancel throws <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with `access_denied`, and the session stays.
 
-With the <SourceLink name="viem" path="src/plugins/viem.ts">`viem`</SourceLink> plugin, <SourceLink name="accessKey" path="src/plugins/viem.ts">`accessKey.revokeSync`</SourceLink> revokes the session's own access key with no page, for any sign-in plugin. It sends the session's access token, and Tempo ID's cloud wallet signs as the owner.
-
-The session then keeps the access key without its private key. A transaction before the sign-out thus throws <SourceLink name="AccessKeyRequiredError" path="src/Accounts.ts">`Accounts.AccessKeyRequiredError`</SourceLink>, and on a page a transfer opens Tempo ID's payment page.
-
-An account that only a passkey owns throws <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> with `webauthn_required`. Revoke its access key in the dialog.
+The Tempo Account's passkey signs the revocation on Tempo ID's approval page, so no revocation runs without a page.
 
 ::::
 

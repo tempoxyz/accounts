@@ -6,14 +6,18 @@
  */
 import { exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { Base64, Bytes, Hash, Secp256k1 } from 'ox'
-import { SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
+import { KeyAuthorization, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
 import { custom } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
-import { Relay } from 'viem/tempo'
+import { Account, Relay } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as AccessToken from '../AccessToken.js'
 import * as Accounts from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as Dpop from '../internal/Dpop.js'
+import * as Session from '../Session.js'
+import * as Store from '../Store.js'
+import { device } from './device.js'
 import { relay } from './relay.js'
 import { viem } from './viem.js'
 
@@ -96,6 +100,24 @@ describe('relay', () => {
     `)
   })
 
+  test('refuses an access token with a body that reads as a token refusal without the challenge, as a page at another origin reads it', async () => {
+    const keys = await issuer()
+    const accounts = instance(keys)
+
+    const response = await accounts.relay.fetch(
+      request({
+        token: await keys.sign({ clientId: 'https://other.example' }),
+      }),
+    )
+    // A page reads only the safelisted headers of a cross-origin response that exposes no other.
+    const cors = new Response(response.body, {
+      headers: { 'content-type': response.headers.get('content-type')! },
+      status: response.status,
+    })
+
+    expect(await Api.refusesToken(cors)).toMatchInlineSnapshot(`true`)
+  })
+
   test("returns 503 when the issuer's key set cannot be fetched", async () => {
     const keys = await issuer()
     const accounts = instance({
@@ -125,6 +147,91 @@ describe('relay', () => {
         "message": "Sponsor unavailable: the request to the Tempo API failed. Retry later.",
         "reason": "temporarily_unavailable",
         "status": 503,
+      }
+    `)
+  })
+
+  test('passes the instance through when extending the default viem plugin, so a payment above the access key limit is sent with `device`', async () => {
+    const root = Account.fromSecp256k1(generatePrivateKey())
+    const privateKey = generatePrivateKey()
+    const key = Account.fromSecp256k1(privateKey, { access: root })
+    const token = '0x20c0000000000000000000000000000000000000' as const
+    const signed = await root.signKeyAuthorization(
+      { accessKeyAddress: key.accessKeyAddress, keyType: key.keyType },
+      {
+        chainId: 1337n,
+        expiry: Math.floor(Date.now() / 1000) + 3_600,
+        limits: [{ limit: 1_000_000n, token }],
+      },
+    )
+    const accessKey = {
+      account: root.address,
+      chainId: 1337,
+      keyAuthorization: KeyAuthorization.toRpc(signed),
+      privateKey,
+      type: 'secp256k1' as const,
+    }
+    const cases = {
+      'device(), relay()': [
+        device({ onCode: () => {} }),
+        relay({ apiKey: 'test', verify: false }),
+      ],
+      'device(), viem(), relay()': [
+        device({ onCode: () => {} }),
+        viem(),
+        relay({ apiKey: 'test', verify: false }),
+      ],
+      'relay()': [relay({ apiKey: 'test', verify: false })],
+    } as const
+
+    const entries = await Promise.all(
+      Object.entries(cases).map(async ([name, plugins]) => {
+        const store = Store.memory()
+        await store.setItem(
+          'tempo-id:session:["http://127.0.0.1:9","cli:acme-example",1337]',
+          {
+            state: {
+              session: Session.from({
+                accessKey,
+                accessToken: 'access-token',
+                expiresAt: Date.now() + 60 * 60 * 1000,
+                user: { email: 'user@example.com', id: 'user_1' },
+              }),
+            },
+            version: 0,
+          },
+        )
+        const accounts = Accounts.create({
+          chain: 1337,
+          clientId: 'cli:acme-example',
+          plugins,
+          store,
+          url: 'http://127.0.0.1:9',
+        })
+        await accounts.session.get()
+
+        const error = await accounts
+          .pay({
+            amount: '20',
+            to: '0x0000000000000000000000000000000000000001',
+            token,
+          })
+          .then(
+            () => undefined,
+            (caught: Error) => caught,
+          )
+        return [name, error?.name] as const
+      }),
+    )
+
+    // Outside a page, `pay` rejects locally with `PageRequiredError` when `device` is not wired
+    // into the default `viem` plugin, and sends the transfer (failing on the unreachable node)
+    // once `extend` registers `device`.
+    expect(Object.fromEntries(entries)).toMatchInlineSnapshot(`
+      {
+        "device(), relay()": "ContractFunctionExecutionError",
+        "device(), viem(), relay()": "ContractFunctionExecutionError",
+        "relay()": "Actions.account.PageRequiredError",
       }
     `)
   })
@@ -316,6 +423,95 @@ describe('relay guard', () => {
         "reason": "invalid_request",
         "status": 400,
       }
+    `)
+  })
+
+  test('answers a method outside those of `withRelay` with -32601, before `authorize` and the relay', async () => {
+    const keys = await issuer()
+    const users: string[] = []
+    const api = instance(keys, {
+      authorize: (options) => {
+        users.push(options.token.userId)
+      },
+    })
+    const policy = refusal()
+    const self = sponsor(keys, { plugins: [policy.plugin] })
+    const token = await keys.sign()
+
+    const responses: unknown[] = []
+    for (const accounts of [api, self])
+      for (const method of ['eth_getLogs', 'debug_traceBlockByNumber']) {
+        const response = await accounts.relay.fetch(rpc(token, method, {}))
+        responses.push({
+          ...(await failure(response)),
+          status: response.status,
+        })
+      }
+
+    expect(users).toMatchInlineSnapshot(`[]`)
+    expect(policy.methods).toMatchInlineSnapshot(`[]`)
+    expect(responses).toMatchInlineSnapshot(`
+      [
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+        {
+          "code": -32601,
+          "message": "Method not found: the route relays only the methods of a page's relay transport. Send other methods to the chain's RPC endpoint.",
+          "status": 200,
+        },
+      ]
+    `)
+  })
+
+  test('answers a notification of a method outside those of `withRelay` with 204, and a request without a method string with -32600, before `authorize` and the relay', async () => {
+    const keys = await issuer()
+    const users: string[] = []
+    const api = instance(keys, {
+      authorize: (options) => {
+        users.push(options.token.userId)
+      },
+    })
+    const token = await keys.sign()
+    const request = (body: unknown) =>
+      new Request('https://app.example/api/relay', {
+        body: JSON.stringify(body),
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        method: 'POST',
+      })
+
+    const responses: unknown[] = []
+    for (const body of [
+      { jsonrpc: '2.0', method: 'eth_getLogs', params: [] },
+      { id: 1, jsonrpc: '2.0', params: [] },
+      { id: 2, jsonrpc: '2.0', method: 1 },
+    ]) {
+      const response = await api.relay.fetch(request(body))
+      responses.push(`${response.status} ${await response.text()}`)
+    }
+
+    expect(users).toMatchInlineSnapshot(`[]`)
+    expect(responses).toMatchInlineSnapshot(`
+      [
+        "204 ",
+        "200 {"error":{"code":-32600,"message":"Invalid request: the request names no method. Send a JSON-RPC request with a \`method\` string."},"id":null,"jsonrpc":"2.0"}",
+        "200 {"error":{"code":-32600,"message":"Invalid request: the request names no method. Send a JSON-RPC request with a \`method\` string."},"id":null,"jsonrpc":"2.0"}",
+      ]
     `)
   })
 
@@ -575,6 +771,70 @@ describe('relay guard', () => {
       .catch((error: AccessToken.InvalidError) => error.reason)
 
     expect(error).toMatchInlineSnapshot(`"invalid_token"`)
+  })
+
+  test('refuses authorization schemes other than Bearer and DPoP with 401 and invalid_token, without fetching the key set', async () => {
+    const keys = await issuer()
+    const { methods, plugin } = refusal()
+    let jwksFetches = 0
+    const token = await keys.sign()
+    const accounts = Accounts.create({
+      chain: 'testnet',
+      clientId: 'https://app.example',
+      fetch: (input, init) => {
+        jwksFetches++
+        return keys.fetch(input, init)
+      },
+      plugins: [
+        viem({
+          transport: custom({ request: () => Promise.resolve(undefined) }),
+        }),
+        relay({ plugins: [plugin] }),
+      ],
+      url,
+    })
+
+    const response = await accounts.relay.fetch(
+      new Request('https://app.example/api/relay', {
+        body: JSON.stringify({
+          id: 1,
+          jsonrpc: '2.0',
+          method: 'eth_fillTransaction',
+          params: [{}],
+        }),
+        headers: {
+          authorization: `Basic ${token}`,
+          'content-type': 'application/json',
+        },
+        method: 'POST',
+      }),
+    )
+
+    expect({
+      body: await response.json(),
+      challenge: response.headers.get('www-authenticate'),
+      jwksFetches,
+      methods,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": {
+          "error": {
+            "code": -32002,
+            "data": {
+              "reason": "invalid_token",
+            },
+            "message": "Invalid access token: the request carries no valid access token of the app. Sign in again.",
+          },
+          "id": null,
+          "jsonrpc": "2.0",
+        },
+        "challenge": "Bearer error="invalid_token"",
+        "jwksFetches": 0,
+        "methods": [],
+        "status": 401,
+      }
+    `)
   })
 
   test('refuses a repeated DPoP proof with 401 and invalid_dpop_proof, and relays a new proof and a repeated Bearer token', async () => {

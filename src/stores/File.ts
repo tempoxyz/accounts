@@ -8,6 +8,8 @@ import * as Node from '../internal/Node.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import type * as Store from '../Store.js'
 
+export { WorkingDirectoryError } from '../internal/Node.js'
+
 /**
  * Thrown by a read or a write of `Store.file` for a file that holds no valid JSON or no JSON
  * object, such as after a hand edit. Its message names the path and the fix, and quotes none of the
@@ -95,7 +97,8 @@ export class NodeRequiredError extends Error {
  * through another store of its path, so a sign-out empties their sessions at once. Another process
  * reads the sign-out only from the file.
  *
- * A path that starts with `~/` starts in the user's home directory. The first write creates the
+ * A path that starts with `~/` starts in the user's home directory. A relative path starts in the
+ * working directory at creation, so a later change of the working directory keeps the file. The first write creates the
  * file and its folders. Keep the file in the user's own folder, since it holds a refresh token and
  * an access key's private key.
  *
@@ -107,6 +110,8 @@ export class NodeRequiredError extends Error {
  * @throws {InvalidFileError} When a read or a write finds a file that holds no valid JSON object.
  * @throws {NodeRequiredError} When the runtime has no file system that persists, such as a browser
  *   or a Cloudflare Worker.
+ * @throws {WorkingDirectoryError} For a relative path under a working directory whose name is not
+ *   UTF-8, which the path would not keep. Pass an absolute path there.
  * @throws {TypeError} From `setItem`, for a value that holds a `CryptoKey`, which JSON keeps as `{}`. The
  *   write takes no lock and leaves the file as it was.
  *
@@ -126,7 +131,14 @@ export function create(path?: string): Store.Store {
   // An instance reads a failed store read as no session. A page with this store thus restores no
   // session, and its sign-in fails only at the save, after Tempo ID spent the code.
   const modules = node()
-  const file = path ?? Node.file(modules)
+  // A relative path resolves once, against the working directory at creation, so a program that
+  // changes it later, such as for a subcommand, keeps one file. A path that starts with `~/`
+  // resolves at each use, so a home directory that cannot be read fails only the read or write.
+  const file = (() => {
+    const file = path ?? Node.file(modules)
+    if (file.startsWith('~/')) return file
+    return Node.absolute(file, modules)
+  })()
 
   // Writes run in order, so a later write never lands before an earlier one.
   let pending: Promise<unknown> = Promise.resolve()
@@ -158,11 +170,10 @@ export function create(path?: string): Store.Store {
     return entries as Record<string, Expiry.Entry<unknown>>
   }
 
-  /** Returns the path, with `~/` in place of the user's home directory. */
+  /** Returns the absolute path, with `~/` in place of the user's home directory. */
   function resolve() {
     if (!file.startsWith('~/')) return file
-    const { Os, Path } = node()
-    return Path.join(Os.homedir(), file.slice(2))
+    return Node.absolute(file, node())
   }
 
   /**
@@ -236,11 +247,11 @@ export function create(path?: string): Store.Store {
     json: true,
     // Each process holds its own Web Locks, so the processes on the file, such as two runs of a CLI,
     // order their refreshes through a lock file of the key, and rotate a refresh token once.
-    async lock(key, fn) {
+    async lock(key, fn, options) {
       const { Fs, Path } = node()
-      // The hold awaits `fn`, which can change the working directory, so the lock file of a
-      // relative path is resolved once, and its release removes the same file.
-      const target = Path.resolve(resolve())
+      // The hold awaits `fn`, which can change the working directory. The path is absolute, so its
+      // release removes the same lock file.
+      const target = resolve()
       await Fs.mkdir(Path.dirname(target), { mode: 0o700, recursive: true })
       const digest = new Uint8Array(
         await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key)),
@@ -251,6 +262,7 @@ export function create(path?: string): Store.Store {
       // `fn` receives the lock's check, so a holder that paused past a takeover writes nothing.
       return await locked(`${target}.${hash}`, (check) => fn(check), {
         renew: true,
+        signal: options?.signal,
       })
     },
     removeItem: (key) =>
@@ -344,6 +356,46 @@ function node() {
 }
 
 /**
+ * The lock files that this process holds, by token. A hold that another hold of this process took
+ * over removes only its own entry, so the exit still removes the lock of the later hold.
+ */
+const held = new Map<string, string>()
+
+/**
+ * Registers, once per process, a listener of its `exit` that removes each lock file this process
+ * still holds. The listener runs synchronously, so it reads and removes the files with `node:fs`.
+ */
+function onExit() {
+  if (onExit.registered) return
+  const process = Reflect.get(globalThis, 'process') as
+    | Partial<Pick<NodeJS.Process, 'getBuiltinModule' | 'once'>>
+    | undefined
+  const Fs = process?.getBuiltinModule?.('node:fs')
+  if (!Fs || typeof process?.once !== 'function') return
+  onExit.registered = true
+  process.once('exit', () => {
+    for (const [token, lock] of held)
+      try {
+        // A lock that another process took over is that process's own, so it stays in place, and no
+        // third process creates a lock while it is away.
+        if (Fs.readFileSync(lock, 'utf8') !== token) continue
+        // The lock moves aside before its removal, as in a takeover, so a lock that another process
+        // creates between the read and the removal stays. A lock that another process took over in
+        // between goes back, unless a third process holds the lock already.
+        const moved = `${lock}.${crypto.randomUUID()}`
+        Fs.renameSync(lock, moved)
+        if (Fs.readFileSync(moved, 'utf8') !== token)
+          try {
+            Fs.linkSync(moved, lock)
+          } catch {}
+        Fs.rmSync(moved, { force: true })
+      } catch {}
+    held.clear()
+  })
+}
+onExit.registered = false
+
+/**
  * Runs `fn` while this process holds the lock of the file at `target`: a file beside it, which an
  * exclusive create makes in one step, and which holds a token of its owner. `fn` calls `check`
  * before it replaces the file, which throws {@link LockLostError} when another process took the
@@ -360,6 +412,8 @@ async function locked<value>(
   const started = Date.now()
 
   while (true) {
+    // A waiter that gave up takes no lock, and schedules no further attempt.
+    options.signal?.throwIfAborted()
     const token = crypto.randomUUID()
     const acquired = await Fs.writeFile(lock, token, {
       flag: 'wx',
@@ -375,6 +429,12 @@ async function locked<value>(
     if (acquired) {
       const owned = async () =>
         (await Fs.readFile(lock, 'utf8').catch(() => undefined)) === token
+      // An attempt in flight at the abort can still take the lock, which then goes back at once, so
+      // a waiter that gave up runs no fn and holds no lock.
+      if (options.signal?.aborted) {
+        if (await owned()) await Fs.rm(lock, { force: true })
+        options.signal.throwIfAborted()
+      }
       // A hold that renews its lock, such as a refresh, can outlast `staleLock`. Its lock's age
       // restarts while the hold runs, for at most `lease`, so no other process takes over a live
       // hold, and a stalled or crashed hold releases the lock to the next process.
@@ -392,6 +452,13 @@ async function locked<value>(
               .catch(() => undefined)
           }, staleLock / 4)
         : undefined
+      // The renewal keeps no process alive, such as a CLI whose last fill was never signed, so the
+      // process exits once `fn` waits on nothing else.
+      ;(renewal as { unref?: () => void } | undefined)?.unref?.()
+      // A process that exits during the hold, such as a CLI whose last fill was never signed, removes
+      // its lock file on exit, so its next run waits on no stale lock.
+      held.set(token, lock)
+      onExit()
       try {
         return await fn(async () => {
           if (!(await owned())) throw new LockLostError()
@@ -403,6 +470,7 @@ async function locked<value>(
         clearInterval(renewal)
         // A lock that another process took over is that process's own.
         if (await owned()) await Fs.rm(lock, { force: true })
+        held.delete(token)
       }
     }
 
@@ -442,6 +510,8 @@ declare namespace locked {
      * to `false`.
      */
     renew?: boolean | undefined
+    /** Ends the wait for the lock once it aborts, before the next attempt. */
+    signal?: AbortSignal | undefined
   }
 }
 
@@ -493,7 +563,8 @@ async function sweep(target: string) {
           temporaryName.test(name.slice(prefix.length)),
       )
       .map(async (name) => {
-        const file = Path.join(folder, name)
+        // The name joins the folder as a string, which keeps a `..` after a symlink of the path.
+        const file = `${folder}${Path.sep}${name}`
         const stat = await Fs.stat(file).catch(() => undefined)
         if (stat && Date.now() - stat.mtimeMs > staleLock)
           // A file that stays, such as one that another program holds open, fails no write.

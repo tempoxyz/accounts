@@ -5,13 +5,10 @@
  * backend receives the user's tokens. No browser or cookie takes part.
  * @module
  */
-import { Base64 } from 'ox'
-import { type Config, RequestError } from '../../Accounts.js'
-import type { Authorization } from '../../internal/Authorization.js'
-import * as AccessKey from '../../internal/AccessKey.js'
+import type { Config } from '../../Accounts.js'
 import * as Api from '../../internal/Api.js'
+import * as BackendGrant from '../../internal/BackendGrant.js'
 import * as Code from '../../internal/Code.js'
-import { keyAuthorization } from '../../internal/Request.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../../Permissions.js'
 
 /** The grant type of backend sign-in with an emailed code. */
@@ -43,7 +40,7 @@ export async function sendCode(
     await (offline.fetch ?? fetch)(new URL('/v1/auth/code', auth.url), {
       body: JSON.stringify({
         client_id: auth.clientId,
-        ...(await Api.clientAuthentication(authenticated(auth))),
+        ...(await Api.clientAuthentication(BackendGrant.authenticated(auth))),
         email,
         ...(userIp ? { user_ip: userIp } : {}),
       }),
@@ -92,57 +89,19 @@ export async function signIn<
   const { challenge, email, userIp } = options
   // A code without 6 digits throws before any request, or the prompt of `link`'s passkey.
   const code = Code.from(options.code)
-  authenticated(auth)
-  const { accessKey } = options
-  const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
-  // A request without a response may have spent the code.
-  const offline = Api.answered(auth, {
+  return BackendGrant.redeem(auth, {
+    accessKey: options.accessKey,
+    challenge,
+    fields: {
+      code,
+      email,
+      grant_type: grantType,
+      ...(userIp ? { user_ip: userIp } : {}),
+    },
+    // A request without a response may have spent the code.
     message:
       'The sign-in received no response. Check the connection, and sign in again. If the code is refused, request a new code.',
   })
-  const body = await Api.token(offline, {
-    // A challenge without an access key names the instance's chain, whose view of the account signs it.
-    ...(challenge !== undefined && !resolved
-      ? { chain_id: String(auth.chainId) }
-      : {}),
-    ...(challenge === undefined ? {} : { challenge }),
-    code,
-    email,
-    grant_type: grantType,
-    ...(resolved && accessKey
-      ? {
-          key_authorization: Base64.fromString(
-            JSON.stringify(
-              keyAuthorization(auth, {
-                accessKey: { ...accessKey, account: resolved.signer },
-              }),
-            ),
-            { pad: false, url: true },
-          ),
-        }
-      : {}),
-    scope: auth.scope,
-    ...(userIp ? { user_ip: userIp } : {}),
-  })
-  const tokens = Api.tokens(body)
-  // `accessKey` decides both the type and the runtime value of the result.
-  if (!resolved)
-    return {
-      ...tokens,
-      ...Api.challengeSignature(body, { challenged: challenge !== undefined }),
-      user: Api.user(tokens),
-    } as signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
-  return Api.authorization<ChainId<accessKey>>(
-    {
-      account: body.account,
-      ...(body.challenge_signature
-        ? { challenge_signature: body.challenge_signature }
-        : {}),
-      key_authorization: body.key_authorization,
-      tokens,
-    },
-    { ...resolved, challenged: challenge !== undefined },
-  ) as signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
 }
 
 export declare namespace signIn {
@@ -180,17 +139,5 @@ export declare namespace signIn {
   type ReturnType<
     chainId extends number = number,
     hasAccessKey extends boolean = false,
-  > = hasAccessKey extends false ? Api.WithoutAccessKey : Authorization<chainId>
-}
-
-/** Returns `auth`, and throws `invalid_client` without a client secret or assertion. */
-function authenticated(auth: Config) {
-  if (auth.clientAssertion || auth.clientSecret) return auth
-  throw new RequestError({
-    code: 'invalid_client',
-    message:
-      "Missing client authentication: backend sign-in authenticates with the app's secret or a client assertion. Create the instance with `clientSecret` or `clientAssertion` on the app's backend.",
-    reason: 'invalid_client',
-    status: 0,
-  })
+  > = BackendGrant.redeem.ReturnType<chainId, hasAccessKey>
 }

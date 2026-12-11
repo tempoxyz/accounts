@@ -6,12 +6,20 @@
  * the refusal of an access token by an API response.
  * @module
  */
-import { decodeJwt } from 'jose'
+import * as Http from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { decodeJwt, exportJWK, generateKeyPair } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
+import { createActor } from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
+import * as Polyfill from 'whatwg-fetch'
 import * as Accounts from '../Accounts.js'
 import type { RequestError } from '../Accounts.js'
 import * as Api from './Api.js'
+import { machines } from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
+import * as ClientAssertion from './ClientAssertion.js'
 import * as Dpop from './Dpop.js'
 
 const base64url = { pad: false, url: true } as const
@@ -76,11 +84,11 @@ describe('authorization', () => {
         expires_in: 3600,
         refresh_token: 'refresh-token',
       },
-    } as unknown as Parameters<typeof Api.authorization>[0]
+    } as unknown as Parameters<typeof ApiAccount.authorization>[0]
 
     const error = (() => {
       try {
-        return Api.authorization(body, { material: {} })
+        return ApiAccount.authorization(body, { material: {} })
       } catch (error) {
         return error
       }
@@ -120,11 +128,11 @@ describe('authorization', () => {
         expires_in: 3600,
         refresh_token: 'refresh-token',
       },
-    } as unknown as Parameters<typeof Api.authorization>[0]
+    } as unknown as Parameters<typeof ApiAccount.authorization>[0]
 
     const error = (() => {
       try {
-        return Api.authorization(body, { material: { privateKey } })
+        return ApiAccount.authorization(body, { material: { privateKey } })
       } catch (error) {
         return error
       }
@@ -132,6 +140,75 @@ describe('authorization', () => {
 
     expect(error).toMatchInlineSnapshot(
       `[Accounts.RequestError: Invalid account: the response to a request with an access key holds an account that is no address. Sign in again.]`,
+    )
+    expect({
+      cause: (error as Error).cause,
+      code: (error as RequestError).code,
+      status: (error as RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "code": "server_error",
+        "status": 200,
+      }
+    `)
+  })
+
+  test('throws server_error with status 200 for a response without tokens', () => {
+    const privateKey = Secp256k1.randomPrivateKey()
+    const signature = Signature.toRpc(
+      Secp256k1.sign({ payload: Hex.random(32), privateKey }),
+    )
+    const body = {
+      account: '0x000000000000000000000000000000000000dEaD',
+      key_authorization: {
+        chainId: '0x539',
+        expiry: null,
+        keyId: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })),
+        keyType: 'secp256k1',
+        signature: { type: 'secp256k1', ...signature },
+      },
+    } as unknown as Parameters<typeof ApiAccount.authorization>[0]
+
+    const error = (() => {
+      try {
+        return ApiAccount.authorization(body, { material: { privateKey } })
+      } catch (error) {
+        return error
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: Invalid response: the token response holds no access token or no lifetime. Check the instance's \`url\`, then retry the request.]`,
+    )
+    expect({
+      cause: (error as Error).cause,
+      code: (error as RequestError).code,
+      status: (error as RequestError).status,
+    }).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "code": "server_error",
+        "status": 200,
+      }
+    `)
+  })
+})
+
+describe('withoutAccessKey', () => {
+  test('throws server_error with status 200 for a response without tokens', () => {
+    const body = {} as unknown as Parameters<typeof Api.withoutAccessKey>[0]
+
+    const error = (() => {
+      try {
+        return Api.withoutAccessKey(body)
+      } catch (error) {
+        return error
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.RequestError: Invalid response: the token response holds no access token or no lifetime. Check the instance's \`url\`, then retry the request.]`,
     )
     expect({
       cause: (error as Error).cause,
@@ -414,6 +491,94 @@ describe('grant', () => {
   })
 })
 
+describe('audience', () => {
+  const token = (claims: unknown) =>
+    [
+      'header',
+      Base64.fromString(JSON.stringify(claims), { pad: false, url: true }),
+      'signature',
+    ].join('.')
+
+  test('returns sorted unique string aud entries, or undefined without them', () => {
+    expect([
+      Api.audience(token({ aud: 'https://mcp-a.example/mcp' })),
+      Api.audience(
+        token({
+          aud: [
+            'https://id.tempo.xyz/oauth2/userinfo',
+            'https://mcp-a.example/mcp',
+            'https://mcp-a.example/mcp',
+          ],
+        }),
+      ),
+      Api.audience(token({ sub: 'user_1' })),
+      Api.audience('not-a-token'),
+    ]).toMatchInlineSnapshot(`
+      [
+        [
+          "https://mcp-a.example/mcp",
+        ],
+        [
+          "https://id.tempo.xyz/oauth2/userinfo",
+          "https://mcp-a.example/mcp",
+        ],
+        undefined,
+        undefined,
+      ]
+    `)
+  })
+
+  test('compares two tokens by their normalized aud claim', () => {
+    const a1 = token({
+      aud: [
+        'https://mcp-a.example/mcp',
+        'https://id.tempo.xyz/oauth2/userinfo',
+      ],
+    })
+    const a2 = token({
+      aud: [
+        'https://id.tempo.xyz/oauth2/userinfo',
+        'https://mcp-a.example/mcp',
+      ],
+    })
+    const b = token({
+      aud: [
+        'https://mcp-b.example/mcp',
+        'https://id.tempo.xyz/oauth2/userinfo',
+      ],
+    })
+    const broadened = token({
+      aud: [
+        'https://mcp-a.example/mcp',
+        'https://mcp-b.example/mcp',
+        'https://id.tempo.xyz/oauth2/userinfo',
+      ],
+    })
+    const single = token({ aud: 'https://mcp-a.example/mcp' })
+    const array = token({ aud: ['https://mcp-a.example/mcp'] })
+
+    expect({
+      broadened: Api.sameAudience(a1, { other: broadened }),
+      different: Api.sameAudience(a1, { other: b }),
+      opaqueAndJwt: Api.sameAudience('access-token', { other: a1 }),
+      opaqueBoth: Api.sameAudience('access-token', {
+        other: 'access-token-new',
+      }),
+      reordered: Api.sameAudience(a1, { other: a2 }),
+      singleAndArray: Api.sameAudience(single, { other: array }),
+    }).toMatchInlineSnapshot(`
+      {
+        "broadened": false,
+        "different": false,
+        "opaqueAndJwt": false,
+        "opaqueBoth": true,
+        "reordered": true,
+        "singleAndArray": true,
+      }
+    `)
+  })
+})
+
 describe('refusesToken', () => {
   test('refuses for a 401 whose challenge names invalid_token', async () => {
     const response = Response.json(
@@ -467,6 +632,67 @@ describe('refusesToken', () => {
     )
 
     expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('refuses for a 401 whose JSON body names invalid_token, without a body stream', async () => {
+    // React Native's fetch gives the `Response` of whatwg-fetch, which has no body stream.
+    const response = new Polyfill.Response(
+      JSON.stringify({ error: 'invalid_token' }),
+      {
+        headers: { 'content-type': 'application/json' },
+        status: 401,
+      },
+    )
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
+  test('does not refuse for a 401 whose JSON body exceeds 64 KiB, without a body stream', async () => {
+    const response = new Polyfill.Response(
+      JSON.stringify({
+        error: 'invalid_token',
+        padding: 'x'.repeat(64 * 1_024),
+      }),
+      {
+        headers: { 'content-type': 'application/json' },
+        status: 401,
+      },
+    )
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('does not refuse for a 401 whose JSON body exceeds 64 KiB', async () => {
+    const response = Response.json(
+      { error: 'invalid_token', padding: 'x'.repeat(64 * 1_024) },
+      { status: 401 },
+    )
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('does not refuse for a 401 whose JSON body does not end', async () => {
+    const encoder = new TextEncoder()
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode('{"error":"invalid_token"'))
+      },
+    })
+    const response = new Response(body, {
+      headers: { 'content-type': 'application/json' },
+      status: 401,
+    })
+
+    const started = Date.now()
+    const refused = await Api.refusesToken(response)
+
+    expect({ bounded: Date.now() - started < 5_000, refused })
+      .toMatchInlineSnapshot(`
+        {
+          "bounded": true,
+          "refused": false,
+        }
+      `)
   })
 
   test('does not refuse for a 401 without JSON, or another status with the body', async () => {
@@ -687,6 +913,39 @@ describe('user', () => {
       }
     `)
   })
+
+  test('reads the user of an ID token whose exp passed within a minute, and throws server_error for one whose exp passed over a minute ago', () => {
+    const now = Math.floor(Date.now() / 1_000)
+    const read = (exp: number) => {
+      const claims = { email: 'user@example.com', exp, sub: 'user_1' }
+      const payload = Base64.fromString(JSON.stringify(claims), {
+        pad: false,
+        url: true,
+      })
+      try {
+        return Api.user({
+          accessToken: 'access-token',
+          expiresAt: 0,
+          idToken: `header.${payload}.signature`,
+          refreshToken: 'refresh-token',
+        }).id
+      } catch (error) {
+        return (error as RequestError).message
+      }
+    }
+
+    expect({
+      fresh: read(now + 600),
+      overMinute: read(now - 61),
+      withinMinute: read(now - 30),
+    }).toMatchInlineSnapshot(`
+      {
+        "fresh": "user_1",
+        "overMinute": "Expired ID token: the response holds an ID token whose \`exp\` has passed. Check the device clock, then sign in again.",
+        "withinMinute": "user_1",
+      }
+    `)
+  })
 })
 
 describe('tokens', () => {
@@ -751,6 +1010,30 @@ describe('tokens', () => {
       ]
     `)
   })
+
+  test('throws server_error with status 200 for a response with an accessToken key but no access_token', () => {
+    const response = {
+      accessToken: 'access-token',
+      refresh_token: 'refresh-token',
+    } as unknown as Api.TokenResponse
+
+    const error = (() => {
+      try {
+        return Api.tokens(response)
+      } catch (error) {
+        const { cause, code, status } = error as RequestError
+        return { cause, code, status }
+      }
+    })()
+
+    expect(error).toMatchInlineSnapshot(`
+      {
+        "cause": undefined,
+        "code": "server_error",
+        "status": 200,
+      }
+    `)
+  })
 })
 
 describe('tokenHeaders', () => {
@@ -792,6 +1075,247 @@ describe('tokenHeaders', () => {
         0,
         60,
       ]
+    `)
+  })
+})
+
+describe('machines.refusal', () => {
+  const first = Symbol('first')
+  const second = Symbol('second')
+
+  test('records the refusal of the token of a check, until the API answers that token with a success', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: first, type: 'check.refused' })
+    const refused = actor.getSnapshot()
+    actor.send({ digest: '0x2', type: 'token.accepted' })
+    const other = actor.getSnapshot().value
+    actor.send({ digest: '0x1', type: 'token.accepted' })
+
+    expect(refused.value).toMatchInlineSnapshot(`"refused"`)
+    expect(machines.refuses(refused, '0x1')).toBe(true)
+    expect(machines.refuses(refused, '0x2')).toBe(false)
+    expect(other).toMatchInlineSnapshot(`"refused"`)
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
+    expect(actor.getSnapshot().context).toMatchInlineSnapshot(`
+      {
+        "checks": [],
+        "digest": undefined,
+      }
+    `)
+  })
+
+  test('records nothing for a check that ends after a success of its token', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ digest: '0x1', type: 'token.accepted' })
+    actor.send({ check: first, type: 'check.refused' })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
+  })
+
+  test('records only the latest check, when an earlier check ends after it started', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, digest: '0x2', type: 'check.start' })
+    actor.send({ check: first, type: 'check.refused' })
+    const late = actor.getSnapshot().value
+    actor.send({ check: second, type: 'check.refused' })
+
+    expect(late).toMatchInlineSnapshot(`"checking"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(false)
+    expect(machines.refuses(actor.getSnapshot(), '0x2')).toBe(true)
+  })
+
+  test('records the refusal that one check of a token finds, when another check of that token found none', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, type: 'check.ended' })
+    const pending = actor.getSnapshot().value
+    actor.send({ check: first, type: 'check.refused' })
+
+    expect(pending).toMatchInlineSnapshot(`"checking"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
+  })
+
+  test('keeps the refusal of a token, when a later check of that token finds none', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: first, type: 'check.refused' })
+    actor.send({ check: second, digest: '0x1', type: 'check.start' })
+    actor.send({ check: second, type: 'check.ended' })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"refused"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(true)
+  })
+
+  test('records nothing for a check that found no refusal', () => {
+    const actor = createActor(machines.refusal).start()
+
+    actor.send({ check: first, digest: '0x1', type: 'check.start' })
+    actor.send({ check: first, type: 'check.ended' })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"idle"`)
+    expect(machines.refuses(actor.getSnapshot(), '0x1')).toBe(false)
+  })
+
+  test('reaches every state along its shortest paths, handles every event type, and ends in no transient state', () => {
+    const snapshots = getShortestPaths(machines.refusal, traversal).map(
+      (path) => path.state,
+    )
+
+    const reached = new Set(snapshots.map((snapshot) => snapshot.value))
+    const handled = new Set(
+      snapshots.flatMap((snapshot) =>
+        traversal
+          .events(snapshot)
+          .filter((event) => snapshot.can(event))
+          .map((event) => event.type),
+      ),
+    )
+
+    expect([...reached].sort()).toMatchInlineSnapshot(`
+      [
+        "checking",
+        "idle",
+        "refused",
+      ]
+    `)
+    expect([...handled].sort()).toEqual(Object.keys(events).sort())
+    for (const snapshot of snapshots)
+      expect(snapshot.matches('idle')).toBe(
+        snapshot.context.digest === undefined,
+      )
+  })
+
+  /** The events of each type that the runner sends from a snapshot. */
+  const events: {
+    [type in machines.refusal.Event['type']]: (
+      snapshot: machines.refusal.Snapshot,
+    ) => readonly machines.refusal.Event[]
+  } = {
+    'check.ended': (snapshot) =>
+      snapshot.context.checks.map((check) => ({ check, type: 'check.ended' })),
+    'check.refused': (snapshot) =>
+      snapshot.context.checks.map((check) => ({
+        check,
+        type: 'check.refused',
+      })),
+    'check.start': (snapshot) =>
+      snapshot.context.checks.includes(second)
+        ? []
+        : snapshot.context.checks.includes(first)
+          ? [
+              { check: second, digest: '0x1', type: 'check.start' },
+              { check: second, digest: '0x2', type: 'check.start' },
+            ]
+          : [{ check: first, digest: '0x1', type: 'check.start' }],
+    'token.accepted': () => [{ digest: '0x1', type: 'token.accepted' }],
+  }
+
+  /** The traversal of the machine's graph. */
+  const traversal = {
+    events: (snapshot: machines.refusal.Snapshot) =>
+      Object.values(events).flatMap((fn) => fn(snapshot)),
+    serializeState: (snapshot: machines.refusal.Snapshot) =>
+      JSON.stringify([
+        snapshot.value,
+        snapshot.context.checks.length,
+        snapshot.context.digest,
+      ]),
+  }
+})
+
+describe('refresh', () => {
+  test('re-signs client assertion and DPoP proof after a slow prepare, and counts token lifetime from dispatch', async () => {
+    let receivedAssertion: string | undefined
+    let receivedDpop: string | undefined
+    const server = Http.createServer((request, response) => {
+      let body = ''
+      request.setEncoding('utf8')
+      request.on('data', (chunk: string) => {
+        body += chunk
+      })
+      request.on('end', () => {
+        const parameters = new URLSearchParams(body)
+        receivedAssertion = parameters.get('client_assertion') ?? undefined
+        receivedDpop =
+          typeof request.headers.dpop === 'string'
+            ? request.headers.dpop
+            : undefined
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            access_token: 'access-token-2',
+            expires_in: 60,
+            refresh_token: 'refresh-token-2',
+          }),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const url = `http://127.0.0.1:${port}`
+    const { privateKey } = await generateKeyPair('ES256', {
+      extractable: true,
+    })
+    const signer = ClientAssertion.fromPrivateKey({
+      expiresIn: 60,
+      privateKey: await exportJWK(privateKey),
+    })
+    const signedAssertions: string[] = []
+    const dpop = await Dpop.create()
+    const auth = Accounts.from({
+      async clientAssertion(context) {
+        const jwt = await signer(context)
+        signedAssertions.push(jwt)
+        return jwt
+      },
+      clientId: 'https://app.example.com',
+      dpop,
+      url,
+    })
+    let preparedAt: number | undefined
+    let dispatchedAt: number | undefined
+
+    const result = await Api.refresh(auth, {
+      async prepare() {
+        const startedAt = Date.now()
+        await expect
+          .poll(() => Date.now() - startedAt, { interval: 50, timeout: 5_000 })
+          .toBeGreaterThan(1_100)
+        preparedAt = Date.now()
+      },
+      refreshToken: 'refresh-token-1',
+      sent() {
+        dispatchedAt = Date.now()
+        return undefined
+      },
+    }).finally(() => server.close())
+
+    const firstClaims = decodeJwt(signedAssertions[0]!)
+    const sentClaims = decodeJwt(receivedAssertion!)
+    const dpopClaims = decodeJwt(receivedDpop!)
+    expect({
+      freshAssertion:
+        signedAssertions.length === 2 &&
+        receivedAssertion === signedAssertions[1] &&
+        sentClaims.jti !== firstClaims.jti &&
+        sentClaims.iat! >= Math.floor(preparedAt! / 1000),
+      freshDpop: dpopClaims.iat! >= Math.floor(preparedAt! / 1000) - 60,
+      lifetimePreserved: result.expiresAt >= dispatchedAt! + 59_000,
+    }).toMatchInlineSnapshot(`
+      {
+        "freshAssertion": true,
+        "freshDpop": true,
+        "lifetimePreserved": true,
+      }
     `)
   })
 })

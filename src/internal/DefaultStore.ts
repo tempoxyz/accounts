@@ -7,7 +7,7 @@ import type { Store } from '../Store.js'
 import * as IndexedDb from './IndexedDb.js'
 
 /** The default store, opened on first use. */
-let indexedDb: Store | undefined
+let indexedDb: IndexedDb.create.ReturnType | undefined
 
 /**
  * Returns whether an instance with `store` keeps no session: outside a browser without `store`,
@@ -23,6 +23,15 @@ export function none(store: Store | undefined) {
  */
 export function get(store: Store | undefined) {
   if (store) return store
+  return indexedDbOf(store)
+}
+
+/**
+ * Returns IndexedDB, the default store in a browser, when an instance with `store` uses it, so a
+ * caller can delete a value in the transaction of its read.
+ */
+export function indexedDbOf(store: Store | undefined) {
+  if (store) return undefined
   if (typeof indexedDB === 'undefined') return undefined
   return (indexedDb ??= IndexedDb.create())
 }

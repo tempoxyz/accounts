@@ -384,6 +384,119 @@ test.describe('pay', () => {
     })
   })
 
+  test('loads the payment page with `pay.preload` at the start of a page that holds a stored session, before the session loads', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    await Web.enter_dialog(page, { capture, code, email, fund: false })
+    const urls: URL[] = []
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      if (request.isNavigationRequest() && url.pathname === '/embed/pay')
+        urls.push(url)
+    })
+
+    await test.step('loads the payment page once at the load of the page, with the stored account', async () => {
+      await page.goto(
+        Web.url({ path: Apps.web.paths.dialog, payment: 'preload' }),
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+
+      await expect.poll(() => urls.length).toBe(1)
+      expect(urls[0]?.searchParams.get('account')).toMatch(/^0x/)
+      await Playwright.uncovered(page)
+      await capture('preloaded at load')
+    })
+
+    await test.step("shows the loaded frame at the preloaded payment's `pay`, with no second load", async () => {
+      await Playwright.start(page, { name: 'Pay the preloaded payment' })
+      const payment = await Playwright.payment(await Playwright.dialog(page))
+      await capture('payment page')
+      expect(urls).toHaveLength(1)
+      await payment.reject.click()
+
+      expect(await paid(page, 'Pay the preloaded payment')).toMatchObject({
+        state: 'rejected',
+        value: { code: 'access_denied', name: 'Accounts.RequestError' },
+      })
+      await capture('payment rejected')
+    })
+  })
+
+  test('loads the payment page on the stored chain with `pay.preload` at the start of a page when `account` is passed without `chainId`, and keeps an explicit `chainId`', async ({
+    capture,
+    code,
+    email,
+    page,
+  }) => {
+    const key = await Web.enter_dialog(page, {
+      capture,
+      code,
+      email,
+      fund: false,
+      path: Apps.web.paths.chains,
+    })
+
+    await test.step('switches to the second chain so the store holds its selection', async () => {
+      const switched = await Playwright.run(page, {
+        name: 'Switch to the second chain',
+      })
+
+      expect(switched).toEqual({
+        state: 'fulfilled',
+        value: { chainId: Chain.second.chain.id },
+      })
+      await expect(page.locator('#chain')).toHaveText(
+        String(Chain.second.chain.id),
+      )
+      await capture('switched to the second chain')
+    })
+
+    const urls: URL[] = []
+    page.on('request', (request) => {
+      const url = new URL(request.url())
+      if (request.isNavigationRequest() && url.pathname === '/embed/pay')
+        urls.push(url)
+    })
+
+    await test.step('loads the payment page once at the load of the page, on the stored chain', async () => {
+      await page.goto(
+        Web.url({
+          path: Apps.web.paths.dialog,
+          payment: { account: key.account },
+        }),
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+
+      await expect.poll(() => urls.length).toBe(1)
+      expect(urls[0]?.searchParams.get('account')).toBe(key.account)
+      expect(urls[0]?.searchParams.get('chain_id')).toBe(
+        String(Chain.second.chain.id),
+      )
+      await Playwright.uncovered(page)
+      await capture('preloaded on the stored chain')
+    })
+
+    await test.step('keeps an explicit `chainId` when `pay.preload` passes both `account` and `chainId`', async () => {
+      urls.length = 0
+      await page.goto(
+        Web.url({
+          path: Apps.web.paths.dialog,
+          payment: { account: key.account, chainId: Chain.chain.id },
+        }),
+      )
+      await expect(page.locator('#status')).toHaveText('signedIn')
+
+      await expect.poll(() => urls.length).toBe(1)
+      expect(urls[0]?.searchParams.get('account')).toBe(key.account)
+      expect(urls[0]?.searchParams.get('chain_id')).toBe(String(Chain.chain.id))
+      await Playwright.uncovered(page)
+      await capture('preloaded on the explicit chain')
+    })
+  })
+
   test('rejects a payment that the user rejects on the payment page, or closes, and sends nothing', async ({
     capture,
     code,
@@ -584,15 +697,25 @@ test.describe('pay', () => {
     email,
     page,
   }) => {
-    await Web.enter_dialog(page, {
-      capture,
-      code,
-      email,
-      fund: false,
-      name: 'Sign in without an access key',
+    // A sign-in without an access key creates no account, so a sign-in with one creates it first.
+    const key = await Web.enter_dialog(page, { capture, code, email })
+    const account = { value: { address: key.account } }
+    expect((await Playwright.run(page, { name: 'Sign out' })).state).toBe(
+      'fulfilled',
+    )
+    await test.step('signs in again without an access key', async () => {
+      await Playwright.start(page, { name: 'Sign in without an access key' })
+      await Playwright.continueAs(await Playwright.dialog(page))
+      const session = await Playwright.outcome(page, {
+        name: 'Sign in without an access key',
+      })
+
+      expect(session).toMatchObject({
+        state: 'fulfilled',
+        value: { key: null },
+      })
+      await capture('signed in again without an access key')
     })
-    const account = await Playwright.run(page, { name: 'Account' })
-    await Chain.fund({ address: account.value.address })
 
     await test.step('shows the payment page for 5 OUSD, which the access key would send, and pays it', async () => {
       await Playwright.start(page, { name: 'Pay 5 OUSD' })

@@ -9,8 +9,11 @@ import { type Config, RequestError } from '../Accounts.js'
 import type { Authorization } from './Authorization.js'
 import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
+import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
 import * as Headless from './Headless.js'
+import * as Login from './Login.js'
+import * as Presence from './Presence.js'
 import { permissions, request } from './Request.js'
 import type { ChainId, HasAccessKey, WithAccount } from '../Permissions.js'
 import type * as TempoAccount from './TempoAccount.js'
@@ -41,18 +44,23 @@ import * as User from './User.js'
  */
 export async function authorize<
   const accessKey extends WithAccount | undefined = undefined,
+  const passkey extends authorize.Passkey | undefined = undefined,
 >(
   auth: Config,
-  options: authorize.Options<accessKey> = {},
-): Promise<authorize.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
+  options: authorize.Options<accessKey, passkey> = {},
+): Promise<
+  authorize.ReturnType<
+    ChainId<accessKey>,
+    passkey extends 'skip' ? boolean : HasAccessKey<accessKey>
+  >
+> {
   const { accessKey } = options
   // Tempo ID refuses a headless authorization of a third-party app, whose page also has no CORS
   // grant for the browser's session, so the request could only fail.
   if (ClientId.thirdParty(auth.clientId))
     throw new RequestError({
       code: 'invalid_request',
-      // A CLI has no browser window or redirect URI, so it signs in through the device grant.
-      message: `Headless authorization refused: the client ID names a third-party app, which signs in only on an approval page. Sign in with ${ClientId.cli(auth.clientId) ? '`device.signIn`' : '`dialog.signIn` or `redirect.signIn`'}.`,
+      message: ClientId.refusal(auth.clientId),
       reason: 'rejected',
       status: 400,
     })
@@ -63,6 +71,15 @@ export async function authorize<
     permissions(auth, { accessKey })
     AccessKey.own(accessKey)
   }
+  // A page under Tempo ID's account hint domain reads in Tempo ID's hint cookies whether the browser
+  // holds a session. Without one, the call sends no request. With one, the authorization is the only
+  // request. Elsewhere, the call checks the session first.
+  const presence =
+    options.check === undefined
+      ? Presence.read(auth, { hint: options.hint })
+      : undefined
+  if (presence === 'absent') return undefined
+  const check = options.check ?? presence !== 'present'
   // A request without a response, such as offline, throws `server_error` with status 0, so the
   // app tells it from a refusal and retries.
   const answered = Api.answered(auth, {
@@ -74,7 +91,10 @@ export async function authorize<
   // check, the authorization's own `session_required` refusal returns no session.
   const [session, generated] = await Promise.all([
     (async () => {
-      if (options.check === false) return { user: true }
+      // A page with handoff states sends the authorization alone, which takes a pending session and
+      // names its wallet step. A check would take the session and lose the step.
+      if (!check || Object.keys(Login.header(auth.url)).length > 0)
+        return { user: true }
       // React Native's `AbortSignal` has no `timeout`, so a timer aborts the controller. The timer
       // covers the response's body too. A check that it aborts throws as one without a response.
       const controller = new AbortController()
@@ -114,8 +134,15 @@ export async function authorize<
   // The access key's lifetime counts from the request, so a renewal after a slow response requests
   // the same lifetime again.
   const lifetime = Headless.lifetime(json)
+  const skipping =
+    !!resolved && options.passkey === 'skip' && options.challenge === undefined
+  // The chain of the request's access key, read before the request, since the app can switch chains
+  // during it.
+  const chainId = accessKey?.chainId ?? auth.chainId
   // With `passkey`, a passkey that owns the account signs the access key on the page. Tempo ID
   // issues the tokens during the request that returns them, so their lifetime counts from its start.
+  // The states that the authorization sends, read at the same moment as its header.
+  const sent = typeof document === 'undefined' ? [] : Login.states(Login.read())
   const { response, sentAt } = await Headless.post(answered, {
     getFn: options.getFn,
     json: {
@@ -123,9 +150,36 @@ export async function authorize<
       // Without an access key, the chain names where the response lists the user's accounts. An
       // instance with `account: false` reads none, so the request asks for none.
       ...(resolved || auth.account === false ? {} : { chain_id: auth.chainId }),
+      // Tempo ID drops an access key that only a passkey signs, and answers without it, so the
+      // page sends no second request.
+      ...(skipping ? { skip_passkey: true as const } : {}),
     },
-    passkey: options.passkey ?? false,
+    passkey: options.passkey === true,
   })
+  // The browser holds a live session now, so the page's handoff states go.
+  if (response.ok && typeof document !== 'undefined')
+    Login.forget(response.url || auth.url, { sent })
+  // A session that the authorization took from a handoff's finish can continue on Tempo ID first,
+  // such as at a new user's wallet step. The page leaves, so the call never settles.
+  // Only a page of Tempo ID's own origin continues it.
+  const next = (() => {
+    const value = response.headers.get(Login.continueHeader)
+    if (!value || typeof location === 'undefined') return undefined
+    try {
+      // The issuer that answered, since the app can change `auth.url` during the request.
+      const issuer = new URL(response.url || auth.url)
+      const url = new URL(value, issuer)
+      return url.protocol === 'https:' && url.origin === issuer.origin
+        ? url.href
+        : undefined
+    } catch {
+      return undefined
+    }
+  })()
+  if (next) {
+    location.replace(next)
+    return await new Promise<never>(() => {})
+  }
   // Without the check, `session_required` means no session. With it, the session can end between
   // the two requests. Any other 401 throws its reason.
   if (response.status === 401) {
@@ -137,20 +191,24 @@ export async function authorize<
   }
   const body = await Api.json<Api.Headless>(response)
   const [first] = body.tempo ?? []
+  // Only a response to `skip_passkey` can hold no key authorization. Any other response without one
+  // fails the access key's validation.
+  const keyed = !!resolved && (!!body.key_authorization || !skipping)
   // A refused response's refresh token is revoked, since no session holds it.
   const authorization = await Headless.revoking(auth, {
     body,
     fn: () => {
-      const authorization = resolved
-        ? Api.authorization(body, {
-            ...resolved,
-            challenged: options.challenge !== undefined,
-            sentAt,
-          })
-        : Api.withoutAccessKey(body, {
-            challenged: options.challenge !== undefined,
-            sentAt,
-          })
+      const authorization =
+        keyed && resolved
+          ? ApiAccount.authorization(body, {
+              ...resolved,
+              challenged: options.challenge !== undefined,
+              sentAt,
+            })
+          : Api.withoutAccessKey(body, {
+              challenged: options.challenge !== undefined,
+              sentAt,
+            })
       // A Tempo ID that ignores `organization` issues tokens of no organization.
       User.assertOrganization(authorization.user, options.organization)
       return authorization
@@ -167,12 +225,15 @@ export async function authorize<
     ...(() => {
       // A challenge names the chain that signs it, so Tempo ID lists the accounts also for an
       // instance with `account: false`, which reads none.
-      if (!resolved && auth.account === false) return {}
-      if (!first) return resolved || !body.tempo ? {} : { account: undefined }
+      if (!keyed && auth.account === false) return {}
+      // A dropped access key leaves the account on the access key's chain, which the instance's
+      // session holds only on the instance's chain.
+      if (skipping && !keyed && chainId !== auth.chainId) return {}
+      if (!first) return keyed || !body.tempo ? {} : { account: undefined }
       try {
         return {
-          account: Api.tempoAccount(first, {
-            getFn: options.getFn as Api.tempoAccount.Options['getFn'],
+          account: ApiAccount.tempoAccount(first, {
+            getFn: options.getFn as ApiAccount.tempoAccount.Options['getFn'],
           }),
         }
       } catch {
@@ -181,16 +242,20 @@ export async function authorize<
     })(),
     upgradeAvailable: body.upgrade_available === true,
   }
-  // `accessKey` decides both the type and the runtime value of the result.
+  // `accessKey` and `passkey` decide both the type and the runtime value of the result.
   return result as authorize.ReturnType<
     ChainId<accessKey>,
-    HasAccessKey<accessKey>
+    passkey extends 'skip' ? boolean : HasAccessKey<accessKey>
   >
 }
 
 export declare namespace authorize {
+  /** How a passkey that owns the account treats the access key. See `Options.passkey`. */
+  type Passkey = boolean | 'skip'
+
   type Options<
     accessKey extends WithAccount | undefined = WithAccount | undefined,
+    passkey extends Passkey | undefined = Passkey | undefined,
   > = {
     /**
      * The access key to request: what it may do, and the app's own access key as `account`, which
@@ -215,11 +280,20 @@ export declare namespace authorize {
      * a Tempo ID session receives no refusal. With `false`, the authorization is the only request,
      * and Tempo ID's `session_required` refusal returns `undefined`. Use `false` where the user
      * most likely holds the session, such as at the renewal of an expired access key. Defaults to
-     * `true`.
+     * `true`, except on a page that reads Tempo ID's hint cookies (see `hint`).
      */
     check?: boolean | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * Whether a call without `check` reads Tempo ID's hint cookies, `tempo-id-signed-in` and
+     * `tempo-id-account`, in place of the check. Tempo ID sets them on its account hint domain, such
+     * as `tempo.xyz`, while the browser holds a session. A page on `https:` under that domain then
+     * sends the authorization alone with a hint cookie, and returns `undefined` with no request
+     * without one. A page outside that domain checks the session as before. Defaults to `true` for Tempo's Tempo ID at `id.tempo.xyz`,
+     * and `false` for another, whose parent domain can be a public suffix that takes no cookie.
+     */
+    hint?: boolean | undefined
     /**
      * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
      * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
@@ -230,9 +304,12 @@ export declare namespace authorize {
     /**
      * Whether a passkey that owns the account signs the access key or the challenge on the page, with
      * `getFn` or `navigator.credentials.get`. The ceremony prompts the user, so the call needs a click.
-     * Defaults to `false`.
+     * With `'skip'`, a call with an access key and without a challenge authorizes without the access
+     * key where only a passkey can sign it, in place of `webauthn_required`, in the same request.
+     * The result then holds no access key. A call that names only the access key's type argument
+     * passes a boolean. Defaults to `false`.
      */
-    passkey?: boolean | undefined
+    passkey?: passkey | (passkey extends undefined ? boolean : never)
   }
 
   /**
@@ -267,6 +344,7 @@ export declare namespace authorize {
  * scheme and a new proof of the instance's `dpop` key for the request's method and URL. Any other
  * token goes as a Bearer token. Calls the instance's `fetch`. Throws `invalid_dpop_proof`, and
  * sends no request, for a DPoP token that the instance's key does not bind, or without a key.
+ * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it.
  *
  * If the API refuses a DPoP proof with status 401, `use_dpop_nonce`, and a `DPoP-Nonce` header
  * (RFC 9449 §9), the call sends the request once more with a proof of that nonce. A stream body
@@ -330,10 +408,9 @@ export async function fetch(
       url,
     })
     const headers = Api.requestHeaders(init.headers, { tokenHeaders })
-    const response = await (auth.fetch ?? globalThis.fetch)(url, {
-      ...init,
-      headers,
-      method,
+    const response = await Api.tokenFetch(auth.fetch ?? globalThis.fetch, {
+      init: { ...init, headers, method },
+      url,
     })
     const proved = 'dpop' in tokenHeaders
     // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. An API that sends

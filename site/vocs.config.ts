@@ -137,10 +137,6 @@ export default defineConfig({
               link: '/docs/guides/connections/serve-access-keys',
               text: 'Serve access keys',
             },
-            {
-              link: '/docs/guides/connections/revoke-connections',
-              text: 'Revoke connections',
-            },
           ],
           icon: 'link',
           link: '/docs/guides/connections',

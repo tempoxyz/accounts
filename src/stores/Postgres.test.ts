@@ -3,7 +3,10 @@
  * @module
  */
 import { PGlite } from '@electric-sql/pglite'
-import { WebCryptoP256 } from 'ox'
+import * as Esbuild from 'esbuild'
+import * as ChildProcess from 'node:child_process'
+import * as Path from 'node:path'
+import { Bytes, Hash, WebCryptoP256 } from 'ox'
 import postgres from 'postgres'
 import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
@@ -82,6 +85,56 @@ describe('Store.postgres', () => {
         },
         {
           "key": "session",
+        },
+      ]
+    `)
+  })
+
+  test('behavior: an update with an expiry sweeps the expired rows beside its write', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // Each query records the queries in flight when it starts, so sequential queries record 0.
+    const queries: string[] = []
+    let inFlight = 0
+    const store = Postgres.create({
+      async query(text, values) {
+        queries.push(`${text.split(' ')[0]} ${inFlight}`)
+        inFlight++
+        try {
+          return await database.query(text, [...values])
+        } finally {
+          inFlight--
+        }
+      },
+    })
+    await store.setItem('expired', 'stale', { expiresAt: Date.now() - 1 })
+    await store.setItem('session', 'old', { expiresAt: Date.now() + 60_000 })
+    queries.length = 0
+
+    await store.update!('session', () => ({
+      expiresAt: Date.now() + 60_000,
+      result: undefined,
+      value: 'new',
+    }))
+
+    expect(queries).toMatchInlineSnapshot(`
+      [
+        "select 0",
+        "delete 0",
+        "update 1",
+      ]
+    `)
+    expect(
+      (
+        await database.query(
+          'select key, value from tempo_id_store order by key',
+        )
+      ).rows,
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "key": "session",
+          "value": ""new"",
         },
       ]
     `)
@@ -362,6 +415,7 @@ describe('Store.postgres', () => {
     expect(queries).toMatchInlineSnapshot(`
       [
         "select value from "tempo_id_store" where",
+        "delete from "tempo_id_store" where expir",
         "insert into "tempo_id_store" (key, value",
         "select value from "tempo_id_store" where",
         "select value from "tempo_id_store" where",
@@ -420,6 +474,185 @@ describe('Store.postgres', () => {
     expect(
       (await database.query('select key from tempo_id_store')).rows,
     ).toMatchInlineSnapshot(`[]`)
+  })
+
+  test('behavior: an aborted signal ends the wait for the lock that another replica holds, which then sends no attempt and runs no fn', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    // Each replica holds a store of its own on the table, as two processes do. The second records
+    // the attempts of its lock.
+    let attempts = 0
+    const replicas = [0, 1].map((index) =>
+      Postgres.create({
+        async query(text, values) {
+          if (index === 1 && values[0] === 'session:lock') attempts += 1
+          return await database.query(text, [...values])
+        },
+      }),
+    )
+    const events: string[] = []
+    const release = Promise.withResolvers<void>()
+    const first = replicas[0]!.lock!('session', async () => {
+      events.push('start 0')
+      await release.promise
+      events.push('end 0')
+    })
+    await expect.poll(() => events).toEqual(['start 0'])
+
+    const controller = new AbortController()
+    const second = replicas[1]!.lock!(
+      'session',
+      () => {
+        events.push('start 1')
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    )
+    await expect.poll(() => attempts).toBeGreaterThan(1)
+    controller.abort(new Error('gave up'))
+    const error = await second.catch((error: Error) => error.message)
+    const aborted = attempts
+    release.resolve()
+    await first
+    await new Promise((resolve) => setTimeout(resolve, 200))
+
+    expect({ attempts: attempts - aborted, error, events })
+      .toMatchInlineSnapshot(`
+      {
+        "attempts": 0,
+        "error": "gave up",
+        "events": [
+          "start 0",
+          "end 0",
+        ],
+      }
+    `)
+  })
+
+  test('behavior: a lock that an attempt in flight takes after the abort goes back, and runs no fn', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const controller = new AbortController()
+    const store = Postgres.create({
+      async query(text, values) {
+        const result = await database.query(text, [...values])
+        // The waiter gives up while its attempt, which takes the lock, is in flight.
+        if (
+          values[0] === 'session:lock' &&
+          text.startsWith('with updated') &&
+          result.rows.length > 0
+        )
+          controller.abort(new Error('gave up'))
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!(
+      'session',
+      () => {
+        ran = true
+        return Promise.resolve()
+      },
+      { signal: controller.signal },
+    ).catch((error: Error) => error.message)
+    const { rows } = await database.query(
+      `select key from tempo_id_store where key = 'session:lock'`,
+    )
+
+    expect({ error, lock: rows.length, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "gave up",
+        "lock": 0,
+        "ran": false,
+      }
+    `)
+  })
+
+  test('behavior: an attempt that takes the lock and then fails gives the lock back', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      async query(text, values) {
+        const result = await database.query(text, [...values])
+        // The database takes the lock, and the connection loses the reply.
+        if (values[0] === 'session:lock' && text.startsWith('with updated'))
+          throw new Error('connection lost')
+        return result
+      },
+    })
+
+    let ran = false
+    const error = await store.lock!('session', () => {
+      ran = true
+      return Promise.resolve()
+    }).catch((error: Error) => error.message)
+    const { rows } = await database.query(
+      `select key from tempo_id_store where key = 'session:lock'`,
+    )
+
+    expect({ error, lock: rows.length, ran }).toMatchInlineSnapshot(`
+      {
+        "error": "connection lost",
+        "lock": 0,
+        "ran": false,
+      }
+    `)
+  })
+
+  test('behavior: a process whose hold never settles exits once nothing else keeps it alive', async () => {
+    // The process holds the lock of a key with a hold that never settles, such as a fill whose
+    // transaction was never signed, and then closes its database.
+    const output = await Esbuild.build({
+      bundle: true,
+      external: ['@electric-sql/pglite'],
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { PGlite } from '@electric-sql/pglite'",
+          "import * as Postgres from './Postgres.ts'",
+          'const database = new PGlite()',
+          'const store = Postgres.create({ query: (text, values) => database.query(text, [...values]) })',
+          'const held = Promise.withResolvers()',
+          "void store.lock('session', () => { held.resolve(); return new Promise(() => {}) })",
+          'await held.promise',
+          'await database.close()',
+          "console.log('held')",
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    // The process prints once its hold runs. A process that still runs 5 seconds later is stopped.
+    const exited = await new Promise<boolean>((resolve, reject) => {
+      const child = ChildProcess.spawn(
+        process.execPath,
+        ['--input-type=module'],
+        {
+          cwd: Path.resolve(import.meta.dirname, '../..'),
+        },
+      )
+      let stderr = ''
+      let timer: ReturnType<typeof setTimeout> | undefined
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderr += chunk.toString()
+      })
+      child.stdout.on('data', () => {
+        timer ??= setTimeout(() => child.kill(), 5_000)
+      })
+      child.on('close', (code) => {
+        clearTimeout(timer)
+        if (code === 0) resolve(true)
+        else if (timer) resolve(false)
+        else reject(new Error(stderr))
+      })
+      child.stdin.end(output.outputFiles[0]!.text)
+    })
+
+    expect(exited).toMatchInlineSnapshot(`true`)
   })
 
   test('behavior: a replica that waits for the lock of another replica sends one query per attempt', async () => {
@@ -1100,7 +1333,7 @@ describe('Store.postgres', () => {
     }).toMatchInlineSnapshot(`
       {
         "holds": 3,
-        "queries": 16,
+        "queries": 22,
         "refreshes": [
           "refresh-token",
         ],
@@ -1112,4 +1345,704 @@ describe('Store.postgres', () => {
       }
     `)
   })
+
+  test('behavior: the check of a hold passes while the hold keeps its lease, and throws once another replica took it', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+
+    const results = await store.lock!('key', async (check) => {
+      const held = await check!().then(
+        () => 'passed',
+        (error: Error) => error.message,
+      )
+      await database.query(
+        `update tempo_id_store set value = '{"token":"other","until":9999999999999}' where key = 'key:lock'`,
+      )
+      const taken = await check!().then(
+        () => 'passed',
+        (error: Error) => error.message,
+      )
+      return { held, taken }
+    })
+
+    expect(results).toMatchInlineSnapshot(`
+      {
+        "held": "passed",
+        "taken": "Lost lock: the lease of the hold expired, or another replica took it. Run the step again under a new hold.",
+      }
+    `)
+  })
+  test('behavior: a hold whose check throws after another replica took the lease runs `fn` again under a new hold', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const checks: string[] = []
+
+    const result = await store.lock!('key', async (check) => {
+      // On the first run, another replica takes the lease for 200 milliseconds.
+      if (checks.length === 0)
+        await database.query(
+          `update tempo_id_store set value = json_build_object('token', 'other', 'until', (extract(epoch from clock_timestamp()) * 1000)::bigint + 200)::text where key = 'key:lock'`,
+        )
+      await check!().then(
+        () => checks.push('passed'),
+        (error: Error) => {
+          checks.push(error.name)
+          throw error
+        },
+      )
+      return 'done'
+    })
+
+    expect({ checks, result }).toMatchInlineSnapshot(`
+      {
+        "checks": [
+          "Store.LockLostError",
+          "passed",
+        ],
+        "result": "done",
+      }
+    `)
+  })
+
+  test('behavior: a hold whose check throws twice after another replica took the lease runs its callback again with the first error', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    let runs = 0
+
+    // On the first run, another replica takes the lease for 200 milliseconds.
+    const result = await store.lock!('name', async (check) => {
+      runs += 1
+      if (runs === 1)
+        await database.query(
+          `update tempo_id_store set value = json_build_object('token', 'other', 'until', (extract(epoch from clock_timestamp()) * 1000)::bigint + 200)::text where key = 'name:lock'`,
+        )
+      const first = await check!().then(
+        () => undefined,
+        (error: unknown) => error,
+      )
+      await check!().catch(() => undefined)
+      if (first) throw first
+      return 'done'
+    })
+
+    expect({ result, runs }).toMatchInlineSnapshot(`
+      {
+        "result": "done",
+        "runs": 2,
+      }
+    `)
+  })
+
+  test('behavior: an inner hold rejects with the check of an outer hold, which runs its callback again under a new hold', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    let runs = 0
+
+    // On the first run, another replica takes the lease of the outer hold for 200 milliseconds.
+    const result = await store.lock!('outer', (outer) =>
+      store.lock!('inner', async () => {
+        runs += 1
+        if (runs === 1)
+          await database.query(
+            `update tempo_id_store set value = json_build_object('token', 'other', 'until', (extract(epoch from clock_timestamp()) * 1000)::bigint + 200)::text where key = 'outer:lock'`,
+          )
+        await outer!()
+        return 'done'
+      }),
+    )
+
+    expect({ result, runs }).toMatchInlineSnapshot(`
+      {
+        "result": "done",
+        "runs": 2,
+      }
+    `)
+  })
+
+  test('behavior: a run whose lock and mark the database refuses holds no store lock, and runs', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const { context } = await instance(
+      Postgres.create({
+        query: (text, values) => database.query(text, [...values]),
+      }),
+    )
+    // A trigger refuses the rows of the lock and of the mark of a run outside it, and keeps every
+    // other write, such as the record of the sent token, which keeps the holder's refusal open.
+    await database.exec(`
+      create function refuse() returns trigger language plpgsql as $$ begin
+        if new.key like '%:lock' or new.key like '%:bypassed' then raise exception 'Refused row.'; end if;
+        return new;
+      end $$;
+      create trigger refuse before insert or update on tempo_id_store for each row execute function refuse();
+    `)
+
+    const hold = await context.session.exclusive((hold) =>
+      Promise.resolve(hold),
+    )
+
+    expect(hold).toMatchInlineSnapshot(`
+      {
+        "store": false,
+      }
+    `)
+  })
+
+  test('behavior: the check of a hold throws after a mark that a run outside the lock wrote just before the hold, whatever the clock of its stamp', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const contexts: Plugin.Context[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          id: 'record',
+          setup(context) {
+            contexts.push(context)
+          },
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    const [context] = contexts
+
+    // Another replica, whose clock is two minutes behind, marks the store just before the hold.
+    const at = Date.now() - 120_000
+    await store.setItem(`${name}:bypassed`, at, {
+      expiresAt: at + 86_400_000,
+    })
+
+    const check = await context!.session.exclusive((hold) =>
+      hold.check!().then(
+        () => 'passed',
+        (error: Error) => error.name,
+      ),
+    )
+
+    expect(check).toMatchInlineSnapshot(`"Session.LockBypassedError"`)
+  })
+
+  test('behavior: the check of a hold throws after a mark that a run outside the lock wrote since the hold started, whatever the clock of its stamp', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const name =
+      'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const contexts: Plugin.Context[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      plugins: [
+        Plugin.from({
+          id: 'record',
+          setup(context) {
+            contexts.push(context)
+          },
+        }),
+      ],
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+    const [context] = contexts
+
+    // Another replica, whose clock is two minutes behind, marks the store during the hold.
+    const checks = await context!.session.exclusive(async (hold) => {
+      const before = await hold.check!().then(
+        () => 'passed',
+        (error: Error) => error.name,
+      )
+      const at = Date.now() - 120_000
+      await store.setItem(`${name}:bypassed`, at, {
+        expiresAt: at + 86_400_000,
+      })
+      const after = await hold.check!().then(
+        () => 'passed',
+        (error: Error) => error.name,
+      )
+      return { after, before }
+    })
+
+    expect(checks).toMatchInlineSnapshot(`
+      {
+        "after": "Session.LockBypassedError",
+        "before": "passed",
+      }
+    `)
+  })
+
+  test('error: a hold whose lease ends before each check rejects with the error of the check after 3 holds', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    let runs = 0
+
+    const error = await store.lock!('key', async (check) => {
+      runs += 1
+      // The lease ends with no other replica, as for a callback that outlasts it.
+      await database.query(
+        `update tempo_id_store set value = json_build_object('limit', 0, 'token', value::json->>'token', 'until', 0)::text where key = 'key:lock'`,
+      )
+      await check!()
+      return 'done'
+    }).catch((error: Error) => error.name)
+
+    expect({ error, runs }).toMatchInlineSnapshot(`
+      {
+        "error": "Store.LockLostError",
+        "runs": 3,
+      }
+    `)
+  })
+
+  test('behavior: the check of a hold passes on a client that sends reads to a standby that lacks the lease', async () => {
+    const primary = new PGlite()
+    const standby = new PGlite()
+    onTestFinished(() => primary.close())
+    onTestFinished(() => standby.close())
+    await Promise.all(
+      [primary, standby].map((database) =>
+        Postgres.create({
+          query: (text, values) => database.query(text, [...values]),
+        }).setItem('key', 'value'),
+      ),
+    )
+    // The client sends each `select` to a standby that replays no write, and each other query to
+    // the primary.
+    const store = Postgres.create({
+      query: (text, values) =>
+        (text.startsWith('select') ? standby : primary).query(text, [
+          ...values,
+        ]),
+    })
+    let runs = 0
+
+    const result = await store.lock!('key', async (check) => {
+      runs += 1
+      await check!()
+      return 'done'
+    })
+
+    expect({ result, runs }).toMatchInlineSnapshot(`
+      {
+        "result": "done",
+        "runs": 1,
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: a conditional record of a pending rotation reports the record of the same token that another process wrote since the read of the rotations', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const { context } = await instance(store)
+    const read = await context.session.rotations()
+    const prepare = (sent: string) =>
+      context.session
+        .change({ rotations: Promise.resolve(read), sent, update: true })
+        .prepare({ atomic: true })
+
+    const alone = await prepare('refresh-token')
+    // Another process, such as one of an earlier release whose lease ended, records the token on
+    // the list that it read, and sends it.
+    await store.setItem(`${name}:rotated`, [
+      ...((await store.getItem(`${name}:rotated`)) as readonly unknown[]),
+      { at: Date.now(), from: digest('refresh-token-2') },
+    ])
+    const rival = await prepare('refresh-token-2')
+
+    const entries = (await store.getItem(`${name}:rotated`)) as readonly {
+      from: string
+      id?: string | undefined
+    }[]
+    expect({
+      alone: alone?.contested,
+      entries: entries.map((entry) => ({
+        from: entry.from === digest('refresh-token') ? 'first' : 'second',
+        own: entry.id === alone?.entry.id || entry.id === rival?.entry.id,
+      })),
+      rival: rival?.contested,
+    }).toMatchInlineSnapshot(`
+      {
+        "alone": false,
+        "entries": [
+          {
+            "from": "first",
+            "own": true,
+          },
+          {
+            "from": "second",
+            "own": true,
+          },
+        ],
+        "rival": true,
+      }
+    `)
+  })
+
+  test("behavior: the latest read of the rotations shows the record of another process in place of the refresh's own, also at the same millisecond", async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const { context } = await instance(store)
+    const recorded = await context.session
+      .change({ sent: 'refresh-token', update: true })
+      .prepare({ atomic: true })
+
+    // Another process of an earlier release records the same token at the same millisecond.
+    await store.setItem(`${name}:rotated`, [
+      { at: recorded!.entry.at, from: recorded!.entry.from },
+    ])
+    const [entry] = (await context.session.rotations({ latest: true })) ?? []
+
+    expect({
+      at: entry?.at === recorded?.entry.at,
+      own: entry?.id === recorded?.entry.id,
+    }).toMatchInlineSnapshot(`
+      {
+        "at": true,
+        "own": false,
+      }
+    `)
+  })
+
+  test('behavior: the latest read of the rotations returns no stale list to a client that sends reads to a lagging standby', async () => {
+    const primary = new PGlite()
+    const standby = new PGlite()
+    onTestFinished(() => primary.close())
+    onTestFinished(() => standby.close())
+    await Promise.all(
+      [primary, standby].map((database) =>
+        Postgres.create({
+          query: (text, values) => database.query(text, [...values]),
+        }).setItem('key', 'value'),
+      ),
+    )
+    // The client sends each `select` to a standby that replays only the rows that the test copies
+    // to it, and each other query to the primary.
+    const store = Postgres.create({
+      query: (text, values) =>
+        (text.startsWith('select') ? standby : primary).query(text, [
+          ...values,
+        ]),
+    })
+    const { context } = await instance(store)
+    const recorded = await context.session
+      .change({ sent: 'refresh-token', update: true })
+      .prepare({ atomic: true })
+    // The standby replays the record of the refresh, and not the later record of another process.
+    const { rows } = await primary.query<{ value: string }>(
+      'select value from tempo_id_store where key = $1',
+      [`${name}:rotated`],
+    )
+    await standby.query(
+      'insert into tempo_id_store (key, value) values ($1, $2)',
+      [`${name}:rotated`, rows[0]!.value],
+    )
+    await store.setItem(`${name}:rotated`, [
+      { at: Date.now(), from: recorded!.entry.from },
+    ])
+
+    const stale = await context.session.rotations()
+    const latest = await context.session.rotations({ latest: true })
+
+    expect({
+      latest: latest?.map((entry) => entry.id === recorded?.entry.id),
+      stale: stale?.map((entry) => entry.id === recorded?.entry.id),
+    }).toMatchInlineSnapshot(`
+      {
+        "latest": undefined,
+        "stale": [
+          true,
+        ],
+      }
+    `)
+  }, 30_000)
+
+  test('behavior: withdraw removes the record of a pending rotation, and keeps the mark of a full list', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const { context } = await instance(store)
+    // The list holds 8 rotations, so the record pushes the oldest out.
+    await store.setItem(
+      `${name}:rotated`,
+      Array.from({ length: 8 }, (_, index) => ({
+        at: index,
+        from: digest(`token-${index}`),
+        to: `token-${index + 1}`,
+      })),
+    )
+    const change = context.session.change({
+      sent: 'refresh-token',
+      update: true,
+    })
+    await change.prepare({ atomic: true })
+
+    await change.withdraw()
+
+    const entries = (await store.getItem(`${name}:rotated`)) as readonly {
+      at: number
+      truncated?: boolean | undefined
+    }[]
+    expect(
+      entries.map((entry) => ({ at: entry.at, truncated: entry.truncated })),
+    ).toMatchInlineSnapshot(`
+      [
+        {
+          "at": 1,
+          "truncated": true,
+        },
+        {
+          "at": 2,
+          "truncated": undefined,
+        },
+        {
+          "at": 3,
+          "truncated": undefined,
+        },
+        {
+          "at": 4,
+          "truncated": undefined,
+        },
+        {
+          "at": 5,
+          "truncated": undefined,
+        },
+        {
+          "at": 6,
+          "truncated": undefined,
+        },
+        {
+          "at": 7,
+          "truncated": undefined,
+        },
+      ]
+    `)
+  })
+
+  test('behavior: a refresh whose hold loses its lease before the send removes its record of the pending rotation, and rejects after 3 holds', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const { accounts } = await instance(store)
+    // Each write of the rotations ends the lease of the hold, as a stall past the lease does. No
+    // Tempo ID listens at the URL, so a sent refresh fails with a network error.
+    await database.exec(`
+      create function expire() returns trigger language plpgsql as $$ begin
+        if new.key like '%:rotated' then
+          update tempo_id_store set value = json_build_object('limit', 0, 'token', value::json->>'token', 'until', 0)::text where key like '%:lock';
+        end if;
+        return new;
+      end $$;
+      create trigger expire before insert or update on tempo_id_store for each row execute function expire();
+    `)
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Error) => error.name)
+
+    expect({
+      error,
+      refreshToken: (await accounts.session.get())?.refreshToken,
+      rotations: await store.getItem(`${name}:rotated`),
+    }).toMatchInlineSnapshot(`
+      {
+        "error": "Store.LockLostError",
+        "refreshToken": "refresh-token",
+        "rotations": [],
+      }
+    `)
+  })
+
+  test("behavior: withdraw keeps the pending rotation record when prepare replaced another process's pending record", async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create({
+      query: (text, values) => database.query(text, [...values]),
+    })
+    const { context } = await instance(store)
+    const read = await context.session.rotations()
+    // Another process records a pending rotation of the same token after this refresh read the list.
+    await store.setItem(`${name}:rotated`, [
+      { at: Date.now(), from: digest('refresh-token'), id: 'other-replica' },
+    ])
+    const change = context.session.change({
+      rotations: Promise.resolve(read),
+      sent: 'refresh-token',
+      update: true,
+    })
+    const recorded = await change.prepare({ atomic: true })
+
+    await change.withdraw()
+
+    const entries = (await store.getItem(`${name}:rotated`)) as readonly {
+      from: string
+      to?: string | undefined
+    }[]
+    expect({
+      contested: recorded?.contested,
+      pending: entries.map((entry) => ({
+        from: entry.from === digest('refresh-token'),
+        to: entry.to,
+      })),
+    }).toMatchInlineSnapshot(`
+      {
+        "contested": true,
+        "pending": [
+          {
+            "from": true,
+            "to": undefined,
+          },
+        ],
+      }
+    `)
+  })
+
+  test('behavior: a slow lease check with a fresh bypass mark after a refusal sends no second refresh past the resend window', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const refreshes: string[] = []
+    let checks = 0
+    const store = Postgres.create({
+      async query(text, values) {
+        if (text.includes('set value = value')) {
+          checks += 1
+          // The second lease check runs after the refusal, and stalls past the resend window.
+          if (checks === 2)
+            await new Promise((resolve) => setTimeout(resolve, 9_500))
+        }
+        return database.query(text, [...values])
+      },
+    })
+    await store.setItem(name, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 3_600_000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(input, init)
+        refreshes.push(
+          new URLSearchParams(await request.text()).get('refresh_token')!,
+        )
+        // Another replica records a fresh bypass mark while the refresh is in flight.
+        await store.setItem(`${name}:bypassed`, Date.now())
+        return Response.json(
+          {
+            error: 'invalid_grant',
+            error_description: 'invalid refresh token',
+          },
+          { status: 400 },
+        )
+      }) as typeof globalThis.fetch,
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts.session
+      .refresh()
+      .catch((error: Accounts.RequestError) => error.code)
+
+    expect({
+      checks,
+      error,
+      refreshes,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "checks": 2,
+        "error": "invalid_grant",
+        "refreshes": [
+          "refresh-token",
+        ],
+        "session": undefined,
+      }
+    `)
+  }, 20_000)
 })
+
+/** The key of the session of {@link instance} in the store. */
+const name =
+  'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]'
+
+/** Returns the SHA-256 digest of `token`, as the store's rotations name a refresh token. */
+function digest(token: string) {
+  return Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
+}
+
+/**
+ * Returns an instance on `store`, whose session reads the store, and the context of its plugins.
+ * No Tempo ID listens at its URL.
+ */
+async function instance(store: Store.Store) {
+  const contexts: Plugin.Context[] = []
+  const accounts = Accounts.create({
+    chain: 1337,
+    clientId: 'https://app.example.com',
+    plugins: [
+      Plugin.from({
+        id: 'record',
+        setup(context) {
+          contexts.push(context)
+        },
+      }),
+    ],
+    store,
+    url: 'http://127.0.0.1:9',
+  })
+  await accounts.session.get()
+  return { accounts, context: contexts[0]! }
+}

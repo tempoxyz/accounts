@@ -85,7 +85,7 @@ describe('Plugin', () => {
     expect(lazy).toContain('mpp/index.ts')
   })
 
-  test("bundles the default funding plugin with the instance, without the dialog's modules", async () => {
+  test("bundles the default funding plugin without the dialog's modules", async () => {
     const {
       loaded: { files: instance },
     } = await bundle(
@@ -115,6 +115,22 @@ describe('Plugin', () => {
         'plugins/funding.ts',
       ].filter((file) => files.includes(file)),
     ).toEqual([])
+  })
+
+  test('imports no viem or WebAuthn from the initial load of an instance', async () => {
+    const { loaded } = await bundle(
+      `import { Accounts } from '${Path.join(source, 'index.ts')}'
+      export const tempoId = Accounts.create({ clientId: 'client_test' })`,
+    )
+
+    expect(
+      loaded.imports.filter(
+        (name) =>
+          name === 'viem' ||
+          name.startsWith('viem/') ||
+          name.startsWith('ox/webauthn'),
+      ),
+    ).toMatchInlineSnapshot(`[]`)
   })
 
   test("loads `accounts.connections` and the router of `accounts.handler` from chunks of their own, so a page's instance bundles neither", async () => {

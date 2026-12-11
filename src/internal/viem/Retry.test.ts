@@ -167,6 +167,95 @@ describe('attempt', () => {
     expect(error).toMatchInlineSnapshot(`"The page left."`)
     expect(sends.count).toMatchInlineSnapshot(`1`)
   })
+
+  test('ends the hold of the fix once the send after it settles', async () => {
+    const events: string[] = []
+    let sends = 0
+
+    const result = await Retry.attempt(
+      () => {
+        sends++
+        if (sends === 1)
+          return Promise.reject(
+            Object.assign(new Error('limit'), { failure: { kind: 'limit' } }),
+          )
+        return Promise.resolve().then(() => {
+          events.push('sent')
+          return 'paid'
+        })
+      },
+      {
+        classify,
+        enabled: () => true,
+        fix: () => Promise.resolve(() => void events.push('ended')),
+        signal: undefined,
+      },
+    )
+
+    expect({ events, result }).toMatchInlineSnapshot(`
+      {
+        "events": [
+          "sent",
+          "ended",
+        ],
+        "result": "paid",
+      }
+    `)
+  })
+
+  test('ends the hold of the fix once the send after it rejects, before the fix of its failure', async () => {
+    const { send, sends } = sender([{ kind: 'limit' }, { kind: 'balance' }])
+    const events: string[] = []
+
+    const result = await Retry.attempt(send, {
+      classify,
+      enabled: () => true,
+      fix: (failure) => {
+        events.push(`fix ${failure.kind}`)
+        return Promise.resolve(() => void events.push(`end ${failure.kind}`))
+      },
+      signal: undefined,
+    })
+
+    expect({ events, result, sends: sends.count }).toMatchInlineSnapshot(`
+      {
+        "events": [
+          "fix limit",
+          "end limit",
+          "fix balance",
+          "end balance",
+        ],
+        "result": "paid",
+        "sends": 3,
+      }
+    `)
+  })
+
+  test('ends the hold of a fix that resolves after the signal aborted, and sends nothing more', async () => {
+    const { send, sends } = sender([{ kind: 'limit' }])
+    const controller = new AbortController()
+    const events: string[] = []
+    let approve: () => void = () => undefined
+    const approved = new Promise<void>((resolve) => {
+      approve = resolve
+    })
+
+    const error = await Retry.attempt(send, {
+      classify,
+      enabled: () => true,
+      fix: async () => {
+        controller.abort(new Error('The call left.'))
+        await approved
+        return () => void events.push('ended')
+      },
+      signal: controller.signal,
+    }).catch((error: Error) => error.message)
+    approve()
+
+    expect(error).toMatchInlineSnapshot(`"The call left."`)
+    expect(sends.count).toMatchInlineSnapshot(`1`)
+    await expect.poll(() => events).toEqual(['ended'])
+  })
 })
 
 describe('create', () => {
@@ -185,6 +274,40 @@ describe('create', () => {
         new Error('Fill failed.', { cause: new AccessKeyExpiredError() }),
       ),
     ).toMatchInlineSnapshot(`
+      {
+        "kind": "accessKey",
+      }
+    `)
+  })
+
+  test("reads the node's refusal of an access key whose authorization expired by the chain's clock as an access key failure", async () => {
+    const retry = Retry.create()
+    // A node whose clock is ahead of the device's refuses the first transaction of an access key
+    // that the device still reads as live.
+    const transport = retry.transport(
+      custom(
+        {
+          request() {
+            return Promise.reject(
+              Object.assign(
+                new Error(
+                  'keychain precompile error: Account keychain error: ExpiryInPast(ExpiryInPast)',
+                ),
+                { code: -32003 },
+              ),
+            )
+          },
+        },
+        { retryCount: 0 },
+      ),
+    )
+
+    const error = await transport({})
+      .request({ method: 'eth_fillTransaction', params: [{}] })
+      .catch((error: unknown) => error)
+
+    expect(retry.errorName(error)).toMatchInlineSnapshot(`"ExpiryInPast"`)
+    expect(retry.classify(error)).toMatchInlineSnapshot(`
       {
         "kind": "accessKey",
       }
@@ -337,6 +460,67 @@ describe('refused', () => {
   })
 })
 
+describe('charges', () => {
+  test('returns true for a fee token that is the token, without a read', async () => {
+    const reads: string[] = []
+
+    const charged = await Retry.charges(pathUsd, {
+      feeToken: pathUsd,
+      pays: () => {
+        reads.push(pathUsd)
+        return Promise.resolve(true)
+      },
+    })
+
+    expect({ charged, reads }).toMatchInlineSnapshot(`
+      {
+        "charged": true,
+        "reads": [],
+      }
+    `)
+  })
+
+  test('returns false for a fee token of another token, without a read, so a USD spend leaves its fee to that token', async () => {
+    const reads: string[] = []
+
+    const charged = await Retry.charges(pathUsd, {
+      feeToken: otherToken,
+      pays: () => {
+        reads.push(pathUsd)
+        return Promise.resolve(true)
+      },
+    })
+
+    expect({ charged, reads }).toMatchInlineSnapshot(`
+      {
+        "charged": false,
+        "reads": [],
+      }
+    `)
+  })
+
+  test('reads whether the token pays fees for a call without a fee token', async () => {
+    const reads: string[] = []
+
+    const charged = await Retry.charges(pathUsd, {
+      feeToken: undefined,
+      pays: () => {
+        reads.push(pathUsd)
+        return Promise.resolve(true)
+      },
+    })
+
+    expect({ charged, reads }).toMatchInlineSnapshot(`
+      {
+        "charged": true,
+        "reads": [
+          "0x20c0000000000000000000000000000000000000",
+        ],
+      }
+    `)
+  })
+})
+
 describe('counted', () => {
   // An app's own limit of a stablecoin that no scope calls pays only network fees.
   const authorization = {
@@ -477,6 +661,140 @@ describe('within', () => {
   })
 })
 
+describe('raise', () => {
+  const spend = { amount: 2_000_000n, token: pathUsd } as const
+
+  test('raises the limit by a spend above the whole limit', () => {
+    expect(Retry.raise(spend, { band: false, within: false }))
+      .toMatchInlineSnapshot(`
+      {
+        "amount": 2000000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('raises the limit by a spend above a whole limit below the fee allowance and the allowance that the whole limit lacks, whose token pays the fee', () => {
+    expect(
+      Retry.raise(spend, {
+        band: true,
+        limits: [{ limit: 40_000n, token: pathUsd }],
+        within: false,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 2060000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('raises the limit by a spend above a whole limit that holds the fee allowance', () => {
+    expect(
+      Retry.raise(spend, {
+        band: true,
+        limits: [{ limit: 1_000_000n, token: pathUsd }],
+        within: false,
+      }),
+    ).toMatchInlineSnapshot(`
+      {
+        "amount": 2000000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test('raises the limit by the fee allowance for a spend whose fee takes it above the whole limit', () => {
+    expect(Retry.raise(spend, { band: true, within: true }))
+      .toMatchInlineSnapshot(`
+      {
+        "amount": 100000n,
+        "token": "0x20c0000000000000000000000000000000000000",
+      }
+    `)
+  })
+
+  test("raises nothing for a spend that the whole limit holds with its fee, such as one above the rest of another call's new access key", () => {
+    expect(
+      Retry.raise(spend, { band: false, within: true }),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
+  test('raises nothing for a spend of a token that the access key does not limit', () => {
+    expect(
+      Retry.raise(spend, { band: true, within: undefined }),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+})
+
+describe('rest', () => {
+  const limits = [
+    { limit: '0x2dc6c0', token: pathUsd },
+    { limit: '0x186a0', token: otherToken },
+  ] as const
+
+  test('returns the remaining limit that the chain holds after an earlier spend', () => {
+    const rest = Retry.rest(limits, { remaining: 1_000_000n, token: pathUsd })
+
+    expect({
+      rest,
+      within: Retry.within(rest, {
+        parameters: { amount: 2_000_000n, token: pathUsd },
+      }),
+    }).toMatchInlineSnapshot(`
+      {
+        "rest": [
+          {
+            "limit": 1000000n,
+            "token": "0x20c0000000000000000000000000000000000000",
+          },
+          {
+            "limit": "0x186a0",
+            "token": "0x20c0000000000000000000000000000000000001",
+          },
+        ],
+        "within": false,
+      }
+    `)
+  })
+
+  test('returns the whole limit that the chain holds again after the reset of a periodic limit', () => {
+    const rest = Retry.rest(limits, { remaining: 3_000_000n, token: pathUsd })
+
+    expect(
+      Retry.within(rest, {
+        parameters: { amount: 2_000_000n, token: pathUsd },
+      }),
+    ).toMatchInlineSnapshot(`true`)
+  })
+
+  test('returns the remaining limit above the signed limit after an update of the limit', () => {
+    const rest = Retry.rest(limits, { remaining: 5_000_000n, token: pathUsd })
+
+    expect(
+      Retry.within(rest, {
+        parameters: { amount: 4_000_000n, token: pathUsd },
+      }),
+    ).toMatchInlineSnapshot(`true`)
+  })
+
+  test('returns the signed limits for an access key that the chain does not hold yet', () => {
+    expect(Retry.rest(limits, { remaining: undefined, token: pathUsd }))
+      .toMatchInlineSnapshot(`
+      [
+        {
+          "limit": "0x2dc6c0",
+          "token": "0x20c0000000000000000000000000000000000000",
+        },
+        {
+          "limit": "0x186a0",
+          "token": "0x20c0000000000000000000000000000000000001",
+        },
+      ]
+    `)
+  })
+})
+
 describe('renewal', () => {
   test('commits a kept renewal', () => {
     expect(
@@ -576,6 +894,237 @@ describe('renewal', () => {
       {
         "action": "fallback",
         "revoke": false,
+      }
+    `)
+  })
+})
+
+describe('resends', () => {
+  test('settled resolves with true without a hold of the access key', async () => {
+    const resends = Retry.resends()
+    resends.hold(otherToken)
+
+    const settled = await resends.settled(accessKey, { timeout: 60_000 })
+
+    expect(settled).toMatchInlineSnapshot(`true`)
+  })
+
+  test('settled resolves with true once each hold ended, also one that started during the wait', async () => {
+    const resends = Retry.resends()
+    const events: string[] = []
+    const first = resends.hold(accessKey)
+
+    const waited = resends
+      .settled(accessKey, { timeout: 60_000 })
+      .then((settled) => events.push(`settled ${settled}`))
+    const second = resends.hold(accessKey)
+    first()
+    const early = await resends.settled(accessKey, { timeout: 1 })
+    events.push('second')
+    second()
+    await waited
+
+    expect({ early, events }).toMatchInlineSnapshot(`
+      {
+        "early": false,
+        "events": [
+          "second",
+          "settled true",
+        ],
+      }
+    `)
+  })
+
+  test('settled resolves with false once its signal aborts while a hold has not ended', async () => {
+    const resends = Retry.resends()
+    const controller = new AbortController()
+    resends.hold(accessKey)
+
+    const settled = resends.settled(accessKey, {
+      signal: controller.signal,
+      timeout: 60_000,
+    })
+    controller.abort()
+
+    expect(await settled).toMatchInlineSnapshot(`false`)
+  })
+
+  test('a second end of one hold leaves the other holds of the access key', async () => {
+    const resends = Retry.resends()
+    const first = resends.hold(accessKey)
+    const second = resends.hold(accessKey.toUpperCase().replace('0X', '0x'))
+
+    first()
+    first()
+    const held = await resends.settled(accessKey, { timeout: 1 })
+    second()
+    const ended = await resends.settled(accessKey, { timeout: 1 })
+
+    expect({ ended, held }).toMatchInlineSnapshot(`
+      {
+        "ended": true,
+        "held": false,
+      }
+    `)
+  })
+
+  test('check runs the checks of one access key one at a time', async () => {
+    const resends = Retry.resends()
+    const events: string[] = []
+    let open: () => void = () => undefined
+    const opened = new Promise<void>((resolve) => {
+      open = resolve
+    })
+
+    const first = resends.check(accessKey, async () => {
+      events.push('first start')
+      await opened
+      events.push('first end')
+    })
+    const second = resends.check(accessKey, () => {
+      events.push('second')
+      return Promise.resolve()
+    })
+    open()
+    await Promise.all([first, second])
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "first start",
+        "first end",
+        "second",
+      ]
+    `)
+  })
+
+  test('check runs a check of another access key beside a check that waits', async () => {
+    const resends = Retry.resends()
+    let open: () => void = () => undefined
+    const opened = new Promise<void>((resolve) => {
+      open = resolve
+    })
+    const first = resends.check(accessKey, () => opened)
+
+    const other = await resends.check(otherToken, () =>
+      Promise.resolve('checked'),
+    )
+    open()
+    await first
+
+    expect(other).toMatchInlineSnapshot(`"checked"`)
+  })
+
+  test('check runs after the rejection of an earlier check, which rejects as it is', async () => {
+    const resends = Retry.resends()
+
+    const first = resends
+      .check(accessKey, () => Promise.reject(new Error('The read failed.')))
+      .catch((error: Error) => error.message)
+    const second = resends.check(accessKey, () => Promise.resolve('checked'))
+
+    expect(await Promise.all([first, second])).toMatchInlineSnapshot(`
+      [
+        "The read failed.",
+        "checked",
+      ]
+    `)
+  })
+
+  test('a check that waits for settled reads after the send that an earlier check held', async () => {
+    const resends = Retry.resends()
+    const events: string[] = []
+    let land: () => void = () => undefined
+    const landed = new Promise<void>((resolve) => {
+      land = resolve
+    })
+
+    const release = await resends.check(accessKey, () =>
+      Promise.resolve(resends.hold(accessKey)),
+    )
+    void landed.then(() => {
+      events.push('sent')
+      release()
+    })
+    const second = resends.check(accessKey, async () => {
+      await resends.settled(accessKey, { timeout: 60_000 })
+      events.push('read')
+    })
+    land()
+    await second
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "sent",
+        "read",
+      ]
+    `)
+  })
+
+  test('check leaves the queue immediately when its signal aborts behind a pending check', async () => {
+    const resends = Retry.resends()
+    let releaseFirst: () => void = () => undefined
+    const firstDone = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const controller = new AbortController()
+    const first = resends.check(accessKey, () => firstDone)
+    const second = resends.check(
+      accessKey,
+      () => Promise.resolve('should-not-run'),
+      { signal: controller.signal },
+    )
+    controller.abort(new Error('caller left'))
+    const reason = await second.catch((error: Error) => error.message)
+    releaseFirst()
+    await first
+
+    expect(reason).toMatchInlineSnapshot(`"caller left"`)
+  })
+
+  test('check frees the queue for later callers when a pending check times out', async () => {
+    const resends = Retry.resends()
+    const stuck = resends
+      .check(accessKey, () => new Promise<string>(() => undefined), {
+        timeout: 20,
+      })
+      .catch((error: Error) => error.message)
+    const next = resends.check(accessKey, () => Promise.resolve('ran'))
+
+    expect(await Promise.all([stuck, next])).toMatchInlineSnapshot(`
+      [
+        "The check timed out.",
+        "ran",
+      ]
+    `)
+  })
+
+  test('records unconfirmed async hashes on hold release and prunes them on confirm', () => {
+    const resends = Retry.resends()
+    const txHash = `0x${'ab'.repeat(32)}` as const
+    const release = resends.hold(accessKey, {
+      spend: { amount: 2_000_000n, token: pathUsd },
+    })
+    release([txHash])
+    const before = resends
+      .pending(accessKey)
+      .map(({ amount, hash, token }) => ({
+        amount,
+        hash,
+        token,
+      }))
+    resends.confirm(accessKey, [txHash])
+    const after = resends.pending(accessKey)
+
+    expect({ after, before }).toMatchInlineSnapshot(`
+      {
+        "after": [],
+        "before": [
+          {
+            "amount": 2000000n,
+            "hash": "0xabababababababababababababababababababababababababababababababab",
+            "token": "0x20c0000000000000000000000000000000000000",
+          },
+        ],
       }
     `)
   })
@@ -897,6 +1446,62 @@ describe('wrap', () => {
     `)
   })
 
+  test('ends the hold of the fix with only the async hashes that the call returned, not those of other calls of the transport', async () => {
+    const retry = Retry.create()
+    const hashes = {
+      '0x01': `0x${'aa'.repeat(32)}`,
+      '0x02': `0x${'bb'.repeat(32)}`,
+    } as const
+    const transport = retry.transport(
+      // An RPC that answers each raw transaction with its hash.
+      custom(
+        {
+          request(args) {
+            const [raw] = args.params as readonly (keyof typeof hashes)[]
+            return Promise.resolve(hashes[raw!])
+          },
+        },
+        { retryCount: 0 },
+      ),
+    )
+    const send = sending(transport)
+    const released: (readonly string[] | undefined)[] = []
+    let fixed = false
+    const client = retry.wrap(
+      {
+        account: undefined,
+        // An action of one transaction, beside which another call sends through the transport.
+        transfer: async () => {
+          if (!fixed) throw new AccessKeyRequiredError()
+          await send('0x02')
+          return await send('0x01')
+        },
+      },
+      {
+        ...fixing([], transport),
+        fix: () => {
+          fixed = true
+          return Promise.resolve(
+            (pending?: readonly string[]) => void released.push(pending),
+          )
+        },
+      },
+    )
+
+    const hash = await client.transfer()
+
+    expect({ hash, released }).toMatchInlineSnapshot(`
+      {
+        "hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "released": [
+          [
+            "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          ],
+        ],
+      }
+    `)
+  })
+
   test('rejects a failure of a target without the transport that it sends through, without a fix', async () => {
     const retry = Retry.create()
     const fixes: Retry.Kind[] = []
@@ -999,6 +1604,126 @@ describe('wrap', () => {
         ],
         "other": "Accounts.AccessKeyRequiredError",
         "sent": "The dialog closed.",
+      }
+    `)
+  })
+})
+
+describe('feeToken', () => {
+  const alpha = '0x20c0000000000000000000000000000000000001' as const
+  const beta = '0x20c0000000000000000000000000000000000002' as const
+  const path = '0x20c0000000000000000000000000000000000000' as const
+
+  test('prefers call feeToken, then transaction chain feeToken, then client fallback', () => {
+    expect({
+      callOverridesChainAndFallback: Retry.feeToken(
+        { chain: { feeToken: beta }, feeToken: alpha },
+        { fallback: path },
+      ),
+      callPathAddressOverridesChain: Retry.feeToken(
+        { chain: { feeToken: beta }, feeToken: path },
+        { fallback: alpha },
+      ),
+      callZeroIdFallsBackToChain: Retry.feeToken(
+        { chain: { feeToken: beta }, feeToken: 0n },
+        { fallback: alpha },
+      ),
+      callZeroIdFallsBackToClientFallback: Retry.feeToken(
+        { feeToken: 0n },
+        { fallback: beta },
+      ),
+      callZeroIdWithoutChainTokenResolvesPath: Retry.feeToken(
+        { chain: {}, feeToken: 0n },
+        { fallback: beta },
+      ),
+      chainBigIntOverridesFallback: Retry.feeToken(
+        { chain: { feeToken: 1n } },
+        { fallback: path },
+      ),
+      chainOverridesFallback: Retry.feeToken(
+        { chain: { feeToken: beta } },
+        { fallback: path },
+      ),
+      chainWithoutFeeTokenClearsFallback: Retry.feeToken(
+        { chain: {} },
+        { fallback: path },
+      ),
+      chainZeroIdIgnored: Retry.feeToken(
+        { chain: { feeToken: 0n } },
+        { fallback: alpha },
+      ),
+      fallbackWhenNoOverride: Retry.feeToken({}, { fallback: path }),
+      fallbackZeroIdIgnored: Retry.feeToken({}, { fallback: 0n }),
+      nullChainClearsFallback: Retry.feeToken(
+        { chain: null },
+        { fallback: path },
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "callOverridesChainAndFallback": "0x20c0000000000000000000000000000000000001",
+        "callPathAddressOverridesChain": "0x20c0000000000000000000000000000000000000",
+        "callZeroIdFallsBackToChain": "0x20c0000000000000000000000000000000000002",
+        "callZeroIdFallsBackToClientFallback": "0x20c0000000000000000000000000000000000002",
+        "callZeroIdWithoutChainTokenResolvesPath": "0x20c0000000000000000000000000000000000000",
+        "chainBigIntOverridesFallback": "0x20c0000000000000000000000000000000000001",
+        "chainOverridesFallback": "0x20c0000000000000000000000000000000000002",
+        "chainWithoutFeeTokenClearsFallback": undefined,
+        "chainZeroIdIgnored": undefined,
+        "fallbackWhenNoOverride": "0x20c0000000000000000000000000000000000000",
+        "fallbackZeroIdIgnored": undefined,
+        "nullChainClearsFallback": undefined,
+      }
+    `)
+  })
+})
+
+describe('sponsored', () => {
+  const sender = '0x0000000000000000000000000000000000000001' as const
+  const sponsor = '0x0000000000000000000000000000000000000002' as const
+
+  test('detects relay, boolean feePayer, distinct feePayer account, and feePayerSignature without treating self as sponsored', () => {
+    expect({
+      distinctAccount: Retry.sponsored(
+        { feePayer: { address: sponsor } },
+        { account: sender, relayed: false },
+      ),
+      distinctAddress: Retry.sponsored(
+        { feePayer: sponsor },
+        { account: sender, relayed: false },
+      ),
+      feePayerFalse: Retry.sponsored(
+        { feePayer: false },
+        { account: sender, relayed: false },
+      ),
+      feePayerSignature: Retry.sponsored(
+        { feePayerSignature: null },
+        { account: sender, relayed: false },
+      ),
+      feePayerTrue: Retry.sponsored(
+        { feePayer: true },
+        { account: sender, relayed: false },
+      ),
+      plain: Retry.sponsored({}, { account: sender, relayed: false }),
+      relayed: Retry.sponsored({}, { account: sender, relayed: true }),
+      selfAccount: Retry.sponsored(
+        { feePayer: { address: sender } },
+        { account: sender, relayed: false },
+      ),
+      selfAddress: Retry.sponsored(
+        { feePayer: sender },
+        { account: sender, relayed: false },
+      ),
+    }).toMatchInlineSnapshot(`
+      {
+        "distinctAccount": true,
+        "distinctAddress": true,
+        "feePayerFalse": false,
+        "feePayerSignature": true,
+        "feePayerTrue": true,
+        "plain": false,
+        "relayed": true,
+        "selfAccount": false,
+        "selfAddress": false,
       }
     `)
   })
