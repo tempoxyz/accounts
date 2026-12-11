@@ -3618,6 +3618,74 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test("rejects a payment of a token that the access key's limits leave out outside a page with a PageRequiredError whose message names the token, and sends no request", async () => {
+    const owner = Account.fromSecp256k1(
+      '0x0123456789012345678901234567890123456789012345678901234567890123',
+    )
+    const privateKey =
+      '0x0123456789012345678901234567890123456789012345678901234567890124'
+    const accessKey = Account.fromSecp256k1(privateKey, { access: owner })
+    const requests: string[] = []
+    // A native app's instance, such as an Expo app's, whose access key sends up to 100 pathUSD.
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      fetch: (input, init) => {
+        requests.push(
+          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+        )
+        return globalThis.fetch(input, init)
+      },
+      plugins: [viem()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const session = Session.from({
+      accessKey: {
+        account: owner.address,
+        chainId: 1337,
+        keyAuthorization: KeyAuthorization.toRpc(
+          await owner.signKeyAuthorization(accessKey, {
+            chainId: 1337n,
+            expiry: Math.floor(Date.now() / 1000) + 86_400,
+            limits: [
+              {
+                limit: 100_000_000n,
+                token: '0x20c0000000000000000000000000000000000000',
+              },
+            ],
+          }),
+        ),
+        privateKey,
+      },
+      accessToken: 'access-token',
+      expiresAt: Date.now() + 3_600_000,
+      user: { email: 'user@example.com', id: 'user_1' },
+    })
+
+    // 1 alphaUSD, a listed token that the limits leave out, is below the limit of pathUSD.
+    const error = await accounts
+      .pay({
+        amount: '1',
+        session,
+        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+        token: '0x20c0000000000000000000000000000000000001',
+      })
+      .then(
+        () => undefined,
+        (error: Error) => error,
+      )
+
+    expect({ message: error?.message, name: error?.name })
+      .toMatchInlineSnapshot(`
+        {
+          "message": "No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, and its limits leave out the payment's token, so this payment needs a sign-in for an access key whose limits name the token.",
+          "name": "Actions.account.PageRequiredError",
+        }
+      `)
+    expect(requests).toMatchInlineSnapshot(`[]`)
+  })
+
   test("rejects a backend session's payment of a token that the chain does not list with invalid_field on `token`, rather than a sign-in, and sends no request", async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',
