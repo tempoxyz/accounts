@@ -2506,12 +2506,21 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
               })
             })())
           const session = SignIn.toSession(result)
+          // A replacement keeps the session's organization, as the device grant names none.
           if (
-            Session.subject(session) !== Session.subject(before) ||
-            // A replacement keeps the session's organization, as the device grant names none.
-            session.user?.organization?.id !== before.user?.organization?.id ||
             !session.accessKey ||
-            (expected && !Address.isEqual(session.accessKey.account, expected))
+            !Retry.accepts({
+              expected,
+              original: {
+                organization: before.user?.organization?.id,
+                user: Session.subject(before),
+              },
+              replacement: {
+                account: session.accessKey.account,
+                organization: session.user?.organization?.id,
+                user: Session.subject(session),
+              },
+            })
           ) {
             // The instance keeps no session of the sign-in, so its refresh token ends.
             context.session.discard(session)

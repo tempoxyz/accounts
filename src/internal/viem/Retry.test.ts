@@ -795,6 +795,57 @@ describe('rest', () => {
   })
 })
 
+describe('accepts', () => {
+  const account = '0x14791697260E4c9A71f18484C9f997B308e59325'
+  const original = { organization: 'org_A', user: 'user_1' } as const
+  const replacement = { ...original, account } as const
+
+  test.each([
+    [
+      'the same holder on the expected account',
+      account,
+      { ...replacement },
+      true,
+    ],
+    [
+      'the same holder on any account',
+      undefined,
+      {
+        ...replacement,
+        account: '0x0000000000000000000000000000000000000001' as const,
+      },
+      true,
+    ],
+    [
+      'another account than the expected one',
+      account,
+      {
+        ...replacement,
+        account: '0x0000000000000000000000000000000000000001' as const,
+      },
+      false,
+    ],
+    ['another user', account, { ...replacement, user: 'user_2' }, false],
+    [
+      'another organization',
+      account,
+      { ...replacement, organization: 'org_B' },
+      false,
+    ],
+    [
+      'no organization',
+      account,
+      { ...replacement, organization: undefined },
+      false,
+    ],
+    ['no access key', undefined, { ...replacement, account: undefined }, false],
+  ] as const)('%s returns %o', (_, expected, entry, accepted) => {
+    expect(
+      Retry.accepts({ expected, original, replacement: entry }) === accepted,
+    ).toMatchInlineSnapshot(`true`)
+  })
+})
+
 describe('keeps', () => {
   const account = '0x14791697260E4c9A71f18484C9f997B308e59325'
   const expired = { account, organization: 'org_A', user: 'user_1' } as const
