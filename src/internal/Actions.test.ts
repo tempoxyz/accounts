@@ -622,6 +622,63 @@ describe('fetch', () => {
       await new Promise((resolve) => server.close(resolve))
     }
   })
+
+  test('signs a new DPoP proof for each request that follows a redirect to the same origin', async () => {
+    const dpop = await Dpop.create()
+    // A DPoP token names the thumbprint of its key in `cnf.jkt`.
+    const accessToken = [
+      { alg: 'RS256', typ: 'at+jwt' },
+      { cnf: { jkt: Dpop.thumbprint(dpop) }, sub: 'user_1' },
+    ]
+      .map((part) =>
+        Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+      )
+      .concat('signature')
+      .join('.')
+    const requests: string[] = []
+    const ids = new Set<string>()
+    // The API moves `/notes` to `/notes/`, and answers a post there with a redirect to the note.
+    const server = Http.createServer((request, response) => {
+      const proof = String(request.headers.dpop ?? '')
+      const { htm, htu, jti } = JSON.parse(
+        Base64.toString(proof.split('.')[1] ?? ''),
+      ) as { htm: string; htu: string; jti: string }
+      const repeated = ids.has(jti)
+      ids.add(jti)
+      requests.push(
+        `${request.method} ${request.url} htm=${htm} htu=${new URL(htu).pathname} repeated=${repeated}`,
+      )
+      if (request.url === '/notes')
+        return response.writeHead(308, { location: '/notes/' }).end()
+      if (request.method === 'POST')
+        return response.writeHead(303, { location: '/notes/1' }).end()
+      response.writeHead(200).end()
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+    const auth = Accounts.from({ clientId: 'client_test', dpop })
+
+    try {
+      const response = await Actions.fetch(auth, {
+        accessToken,
+        init: { body: 'note', method: 'POST' },
+        url: `http://127.0.0.1:${port}/notes`,
+      })
+
+      expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /notes htm=POST htu=/notes repeated=false",
+            "POST /notes/ htm=POST htu=/notes/ repeated=false",
+            "GET /notes/1 htm=GET htu=/notes/1 repeated=false",
+          ],
+          "status": 200,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
 })
 
 describe('authorize', () => {
