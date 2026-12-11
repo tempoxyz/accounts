@@ -186,7 +186,7 @@ export async function authorize<
     if (options.signal?.aborted) throw aborted()
     throw error
   })
-  checkCode(code, { deviceCode: true })
+  checkCode(code, ['device_code', 'user_code', 'verification_uri'])
 
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
@@ -615,7 +615,7 @@ export async function fund(
     if (options.signal?.aborted) throw aborted()
     throw error
   })
-  checkCode(code, { deviceCode: false })
+  checkCode(code, ['user_code', 'verification_uri'])
   return {
     expiresIn: code.expires_in,
     interval: code.interval,
@@ -1003,29 +1003,23 @@ function copy<value>(value: value): value {
 }
 
 /**
- * Throws for a code response (RFC 8628 §3.2) without the codes, the verification URIs, or a positive
- * lifetime. Without this check, the app shows a code of `undefined`, and the wait ends at once with
- * `expired_token`, which names no fault of the response.
+ * Throws for a code response (RFC 8628 §3.2) that is no object, or lacks a field of `fields` or a
+ * positive `expires_in`. Without this check, the app shows a code of `undefined`, and the wait ends at once
+ * with `expired_token`, which names no fault of the response. `verification_uri_complete` is optional.
  */
-function checkCode(
-  code: Record<string, unknown>,
-  options: { deviceCode: boolean },
-) {
-  const strings = [
-    ...(options.deviceCode ? [code.device_code] : []),
-    code.user_code,
-    code.verification_uri,
-    code.verification_uri_complete,
-  ]
-  const valid =
-    strings.every((value) => typeof value === 'string' && value !== '') &&
-    typeof code.expires_in === 'number' &&
-    code.expires_in > 0
-  if (valid) return
+function checkCode(code: unknown, fields: readonly string[]) {
+  const value = (
+    code !== null && typeof code === 'object' ? code : {}
+  ) as Record<string, unknown>
+  const missing = fields.filter(
+    (field) => typeof value[field] !== 'string' || value[field] === '',
+  )
+  if (typeof value.expires_in !== 'number' || !(value.expires_in > 0))
+    missing.push('expires_in')
+  if (missing.length === 0) return
   throw new RequestError({
     code: 'server_error',
-    message:
-      "Invalid response: the code response holds no device code, user code, verification URI, or lifetime. Check the instance's `url`, then retry the request.",
+    message: `Invalid response: the code response holds no ${missing.map((field) => `\`${field}\``).join(', ')}. Check the instance's \`url\`, then retry the request.`,
     status: 200,
   })
 }

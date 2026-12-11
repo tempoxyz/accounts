@@ -742,7 +742,53 @@ describe('device', () => {
         {
           "code": "server_error",
           "codes": 0,
-          "message": "Invalid response: the code response holds no device code, user code, verification URI, or lifetime. Check the instance's \`url\`, then retry the request.",
+          "message": "Invalid response: the code response holds no \`user_code\`, \`verification_uri\`, \`expires_in\`. Check the instance's \`url\`, then retry the request.",
+          "polls": 0,
+          "status": 200,
+        }
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  test('signIn throws server_error before onCode, for a null code response', async () => {
+    // The server answers the code request with `null`, and records each poll.
+    let polls = 0
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      if (request.url !== '/device/code') polls++
+      response.setHeader('content-type', 'application/json')
+      response.end('null')
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const codes: device.Code[] = []
+    const accounts = Accounts.create({
+      accessKey: { expiry: '7d', limits: [{ limit: '100', token: 'ousd' }] },
+      chain: 42431,
+      clientId: 'cli:acme-example',
+      plugins: [device({ onCode: (code) => void codes.push(code) })],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const error = await accounts.device
+        .signIn()
+        .catch((error: unknown) => error)
+
+      expect({
+        code: (error as Accounts.RequestError).code,
+        codes: codes.length,
+        message: (error as Accounts.RequestError).message,
+        polls,
+        status: (error as Accounts.RequestError).status,
+      }).toMatchInlineSnapshot(`
+        {
+          "code": "server_error",
+          "codes": 0,
+          "message": "Invalid response: the code response holds no \`device_code\`, \`user_code\`, \`verification_uri\`, \`expires_in\`. Check the instance's \`url\`, then retry the request.",
           "polls": 0,
           "status": 200,
         }
