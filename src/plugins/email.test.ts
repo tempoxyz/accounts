@@ -620,23 +620,26 @@ describe('email', () => {
     // import. The page loads the entry's chunks and their static imports before any call.
     const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
     const input = Path.join(directory, 'app.ts')
-    Fs.writeFileSync(
-      input,
-      [
-        `import { email } from ${JSON.stringify(Path.join(import.meta.dirname, 'index.ts'))}`,
-        'export const plugin = email()',
-      ].join('\n'),
-    )
     const { output } = await (async () => {
-      const build = await rolldown({
-        input,
-        onLog: () => undefined,
-        platform: 'browser',
-      })
       try {
-        return await build.generate({ format: 'esm' })
+        Fs.writeFileSync(
+          input,
+          [
+            `import { email } from ${JSON.stringify(Path.join(import.meta.dirname, 'index.ts'))}`,
+            'export const plugin = email()',
+          ].join('\n'),
+        )
+        const build = await rolldown({
+          input,
+          onLog: () => undefined,
+          platform: 'browser',
+        })
+        try {
+          return await build.generate({ format: 'esm' })
+        } finally {
+          await build.close()
+        }
       } finally {
-        await build.close()
         Fs.rmSync(directory, { force: true, recursive: true })
       }
     })()
