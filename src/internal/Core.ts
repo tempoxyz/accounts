@@ -339,9 +339,11 @@ export async function runAuthorize(
       (parameters.accessKey !== false || !!parameters.restore)
     // The result keeps the same user's session that another context saved with an access key
     // during the call, such as another tab's sign-in, only for the account that the call names, or
-    // that the result holds.
+    // that the result holds, and only with the result's organization, or with none for both.
     const kept = (latest: Session.Any): latest is Session.TempoIdSession => {
       if (!keeps || !Session.tempoId(latest) || !latest.accessKey) return false
+      if (latest.user?.organization?.id !== session.user?.organization?.id)
+        return false
       const wanted = parameters.account ?? session.account?.address
       const account = latest.accessKey.account ?? latest.account?.address
       return (
