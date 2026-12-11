@@ -2297,6 +2297,36 @@ describe('backend', () => {
     `)
   })
 
+  test('start names the organization in the authorization request of a sealed start without an access key', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          secret: 'a-secret-of-at-least-32-characters!',
+          store: Store.memory(),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const { sealed, url } = await accounts.backend.start({
+      accessKey: false,
+      organization: 'org_7Hq2LmN9pR4sT6vW8xY0zA1b',
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+
+    expect({
+      organization: new URL(url).searchParams.get('organization'),
+      sealed: typeof sealed,
+    }).toMatchInlineSnapshot(`
+      {
+        "organization": "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        "sealed": "string",
+      }
+    `)
+  })
+
   test('complete redeems no sealed start of another app with the same secret, and sends no request', async () => {
     const secret = 'a-secret-of-at-least-32-characters!'
     const [first, second] = [

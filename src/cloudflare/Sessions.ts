@@ -39,7 +39,10 @@ const maxNameSize = 1024
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
  * error, so during a rollout such a sign-in reuses the browser's Tempo ID session, and a silent
  * sign-in of `handler.authenticate` may show Tempo ID's sign-in page. Deploy the object before a
- * page that runs `authenticate` in `silent` mode.
+ * page that runs `authenticate` in `silent` mode. Such an object drops `organization` too, and its
+ * `complete` checks no organization, so the tokens of such a sign-in name no organization. An
+ * object of this release refuses the callback of a sign-in that named `organization` with tokens
+ * of another organization, or none.
  *
  * A value that is no session ID, or whose object name exceeds 1024 bytes, such as the value of a
  * crafted cookie, names no session, since no object stores one under it. `get`, `headers`,

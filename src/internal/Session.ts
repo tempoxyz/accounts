@@ -4,7 +4,7 @@
  * order of its writes.
  * @module
  */
-import { Bytes, Hash } from 'ox'
+import { Address, Bytes, Hash } from 'ox'
 import {
   type Actor as XStateActor,
   assertEvent,
@@ -6389,6 +6389,79 @@ export namespace machines {
     if (!stored || !current) return stored !== current
     if (Session.subject(stored) !== Session.subject(current)) return true
     return later(stored, { other: current })
+  }
+
+  /**
+   * Returns whether `latest`, the stored session that an authorization reads before its commit,
+   * supersedes the authorization's `session`. A sign-in of another user does. So does a sign-in
+   * that names its organization, which completed during a renewal of `renewed` that kept the
+   * expired session's organization, so the switch stays. A refresh of the held session, or a call
+   * that renews no session, never counts as such a switch.
+   */
+  export function supersedes(
+    options: machines.supersedes.Options,
+  ): machines.supersedes.ReturnType {
+    const { held, implicit, latest, renewed, session } = options
+    if (!latest || latest === held) return false
+    if (Session.subject(latest) !== Session.subject(session)) return true
+    if (!renewed || !implicit) return false
+    if (latest.accessToken === renewed.accessToken) return false
+    return latest.user?.organization?.id !== session.user?.organization?.id
+  }
+
+  export declare namespace supersedes {
+    type Options = {
+      /** The session that the instance held when the authorization started. */
+      held: Session.Any | undefined
+      /** Whether the authorization names no `organization`, so a renewal keeps the organization. */
+      implicit: boolean
+      /** The stored session, read again before the commit. */
+      latest: Session.Any | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+      /** The authorization's session. */
+      session: Session.Any
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns the organization that an authorization names. A call's `organization` comes first, and
+   * `null` names none. Without it, a renewal of the expired session `renewed` keeps that session's
+   * organization, unless the call names another account. Any other call names none.
+   */
+  export function organization(
+    options: machines.organization.Options,
+  ): machines.organization.ReturnType {
+    const { account, organization, renewed } = options
+    if (organization !== undefined) return organization ?? undefined
+    if (!renewed) return undefined
+    // Only a renewal of the expired session's account keeps its organization, whatever the
+    // instance's `accessKey`, which decides only whether the renewal derives an access key.
+    const kept =
+      account === undefined ||
+      [
+        renewed.accessKey?.account,
+        renewed.account?.address,
+        renewed.address,
+      ].some(
+        (address) => address !== undefined && Address.isEqual(account, address),
+      )
+    return kept ? renewed.user?.organization?.id : undefined
+  }
+
+  export declare namespace organization {
+    type Options = {
+      /** The account that the call names. Absent for any account. */
+      account: `0x${string}` | undefined
+      /** The call's `organization`. `null` names none, and absent defers to the renewal. */
+      organization: string | null | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+    }
+
+    type ReturnType = string | undefined
   }
 
   /**

@@ -80,6 +80,7 @@ export async function authorizeUrl(
           },
         }
       : {}),
+    ...(options.organization ? { organization: options.organization } : {}),
     redirectUri,
     ...(options.responseMode ? { responseMode: options.responseMode } : {}),
     silent: options.prompt === 'none',
@@ -120,6 +121,7 @@ export async function authorizeUrl(
         }
       : {}),
     ...(options.loginHint ? { login_hint: options.loginHint } : {}),
+    ...(options.organization ? { organization: options.organization } : {}),
     ...(options.prompt ? { prompt: options.prompt } : {}),
     redirect_uri: redirectUri,
     ...(options.responseMode ? { response_mode: options.responseMode } : {}),
@@ -179,6 +181,11 @@ export declare namespace authorizeUrl {
     guest?: boolean | undefined
     /** The address that the sign-in page's email field holds, as OpenID Connect's `login_hint`. */
     loginHint?: string | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
+     * scope. Absent, the request names no organization.
+     */
+    organization?: string | undefined
     /** Whether the request goes to `/oauth2/par` first. Defaults to {@link pushes}. */
     par?: boolean | undefined
     /**
@@ -249,9 +256,14 @@ export function request(
      * Tempo ID's page shows the message, from any app, with or without an access key.
      */
     challenge?: string | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
+     * scope. Absent, the request names no organization.
+     */
+    organization?: string | undefined
   },
 ) {
-  const { accessKey, challenge } = options
+  const { accessKey, challenge, organization } = options
   return {
     // A challenge without an access key names the instance's chain, whose view of the account signs
     // it, and any account that signs it in place of the selected one.
@@ -271,6 +283,7 @@ export function request(
           }),
         }
       : {}),
+    ...(organization ? { organization } : {}),
     redirect_uri:
       auth.redirectUri ?? `${globalThis.location?.origin ?? auth.url}/`,
     scope: auth.scope,

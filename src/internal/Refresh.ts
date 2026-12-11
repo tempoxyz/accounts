@@ -579,10 +579,12 @@ export async function refresh(
     // since Tempo ID rotated the sent token already.
     await context.session.reload().catch(() => undefined)
     // A refresh may omit the ID token, which still names the same user, so the session keeps it.
+    // One that it returns names the user's role in the organization now.
     const session = {
       ...current,
       ...tokens,
       idToken: tokens.idToken ?? current.idToken,
+      ...(current.user ? { user: Api.refreshed(current.user, tokens) } : {}),
     }
     return change.commit(session).then(
       () => {

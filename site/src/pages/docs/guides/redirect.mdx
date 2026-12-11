@@ -289,6 +289,44 @@ export const accounts = Accounts.create({
 
 :::
 
+### Sign in to an organization
+
+<SourceLink name="signIn.organization" path="src/plugins/redirect.ts">`organization`</SourceLink> names an organization, by its ID. Tempo ID signs in only a member of it, and refuses any other user with `access_denied`. After the sign-in, the session's <SourceLink name="User.organization" path="src/internal/User.ts">`user.organization`</SourceLink> holds the organization's ID and the user's role, such as `{ id: 'org_4Fq2…', role: 'admin' }`.
+
+:::code-group
+
+```tsx [SignIn.tsx]
+import { accounts } from './tempo.config.js'
+
+export function SignIn() {
+  return (
+    <button
+      onClick={() =>
+        accounts.redirect.signIn({
+          organization: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB', // [!code hl]
+        })
+      }
+      type="button"
+    >
+      Sign in with Tempo
+    </button>
+  )
+}
+```
+
+```ts [tempo.config.ts]
+import { Accounts } from 'accounts'
+import { redirect } from 'accounts/plugins'
+import { react } from 'accounts/react'
+
+export const accounts = Accounts.create({
+  chain: 'testnet',
+  plugins: [react(), redirect()],
+})
+```
+
+:::
+
 ### Sign in for an API
 
 <SourceLink name="signIn.resource" path="src/plugins/redirect.ts">`resource`</SourceLink> names a [registered resource](https://github.com/tempoxyz/id/blob/main/docs/resources.md), such as an MCP server. Each access token then names it as its audience, so only that API accepts the token.

@@ -953,6 +953,85 @@ export declare namespace sponsored {
 }
 
 /**
+ * Returns whether the headless renewal of an expired access key keeps that access key's holder: the
+ * same user, the same organization or none on both, and an access key on the same account. The retry
+ * commits only a renewal that keeps it, so a renewal for another context never signs the resend.
+ *
+ * @example
+ * ```ts
+ * const kept = Retry.keeps({
+ *   expired: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ *   renewed: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ * })
+ * // true
+ * ```
+ */
+export function keeps(options: keeps.Options): boolean {
+  const { expired, renewed } = options
+  if (!renewed?.account || !expired.account || !expired.user) return false
+  return (
+    renewed.user === expired.user &&
+    renewed.organization === expired.organization &&
+    Address.isEqual(renewed.account, expired.account)
+  )
+}
+
+export declare namespace keeps {
+  type Options = {
+    /** The holder of the expired access key: its account on chain, and the session's user and organization. */
+    expired: Holder
+    /** The holder of the renewal's access key. Absent for a renewal that returned nothing. */
+    renewed: Holder | undefined
+  }
+
+  /** The user, organization, and account that an access key belongs to. */
+  type Holder = {
+    /** The account of the access key. Absent for a session without one. */
+    account: Address.Address | undefined
+    /** The organization ID. Absent for a session of no organization. */
+    organization: string | undefined
+    /** The user's ID. Absent for a session without one. */
+    user: string | undefined
+  }
+}
+
+/**
+ * Returns whether a retry accepts the replacement session of a sign-in or a device grant: the same
+ * user, the same organization or none on both, an access key, and the expected account if the retry
+ * names one. The retry discards any other replacement and rejects with `RetryAccountError`.
+ *
+ * @example
+ * ```ts
+ * const accepted = Retry.accepts({
+ *   expected: '0x…',
+ *   original: { organization: 'org_…', user: 'user_1' },
+ *   replacement: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ * })
+ * // true
+ * ```
+ */
+export function accepts(options: accepts.Options): boolean {
+  const { expected, original, replacement } = options
+  if (!replacement.account) return false
+  return (
+    replacement.user === original.user &&
+    replacement.organization === original.organization &&
+    (expected === undefined || Address.isEqual(replacement.account, expected))
+  )
+}
+
+export declare namespace accepts {
+  type Options = {
+    /** The account that the replacement's access key must hold. Absent, any account. */
+    expected: Address.Address | undefined
+    /** The user and organization of the session that the retry replaces. */
+    original: Omit<keeps.Holder, 'account'>
+    /** The holder of the replacement's access key. */
+    replacement: keeps.Holder
+  }
+}
+
+/**
  * Returns what a retry does with the headless renewal of an expired access key, and whether the retry
  * revokes the renewal's refresh token. A sign-in or a sign-out that replaced the chain's access key
  * during the renewal supersedes it, and the renewal's own change ends its tokens. Another retry's
