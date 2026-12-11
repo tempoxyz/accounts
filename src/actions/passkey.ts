@@ -315,9 +315,12 @@ export async function register<
     RegistrationOptions.usable(options.registration) &&
     (!headless || RegistrationOptions.bound(options.registration))
       ? options.registration
-      : await RegistrationOptions.request(Api.answered(auth, unregistered), {
-          authorize: headless?.authorize,
-        })
+      : await RegistrationOptions.request(
+          Api.answered(auth, unregisteredOptions),
+          {
+            authorize: headless?.authorize,
+          },
+        )
   const deserialized = Registration.deserializeOptions(prepared.options)
   const passkey = await Registration.create(
     // ox reads `createFn` beside creation options at runtime, which its types admit only beside flat options.
@@ -843,12 +846,19 @@ declare namespace excluded {
   }
 }
 
-/**
- * The error message of a registration request without a response, before Tempo ID stores the passkey.
- * The browser also reads a refused CORS preflight as no response, such as on a page of no first-party
- * app, so the message names that cause too.
- */
+/** The error message of a registration request without a response, before Tempo ID stores the passkey. */
 const unregistered = {
+  message:
+    'The registration received no response. Check the connection, and register the passkey again.',
+}
+
+/**
+ * The error message of a registration options request without a response. The browser also reads a
+ * refused CORS preflight as no response, such as on a page of no first-party app, so the message names
+ * that cause too. The proof request follows a granted options request, so {@link unregistered} names
+ * the connection alone.
+ */
+const unregisteredOptions = {
   message:
     'The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.',
 }
