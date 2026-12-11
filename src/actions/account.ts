@@ -1981,6 +1981,17 @@ async function approve<held = never>(
     let signing:
       | ReturnType<NonNullable<typeof guest>['signIn'] & {}>
       | undefined
+    // The save check and sign-in after the save that run apart from the listener. The approval waits
+    // for them before it settles, so the instance's guest session ends, or the sign-in commits, first.
+    const work = new Set<Promise<unknown>>()
+    function track<value>(promise: Promise<value>) {
+      work.add(promise)
+      promise.then(
+        () => work.delete(promise),
+        () => work.delete(promise),
+      )
+      return promise
+    }
     const listener = (event: MessageEvent) => {
       // Only this payment's own frame or popups post its messages.
       if (!event.source || !sources.has(event.source as Window)) return
@@ -2058,10 +2069,9 @@ async function approve<held = never>(
       if (data.type === 'tempo-id:guest.saved') {
         // The page waits for no answer, so a failed check or removal leaves the key pair, which signs
         // nothing for the saved account on this chain.
-        if (upgraded)
-          void guest
-            .saved?.(upgraded.session, upgraded.transaction)
-            .catch(() => {})
+        const saved =
+          upgraded && guest.saved?.(upgraded.session, upgraded.transaction)
+        if (saved) void track(saved.catch(() => {}))
         return
       }
       // After the save, the page signs the app in as the user, whose passkey now owns the guest
@@ -2078,19 +2088,21 @@ async function approve<held = never>(
             : 'tempo-id:guest.signedIn'
         const held = upgraded
         const signIn = guest.signIn
-        void (async () => {
-          if (!held || !signIn)
-            throw new Error('The app takes no sign-in after the save.')
-          signing ??= signIn(held.session)
-          const prepared = await signing
-          if (data.type === 'tempo-id:guest.authorize')
-            return {
-              headers: await prepared.headers(),
-              request: prepared.request,
-            }
-          await prepared.complete((data as { body?: unknown }).body)
-          return {}
-        })().then(
+        void track(
+          (async () => {
+            if (!held || !signIn)
+              throw new Error('The app takes no sign-in after the save.')
+            signing ??= signIn(held.session)
+            const prepared = await signing
+            if (data.type === 'tempo-id:guest.authorize')
+              return {
+                headers: await prepared.headers(),
+                request: prepared.request,
+              }
+            await prepared.complete((data as { body?: unknown }).body)
+            return {}
+          })(),
+        ).then(
           (value) =>
             source.postMessage({ id: data.id, type: reply, ...value }, origin),
           (error: unknown) =>
@@ -2126,6 +2138,7 @@ async function approve<held = never>(
       return await present()
     } finally {
       if (guest) window.removeEventListener('message', listener)
+      await Promise.allSettled(work)
       actor.stop()
     }
 

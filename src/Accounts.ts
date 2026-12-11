@@ -3463,7 +3463,7 @@ export function create<
                       guestClient(await import('./actions/guest.js'), options),
                     memo,
                     saved,
-                    signIn: guestSignIn,
+                    signIn: (held) => guestSignIn(held, { chainId }),
                     session: held,
                   },
                   reserved,
@@ -3497,7 +3497,7 @@ export function create<
                       guestClient(await import('./actions/guest.js'), options),
                     memo,
                     saved,
-                    signIn: guestSignIn,
+                    signIn: (held) => guestSignIn(held, { chainId }),
                     // A close of the page aborts the start, so no guest session commits after the payment.
                     session: (options) =>
                       SignIn.guest(context, {
@@ -4605,7 +4605,10 @@ export function create<
    * holds that guest session, so the app stays signed in as the account's user. Any other answer
    * revokes the authorization's refresh token.
    */
-  async function guestSignIn(held: Session.GuestSession) {
+  async function guestSignIn(
+    held: Session.GuestSession,
+    options: { chainId: number },
+  ) {
     const [ApiAccount, Headless] = await Promise.all([
       import('./internal/ApiAccount.js'),
       import('./internal/Headless.js'),
@@ -4615,6 +4618,13 @@ export function create<
       // The access key option of a sign-in, which Headless.prepare resolves as passkey.signIn does.
       accessKey: accessKey as never,
     })
+    // The access key's authorization names the instance's chain, while the save made the passkey the
+    // owner on the payment's chain alone. A save on another chain offers no sign-in, so the instance
+    // holds no access key for an account the passkey does not own there.
+    if (prepared.accessKey && options.chainId !== config.chainId)
+      throw new Error(
+        'The app takes no sign-in after a save on another chain than its own.',
+      )
     // The access key's lifetime counts from the request, as for a headless sign-in.
     const sentAt = Date.now()
     return {
