@@ -187,7 +187,7 @@ export async function authorize<
 
   // RFC 8628 §3.2 makes `interval` optional, so a response without it waits 5 seconds
   // between polls, and never polls without a wait.
-  const interval = code.interval ?? defaultInterval
+  const interval_code = code.interval ?? defaultInterval
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
   // The claim's submission and handover, which each wait of the grant shares.
@@ -205,7 +205,7 @@ export async function authorize<
     const aborted = () =>
       signal?.reason ??
       Object.assign(new Error('The wait was aborted.'), { name: 'AbortError' })
-    let wait_interval = interval
+    let interval = interval_code
     // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
     let backoff = 1
     let failure: unknown
@@ -225,7 +225,7 @@ export async function authorize<
             resolve()
           },
           Math.min(
-            wait_interval * backoff * 1000,
+            interval * backoff * 1000,
             deadline - Date.now(),
             2 ** 31 - 1,
           ),
@@ -303,7 +303,7 @@ export async function authorize<
         if (signal?.aborted) throw aborted()
         continue
       }
-      if (result.slowDown) wait_interval += 5
+      if (result.slowDown) interval += 5
     }
     throw expired(failure)
   }
@@ -420,7 +420,7 @@ export async function authorize<
       }),
     deviceCode: code.device_code,
     expiresIn: code.expires_in,
-    interval,
+    interval: interval_code,
     userCode: code.user_code,
     verificationUri: code.verification_uri,
     verificationUriComplete: code.verification_uri_complete,

@@ -706,6 +706,7 @@ describe('device', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
+
   test('signIn waits 5 seconds between polls, as RFC 8628 sets it, for a code response without `interval`', async () => {
     // The server answers the code request without `interval`, with a code that expires in 2
     // seconds, and answers each poll with `authorization_pending`.
