@@ -4631,10 +4631,11 @@ export function create<
               current.address.toLowerCase() !== held.address.toLowerCase()
             )
               throw new SupersededError()
-            if (
-              !prepared.accessKey ||
-              body.account?.toLowerCase() !== held.address.toLowerCase()
-            )
+            // An instance with no access key signs in with the tokens only. Tempo ID issues them only to
+            // the user who saved the guest account, and names no account without an access key.
+            if (!prepared.accessKey)
+              return Api.withoutAccessKey(body, { sentAt })
+            if (body.account?.toLowerCase() !== held.address.toLowerCase())
               throw new RequestError({
                 code: 'invalid_request',
                 message:
@@ -4651,7 +4652,12 @@ export function create<
         // The response lists the saved account first, so the session holds it with no read.
         const account = (() => {
           const [first] = body.tempo ?? []
-          if (!first || authorization.accessKey.chainId !== config.chainId)
+          if (
+            !first ||
+            !prepared.accessKey ||
+            (authorization as ReturnType<typeof ApiAccount.authorization>)
+              .accessKey.chainId !== config.chainId
+          )
             return undefined
           try {
             return ApiAccount.tempoAccount(first, {
