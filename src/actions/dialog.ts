@@ -154,7 +154,8 @@ export async function callback(auth: Config): Promise<boolean> {
  * ID on `https:`, and for an instance that pushes its requests with `par`, it loads nothing, since
  * `signIn` then opens a popup. An instance with a `resource` loads the frame, since the frame
  * reports whether its sign-in takes the resource, and `signMessage` signs in it. On a page that is not on the redirect URI's origin it loads nothing
- * either, since `signIn` then throws.
+ * either, since `signIn` then throws. A hidden page, such as a background tab, loads the frame once
+ * it shows.
  *
  * @example
  * ```ts
@@ -184,6 +185,16 @@ export function preload(auth: Config, options: preload.Options = {}): void {
       {
         once: true,
       },
+    )
+    return
+  }
+  // A hidden page, such as a background tab, shows no sign-in until the user shows it, so it loads
+  // the frame then. A sign-out in another tab then loads no frame in each hidden tab.
+  if (document.visibilityState === 'hidden') {
+    document.addEventListener(
+      'visibilitychange',
+      () => preload(auth, options),
+      { once: true },
     )
     return
   }

@@ -499,7 +499,7 @@ export const accounts = Accounts.create({
 
 ### Load the frame at the first sign-in
 
-A page without a session loads the dialog's frame, hidden, as the instance starts, so the first sign-in shows at once. <SourceLink name="dialog.preload" path="src/plugins/dialog.ts">`preload: false`</SourceLink> loads the frame at the first sign-in instead.
+A page without a session loads the dialog's frame, hidden, as the instance starts, so the first sign-in shows at once. A hidden page, such as a background tab, loads the frame once it shows. <SourceLink name="dialog.preload" path="src/plugins/dialog.ts">`preload: false`</SourceLink> loads the frame at the first sign-in instead.
 
 ```ts [tempo.config.ts]
 import { Accounts } from 'accounts'
