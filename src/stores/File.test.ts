@@ -242,6 +242,32 @@ describe('Store.file', () => {
     `)
   })
 
+  test('behavior: absent keys named constructor and toString create no file on removal or take', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = File.create(Path.join(directory, 'store.json'))
+
+    await store.removeItem('constructor')
+    await store.takeItem?.('toString')
+
+    expect(await Fs.readdir(directory)).toMatchInlineSnapshot('[]')
+  })
+
+  test('behavior: a key named __proto__ survives a reopen and a write to another key', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const path = Path.join(directory, 'store.json')
+    const store = File.create(path)
+
+    await store.setItem('session', 'first')
+    await store.setItem('__proto__', 'second')
+    await store.setItem('session', 'third')
+
+    expect(
+      await File.create(path).takeItem?.('__proto__'),
+    ).toMatchInlineSnapshot('"second"')
+  })
+
   test('behavior: a removal of an absent entry writes no file, creates no folder, and leaves the file as it was', async () => {
     const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
     const missing = Path.join(directory, 'missing', 'session.json')
