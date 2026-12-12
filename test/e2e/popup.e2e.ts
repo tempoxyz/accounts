@@ -169,6 +169,37 @@ test.describe('popup', () => {
     })
   })
 
+  test('rejects when the user closes the blank popup during a pending challenge', async ({
+    capture,
+    page,
+  }) => {
+    const name = 'Sign in with a pending challenge'
+    await page.goto(`${urls.popup}?default=1`)
+
+    await test.step('closes the popup while the app prepares the message', async () => {
+      const window = await Playwright.popup(page, {
+        open: () => Playwright.start(page, { name }),
+      })
+      await expect(page.locator('body')).toHaveAttribute(
+        'data-challenge',
+        'pending',
+      )
+      await window.close()
+
+      expect(await Playwright.outcome(page, { name })).toEqual({
+        state: 'rejected',
+        value: expect.objectContaining(closed),
+      })
+      await expect(page.locator('body')).toHaveAttribute(
+        'data-challenge',
+        'aborted',
+      )
+      await expect(Playwright.prompt(page)).toHaveCount(0)
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      await capture('challenge aborted')
+    })
+  })
+
   test('rejects a sign-in whose popup the user closes, or cancels on the page', async ({
     capture,
     page,
