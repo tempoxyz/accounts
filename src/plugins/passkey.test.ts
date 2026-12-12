@@ -53,7 +53,7 @@ describe('passkey', () => {
       .catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The sign-in received no response. Check the connection, and sign in again.]`,
+      `[Accounts.RequestError: The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.]`,
     )
     expect({
       session: await accounts.session.get(),
@@ -295,7 +295,7 @@ describe('passkey', () => {
 
     expect(available).toMatchInlineSnapshot(`false`)
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The sign-in received no response. Check the connection, and sign in again.]`,
+      `[Accounts.RequestError: The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
@@ -954,7 +954,7 @@ describe('passkey', () => {
     await expect.poll(() => signIns.length).toBe(3)
     expect({ after, during, locked, paths, signIns }).toMatchInlineSnapshot(`
       {
-        "after": "The registration received no response. Check the connection, and register the passkey again.",
+        "after": "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
         "during": "session_required",
         "locked": true,
         "paths": [
@@ -1625,9 +1625,44 @@ describe('passkey', () => {
       .catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The registration received no response. Check the connection, and register the passkey again.]`,
+      `[Accounts.RequestError: The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
+  })
+
+  test('signIn, prepare, and register name a page of no first-party app in the error of an options request without a response, since the browser reads a refused CORS preflight as no response', async () => {
+    const accounts = create()
+
+    const errors = await Promise.all(
+      [
+        accounts.passkey.signIn({ accessKey: false }),
+        accounts.passkey.prepare({ accessKey: false }).signIn(),
+        accounts.passkey.register(),
+      ].map((call) =>
+        call.then(
+          () => undefined,
+          (error: unknown) => error as Accounts.RequestError,
+        ),
+      ),
+    )
+
+    expect(errors.map((error) => [error?.status, error?.message]))
+      .toMatchInlineSnapshot(`
+        [
+          [
+            0,
+            "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+          ],
+          [
+            0,
+            "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+          ],
+          [
+            0,
+            "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
+          ],
+        ]
+      `)
   })
 
   test('throws invalid_public_key, which quotes no part of the value, for a private key passed as `accessKey.publicKey` to `passkey.signIn` and `passkey.register`', async () => {
