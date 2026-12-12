@@ -156,9 +156,10 @@ export function create(options: create.Options): Handler.Handler {
       // Only a `POST` relays, so the route answers every other method, such as a CORS preflight.
       if (request.method !== 'POST') return route.fetch(request)
 
+      // RFC 9110 §11.4 permits one or more spaces after the scheme.
       const [scheme, accessToken] = (
         request.headers.get('authorization') ?? ''
-      ).split(' ')
+      ).split(/ +/u, 2)
       if (
         !scheme ||
         !accessToken ||
