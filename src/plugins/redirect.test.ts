@@ -999,6 +999,54 @@ describe('redirect', () => {
     `)
   })
 
+  test.each([undefined, 'next@example.com'])(
+    'uses only the explicit login hint (%s) when a sign-in starts in the same tick as a sign-out',
+    async (loginHint) => {
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]',
+        'user@example.com',
+      )
+      const hints: (string | null)[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          Plugin.from({
+            config: () => ({ redirectUri: 'com.example.app:/callback' }),
+            id: 'preset',
+          }),
+          redirect({
+            open(url) {
+              hints.push(new URL(url).searchParams.get('login_hint'))
+              return Promise.resolve(undefined)
+            },
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+
+      await Promise.all([
+        accounts.signOut(),
+        accounts.redirect.signIn({ accessKey: false, loginHint }),
+      ])
+
+      if (loginHint)
+        expect(hints).toMatchInlineSnapshot(`
+      [
+        "next@example.com",
+      ]
+    `)
+      else
+        expect(hints).toMatchInlineSnapshot(`
+      [
+        null,
+      ]
+    `)
+    },
+  )
+
   test('requests prompt=login for a sign-in that starts in the same tick as a sign-out, after a preset', async () => {
     const prompts: (string | null)[] = []
     const accounts = Accounts.create({
