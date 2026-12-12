@@ -35,7 +35,8 @@ import type {
  * otherwise. It redeems the code once, however often the page calls it. With the default store,
  * it sends the code exchange at once, from the tab's copy of the verifier, before IndexedDB returns
  * the rest of the redirect's state. It removes the redirect's state beside the code exchange, and a
- * failed removal rejects. A callback that denies the
+ * failed removal rejects. It removes the callback parameters from the URL and keeps the app’s
+ * `history.state`. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
  * The result carries an access key when `start` received `accessKey`.
  *
@@ -189,7 +190,7 @@ export function complete(
           clean.searchParams.append(name, value)
       }
       window.history.replaceState(
-        null,
+        window.history.state,
         '',
         clean.pathname + clean.search + clean.hash,
       )

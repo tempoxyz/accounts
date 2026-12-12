@@ -543,10 +543,16 @@ test.describe('redirect', () => {
     })
 
     await test.step('removes the code from the URL, and redeems nothing', async () => {
+      await page.addInitScript(() => {
+        history.replaceState({ route: 'checkout' }, '')
+      })
       await page.goto(`${url}?code=forged&state=forged`)
 
       await expect(page.locator('#status')).toHaveText('signedOut')
       expect(page.url()).toBe(url)
+      expect(await page.evaluate(() => history.state)).toEqual({
+        route: 'checkout',
+      })
       expect(exchanges).toEqual([])
       expect((await Playwright.run(page, { name: 'Session' })).value).toBeNull()
       await capture('signed out')

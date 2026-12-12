@@ -277,7 +277,7 @@ One build serves every page. The server answers each path with the app's entry, 
 | `/popup/`         | `dialog({ mode: 'popup' })`: Tempo ID's page in a popup window                           |
 | `/isolated/`      | The popup, on a page that sends `Cross-Origin-Opener-Policy: same-origin` and names it   |
 | `/severed/`       | The popup, on a page that sends the header and names no policy                           |
-| `/redirect/`      | `redirect()`: the page leaves for Tempo ID, and returns                                  |
+| `/redirect/`      | `redirect()`: the page leaves for Tempo ID, and keeps `history.state` on return          |
 | `/open/`          | `redirect({ open })`: a window shows Tempo ID, as a system browser does for a native app |
 | `/open/callback/` | The redirect URI of `/open/`. It sends its URL to the page that waits, then closes       |
 | `/custom/`        | `email()` and `passkey()`: the app's own form signs in, with no page of Tempo ID         |
