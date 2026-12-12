@@ -74,10 +74,16 @@ async function run(
 // Each test bundles a Worker and starts workerd for it, several at once, which outlasts the default
 // timeout on a loaded machine.
 describe('Sessions.durableObject', { timeout: 30_000 }, () => {
-  test('redeems a stored sign-in with the public issuer of the Worker over a separate transport', async () => {
+  test('redeems with the Worker issuer and revokes once for concurrent sign-outs across issuer settings', async () => {
     const issuer = 'https://public.example.com'
+    const revocations: string[] = []
     const server = Http.createServer((request, response) => {
       request.resume()
+      if (request.url === '/oauth2/revoke') {
+        revocations.push(request.url)
+        response.end('{}')
+        return
+      }
       const claims = Buffer.from(
         JSON.stringify({
           aud: 'app',
@@ -102,20 +108,28 @@ describe('Sessions.durableObject', { timeout: 30_000 }, () => {
     )
     const { port } = server.address() as AddressInfo
     const result = await run([
-      'const worker = Accounts.create({',
+      'const create = (issuer) => Accounts.create({',
       "  clientId: 'app',",
       "  clientSecret: 'secret',",
-      `  issuer: '${issuer}',`,
+      '  issuer,',
       '  plugins: [backend({ sessions: Sessions.durableObject(namespace) })],',
       "  redirectUri: 'https://app.example.com/callback',",
       `  url: 'http://127.0.0.1:${port}',`,
       '})',
+      `const worker = create('${issuer}')`,
       'const { id, url } = await worker.backend.start({ accessKey: false, par: false })',
       "const state = new URL(url).searchParams.get('state')",
       'const session = await worker.backend.complete({ id, url: `https://app.example.com/callback?code=1&state=${state}` })',
+      "const other = create('https://other.example.com')",
+      'await Promise.all([worker.backend.end({ id }), other.backend.end({ id })])',
       'return Response.json(session.user.id)',
     ])
     expect(result).toMatchInlineSnapshot(`"user"`)
+    expect(revocations).toMatchInlineSnapshot(`
+      [
+        "/oauth2/revoke",
+      ]
+    `)
   })
 
   test('behavior: redeems the callback of a sealed start in the object, which holds no stored sign-in', async () => {
