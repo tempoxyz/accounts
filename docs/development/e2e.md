@@ -295,6 +295,7 @@ The page's query sets the options that a spec varies. Tempo ID matches a redirec
 | `default=1`        | On `/`, the instance receives the default dialog, with no sign-in plugin        |
 | `deposit`          | The options of the page's "Deposit" control, as JSON                            |
 | `dpop=1`           | A DPoP key binds the tokens. The page keeps the key in IndexedDB                |
+| `example=1`        | On `/wagmi/`, the page shows the controls of the wagmi example                  |
 | `expiry`           | The expiry of each access key, such as `15s`. Defaults to `1d`                  |
 | `funding`          | The amount that a sign-in needs in the Tempo Account, as JSON                   |
 | `instanceResource` | The registered resource that the instance names for each request                |
