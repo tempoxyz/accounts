@@ -3448,26 +3448,12 @@ export function create<
               ),
               parameters.signal,
             )
-            // The `viem` plugin's settings, if installed, name the chain and its RPC; otherwise
-            // Tempo's default RPC reads the receipt without loading the `viem` plugin.
-            const namespace = (instance as { viem?: viem.Namespace }).viem
-            const settings = namespace?.[
-              ViemSettings.settings as never
-            ] as unknown as viem.Settings | undefined
             return await Guest.pay(config, {
               amount: parameters.amount,
               chainId,
               current: () => context.session.get(),
               fund: device?.fundGuest,
-              getClient: (options) => {
-                if (!settings) return Guest.defaultClient(options.chainId)
-                const chain = settings.chain(options.chainId)
-                if (!chain) return undefined
-                return Guest.client({
-                  chain,
-                  transport: settings.rpc(options.chainId),
-                })
-              },
+              getClient: (options) => guestClient(Guest, options),
               memo,
               reload: () => context.session.reload(),
               session: held,
@@ -3482,17 +3468,23 @@ export function create<
           try {
             const AccountActions = await loadActions()
             handed = true
-            return await AccountActions.pay_guest(
-              config,
-              PopupWindow.attach(
-                {
-                  ...rest,
-                  chainId,
-                  current: () => context.session.get(),
-                  memo,
-                  session: held,
-                },
-                reserved,
+            return await guestSaved((saved) =>
+              AccountActions.pay_guest(
+                config,
+                PopupWindow.attach(
+                  {
+                    ...rest,
+                    chainId,
+                    current: () => context.session.get(),
+                    getClient: async (options) =>
+                      guestClient(await import('./actions/guest.js'), options),
+                    memo,
+                    saved,
+                    signIn: (held) => guestSignIn(held, { chainId }),
+                    session: held,
+                  },
+                  reserved,
+                ),
               ),
             )
           } finally {
@@ -3510,24 +3502,30 @@ export function create<
           try {
             const AccountActions = await loadActions()
             handed = true
-            return await AccountActions.pay_guest(
-              config,
-              PopupWindow.attach(
-                {
-                  ...rest,
-                  chainId,
-                  current: () => context.session.get(),
-                  memo,
-                  // A close of the page aborts the start, so no guest session commits after the payment.
-                  session: (options) =>
-                    SignIn.guest(context, {
-                      change: offered,
-                      signal: parameters.signal
-                        ? AbortSignal.any([parameters.signal, options.signal])
-                        : options.signal,
-                    }),
-                },
-                reserved,
+            return await guestSaved((saved) =>
+              AccountActions.pay_guest(
+                config,
+                PopupWindow.attach(
+                  {
+                    ...rest,
+                    chainId,
+                    current: () => context.session.get(),
+                    getClient: async (options) =>
+                      guestClient(await import('./actions/guest.js'), options),
+                    memo,
+                    saved,
+                    signIn: (held) => guestSignIn(held, { chainId }),
+                    // A close of the page aborts the start, so no guest session commits after the payment.
+                    session: (options) =>
+                      SignIn.guest(context, {
+                        change: offered,
+                        signal: parameters.signal
+                          ? AbortSignal.any([parameters.signal, options.signal])
+                          : options.signal,
+                      }),
+                  },
+                  reserved,
+                ),
               ),
             )
           } finally {
@@ -4592,6 +4590,145 @@ export function create<
    * Signs out, as `signOut` does. `options.revoked` names a refresh token that Tempo ID revoked
    * already, which the sign-out sends no revocation of.
    */
+  /**
+   * Returns a client of the chain of `chainId` for a guest account's reads: the `viem` plugin's
+   * chain and RPC, if installed, or else Tempo's default RPC, without loading the `viem` plugin.
+   */
+  function guestClient(
+    Guest: typeof import('./actions/guest.js'),
+    options: { chainId: number },
+  ) {
+    const namespace = (instance as { viem?: viem.Namespace }).viem
+    const settings = namespace?.[ViemSettings.settings as never] as unknown as
+      | viem.Settings
+      | undefined
+    if (!settings) return Guest.defaultClient(options.chainId)
+    const chain = settings.chain(options.chainId)
+    if (!chain) return undefined
+    return Guest.client({ chain, transport: settings.rpc(options.chainId) })
+  }
+
+  /**
+   * Runs a guest payment with the `saved` hook of `pay_guest`. Once the payment settles after a save
+   * of the guest account to a passkey, which removed the guest key pair, the instance's session ends
+   * if it still holds that guest session, so no later payment signs with the removed key pair. The
+   * sign-out waits for the payment, since it closes the payment's frame.
+   */
+  /**
+   * Prepares the sign-in that the payment page completes once the user saves the guest account of
+   * `held` to a passkey: the authorization request of the instance's access key, as a headless
+   * sign-in sends it, and the DPoP proof of each of the page's requests. `complete` commits the
+   * authorization that the page posts, only for the guest account and while the instance still
+   * holds that guest session, so the app stays signed in as the account's user. Any other answer
+   * revokes the authorization's refresh token.
+   */
+  async function guestSignIn(
+    held: Session.GuestSession,
+    options: { chainId: number },
+  ) {
+    const [ApiAccount, Headless] = await Promise.all([
+      import('./internal/ApiAccount.js'),
+      import('./internal/Headless.js'),
+    ])
+    const accessKey = SignIn.accessKey(context, undefined)
+    const prepared = await Headless.prepare(config, {
+      // The access key option of a sign-in, which Headless.prepare resolves as passkey.signIn does.
+      accessKey: accessKey as never,
+    })
+    // The access key's authorization names the instance's chain, while the save made the passkey the
+    // owner on the payment's chain alone. A save on another chain offers no sign-in, so the instance
+    // holds no access key for an account the passkey does not own there.
+    if (prepared.accessKey && options.chainId !== config.chainId)
+      throw new Error(
+        'The app takes no sign-in after a save on another chain than its own.',
+      )
+    // The access key's lifetime counts from the request, as for a headless sign-in.
+    const sentAt = Date.now()
+    return {
+      async complete(value: unknown) {
+        const change = context.session.change()
+        const body = value as Api.Headless
+        const authorization = await Headless.revoking(config, {
+          body,
+          fn: () => {
+            const current = context.session.get()
+            if (
+              !current ||
+              !Session.guest(current) ||
+              current.address.toLowerCase() !== held.address.toLowerCase()
+            )
+              throw new SupersededError()
+            // An instance with no access key signs in with the tokens only. Tempo ID issues them only to
+            // the user who saved the guest account, and names no account without an access key.
+            if (!prepared.accessKey)
+              return Api.withoutAccessKey(body, { sentAt })
+            if (body.account?.toLowerCase() !== held.address.toLowerCase())
+              throw new RequestError({
+                code: 'invalid_request',
+                message:
+                  'Invalid sign-in: the authorization after the save acts for another account than the saved guest account.',
+                status: 0,
+              })
+            return ApiAccount.authorization(body, {
+              ...prepared.accessKey,
+              clientId: config.clientId,
+              sentAt,
+            })
+          },
+        })
+        // The response lists the saved account first, so the session holds it with no read.
+        const account = (() => {
+          const [first] = body.tempo ?? []
+          if (
+            !first ||
+            !prepared.accessKey ||
+            (authorization as ReturnType<typeof ApiAccount.authorization>)
+              .accessKey.chainId !== config.chainId
+          )
+            return undefined
+          try {
+            return ApiAccount.tempoAccount(first, {
+              getFn: config.getFn as never,
+            })
+          } catch {
+            return undefined
+          }
+        })()
+        await change.commit(
+          SignIn.toSession({
+            ...Headless.withLifetime(authorization, {
+              lifetime: prepared.lifetime,
+            }),
+            account,
+          }),
+        )
+      },
+      headers: () => Headless.redemption(config),
+      request: prepared.authorize,
+    }
+  }
+
+  async function guestSaved<value>(
+    run: (saved: (session: Session.GuestSession) => void) => Promise<value>,
+  ): Promise<value> {
+    const ended: Session.GuestSession[] = []
+    try {
+      return await run((session) => {
+        ended.push(session)
+      })
+    } finally {
+      const [session] = ended
+      const current = context.session.get()
+      if (
+        session &&
+        current &&
+        Session.guest(current) &&
+        current.address.toLowerCase() === session.address.toLowerCase()
+      )
+        await signOut().catch(() => undefined)
+    }
+  }
+
   async function signOut(
     options: {
       everywhere?: boolean | undefined

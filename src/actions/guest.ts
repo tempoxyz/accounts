@@ -2,7 +2,8 @@
  * The guest account: a root Tempo Account whose owner is a P256 key pair in the instance's store,
  * with no Tempo ID sign-in. A guest session holds its address and public key, and the store keeps
  * the key pair under its own entry. The key pair signs the guest session's transactions, the guest
- * request that opens Tempo ID's payment page, and the one transaction that the page posts back.
+ * request that opens Tempo ID's payment page, the one transaction that the page posts back, and the
+ * upgrade that saves the guest account to a passkey.
  * @module
  */
 import {
@@ -15,11 +16,17 @@ import {
   PublicKey,
   WebCryptoP256,
 } from 'ox'
-import { SignatureEnvelope, TokenId, TxEnvelopeTempo } from 'ox/tempo'
+import {
+  AccountConfig,
+  SignatureEnvelope,
+  TokenId,
+  TxEnvelopeTempo,
+} from 'ox/tempo'
 import {
   type Chain,
   type Client,
   createClient,
+  decodeFunctionData,
   defineChain,
   http,
   parseUnits,
@@ -27,8 +34,11 @@ import {
   type Transport,
 } from 'viem'
 import { getTransactionReceipt } from 'viem/actions'
-import type { Account } from 'viem/tempo'
-import { token as TokenActions } from 'viem/tempo/actions'
+import { type Account, Abis } from 'viem/tempo'
+import {
+  accounts as AccountActions,
+  token as TokenActions,
+} from 'viem/tempo/actions'
 import { type Config, RequestError, SignedOutError } from '../Accounts.js'
 import * as Api from '../internal/Api.js'
 import * as GuestKey from '../internal/GuestKey.js'
@@ -394,11 +404,37 @@ export declare namespace coverage {
  * await Actions.guest.disconnect(accounts.config)
  * ```
  */
-export async function disconnect(auth: Config): Promise<void> {
+export async function disconnect(
+  auth: Config,
+  options: disconnect.Options = {},
+): Promise<void> {
   const store = GuestKey.storeOf(auth)
   const key = GuestKey.keyOf(auth)
+  const { publicKey } = options
   // The removal waits for a creation in progress, which would otherwise save the key pair after it.
-  await exclusive(store, { key }, () => store.removeItem(key))
+  await exclusive(store, { key }, async () => {
+    // With `publicKey`, only that key pair goes, so a guest account that replaced it keeps its own.
+    if (publicKey) {
+      const stored = await GuestKey.read(store, { key }).catch(() => undefined)
+      if (
+        !stored ||
+        PublicKey.toHex(GuestKey.publicKeyOf(stored)).toLowerCase() !==
+          publicKey.toLowerCase()
+      )
+        return
+    }
+    await store.removeItem(key)
+  })
+}
+
+export declare namespace disconnect {
+  type Options = {
+    /**
+     * The public key of the key pair to remove, such as a saved guest session's. Absent, the store's
+     * key pair goes, whichever it is.
+     */
+    publicKey?: `0x${string}` | undefined
+  }
 }
 
 /**
@@ -1198,7 +1234,7 @@ export async function request(
   auth: Config,
   options: request.Options,
 ): Promise<request.ReturnType> {
-  const { chainId, checkout, redirectUri } = options
+  const { chainId, checkout, redirectUri, save } = options
   // A line break in the checkout ID would add a line to the signed message.
   if (!/^[\w-]{1,128}$/.test(checkout))
     throw new TypeError(
@@ -1233,6 +1269,8 @@ export async function request(
       exp: expiresAt,
       public_key: PublicKey.toHex(publicKey),
       redirect_uri: redirectUri,
+      // Unsigned: it only tells the page that the app's page answers `tempo-id:guest.save`.
+      ...(save ? { save: true } : {}),
       signature: Hex.concat(
         Hex.fromNumber(signature.r, { size: 32 }),
         Hex.fromNumber(signature.s, { size: 32 }),
@@ -1258,6 +1296,11 @@ export declare namespace request {
     checkout: string
     /** The registered redirect URI that the payment page returns to. */
     redirectUri: string
+    /**
+     * Whether the app's page saves the guest account to a passkey, which the request then tells the
+     * payment page, so it offers Save your account?. Unsigned, as it grants nothing.
+     */
+    save?: boolean | undefined
   }
 
   type ReturnType = {
@@ -1636,6 +1679,191 @@ export declare namespace transfer {
     session: Session.GuestSession
     /** The transaction that the page posts. */
     transaction: unknown
+  }
+}
+
+/**
+ * Checks the upgrade that Tempo ID's page posts to save the guest account to a passkey, and returns
+ * it signed by the guest session's account, as {@link sign} does. The upgrade (TIP-1113) makes the
+ * user's passkey the account's owner, so the guest key signs nothing after it, and the account keeps
+ * its address and funds. The check accepts only one call, the account's upgrade, on the guest
+ * session's chain, with no value, access key, authorization, or signature. The instance's session
+ * must hold `session` before the signature and after it, as in {@link transfer}.
+ *
+ * @throws {RequestError} `invalid_request` with the field `transaction` for any other transaction.
+ * @throws {SignedOutError} When the instance's session no longer holds `session`.
+ *
+ * @example
+ * ```ts
+ * import { Actions } from 'accounts/internal'
+ *
+ * const signed = await Actions.guest.upgrade(accounts.config, {
+ *   chainId: 4217,
+ *   current: () => accounts.session.get(),
+ *   session,
+ *   transaction,
+ * })
+ * ```
+ */
+export async function upgrade(
+  auth: Config,
+  options: upgrade.Options,
+): Promise<`0x${string}`> {
+  const { chainId, current, session, transaction } = options
+  const refused = (fault: string) =>
+    new RequestError({
+      code: 'invalid_request',
+      field: 'transaction',
+      message: `Invalid save: ${fault} The guest account signs only the upgrade that saves it to a passkey. Try again.`,
+      status: 0,
+    })
+  const held = () => {
+    if (current && !active({ current: current(), started: session }))
+      throw new SignedOutError()
+  }
+
+  held()
+  if (
+    typeof transaction !== 'string' ||
+    !Hex.validate(transaction) ||
+    !transaction.startsWith('0x76')
+  )
+    throw refused('it is no Tempo transaction.')
+  const envelope = (() => {
+    try {
+      return TxEnvelopeTempo.deserialize(
+        transaction as TxEnvelopeTempo.Serialized,
+      )
+    } catch {
+      throw refused('it is no Tempo transaction.')
+    }
+  })()
+  const [call, ...rest] = envelope.calls ?? []
+  if (envelope.chainId !== chainId) throw refused('it is for another chain.')
+  if (!call || rest.length > 0) throw refused('it makes more than one call.')
+  // The call must be the upgrade to one owner of weight 1 at threshold 1, other than the guest
+  // account itself: the user's passkey. Its calldata must encode exactly those arguments, so no
+  // other owners or threshold, and no trailing bytes, reach the chain.
+  const owner = upgradeOwner(call.data)
+  if (
+    !owner ||
+    Address.isEqual(owner, session.address) ||
+    /^0x0{40}$/i.test(owner)
+  )
+    throw refused('it names other owners than one passkey.')
+  const expected = AccountActions.upgrade.call({
+    owners: [{ owner, weight: 1 }],
+    threshold: 1,
+  })
+  if (
+    !call.to ||
+    !Address.isEqual(call.to, expected.to) ||
+    (call.value ?? 0n) !== 0n ||
+    call.data?.toLowerCase() !== expected.data.toLowerCase()
+  )
+    throw refused("its call is not the account's upgrade.")
+  if (envelope.keyAuthorization || envelope.authorizationList?.length)
+    throw refused('it authorizes another key.')
+  if (
+    envelope.feePayerSignature !== null &&
+    envelope.feePayerSignature !== undefined
+  )
+    throw refused('it holds a fee payer signature.')
+  if (envelope.signature) throw refused('it holds a signature.')
+  const signed = await sign(envelope, {
+    account: GuestKey.account(auth, { session }),
+  })
+  held()
+  return signed
+}
+
+export declare namespace upgrade {
+  type Options = {
+    /** The guest session's chain ID. */
+    chainId: number
+    /** Returns the instance's session. Absent, only the stored key pair counts. */
+    current?: (() => Session.Any | undefined) | undefined
+    /** The guest session whose guest account signs. */
+    session: Session.GuestSession
+    /** The upgrade that the page posts. */
+    transaction: unknown
+  }
+}
+
+/**
+ * Returns the one owner of the upgrade that `data` encodes, the user's passkey, or `undefined` for any
+ * other call. The upgrade must name one owner of weight 1 at threshold 1.
+ */
+function upgradeOwner(data: `0x${string}` | undefined) {
+  try {
+    const { args, functionName } = decodeFunctionData({
+      abi: Abis.configurableAccount,
+      data: data ?? '0x',
+    })
+    if (functionName !== 'upgradeAccount') return undefined
+    const [threshold, owners] = args as readonly [
+      number,
+      readonly { owner: `0x${string}`; weight: number }[],
+    ]
+    const [first, ...others] = owners
+    if (threshold !== 1 || !first || others.length > 0 || first.weight !== 1)
+      return undefined
+    return first.owner
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Returns whether the chain holds the save that `transaction` signed, an upgrade from {@link upgrade}:
+ * the guest account's configuration commitment is the upgrade's, whose one owner is the user's
+ * passkey. The guest key pair then signs nothing for the account on that chain. Reads the chain a few
+ * times, since an RPC node may lag the one that included the save.
+ *
+ * @example
+ * ```ts
+ * import { Actions } from 'accounts/internal'
+ *
+ * const done = await Actions.guest.saved({ client, session, transaction: signed })
+ * ```
+ */
+export async function saved(options: saved.Options): Promise<boolean> {
+  const { client, session, transaction } = options
+  const owner = (() => {
+    try {
+      const envelope = TxEnvelopeTempo.deserialize(
+        transaction as TxEnvelopeTempo.Serialized,
+      )
+      return upgradeOwner(envelope.calls?.[0]?.data)
+    } catch {
+      return undefined
+    }
+  })()
+  if (!owner) return false
+  const expected = AccountConfig.getCommitment(
+    AccountConfig.fromUpgrade(session.address, {
+      owners: [{ owner, weight: 1 }],
+      threshold: 1,
+    }),
+  )
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1_000))
+    const commitment = await AccountActions.getConfigCommitment(client, {
+      account: session.address,
+    }).catch(() => undefined)
+    if (commitment && Hex.isEqual(commitment, expected)) return true
+  }
+  return false
+}
+
+export declare namespace saved {
+  type Options = {
+    /** A client of the guest session's chain. */
+    client: Client
+    /** The guest session whose guest account the save upgraded. */
+    session: Session.GuestSession
+    /** The signed upgrade, from {@link upgrade}. */
+    transaction: `0x${string}`
   }
 }
 

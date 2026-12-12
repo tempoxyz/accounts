@@ -22,8 +22,12 @@ import {
   Signature,
   WebCryptoP256,
 } from 'ox'
-import { SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
-import { token as TokenActions } from 'viem/tempo/actions'
+import { createClient, custom } from 'viem'
+import { AccountConfig, SignatureEnvelope, TxEnvelopeTempo } from 'ox/tempo'
+import {
+  accounts as AccountActions,
+  token as TokenActions,
+} from 'viem/tempo/actions'
 import {
   describe,
   expect,
@@ -1505,6 +1509,192 @@ describe('Actions.guest.account', () => {
 
     expect(error).toBeInstanceOf(Accounts.SignedOutError)
     expect(await Guest.get(auth)).toMatchInlineSnapshot(`undefined`)
+  })
+})
+
+test('`disconnect` with a public key removes only that key pair', async () => {
+  const auth = config()
+  const session = await Guest.session(auth)
+
+  await Guest.disconnect(auth, { publicKey: `0x04${'11'.repeat(64)}` })
+  const kept = await Guest.get(auth)
+  await Guest.disconnect(auth, { publicKey: session.publicKey })
+
+  expect([kept === session.address, await Guest.get(auth)])
+    .toMatchInlineSnapshot(`
+    [
+      true,
+      undefined,
+    ]
+  `)
+})
+
+describe('Actions.guest.upgrade', () => {
+  /** The passkey's address, the one owner after the save. */
+  const passkey = '0x000000000000000000000000000000000000bEEF'
+
+  /** The save's upgrade call. */
+  const upgrade = AccountActions.upgrade.call({
+    owners: [{ owner: passkey, weight: 1 }],
+    threshold: 1,
+  })
+
+  test("signs the account's upgrade with the guest key pair", async () => {
+    const auth = config()
+    const session = await Guest.session(auth)
+    const unsigned = transaction({ calls: [upgrade] })
+
+    const signed = TxEnvelopeTempo.deserialize(
+      (await Guest.upgrade(auth, {
+        chainId,
+        session,
+        transaction: unsigned,
+      })) as TxEnvelopeTempo.Serialized,
+    )
+
+    expect(
+      SignatureEnvelope.verify(signed.signature!, {
+        address: session.address,
+        payload: TxEnvelopeTempo.getSignPayload(
+          TxEnvelopeTempo.deserialize(unsigned as TxEnvelopeTempo.Serialized),
+        ),
+      }),
+    ).toBe(true)
+  })
+
+  test.for([
+    ['a value that is no Tempo transaction', '0x02f8'],
+    ['a transfer', transaction()],
+    [
+      'a transaction on another chain',
+      transaction({ calls: [upgrade], chainId: 4218 }),
+    ],
+    ['a second call', transaction({ calls: [upgrade, transfer] })],
+    [
+      'an upgrade with value',
+      transaction({ calls: [{ ...upgrade, value: 1n }] }),
+    ],
+    [
+      "a fee payer's signature",
+      transaction({
+        calls: [upgrade],
+        feePayerSignature: { r: 1n, s: 1n, yParity: 0 },
+      }),
+    ],
+    [
+      'an upgrade to two owners',
+      transaction({
+        calls: [
+          AccountActions.upgrade.call({
+            owners: [
+              { owner: passkey, weight: 1 },
+              {
+                owner: '0x000000000000000000000000000000000000dEaD',
+                weight: 1,
+              },
+            ],
+            threshold: 1,
+          }),
+        ],
+      }),
+    ],
+    [
+      'an upgrade at another threshold',
+      transaction({
+        calls: [
+          AccountActions.upgrade.call({
+            owners: [{ owner: passkey, weight: 2 }],
+            threshold: 2,
+          }),
+        ],
+      }),
+    ],
+    [
+      'an upgrade with trailing bytes',
+      transaction({ calls: [{ ...upgrade, data: `${upgrade.data}00` }] }),
+    ],
+  ] as const)('refuses %s', async ([, value]) => {
+    const auth = config()
+    const session = await Guest.session(auth)
+
+    const error = await Guest.upgrade(auth, {
+      chainId,
+      session,
+      transaction: value,
+    }).catch((error: unknown) => error)
+
+    expect(error).toBeInstanceOf(Accounts.RequestError)
+    expect((error as Accounts.RequestError).field).toBe('transaction')
+  })
+})
+
+describe('Actions.guest.saved', () => {
+  /** The passkey's address, the one owner after the save. */
+  const passkey = '0x000000000000000000000000000000000000bEEF'
+
+  /** Returns a client whose chain answers each read of a configuration commitment with `commitment`. */
+  function chain(commitment: `0x${string}`) {
+    return createClient({
+      transport: custom({
+        request: ({ method }) =>
+          method === 'eth_call'
+            ? Promise.resolve(commitment)
+            : Promise.reject(new Error(`Unexpected ${method}`)),
+      }),
+    })
+  }
+
+  test("is true once the guest account's commitment is the upgrade's, and false before", async () => {
+    const auth = config()
+    const session = await Guest.session(auth)
+    const signed = await Guest.upgrade(auth, {
+      chainId,
+      session,
+      transaction: transaction({
+        calls: [
+          AccountActions.upgrade.call({
+            owners: [{ owner: passkey, weight: 1 }],
+            threshold: 1,
+          }),
+        ],
+      }),
+    })
+    const commitment = AccountConfig.getCommitment(
+      AccountConfig.fromUpgrade(session.address, {
+        owners: [{ owner: passkey, weight: 1 }],
+        threshold: 1,
+      }),
+    )
+
+    expect([
+      await Guest.saved({
+        client: chain(commitment),
+        session,
+        transaction: signed,
+      }),
+      await Guest.saved({
+        client: chain(`0x${'00'.repeat(32)}`),
+        session,
+        transaction: signed,
+      }),
+    ]).toEqual([true, false])
+  })
+
+  test('the payment page learns that the app saves guest accounts from the guest request', async () => {
+    const auth = config()
+    const options = {
+      chainId,
+      checkout: 'c8f2a1d4-3b6e-4f70-9a51-0d2e7c4b9f13',
+      redirectUri: 'https://example.com/',
+    }
+
+    const plain = await Guest.request(auth, options)
+    const saves = await Guest.request(auth, { ...options, save: true })
+
+    expect([
+      JSON.parse(Base64.toString(plain.value)).save,
+      JSON.parse(Base64.toString(saves.value)).save,
+    ]).toEqual([undefined, true])
   })
 })
 
