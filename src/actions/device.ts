@@ -851,11 +851,20 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
               body.key_authorization ?? claim?.keyAuthorization,
             tokens: Api.tokens(body),
           },
-          { ...resolved, challenged: options.challenged },
+          {
+            ...resolved,
+            challenged: options.challenged,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
+          },
         )
       : Api.withoutAccessKey(
           { ...body, tokens: Api.tokens(body) },
-          { challenged: options.challenged },
+          {
+            challenged: options.challenged,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
+          },
         )
   }
   const authorization = await (async () => {

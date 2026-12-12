@@ -70,6 +70,11 @@ export async function authorizeUrl(
     ...(options.challenge !== undefined ? { challenge: true as const } : {}),
     clientId: auth.clientId,
     issuer: new URL(auth.url).origin,
+    // A posted result has no instance at completion. Keep the expected token claim
+    // separate from the transport origin that owns persisted redirects.
+    ...(auth.issuer && options.responseMode === 'web_message'
+      ? { tokenIssuer: Api.issuer(auth) }
+      : {}),
     // The lifetime counts from the request, so the user's time on Tempo ID's pages leaves it whole.
     // Only the app's own access key renews, so only it keeps one.
     ...(resolved && authorization?.expiry

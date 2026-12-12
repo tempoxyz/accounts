@@ -71,7 +71,7 @@ export function create(
   options: create.Options = {},
 ): create.ReturnType {
   const { clientIds = [auth.clientId] } = options
-  const issuer = new URL(options.issuer ?? auth.url).origin
+  const issuer = new URL(options.issuer ?? auth.issuer ?? auth.url).origin
   const keys = KeySet.create(auth, {
     maxAge: options.maxAge,
     timeout: options.timeout,

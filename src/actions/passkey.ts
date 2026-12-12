@@ -466,6 +466,8 @@ export async function register<
         signed,
         {
           ...headless.accessKey!,
+          clientId: auth.clientId,
+          issuer: Api.issuer(auth),
           sentAt,
         },
       )
@@ -540,23 +542,30 @@ async function challenge(auth: Config, options: challenge.Options) {
     })
     const body = await Api.json<Api.Headless>(response)
     const tokens = Api.headlessTokens(body.tokens)
-    // The registration's tokens hold the session, so this grant's refresh token goes.
-    if (tokens.refreshToken)
-      await Api.revoke(auth, { refreshToken: tokens.refreshToken }).catch(
-        () => undefined,
+    // Check the ID token on receipt, before the revocation can outlast it.
+    try {
+      const signed = Api.challengeSignature(body, { challenged: true })
+      if (
+        Api.user(tokens, {
+          clientId: auth.clientId,
+          issuer: Api.issuer(auth),
+        }).id !== options.userId ||
+        !Address.isEqual(signed.address!, options.account)
       )
-    const signed = Api.challengeSignature(body, { challenged: true })
-    if (
-      Api.user(tokens).id !== options.userId ||
-      !Address.isEqual(signed.address!, options.account)
-    )
-      throw new RequestError({
-        code: 'server_error',
-        message:
-          "Account mismatch: Tempo ID signed the challenge as another account or user than the new passkey's. The passkey is registered, so sign in with it and the challenge.",
-        status: 200,
-      })
-    return signed
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            "Account mismatch: Tempo ID signed the challenge as another account or user than the new passkey's. The passkey is registered, so sign in with it and the challenge.",
+          status: 200,
+        })
+      return signed
+    } finally {
+      // The registration's tokens hold the session, so this grant's refresh token goes.
+      if (tokens.refreshToken)
+        await Api.revoke(auth, { refreshToken: tokens.refreshToken }).catch(
+          () => undefined,
+        )
+    }
   } catch (error) {
     return {
       challengeError:

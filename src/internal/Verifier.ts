@@ -162,6 +162,7 @@ export function owns(
 
 /** Returns the origin of the instance's Tempo ID deployment, which a redirect names as `issuer`. */
 export function issuerOf(auth: Config): string {
+  // Stored sessions and pending requests have always belonged to the transport origin.
   return new URL(auth.url).origin
 }
 
