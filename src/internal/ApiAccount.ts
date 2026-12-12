@@ -28,6 +28,7 @@ export function authorization<chainId extends number = number>(
     challenged?: boolean | undefined
     /** The app that the ID token names in `aud`, as for `Api.user`. Absent, any `aud` passes. */
     clientId?: string | undefined
+    /** The public issuer expected in the ID token, as for `Api.user`. */
     issuer?: string | undefined
     material: AccessKey.Material
     /** When the request that issued the tokens started, in milliseconds, as for `Api.tokens`. */

@@ -855,7 +855,7 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
             ...resolved,
             challenged: options.challenged,
             clientId: auth.clientId,
-            issuer: new URL(auth.url).origin,
+            issuer: Api.issuer(auth),
           },
         )
       : Api.withoutAccessKey(
@@ -863,7 +863,7 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
           {
             challenged: options.challenged,
             clientId: auth.clientId,
-            issuer: new URL(auth.url).origin,
+            issuer: Api.issuer(auth),
           },
         )
   }

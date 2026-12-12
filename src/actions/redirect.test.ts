@@ -524,7 +524,7 @@ describe('handleCallback', () => {
       const payload = Base64.fromString(
         JSON.stringify({
           email: 'user@example.com',
-          iss: auth.url,
+          iss: 'https://public.example.com',
           ...claims[next++],
         }),
         { pad: false, url: true },
@@ -541,7 +541,11 @@ describe('handleCallback', () => {
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
     const { port } = server.address() as AddressInfo
-    const auth = from({ clientId, url: `http://127.0.0.1:${port}` })
+    const auth = from({
+      clientId,
+      issuer: 'https://public.example.com',
+      url: `http://127.0.0.1:${port}`,
+    })
     const url = new URL(pending.redirectUri)
     url.search = new URLSearchParams({
       code: 'code',

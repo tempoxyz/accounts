@@ -264,7 +264,7 @@ export async function clientAuthentication(
   if (auth.clientAssertion)
     return {
       client_assertion: await auth.clientAssertion({
-        audience: auth.url.replace(/\/+$/, ''),
+        audience: auth.issuer ? issuer(auth) : auth.url.replace(/\/+$/, ''),
         clientId: auth.clientId,
       }),
       client_assertion_type: clientAssertionType,
@@ -1397,6 +1397,11 @@ export type TokenResponse = {
   key_authorization?: KeyAuthorization.Rpc | undefined
   /** Exchanges for new tokens through `Actions.refresh`. It rotates on every refresh. */
   refresh_token?: string | undefined
+}
+
+/** Returns the public issuer origin, which can differ from the instance's transport URL. */
+export function issuer(auth: Pick<Accounts.Config, 'issuer' | 'url'>) {
+  return new URL(auth.issuer ?? auth.url).origin
 }
 
 /**

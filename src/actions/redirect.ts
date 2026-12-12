@@ -953,10 +953,10 @@ function finish(
 
 declare namespace finish {
   type Options = {
-    /** The instance that exchanged the code. Posted results use the pending request. */
-    auth?: Config | undefined
     /** The access key that the app passed to `createUrl`, if any. */
     accessKey?: handleCallback.Supplied | undefined
+    /** The instance that exchanged the code. Posted results use the pending request. */
+    auth?: Config | undefined
     /** The token response of the redeemed code. */
     body: Api.TokenResponse
     /** The redirect's state, whose material the authorization's access key holds. */

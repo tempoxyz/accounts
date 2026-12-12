@@ -11,6 +11,7 @@ import * as AccessKey from './AccessKey.js'
 import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
 import type { Authorization } from './Authorization.js'
+import * as Headless from './Headless.js'
 import { keyAuthorization } from './Request.js'
 
 /** Returns `auth`, and throws `invalid_client` without a client secret or assertion. */
@@ -63,33 +64,40 @@ export async function redeem<
       : {}),
     scope: auth.scope,
   })
-  const tokens = Api.tokens(body)
-  // `accessKey` decides both the type and the runtime value of the result.
-  if (!resolved)
-    return {
-      ...tokens,
-      ...Api.challengeSignature(body, { challenged: challenge !== undefined }),
-      user: Api.user(tokens, {
-        clientId: auth.clientId,
-        issuer: new URL(auth.url).origin,
-      }),
-    } as redeem.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
-  return ApiAccount.authorization<ChainId<accessKey>>(
-    {
-      account: body.account,
-      ...(body.challenge_signature
-        ? { challenge_signature: body.challenge_signature }
-        : {}),
-      key_authorization: body.key_authorization,
-      tokens,
+  return Headless.revoking(auth, {
+    body: { tokens: body },
+    fn: () => {
+      const tokens = Api.tokens(body)
+      // `accessKey` decides both the type and the runtime value of the result.
+      if (!resolved)
+        return {
+          ...tokens,
+          ...Api.challengeSignature(body, {
+            challenged: challenge !== undefined,
+          }),
+          user: Api.user(tokens, {
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
+          }),
+        } as redeem.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
+      return ApiAccount.authorization<ChainId<accessKey>>(
+        {
+          account: body.account,
+          ...(body.challenge_signature
+            ? { challenge_signature: body.challenge_signature }
+            : {}),
+          key_authorization: body.key_authorization,
+          tokens,
+        },
+        {
+          ...resolved,
+          challenged: challenge !== undefined,
+          clientId: auth.clientId,
+          issuer: Api.issuer(auth),
+        },
+      ) as redeem.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
     },
-    {
-      ...resolved,
-      challenged: challenge !== undefined,
-      clientId: auth.clientId,
-      issuer: new URL(auth.url).origin,
-    },
-  ) as redeem.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
+  })
 }
 
 export declare namespace redeem {

@@ -69,7 +69,7 @@ export async function authorizeUrl(
     chainId: auth.chainId,
     ...(options.challenge !== undefined ? { challenge: true as const } : {}),
     clientId: auth.clientId,
-    issuer: new URL(auth.url).origin,
+    issuer: Api.issuer(auth),
     // The lifetime counts from the request, so the user's time on Tempo ID's pages leaves it whole.
     // Only the app's own access key renews, so only it keeps one.
     ...(resolved && authorization?.expiry
