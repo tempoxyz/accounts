@@ -214,6 +214,37 @@ test.describe('wagmi', () => {
       })
     })
 
+    test('restores the wagmi example without showing the sign-in button', async ({
+      capture,
+      code,
+      email,
+      page,
+    }) => {
+      const account = await connect(page, { capture, code, email, fund: false })
+
+      await test.step('opens the example with the saved connection', async () => {
+        // The button can disappear before a locator sees it.
+        await page.addInitScript(() => {
+          new MutationObserver(() => {
+            if (
+              document.querySelector('button')?.textContent ===
+              'Connect with Tempo'
+            )
+              performance.mark('sign-in')
+          }).observe(document, { childList: true, subtree: true })
+        })
+        await page.goto(Web.url({ example: '1', path: Apps.web.paths.wagmi }))
+
+        await expect(page.getByText(`Tempo Account ${account}`)).toBeVisible()
+        expect(
+          await page.evaluate(
+            () => performance.getEntriesByName('sign-in').length,
+          ),
+        ).toBe(0)
+        await capture('restored example')
+      })
+    })
+
     test('connects again after a reload with no sign-in, and ends the session at a disconnection', async ({
       capture,
       code,
