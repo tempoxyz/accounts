@@ -788,7 +788,19 @@ export declare namespace signIn {
  * ceremony and proves its installation on each request. No cookie, access key, signing
  * challenge or browser fallback participates. An unlinked passkey returns the email step.
  *
- * @throws {RequestError} If the issuer refuses the proof or assertion.
+ * @throws {RequestError} When the issuer refuses native sign-in:
+ *   - `invalid_client_attestation`: The installation proof or App Attest assertion failed.
+ *   - `invalid_origin`, `cross_site_request`, or `rejected`: The issuer refused the app,
+ *     its origin, or its request.
+ *   - `passkey_not_permitted`, `webauthn_rejected`, or `authorization_expired`: The relying
+ *     party, passkey, or challenge did not pass verification.
+ *   - `invalid_chain`, `invalid_scope`, or `invalid_dpop_proof`: The issuer refused the
+ *     chain, scope, or token binding.
+ * @throws {RequestError} With `body_too_large`, `invalid_field`, or `malformed_body` for
+ *   an invalid request, or `rate_limited`, `upstream_unavailable`, or `unexpected` when a
+ *   retry may succeed.
+ * @throws {RequestError} With code `server_error` and status 0 for no response or
+ *   status 200 for invalid options or a response outside the native flow.
  * @throws {Error} If the app omits the native transport, ceremony, redirect URI or proof.
  * @example
  * ```ts
@@ -850,10 +862,9 @@ export async function signInNative(
       status: 200,
     })
   const assertion = await sign({ options: ceremony }, { getFn })
-  const [proof, redemption] = await Promise.all([
-    headers(),
-    Headless.redemption(auth),
-  ])
+  // A platform prompt can outlast the redemption proof's freshness window.
+  const proof = await headers()
+  const redemption = await Headless.redemption(auth)
   const sentAt = Date.now()
   const body = await Headless.read<
     | { result: Headless.Completion; user: { id: string } }
@@ -865,20 +876,44 @@ export async function signInNative(
       json: { assertion, tempo: false },
     }),
   )
-  if ('next' in body)
-    return { next: { link: body.next.link, type: body.next.type } }
-  // Never follow a second signing step or authorize with a browser cookie.
   if (
-    body.result.type !== 'authorization' ||
-    !('tokens' in body.result.authorization) ||
-    body.result.authorization.key_authorization ||
-    body.result.authorization.challenge_signature
+    'next' in body &&
+    !('result' in body) &&
+    body.next?.type === 'email' &&
+    typeof body.next.link === 'string'
   )
-    throw new RequestError({
+    return { next: { link: body.next.link, type: body.next.type } }
+
+  // A native response never continues into the browser's signing or authorization steps.
+  const authorization =
+    'result' in body && body.result && 'authorization' in body.result
+      ? body.result.authorization
+      : undefined
+  if (
+    'next' in body ||
+    body.result?.type !== 'authorization' ||
+    !body.user?.id ||
+    !authorization ||
+    !('tokens' in authorization) ||
+    authorization.type !== 'tokens' ||
+    'next' in authorization ||
+    'key_authorization' in authorization ||
+    'challenge_signature' in authorization
+  ) {
+    const error = new RequestError({
       code: 'server_error',
-      message: 'Expected a token-only native sign-in.',
+      message: 'Expected a token-only native sign-in. Check the issuer.',
       status: 200,
     })
+    if (authorization && 'tokens' in authorization)
+      return await Headless.revoking(auth, {
+        body: authorization,
+        fn: () => {
+          throw error
+        },
+      })
+    throw error
+  }
   return await Headless.complete(auth, {
     accessKey: undefined,
     authorize,
@@ -890,7 +925,8 @@ export async function signInNative(
 
 export declare namespace signInNative {
   type Options = {
-    /** Returns a new proof from the same installation for each call, at options and verify. */
+    /** Returns a fresh proof from the same installation at options and verify.
+     * The second proof includes the native callback's App Attest assertion as `app_assertion`. */
     attest: () => Promise<{
       /** The client attestation issued for the app installation. */
       attestation: string

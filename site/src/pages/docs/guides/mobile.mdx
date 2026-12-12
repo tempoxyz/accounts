@@ -255,7 +255,7 @@ React Native's default `fetch` can follow redirects even with `redirect: 'manual
 ```ts
 import { Accounts } from 'accounts'
 import { passkey } from 'accounts/plugins'
-import { attest, getFn, transport, store } from './ios.js'
+import { attest, getFn, store, transport } from './ios.js'
 
 const accounts = Accounts.create({
   clientId: 'example-ios',
@@ -270,10 +270,10 @@ const result = await accounts.passkey.signInNative({ attest, getFn })
 
 The app provides four platform functions or objects:
 
-- `attest()` returns `{ attestation, proof }`. Reuse the installation's client attestation. Sign a new proof with that installation for each call.
+- `attest()` returns `{ attestation, proof }`. Reuse the installation's client attestation. Sign a new proof with that installation for each call. The second proof must include `app_assertion` from the native passkey callback.
 - `getFn(options)` calls AuthenticationServices with the associated relying party, the challenge and required user verification. Return the WebAuthn credential.
-- `transport` implements the instance's `fetch` for the configured issuer only.
 - `store` keeps the session in the device's secure storage.
+- `transport` implements the instance's `fetch` for the configured issuer only.
 
 The <SourceLink name="signInNative" path="src/plugins/passkey.ts">`passkey.signInNative`</SourceLink> method sends the options request, prompts once and submits the assertion with the second proof.
 It stores the API session without an access key, even if the instance normally requests one.

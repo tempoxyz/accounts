@@ -52,6 +52,55 @@ describe('passkey', () => {
     )
   })
 
+  test('signInNative checks the ceremony before it requests a proof', async () => {
+    const accounts = Accounts.create({
+      clientId: 'example',
+      fetch,
+      plugins: [passkey()],
+      redirectUri: 'example:/login',
+    })
+    await expect(
+      accounts.passkey.signInNative({
+        attest: () => Promise.reject(new Error('Unexpected proof')),
+        getFn: undefined as never,
+      }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Supply the native passkey ceremony.]`,
+    )
+  })
+
+  test('signInNative tolerates a corrupt chain selection and preserves other storage errors', async () => {
+    for (const error of [
+      new Store.InvalidValueError(),
+      new Error('Unavailable'),
+    ]) {
+      const memory = Store.memory()
+      const accounts = Accounts.create({
+        clientId: 'example',
+        fetch,
+        plugins: [passkey()],
+        redirectUri: 'example:/login',
+        store: Store.from({
+          ...memory,
+          getItem: (name) =>
+            name.endsWith(':chain')
+              ? Promise.reject(error)
+              : memory.getItem(name),
+        }),
+      })
+      await expect(
+        accounts.passkey.signInNative({
+          attest: () => Promise.reject(new Error('Proof requested')),
+          getFn: () => Promise.reject(new Error('Unexpected prompt')),
+        }),
+      ).rejects.toThrow(
+        error instanceof Store.InvalidValueError
+          ? 'Proof requested'
+          : 'Unavailable',
+      )
+    }
+  })
+
   // Nothing listens at the URL, so each request rejects with a network error.
   function create() {
     return Accounts.create({

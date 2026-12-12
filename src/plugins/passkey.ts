@@ -794,7 +794,20 @@ export function passkey(options: passkey.Options = {}) {
          * API tokens but no access key, even if the instance defaults to one.
          * An email step leaves the session unchanged. No browser opens.
          *
-         * @throws {Accounts.RequestError} If the issuer refuses the proof or assertion.
+         * @throws {Accounts.RequestError} When the issuer refuses native sign-in:
+         *   - `invalid_client_attestation`: The installation proof or App Attest assertion failed.
+         *   - `invalid_origin`, `cross_site_request`, or `rejected`: The issuer refused the app,
+         *     its origin, or its request.
+         *   - `passkey_not_permitted`, `webauthn_rejected`, or `authorization_expired`: The relying
+         *     party, passkey, or challenge did not pass verification.
+         *   - `invalid_chain`, `invalid_scope`, or `invalid_dpop_proof`: The issuer refused the
+         *     chain, scope, or token binding.
+         * @throws {Accounts.RequestError} With `body_too_large`, `invalid_field`, or `malformed_body` for
+         *   an invalid request, or `rate_limited`, `upstream_unavailable`, or `unexpected` when a
+         *   retry may succeed.
+         * @throws {Accounts.RequestError} With code `server_error` and status 0 for no response or
+         *   status 200 for invalid options or a response outside the native flow.
+         * @throws {Error} If the app omits the native transport, ceremony, redirect URI or proof.
          * @throws {Accounts.SupersededError} If a later session change overtakes the sign-in.
          * @example
          * ```ts
@@ -815,10 +828,15 @@ export function passkey(options: passkey.Options = {}) {
         async signInNative(
           parameters: PasskeyActions.signInNative.Options,
         ): Promise<passkey.signIn.ReturnType> {
-          const loading = context.chain.load()
+          if (typeof parameters.getFn !== 'function')
+            throw new Error('Supply the native passkey ceremony.')
+          const loading = context.chain.load().catch((error: unknown) => {
+            if (!(error instanceof StoreValue.InvalidValueError)) throw error
+          })
           const change = context.session.change({
             loading: loading.catch(() => undefined),
             signIn: true,
+            transport: 'native',
           })
           const result = await (async () => {
             const [, , actions] = await Promise.all([
