@@ -252,7 +252,7 @@ export const accounts = Accounts.create({
 
 ### Pay from a backend
 
-With the <SourceLink name="backend" path="src/plugins/backend.ts">`backend`</SourceLink> plugin, a server holds the session, and <SourceLink name="mpp.session" path="src/mpp/index.ts">`accounts.mpp({ session })`</SourceLink> pays with its access key.
+With the <SourceLink name="backend" path="src/plugins/backend.ts">`backend`</SourceLink> plugin, a server holds the session, and <SourceLink name="mpp.session" path="src/mpp/index.ts">`accounts.mpp({ session })`</SourceLink> pays with its access key. The payer reads the registration of that key only, even if the session holds keys on other chains.
 
 ```ts [server.ts]
 import { Accounts, Store } from 'accounts'
