@@ -246,6 +246,40 @@ The next sign-in always shows Tempo ID's sign-in page, so another user can sign 
 
 Each use case sets one option of <SourceLink name="signIn" path="src/plugins/redirect.ts">`redirect.signIn`</SourceLink>, of the <SourceLink name="expo" path="src/plugins/expo.ts">`expo`</SourceLink> preset, or of the <SourceLink name="redirect" path="src/plugins/redirect.ts">`redirect`</SourceLink> plugin.
 
+### Sign in with an iOS passkey
+
+A first-party iOS app with an [attestation identity](https://github.com/tempoxyz/id/blob/main/docs/attestation.md) can sign in an existing passkey holder without a browser.
+Associate the relying party with the app through `webcredentials`. Supply a native transport that omits cookies and refuses redirects.
+React Native's default `fetch` can follow redirects even with `redirect: 'manual'`.
+
+```ts
+import { Accounts } from 'accounts'
+import { passkey } from 'accounts/plugins'
+import { attest, getFn, transport, store } from './ios.js'
+
+const accounts = Accounts.create({
+  clientId: 'example-ios',
+  fetch: transport,
+  plugins: [passkey()],
+  redirectUri: 'com.example.app:/callback',
+  store,
+})
+
+const result = await accounts.passkey.signInNative({ attest, getFn })
+```
+
+The app provides four platform functions or objects:
+
+- `attest()` returns `{ attestation, proof }`. Reuse the installation's client attestation. Sign a new proof with that installation for each call.
+- `getFn(options)` calls AuthenticationServices with the associated relying party, the challenge and required user verification. Return the WebAuthn credential.
+- `transport` implements the instance's `fetch` for the configured issuer only.
+- `store` keeps the session in the device's secure storage.
+
+The <SourceLink name="signInNative" path="src/plugins/passkey.ts">`passkey.signInNative`</SourceLink> method sends the options request, prompts once and submits the assertion with the second proof.
+It stores the API session without an access key, even if the instance normally requests one.
+If `result` contains `next`, the passkey requires email linking. Offer the authentication sheet as a separate action.
+For a client that manages its own session, <SourceLink name="signInNative" path="src/actions/passkey.ts">`Actions.passkey.signInNative`</SourceLink> from `accounts/internal` returns the result without storing it.
+
 ### Bind a challenge
 
 <SourceLink name="signIn.challenge" path="src/plugins/redirect.ts">`challenge`</SourceLink> has the user sign a server's message at the sign-in. The returned session's <SourceLink name="challengeSignature" path="src/Session.ts">`challengeSignature`</SourceLink> holds the signature, which the server checks, as [Sign challenges](/docs/guides/account-proof/sign-challenges) shows.

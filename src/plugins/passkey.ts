@@ -18,7 +18,7 @@ const sharedReadLifetime = 5_000
 
 /**
  * Returns the plugin of sign-in with a passkey, and of the registration of one, which adds
- * `passkey.available`, `passkey.prepare`, `passkey.register`, and `passkey.signIn`. The browser
+ * `passkey.available`, `passkey.prepare`, `passkey.register`, `passkey.signIn`, and `passkey.signInNative`. The browser
  * offers every passkey of the relying party of the app's realms, so the form needs no email. Only a
  * [first-party app](https://github.com/tempoxyz/id/blob/main/docs/apps.md#first-party-apps) signs
  * in this way, on a page that the relying party covers.
@@ -787,6 +787,61 @@ export function passkey(options: passkey.Options = {}) {
             ),
           )
           return finish(change, result, account)
+        },
+        /**
+         * Signs in an existing passkey holder on an attested iOS installation. The
+         * configured fetch must omit cookies and refuse redirects. The session has
+         * API tokens but no access key, even if the instance defaults to one.
+         * An email step leaves the session unchanged. No browser opens.
+         *
+         * @throws {Accounts.RequestError} If the issuer refuses the proof or assertion.
+         * @throws {Accounts.SupersededError} If a later session change overtakes the sign-in.
+         * @example
+         * ```ts
+         * import { Accounts } from 'accounts'
+         * import { passkey } from 'accounts/plugins'
+         * import { attest, getFn, store, transport } from './ios.js'
+         *
+         * const accounts = Accounts.create({
+         *   clientId: 'example-ios',
+         *   fetch: transport,
+         *   plugins: [passkey()],
+         *   redirectUri: 'com.example.app:/callback',
+         *   store,
+         * })
+         * const result = await accounts.passkey.signInNative({ attest, getFn })
+         * ```
+         */
+        async signInNative(
+          parameters: PasskeyActions.signInNative.Options,
+        ): Promise<passkey.signIn.ReturnType> {
+          const loading = context.chain.load()
+          const change = context.session.change({
+            loading: loading.catch(() => undefined),
+            signIn: true,
+          })
+          const result = await (async () => {
+            const [, , actions] = await Promise.all([
+              loading,
+              context.session.emptied(),
+              import('../actions/passkey.js'),
+            ])
+            await change.check()
+            return await actions.signInNative(config, {
+              attest: async () => {
+                await change.check()
+                const proof = await parameters.attest()
+                await change.check()
+                return proof
+              },
+              getFn: async (request) => {
+                await change.check()
+                return await parameters.getFn(request)
+              },
+            })
+          })().catch(change.fail)
+          if ('next' in result) change.release()
+          return finish(change, result, false)
         },
       }
     },

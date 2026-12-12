@@ -17,6 +17,7 @@ import type { Authorization } from '../internal/Authorization.js'
 import type * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
+import * as Callback from '../internal/Callback.js'
 import * as Headless from '../internal/Headless.js'
 import * as RegistrationOptions from '../internal/Registration.js'
 import { request } from '../internal/Request.js'
@@ -783,6 +784,125 @@ export declare namespace signIn {
 }
 
 /**
+ * Signs in an existing user from an attested iOS app. The app supplies the platform
+ * ceremony and proves its installation on each request. No cookie, access key, signing
+ * challenge or browser fallback participates. An unlinked passkey returns the email step.
+ *
+ * @throws {RequestError} If the issuer refuses the proof or assertion.
+ * @throws {Error} If the app omits the native transport, ceremony, redirect URI or proof.
+ * @example
+ * ```ts
+ * import { Actions } from 'accounts/internal'
+ * import { accounts, attest, getFn } from './ios.js'
+ *
+ * const result = await Actions.passkey.signInNative(accounts.config, { attest, getFn })
+ * ```
+ */
+export async function signInNative(
+  auth: Config,
+  options: signInNative.Options,
+): Promise<signIn.ReturnType> {
+  if (
+    !auth.redirectUri ||
+    !Callback.native(auth.redirectUri) ||
+    !auth.fetch ||
+    new URL(auth.url).protocol !== 'https:'
+  )
+    throw new Error(
+      'Native sign-in requires a custom redirect URI, an HTTPS issuer and a transport that refuses redirects.',
+    )
+  const { attest, getFn } = options
+  if (typeof getFn !== 'function')
+    throw new Error('Supply the native passkey ceremony.')
+
+  async function headers() {
+    const { attestation, proof } = await attest()
+    if (!attestation || !proof)
+      throw new Error('Supply the client attestation and a fresh proof.')
+    return {
+      'OAuth-Client-Attestation': attestation,
+      'OAuth-Client-Attestation-PoP': proof,
+    }
+  }
+
+  const authorize = { ...request(auth, {}), chain_id: auth.chainId }
+  const prepared = await Api.json<{
+    options: Types.CredentialRequestOptions<true>
+  }>(
+    await Api.post(offline(auth), '/v1/auth/passkey/options', {
+      credentials: 'omit',
+      headers: await headers(),
+      json: {
+        allow: { type: 'all' },
+        continue: { authorize, type: 'authorize' },
+      },
+    }),
+  )
+  const ceremony = Authentication.deserializeOptions(prepared.options)
+  if (
+    !ceremony.publicKey?.rpId ||
+    ceremony.publicKey.userVerification !== 'required' ||
+    ceremony.publicKey.challenge.byteLength !== 32
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message: 'Invalid native passkey options. Check the issuer.',
+      status: 200,
+    })
+  const assertion = await sign({ options: ceremony }, { getFn })
+  const [proof, redemption] = await Promise.all([
+    headers(),
+    Headless.redemption(auth),
+  ])
+  const sentAt = Date.now()
+  const body = await Headless.read<
+    | { result: Headless.Completion; user: { id: string } }
+    | { next: signIn.EmailStep }
+  >(
+    await Api.post(offline(auth), '/v1/auth/passkey/verify', {
+      credentials: 'omit',
+      headers: { ...proof, ...redemption },
+      json: { assertion, tempo: false },
+    }),
+  )
+  if ('next' in body)
+    return { next: { link: body.next.link, type: body.next.type } }
+  // Never follow a second signing step or authorize with a browser cookie.
+  if (
+    body.result.type !== 'authorization' ||
+    !('tokens' in body.result.authorization) ||
+    body.result.authorization.key_authorization ||
+    body.result.authorization.challenge_signature
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message: 'Expected a token-only native sign-in.',
+      status: 200,
+    })
+  return await Headless.complete(auth, {
+    accessKey: undefined,
+    authorize,
+    body,
+    request: {},
+    sentAt,
+  })
+}
+
+export declare namespace signInNative {
+  type Options = {
+    /** Returns a new proof from the same installation for each call, at options and verify. */
+    attest: () => Promise<{
+      /** The client attestation issued for the app installation. */
+      attestation: string
+      /** A fresh proof of possession signed by that installation. */
+      proof: string
+    }>
+    /** Runs the iOS passkey prompt for an associated relying party with user verification. */
+    getFn: NonNullable<signIn.Options['getFn']>
+  }
+}
+
+/**
  * Signals the browser to drop the passkey `credentialId`, which Tempo ID did not store, where the
  * browser supports the signal. The signal is best effort: a passkey that stays signs in nowhere.
  */
@@ -947,7 +1067,10 @@ async function requestOptions(
 }
 
 /** Runs the WebAuthn ceremony over the prepared options, and returns the serialized assertion. */
-async function sign(prepared: Prepared, options: prepare.SignInOptions) {
+async function sign(
+  prepared: Pick<Prepared, 'options'>,
+  options: prepare.SignInOptions,
+) {
   const { getFn } = options
   return Authentication.serializeResponse(
     await Authentication.sign(

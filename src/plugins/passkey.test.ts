@@ -16,6 +16,42 @@ import * as Store from '../Store.js'
 import { passkey } from './index.js'
 
 describe('passkey', () => {
+  test('signInNative requires a native client and an explicit transport before any proof or prompt', async () => {
+    for (const redirectUri of ['https://app.example.com', 'example:/login']) {
+      const accounts = Accounts.create({
+        clientId: 'example',
+        plugins: [passkey()],
+        redirectUri,
+        ...(redirectUri.startsWith('https') ? { fetch } : {}),
+      })
+      await expect(
+        accounts.passkey.signInNative({
+          attest: () => Promise.reject(new Error('Unexpected attestation')),
+          getFn: () => Promise.reject(new Error('Unexpected prompt')),
+        }),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Native sign-in requires a custom redirect URI, an HTTPS issuer and a transport that refuses redirects.]`,
+      )
+    }
+  })
+
+  test('signInNative stops before the options request if the installation has no proof', async () => {
+    const accounts = Accounts.create({
+      clientId: 'example',
+      fetch,
+      plugins: [passkey()],
+      redirectUri: 'example:/login',
+    })
+    await expect(
+      accounts.passkey.signInNative({
+        attest: () => Promise.resolve({ attestation: '', proof: '' }),
+        getFn: () => Promise.reject(new Error('Unexpected prompt')),
+      }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Supply the client attestation and a fresh proof.]`,
+    )
+  })
+
   // Nothing listens at the URL, so each request rejects with a network error.
   function create() {
     return Accounts.create({
