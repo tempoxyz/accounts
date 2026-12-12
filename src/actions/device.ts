@@ -185,6 +185,8 @@ export async function authorize<
     throw error
   })
 
+  // Each wait shares the expiry, including the time that the app spends in `onCode`.
+  const deadline = Date.now() + code.expires_in * 1000
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
   // The claim's submission and handover, which each wait of the grant shares.
@@ -206,7 +208,6 @@ export async function authorize<
     // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
     let backoff = 1
     let failure: unknown
-    const deadline = Date.now() + code.expires_in * 1000
     while (Date.now() < deadline) {
       if (signal?.aborted) throw aborted()
       // A wait never outlasts the code, so a doubled interval ends at its expiry. An abort ends the
@@ -512,7 +513,7 @@ export declare namespace authorize {
      * token, since its poll returns the approved key authorization.
      */
     deviceCode: string
-    /** Seconds until the code expires. */
+    /** Seconds from receipt of the code until it expires, including the time before `wait`. */
     expiresIn: number
     /** Seconds to wait between polls, as Tempo ID sets them. A `slow_down` adds 5. */
     interval: number
