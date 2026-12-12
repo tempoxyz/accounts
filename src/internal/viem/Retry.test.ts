@@ -616,6 +616,25 @@ describe('within', () => {
     ).toMatchInlineSnapshot(`false`)
   })
 
+  test('checks a transfer against the whole limit by token ID', () => {
+    const results = [100_000_000n, 101_000_000n].map((amount) =>
+      Retry.within(limits, { parameters: { amount, token: 0n } }),
+    )
+
+    expect(results).toMatchInlineSnapshot(`
+      [
+        true,
+        false,
+      ]
+    `)
+  })
+
+  test('returns undefined for a token ID outside the range of TIP-20 addresses', () => {
+    expect(
+      Retry.within(limits, { parameters: { amount: 1n, token: -1n } }),
+    ).toMatchInlineSnapshot(`undefined`)
+  })
+
   test('returns false for an amount whose fees take it above the whole limit', () => {
     expect(
       Retry.within(limits, {

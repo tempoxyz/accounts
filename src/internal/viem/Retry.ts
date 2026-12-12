@@ -742,7 +742,7 @@ export declare namespace counted {
 /**
  * Returns whether the call of `options.parameters` sends at most the whole limit of its token in
  * `limits`, with `options.fees` on top, which a new access key with the same limits can send.
- * Returns `undefined` for a call without a `bigint` `amount` and the address of a limited token.
+ * Returns `undefined` for a call without a `bigint` `amount` and the ID or address of a limited token.
  *
  * @example
  * ```ts
@@ -758,9 +758,20 @@ export function within(
   const { fees = 0n, parameters } = options
   if (!parameters || typeof parameters !== 'object') return undefined
   const { amount, token } = parameters as { amount?: unknown; token?: unknown }
-  if (typeof amount !== 'bigint' || typeof token !== 'string') return undefined
-  if (!Address.validate(token, { strict: false })) return undefined
-  const entry = limits?.find((limit) => Address.isEqual(limit.token, token))
+  if (typeof amount !== 'bigint') return undefined
+  const address = (() => {
+    if (typeof token === 'string' && Address.validate(token, { strict: false }))
+      return token
+    if (typeof token !== 'bigint') return undefined
+    try {
+      return TokenId.toAddress(token)
+    } catch {
+      // An action can name a value outside the range of token IDs.
+      return undefined
+    }
+  })()
+  if (!address) return undefined
+  const entry = limits?.find((limit) => Address.isEqual(limit.token, address))
   if (!entry) return undefined
   return amount + fees <= BigInt(entry.limit)
 }
