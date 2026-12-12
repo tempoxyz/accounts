@@ -855,6 +855,7 @@ function finish(
       responseMode: _responseMode,
       silent: _silent,
       state: _state,
+      tokenIssuer,
       verifier: _verifier,
       ...material
     } = options.pending as finish.Options['pending'] & {
@@ -864,8 +865,8 @@ function finish(
     }
     const clientId = options.auth?.clientId ?? pendingClient
     const issuer = options.auth
-      ? Verifier.issuerOf(options.auth)
-      : pendingIssuer
+      ? Api.issuer(options.auth)
+      : (tokenIssuer ?? pendingIssuer)
     const kind = latest ?? earlier
     const authorization = ((): ReturnType<typeof finish> => {
       // `pending.accessKey` decides both the type and the runtime value of the result.

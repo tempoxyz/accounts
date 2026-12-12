@@ -620,12 +620,16 @@ describe('handleCallback', () => {
 
 describe('handleResult', () => {
   test('refuses a token response for a request that asked for a code, and completes one in the web message mode', async () => {
-    const auth = from({ clientId: 'app', url: 'https://id.example.com' })
+    const auth = from({
+      clientId: 'app',
+      issuer: 'https://public.example.com',
+      url: 'https://id.example.com',
+    })
     const claims = Base64.fromString(
       JSON.stringify({
         aud: auth.clientId,
         exp: Math.floor(Date.now() / 1000) + 600,
-        iss: auth.url,
+        iss: auth.issuer,
         sub: 'user_1',
       }),
       {
@@ -651,6 +655,9 @@ describe('handleResult', () => {
       }),
     ])
 
+    expect(code.pending.issuer).toMatchInlineSnapshot(
+      `"https://id.example.com"`,
+    )
     const refused = (() => {
       try {
         handleResult({

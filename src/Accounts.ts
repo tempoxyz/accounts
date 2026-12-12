@@ -2160,7 +2160,7 @@ export function create<
     return [...new Set(list)].sort()
   })()
   const name = `tempo-id:session:${JSON.stringify([
-    Api.issuer(config),
+    new URL(config.url).origin,
     config.clientId,
     config.chainId,
     ...(resources.length > 0 ? [resources] : []),

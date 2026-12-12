@@ -9,7 +9,6 @@
  */
 /* istanbul ignore file -- `sessionStorage` exists only in a browser. */
 import type { Config } from '../Accounts.js'
-import * as Api from './Api.js'
 import * as InstanceChain from './InstanceChain.js'
 import type * as Pending from './Pending.js'
 import * as Request from './Request.js'
@@ -163,7 +162,8 @@ export function owns(
 
 /** Returns the origin of the instance's Tempo ID deployment, which a redirect names as `issuer`. */
 export function issuerOf(auth: Config): string {
-  return Api.issuer(auth)
+  // Stored sessions and pending requests have always belonged to the transport origin.
+  return new URL(auth.url).origin
 }
 
 /**
