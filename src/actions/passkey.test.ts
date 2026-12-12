@@ -34,7 +34,13 @@ async function setup() {
     ),
   )
   const idToken = `e30.${Base64.fromString(
-    JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+    JSON.stringify({
+      aud: 'example',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'https://id.example.com',
+      sub: 'user_1',
+    }),
     base64url,
   )}.signature`
 

@@ -69,7 +69,10 @@ export async function redeem<
     return {
       ...tokens,
       ...Api.challengeSignature(body, { challenged: challenge !== undefined }),
-      user: Api.user(tokens),
+      user: Api.user(tokens, {
+        clientId: auth.clientId,
+        issuer: new URL(auth.url).origin,
+      }),
     } as redeem.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
   return ApiAccount.authorization<ChainId<accessKey>>(
     {
@@ -80,7 +83,12 @@ export async function redeem<
       key_authorization: body.key_authorization,
       tokens,
     },
-    { ...resolved, challenged: challenge !== undefined },
+    {
+      ...resolved,
+      challenged: challenge !== undefined,
+      clientId: auth.clientId,
+      issuer: new URL(auth.url).origin,
+    },
   ) as redeem.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
 }
 

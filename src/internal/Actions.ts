@@ -203,10 +203,14 @@ export async function authorize<
           ? ApiAccount.authorization(body, {
               ...resolved,
               challenged: options.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: new URL(auth.url).origin,
               sentAt,
             })
           : Api.withoutAccessKey(body, {
               challenged: options.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: new URL(auth.url).origin,
               sentAt,
             })
       // A Tempo ID that ignores `organization` issues tokens of no organization.

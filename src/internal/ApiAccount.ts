@@ -28,6 +28,7 @@ export function authorization<chainId extends number = number>(
     challenged?: boolean | undefined
     /** The app that the ID token names in `aud`, as for `Api.user`. Absent, any `aud` passes. */
     clientId?: string | undefined
+    issuer?: string | undefined
     material: AccessKey.Material
     /** When the request that issued the tokens started, in milliseconds, as for `Api.tokens`. */
     sentAt?: number | undefined
@@ -108,7 +109,7 @@ export function authorization<chainId extends number = number>(
     signer: account,
     ...Api.challengeSignature(body, { challenged: options.challenged }),
     accessKey,
-    user: Api.user(tokens_, { clientId }),
+    user: Api.user(tokens_, { clientId, issuer: options.issuer }),
   }
 }
 

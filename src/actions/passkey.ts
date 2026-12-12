@@ -466,6 +466,8 @@ export async function register<
         signed,
         {
           ...headless.accessKey!,
+          clientId: auth.clientId,
+          issuer: new URL(auth.url).origin,
           sentAt,
         },
       )
@@ -547,7 +549,10 @@ async function challenge(auth: Config, options: challenge.Options) {
       )
     const signed = Api.challengeSignature(body, { challenged: true })
     if (
-      Api.user(tokens).id !== options.userId ||
+      Api.user(tokens, {
+        clientId: auth.clientId,
+        issuer: new URL(auth.url).origin,
+      }).id !== options.userId ||
       !Address.isEqual(signed.address!, options.account)
     )
       throw new RequestError({

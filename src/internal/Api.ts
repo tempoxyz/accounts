@@ -1401,11 +1401,11 @@ export type TokenResponse = {
 
 /**
  * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
- * `exp` passed more than `expirySkew` ago, or whose `aud` names an app other than
+ * issuer, audience or expiry does not match the sign-in, or whose `aud` names an app other than
  * `options.clientId` throws `server_error` with status 200, since the response arrived.
  */
 export function user(tokens: Tokens, options: user.Options = {}): User {
-  const { clientId } = options
+  const { clientId, issuer } = options
   // The parser's error quotes the claims, which are part of the token, so the refusal quotes none
   // of them and has no `cause`.
   const claims = (() => {
@@ -1429,7 +1429,15 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
     if (
       typeof parsed !== 'object' ||
       parsed === null ||
-      typeof (parsed as { sub?: unknown }).sub !== 'string'
+      typeof (parsed as { sub?: unknown }).sub !== 'string' ||
+      (issuer !== undefined &&
+        (!('iss' in parsed) ||
+          parsed.iss !== issuer ||
+          !('exp' in parsed) ||
+          typeof parsed.exp !== 'number' ||
+          !Number.isFinite(parsed.exp) ||
+          !('aud' in parsed) ||
+          !clientId))
     )
       throw refusal()
     return parsed as Record<string, unknown> & {
@@ -1441,12 +1449,12 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
   })()
 
   // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
-  // expired, names no user of this sign-in. A device clock that runs fast keeps a fresh token
-  // for `expirySkew`, as in `expired`.
+  // expired, names no user of this sign-in. Only a local read outside sign-in allows clock skew.
   if (
     claims.exp !== undefined &&
     (typeof claims.exp !== 'number' ||
-      claims.exp * 1_000 + expirySkew <= Date.now())
+      claims.exp * 1_000 + (issuer === undefined ? expirySkew : 0) <=
+        Date.now())
   )
     throw new RequestError({
       code: 'server_error',
@@ -1503,6 +1511,8 @@ export declare namespace user {
      * Absent, `user` reads an ID token of any `aud`.
      */
     clientId?: string | undefined
+    /** Expected origin at sign-in. Requires an unexpired token for this issuer and app. */
+    issuer?: string | undefined
   }
 }
 
@@ -1614,13 +1624,13 @@ export declare namespace signedIn {
  */
 export function withoutAccessKey(
   body: Omit<Headless, 'type'>,
-  options: challengeSignature.Options & tokens.Options = {},
+  options: challengeSignature.Options & tokens.Options & user.Options = {},
 ): WithoutAccessKey {
   const tokens_ = headlessTokens(body.tokens, { sentAt: options.sentAt })
   return {
     ...tokens_,
     ...challengeSignature(body, options),
-    user: user(tokens_),
+    user: user(tokens_, options),
   }
 }
 

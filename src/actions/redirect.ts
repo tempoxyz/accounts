@@ -809,7 +809,7 @@ declare namespace redeem {
  */
 async function finish_revoke(auth: Config, options: finish.Options) {
   try {
-    return finish(options)
+    return finish({ ...options, auth })
   } catch (error) {
     // A failed revocation leaves a refresh token that nothing holds, so the refusal stays the error.
     const { refresh_token } = options.body
@@ -844,9 +844,9 @@ function finish(
       accessKey: latest,
       chainId: _chainId,
       challenge: challenged,
-      clientId,
+      clientId: pendingClient,
       configured: _configured,
-      issuer: _issuer,
+      issuer: pendingIssuer,
       key: earlier,
       lifetime,
       organization,
@@ -862,6 +862,10 @@ function finish(
       key?: 'address' | false | undefined
       resources?: readonly string[] | undefined
     }
+    const clientId = options.auth?.clientId ?? pendingClient
+    const issuer = options.auth
+      ? Verifier.issuerOf(options.auth)
+      : pendingIssuer
     const kind = latest ?? earlier
     const authorization = ((): ReturnType<typeof finish> => {
       // `pending.accessKey` decides both the type and the runtime value of the result.
@@ -870,7 +874,7 @@ function finish(
         return {
           ...tokens,
           ...Api.challengeSignature(body, { challenged }),
-          user: Api.user(tokens, { clientId }),
+          user: Api.user(tokens, { clientId, issuer }),
         }
       }
       if (!body.account || !body.key_authorization)
@@ -895,7 +899,7 @@ function finish(
             account: body.account,
             keyAuthorization: body.key_authorization,
           }),
-          user: Api.user(tokens, { clientId }),
+          user: Api.user(tokens, { clientId, issuer }),
         }
       }
       const authorization = ApiAccount.authorization(
@@ -910,6 +914,7 @@ function finish(
         {
           challenged,
           clientId,
+          issuer,
           material,
           signer: AccessKey.own(options.accessKey),
         },
@@ -948,6 +953,8 @@ function finish(
 
 declare namespace finish {
   type Options = {
+    /** The instance that exchanged the code. Posted results use the pending request. */
+    auth?: Config | undefined
     /** The access key that the app passed to `createUrl`, if any. */
     accessKey?: handleCallback.Supplied | undefined
     /** The token response of the redeemed code. */

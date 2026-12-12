@@ -628,7 +628,13 @@ describe('authorize', () => {
   test("returns no account for a keyless answer to `passkey: 'skip'` on an instance with account: false, and `account` as `undefined` for an empty list", async () => {
     const owner = '0x1234567890123456789012345678901234567890'
     const idToken = `e30.${Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: 'client_test',
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: 'http://127.0.0.1:9',
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )}.signature`
     const answer = (tempo: readonly unknown[]): typeof globalThis.fetch =>

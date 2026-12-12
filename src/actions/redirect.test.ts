@@ -493,7 +493,7 @@ describe('handleCallback', () => {
     `)
   })
 
-  test("refuses an ID token whose `aud` names another app than the redirect's `clientId`, or whose `exp` has passed, and revokes its refresh token", async () => {
+  test('refuses an ID token from another issuer, for another app or past expiry, and revokes its refresh token', async () => {
     const clientId = 'https://app.example.com'
     const now = Math.floor(Date.now() / 1000)
     const claims = [
@@ -505,6 +505,12 @@ describe('handleCallback', () => {
         sub: 'user_both',
       },
       { aud: clientId, exp: now - 3600, sub: 'user_expired' },
+      {
+        aud: clientId,
+        exp: now + 600,
+        iss: 'https://other.example.com',
+        sub: 'user_issuer',
+      },
     ]
     const requests: string[] = []
     let next = 0
@@ -516,7 +522,11 @@ describe('handleCallback', () => {
         return
       }
       const payload = Base64.fromString(
-        JSON.stringify({ email: 'user@example.com', ...claims[next++] }),
+        JSON.stringify({
+          email: 'user@example.com',
+          iss: auth.url,
+          ...claims[next++],
+        }),
         { pad: false, url: true },
       )
       response.writeHead(200, { 'content-type': 'application/json' })
@@ -571,6 +581,8 @@ describe('handleCallback', () => {
           "POST /oauth2/revoke",
           "POST /oauth2/token",
           "POST /oauth2/revoke",
+          "POST /oauth2/token",
+          "POST /oauth2/revoke",
         ],
         "results": [
           {
@@ -591,6 +603,11 @@ describe('handleCallback', () => {
             "message": "Expired ID token: the response holds an ID token whose \`exp\` has passed. Check the device clock, then sign in again.",
             "signedIn": true,
           },
+          {
+            "code": "server_error",
+            "message": "Invalid ID token: the response holds no ID token whose claims parse. Sign in again.",
+            "signedIn": true,
+          },
         ],
       }
     `)
@@ -600,10 +617,18 @@ describe('handleCallback', () => {
 describe('handleResult', () => {
   test('refuses a token response for a request that asked for a code, and completes one in the web message mode', async () => {
     const auth = from({ clientId: 'app', url: 'https://id.example.com' })
-    const claims = Base64.fromString(JSON.stringify({ sub: 'user_1' }), {
-      pad: false,
-      url: true,
-    })
+    const claims = Base64.fromString(
+      JSON.stringify({
+        aud: auth.clientId,
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: auth.url,
+        sub: 'user_1',
+      }),
+      {
+        pad: false,
+        url: true,
+      },
+    )
     const authorization = {
       access_token: 'access-token',
       expires_in: 3600,
@@ -919,7 +944,13 @@ async function granted(options: granted.Options) {
     privateKey: owner,
   })
   const claims = Base64.fromString(
-    JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+    JSON.stringify({
+      aud: auth.clientId,
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: auth.url,
+      sub: 'user_1',
+    }),
     { pad: false, url: true },
   )
 
@@ -979,7 +1010,13 @@ describe('handleResult with an addressed access key', () => {
       privateKey: owner,
     })
     const claims = Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: auth.clientId,
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: auth.url,
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )
     const started = await createUrl(auth, {
@@ -1045,7 +1082,13 @@ describe('handleResult with an addressed access key', () => {
       privateKey: owner,
     })
     const claims = Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: auth.clientId,
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: auth.url,
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )
     const started = await createUrl(auth, {
@@ -1119,7 +1162,13 @@ describe('handleResult with an addressed access key and a challenge', () => {
       privateKey: owner,
     })
     const claims = Base64.fromString(
-      JSON.stringify({ email: 'user@example.com', sub: 'user_1' }),
+      JSON.stringify({
+        aud: auth.clientId,
+        email: 'user@example.com',
+        exp: Math.floor(Date.now() / 1000) + 600,
+        iss: auth.url,
+        sub: 'user_1',
+      }),
       { pad: false, url: true },
     )
     const started = await createUrl(auth, {
