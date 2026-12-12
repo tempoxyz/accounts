@@ -482,8 +482,8 @@ export declare namespace tempoId {
    * - `eth_signTypedData_v4`: the signature of the typed data.
    * - `personal_sign`: the signature of the message.
    *
-   * The provider emits `accountsChanged` at a new session's account, and `disconnect` at a
-   * sign-out.
+   * The provider emits `accountsChanged` for a new account and `disconnect` at a sign-out.
+   * A new access key for the same account on the provider's chain emits neither event.
    *
    * @throws {Provider.UnauthorizedError} From `personal_sign`, `eth_signTypedData_v4`,
    *   `eth_sendTransaction`, and `eth_signTransaction`, for an address other than the session's
@@ -1468,15 +1468,17 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
        */
       async function accountsOf(): Promise<readonly Address.Address[]> {
         if (!(await restoredSession())) return []
-        // The client's account reads the session at each use, and throws while signed out.
-        const address = (() => {
-          try {
-            return getInstance().viem({ chainId: chainOf() }).account?.address
-          } catch {
-            return undefined
-          }
-        })()
+        const address = currentAddress()
         return address ? [address] : []
+      }
+
+      /** Returns the account of the held session on the provider's chain, without a restore. */
+      function currentAddress() {
+        try {
+          return getInstance().viem({ chainId: chainOf() }).account?.address
+        } catch {
+          return undefined
+        }
       }
 
       /**
@@ -1512,7 +1514,11 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       const listeners =
         chainId === undefined ? emitter : Provider.createEmitter()
       emitters.add(listeners)
-      if (chainId !== undefined) named.set(listeners, accountsOf)
+      if (chainId !== undefined) {
+        named.set(listeners, accountsOf)
+        // A provider created after connect missed the session's first account notification.
+        if (context?.session.get()) reported.set(listeners, currentAddress())
+      }
       const provider = {
         ...listeners,
         async request(parameters: {

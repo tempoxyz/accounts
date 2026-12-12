@@ -62,6 +62,40 @@ describe('tempoId', () => {
     [tempoModerato.id]: http(),
   }
 
+  test("keeps a named provider's account when a new access key raises its limit", async () => {
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          accessKey: {
+            expiry: '1d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+          clientId: 'https://app.example.com',
+          plugins: [Test.dialog()],
+          store: Store.memory(),
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await connector.connect({ signIn })
+    const provider = await connector.getProvider({ chainId: tempo.id })
+    const changes: (readonly string[])[] = []
+    provider.on('accountsChanged', (accounts) => changes.push(accounts))
+    const before = await provider.request({ method: 'eth_accounts' })
+
+    await connector.connect({
+      accessKey: { expiry: '1d', limits: [{ limit: '200', token: 'ousd' }] },
+      signIn: (instance, parameters) => instance.dialog.signIn(parameters),
+    })
+    const after = await provider.request({ method: 'eth_accounts' })
+
+    expect(before.length).toMatchInlineSnapshot(`1`)
+    expect(after[0] === before[0]).toMatchInlineSnapshot(`true`)
+    expect(changes.length).toMatchInlineSnapshot(`0`)
+  })
+
   test("uses the config's first chain without `chainId`", async () => {
     const config = createConfig({
       chains,
