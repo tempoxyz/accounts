@@ -347,7 +347,8 @@ export declare namespace authorize {
  * A redirect to another origin drops the access token, also in a runtime whose `fetch` keeps it.
  *
  * If the API refuses a DPoP proof with status 401, `use_dpop_nonce`, and a `DPoP-Nonce` header
- * (RFC 9449 §9), the call sends the request once more with a proof of that nonce. A stream body
+ * (RFC 9449 §9), the call sends the request once more with a proof of that nonce.
+ * The challenge still applies if the response body fails to decode. A stream body
  * reads once, so the call returns the refusal. With `nonces`, the next call to the API sends the
  * nonce in its first proof, so it needs no second request. A cross-origin API must list `DPoP-Nonce` and
  * `WWW-Authenticate` in `Access-Control-Expose-Headers`.
@@ -430,7 +431,7 @@ export async function fetch(
   // `DPoP-Nonce` (RFC 9449 §9). Only that refusal sends the request again, once.
   const nonce = proved ? Api.dpopNonce(response) : undefined
   if (nonce === undefined || !Api.resendable(init.body)) return response
-  await response.body?.cancel()
+  await response.body?.cancel().catch(() => undefined)
   return (await send(nonce)).response
 }
 

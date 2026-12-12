@@ -4860,6 +4860,15 @@ describe('RequestError', () => {
 })
 
 describe('session.fetch', () => {
+  // Read a copy as a diagnostics client would. The 401 body fails to decompress
+  // before the SDK discards it, but the challenge headers remain readable.
+  const readRefusal = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await fetch(input, init)
+    if (response.status === 401)
+      await expect(response.clone().text()).rejects.toThrow()
+    return response
+  }) as typeof globalThis.fetch
+
   test('refreshes once, and sends the request again with the new access token, when the API refuses the live access token', async () => {
     const store = Store.memory()
     const name =
@@ -10445,7 +10454,7 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
+  test('retries with the DPoP nonce despite a corrupt refusal body and reuses it on the next request', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.
     const jkt = Dpop.thumbprint(dpop)
@@ -10480,6 +10489,7 @@ describe('session.fetch', () => {
             return response.end('{"ok":true}')
           }
           response.writeHead(401, {
+            'content-encoding': 'gzip',
             'content-type': 'application/json',
             'dpop-nonce': 'nonce-1',
             'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -10500,6 +10510,7 @@ describe('session.fetch', () => {
       chain: 42431,
       clientId: 'https://app.example.com',
       dpop,
+      fetch: readRefusal,
       store,
       url: 'http://127.0.0.1:9',
     })
@@ -10689,6 +10700,7 @@ describe('session.fetch', () => {
       calls.push(auth === `Bearer ${firstToken}` ? 'first' : 'refreshed')
       if (auth === `Bearer ${firstToken}`) {
         response.writeHead(401, {
+          'content-encoding': 'gzip',
           'content-type': 'application/json',
           'www-authenticate': 'Bearer error="invalid_token"',
         })
@@ -10714,6 +10726,7 @@ describe('session.fetch', () => {
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'cli:mcp-example',
+      fetch: readRefusal,
       resource: 'https://mcp.example/mcp',
       store,
       url: origin,

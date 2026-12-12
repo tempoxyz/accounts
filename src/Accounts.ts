@@ -1442,6 +1442,7 @@ export type Accounts<
        * audience, later calls to that URL's origin and path with that access token return the
        * refusal with no refresh, until the API accepts the token.
        *
+       * A readable challenge still applies if the response body fails to decode.
        * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
@@ -3990,7 +3991,7 @@ export function create<
             return response
           // When the resend read its token, for the refresh after a refusal of it.
           const renewedAt = Date.now()
-          await response.body?.cancel()
+          await response.body?.cancel().catch(() => undefined)
           // The check of this call's own refresh starts before the resend, so a success of the API
           // with the token while the resend waits ends it unrecorded. A token that another call
           // replaced during the cancel starts no check, so it never replaces the record of the
