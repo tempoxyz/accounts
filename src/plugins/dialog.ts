@@ -764,7 +764,8 @@ export function create<const options extends dialog.Options = {}>(
          *     no response, such as offline. The callback's error has `signedIn`, since the user
          *     signed in on Tempo ID before it.
          * @throws {DOMException} With the name `AbortError`, when the user closes the dialog or the
-         *   popup, or when the next sign-in of the instance replaces a pending one. If the call ends
+         *   popup, or when the next sign-in of the instance replaces a pending one. A close of the
+         *   blank popup aborts the challenge even while the app prepares it. If the call ends
          *   while the page redeems the code, it revokes the refresh token that the redemption returns.
          *   If the frame posts tokens after a close of the dialog or an abort of `signal` while Tempo
          *   ID redeemed the code, it revokes their refresh token. A frame that a later sign-in

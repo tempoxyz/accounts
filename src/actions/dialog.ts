@@ -767,6 +767,22 @@ async function authorize<
           challenge(ending.signal))(rest.challenge)
       : undefined
   message?.catch(() => {})
+  // Only the blank popup has a handle that always reports a user close. Navigation can sever it.
+  function prepare<value extends Promise<unknown>>(...promises: value[]) {
+    const result = Promise.race([
+      ...promises,
+      aborted,
+      cancelled,
+      closed,
+      replaced,
+    ])
+    if (!popup) return result
+    return PopupWindow.until(result, undefined, undefined, {
+      noun: 'sign-in',
+      popup,
+    })
+  }
+
   // Preload the callback handler while the user signs in, so handling the posted authorization
   // adds no round trip.
   const redirectModule = backend ? undefined : import('./redirect.js')
@@ -784,7 +800,7 @@ async function authorize<
       pending: built,
       state,
       url: popupUrl,
-    } = await Promise.race([
+    } = await prepare(
       backend
         ? login(auth, backend)
         : (async () =>
@@ -803,11 +819,7 @@ async function authorize<
               redirectUri,
               ...(responseMode ? { responseMode } : {}),
             }))().then((value) => ({ ...value, state: value.pending.state })),
-      aborted,
-      cancelled,
-      closed,
-      replaced,
-    ])
+    )
     // A deferred request names its challenge once it arrives, so its callback carries the
     // challenge's signature.
     const pending =
@@ -867,18 +879,7 @@ async function authorize<
     early?.catch(() => {})
     // A failed challenge ends the call at once, without the write.
     const failed = message?.then(() => new Promise<never>(() => {}))
-    await Promise.race([
-      written,
-      aborted,
-      cancelled,
-      closed,
-      ...(failed ? [failed] : []),
-      replaced,
-    ])
-    // The blank popup reads closed only after the user closes it, since it navigates next. Once it
-    // navigates, a close counts only after Tempo ID's page reports.
-    if (popup?.closed)
-      throw new DOMException('The user closed the sign-in.', 'AbortError')
+    await prepare(written, ...(failed ? [failed] : []))
 
     // The channel opens before any popup navigates, so it receives the callback however fast the
     // popup returns.
