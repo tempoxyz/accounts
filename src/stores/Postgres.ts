@@ -23,7 +23,8 @@ class LockLostError extends Error {
 /**
  * Returns a store in a Postgres table. If a query finds no table (`42P01`), the store creates the
  * table and an index on `expires_at`, and runs the query again, so a store on a table that exists
- * sends no other query. The table holds `key text primary key`,
+ * sends no other query. If a database reset drops the table, the same store creates it again.
+ * The table holds `key text primary key`,
  * `value text not null`, and `expires_at bigint`, in whole milliseconds, so a fraction of `expiresAt`
  * rounds up. Replicas that first use a new table at the same time all succeed, though only one of
  * them creates it. A client in a transaction whose first query finds no table rejects with that
@@ -106,9 +107,8 @@ export function create(
         `do $$ begin perform pg_advisory_xact_lock(hashtext('${table}')); begin create table if not exists ${table} (key text primary key, value text not null, expires_at bigint); exception when duplicate_object or duplicate_table or unique_violation then null; end; begin create index if not exists ${index} on ${table} (expires_at) where expires_at is not null; exception when duplicate_object or duplicate_table or unique_violation then null; end; end $$`,
         [],
       )
-      .catch((error: unknown) => {
+      .finally(() => {
         created = undefined
-        throw error
       })
     return created
   }
