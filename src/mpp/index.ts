@@ -2132,9 +2132,9 @@ export declare namespace mpp {
      * each charge offer on another chain, and pays the first offer on the access key's chain. A 402
      * response without such an offer rejects before the access key signs. Without a fixed
      * `session`, it loads the instance's stored session first, and, outside a browser, reads the
-     * store again before the access key signs a charge. An instance without a session there reads
-     * the store again before it refuses, so it pays with another process's later sign-in. A
-     * browser's tabs, and the instances on a `local` store with `connect`, such as
+     * store again before the access key signs a charge. If the first load finds no usable session,
+     * the payer refuses without another load. Outside a browser, later calls check the store for
+     * another process's sign-in. A browser's tabs and instances on a `local` store with `connect`, such as
      * `Store.durableObject`, receive each sign-out and sign-in as a message, and read nothing. If
      * the session ends while the request waits for its 402 challenge, the access key
      * signs nothing, also if this instance signs the same user in again. If another instance signs

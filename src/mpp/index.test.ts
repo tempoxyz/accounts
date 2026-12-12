@@ -1102,6 +1102,38 @@ describe('mpp', () => {
     expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
   })
 
+  test('reads the session only at load and under the lock when the first payment finds an expired access key', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      getItem: (key) => {
+        if (key === name) reads.push(key)
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value, options) => memory.setItem(key, value, options),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: -60 }) },
+      version: 0,
+    })
+    const accounts = DefaultAccounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts
+      .fetch('http://127.0.0.1:9/content')
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(reads.length).toMatchInlineSnapshot(`2`)
+  })
+
   test('reads the stored session once before the first request of a session manager of a new instance', async () => {
     const memory = Store.memory()
     const reads: string[] = []
