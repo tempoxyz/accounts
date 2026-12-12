@@ -625,6 +625,86 @@ describe('fetch', () => {
 })
 
 describe('authorize', () => {
+  test('uses the chain selected during the session check and drops an account after another switch during authorization', async () => {
+    const chains: string[] = []
+    const url = await listen((request, response) => {
+      let body = ''
+      request.on('data', (part) => {
+        body += part
+      })
+      const answer = async () => {
+        response.setHeader('content-type', 'application/json')
+        if (request.url === '/v1/auth/session') {
+          await accounts.switchChain({ chainId: 4217 })
+          response.end(JSON.stringify({ user: { id: 'user' } }))
+          return
+        }
+        chains.push(
+          (JSON.parse(body) as { key_authorization: { chainId: string } })
+            .key_authorization.chainId,
+        )
+        await accounts.switchChain({ chainId: 42431 })
+        const claims = Base64.fromString(
+          JSON.stringify({
+            aud: 'client_test',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: url,
+            sub: 'user',
+          }),
+          { pad: false, url: true },
+        )
+        const owner = '0x1234567890123456789012345678901234567890'
+        response.end(
+          JSON.stringify({
+            tempo: [
+              {
+                address: owner,
+                config: {
+                  chainId: 4217,
+                  owners: [{ owner, type: 'privy', weight: 1 }],
+                  salt: `0x${'00'.repeat(32)}`,
+                  threshold: 1,
+                  version: '0x1',
+                },
+                realm: { id: 'default', name: 'Default' },
+              },
+            ],
+            tokens: {
+              access_token: 'access',
+              expires_in: 600,
+              id_token: `e30.${claims}.signature`,
+              refresh_token: 'refresh',
+            },
+            type: 'tokens',
+          }),
+        )
+      }
+      request.on('end', () => {
+        void answer().catch((error: Error) => response.destroy(error))
+      })
+    })
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      redirectUri: 'https://app.example.com/callback',
+      url,
+    })
+    const result = await Actions.authorize(accounts.config, {
+      accessKey: { expiry: '1d', limits: [{ limit: '1', token: 'ousd' }] },
+      check: true,
+      passkey: 'skip',
+    })
+    expect({ chains, listed: result && 'account' in result })
+      .toMatchInlineSnapshot(`
+      {
+        "chains": [
+          "0x1079",
+        ],
+        "listed": false,
+      }
+    `)
+  })
+
   test('validates and revokes at the original issuer when the instance changes during authorization', async () => {
     const requests: string[] = []
     const other = await listen((request, response) => {

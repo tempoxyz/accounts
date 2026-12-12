@@ -40,7 +40,7 @@ export async function redeem<
   options: redeem.Options<accessKey>,
 ): Promise<redeem.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>> {
   // Validation and cleanup belong to the configuration that sent the grant.
-  const auth = { ...instance }
+  const auth = Api.grantConfig(instance)
   const { accessKey, challenge, fields, message } = options
   authenticated(auth)
   const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined

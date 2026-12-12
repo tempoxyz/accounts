@@ -56,7 +56,7 @@ export async function authorize<
 > {
   // Keep the request, claim checks and any revocation on the same client and
   // issuer even when the app changes its configuration while awaiting the reply.
-  const auth = { ...instance }
+  const auth = Api.grantConfig(instance)
   const { accessKey } = options
   // Tempo ID refuses a headless authorization of a third-party app, whose page also has no CORS
   // grant for the browser's session, so the request could only fail.

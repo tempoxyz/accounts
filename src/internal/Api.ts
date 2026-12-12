@@ -1399,6 +1399,22 @@ export type TokenResponse = {
   refresh_token?: string | undefined
 }
 
+/**
+ * Pins the client and issuer through issuance, validation and revocation. Keep the
+ * instance's live chain getter, configured chain symbol and redaction hooks.
+ */
+export function grantConfig(instance: Accounts.Config): Accounts.Config {
+  return Object.defineProperties(
+    {},
+    {
+      ...Object.getOwnPropertyDescriptors(instance),
+      clientId: { enumerable: true, value: instance.clientId },
+      issuer: { enumerable: true, value: instance.issuer },
+      url: { enumerable: true, value: instance.url },
+    },
+  ) as Accounts.Config
+}
+
 /** Returns the public issuer origin, which can differ from the instance's transport URL. */
 export function issuer(auth: Pick<Accounts.Config, 'issuer' | 'url'>) {
   return new URL(auth.issuer ?? auth.url).origin
