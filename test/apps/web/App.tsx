@@ -475,6 +475,11 @@ function App(props: App.Props) {
     },
     'Complete the deposit': () => Promise.resolve(accounts.funding.complete()),
     Deposit: () => accounts.funding.open(deposit()),
+    // Only the hook may start an authorization, so a spec can count its requests.
+    'Mount a reader without a session call': () => {
+      setReaders((count) => count + 1)
+      return Promise.resolve(null)
+    },
     // A mount of `useSession` restores the session with `reauthorize`. The call after the mount does
     // the same, so the action ends after a restore.
     'Mount a session reader': async () => {

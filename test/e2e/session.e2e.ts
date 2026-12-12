@@ -769,6 +769,46 @@ test.describe('useSession', () => {
     })
   })
 
+  test('retries the session check on a mount after HTTP 408', async ({
+    capture,
+    errors,
+    page,
+  }) => {
+    const checks: string[] = []
+    await page.route(`${TempoId.url}/v1/auth/session`, (route) => {
+      checks.push(route.request().method())
+      const headers = {
+        'access-control-allow-credentials': 'true',
+        'access-control-allow-origin': Apps.web.url,
+      }
+      if (checks.length === 1) return route.fulfill({ headers, status: 408 })
+      return route.fulfill({ headers, json: { user: null } })
+    })
+    await page.clock.install()
+
+    await test.step('stays signed out after the timeout', async () => {
+      await page.goto(`${url}?preload=0`)
+
+      await expect(page.locator('#history')).toHaveText('pending signedOut')
+      expect(errors.splice(0)).toEqual([expect.stringContaining('408')])
+      await capture('signed out')
+    })
+
+    await test.step('checks once more only when a reader mounts', async () => {
+      await page.clock.runFor(30_001)
+      expect(checks).toEqual(['GET'])
+      await Playwright.run(page, {
+        name: 'Mount a reader without a session call',
+      })
+
+      await expect(page.locator('#history')).toHaveText(
+        'pending signedOut pending signedOut',
+      )
+      expect(checks).toEqual(['GET', 'GET'])
+      await capture('checked again')
+    })
+  })
+
   test('stays signed out at a page load after a sign-out of the app alone', async ({
     capture,
     code,

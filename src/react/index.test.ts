@@ -14,6 +14,7 @@ import {
 } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as Store from '../Store.js'
 import { machines } from './index.js'
 
@@ -197,6 +198,22 @@ describe('machines.restore', () => {
           refusal({ reason: 'upstream_unavailable', status: 503 }),
         ),
       ).toBe(true)
+    })
+
+    test('authorizes on a mount after the delay when the session check returns HTTP 408', async () => {
+      const [initial] = initialTransition(machines.restore)
+      const error = await Api.json(new Response(null, { status: 408 })).catch(
+        (error: unknown) => error,
+      )
+
+      const failed = step(
+        initial,
+        { type: 'component.mount' },
+        done({ declined: true, transient: machines.transient(error) }),
+      )
+      const next = step(failed, delay, { type: 'component.mount' })
+
+      expect(next.value).toMatchInlineSnapshot(`"authorizing"`)
     })
 
     test('declines a refusal that repeats at every attempt', () => {
