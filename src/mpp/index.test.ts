@@ -36,6 +36,7 @@ import * as Guest from '../actions/guest.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import * as Dpop from '../internal/Dpop.js'
+import * as Payer from '../internal/mpp/Payer.js'
 import * as Plugin from '../Plugin.js'
 import { backend } from '../plugins/backend.js'
 import { device } from '../plugins/device.js'
@@ -1508,6 +1509,24 @@ describe('mpp', () => {
       .catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
+  })
+
+  test('requires the original active Tempo Account and chain when a payment retries', () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const started = session({ expiry: 3600, owner })
+    const parked = [started.accessKey!]
+    const switched = Session.from({
+      ...session({ chainId: 4217, expiry: 3600 }),
+      accessKeys: parked,
+    })
+    const otherChain = session({ chainId: 4217, expiry: 3600, owner })
+    const otherAccount = session({ expiry: 3600 })
+    const renewed = session({ expiry: 3600, owner })
+
+    expect(Payer.active(switched, started)).toBe(false)
+    expect(Payer.active(otherChain, started)).toBe(false)
+    expect(Payer.active(otherAccount, started)).toBe(false)
+    expect(Payer.active(renewed, started)).toBe(true)
   })
 
   test('keeps a session manager paying with its access key once a chain switch moves the access key to `accessKeys`', async () => {
