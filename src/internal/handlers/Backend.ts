@@ -1286,13 +1286,15 @@ export function create(options: create.Options): create.ReturnType {
     // The cookies go either way. A failed revocation, store, or Durable Object call keeps a session
     // in the store until it expires, and the 503 reports it, also for the session of a sign-in that
     // a callback the sign-out overtook stored.
+    // A concurrent callback can leave the legacy pending cookie with the session's own ID.
+    const ids = new Set(entries.map((entry) => entry.id))
+    if (id) ids.add(id)
     const ended = await Promise.all(
-      [...(id ? [id] : []), ...entries.map((entry) => entry.id)].map(
-        (session) =>
-          backend.end({ id: session }).then(
-            () => true,
-            () => false,
-          ),
+      Array.from(ids, (session) =>
+        backend.end({ id: session }).then(
+          () => true,
+          () => false,
+        ),
       ),
     )
     if (ended.includes(false))

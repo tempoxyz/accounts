@@ -184,7 +184,7 @@ The browser sends the session cookie with each request, so guard each route that
 
 ### End the session
 
-The logout route revokes the refresh token, and deletes the session and its cookie. It returns 204, so the page reloads after it.
+The logout route revokes the refresh token and deletes the session and its cookie. It ends each pending sign-in too, once per distinct session ID. On success it returns 204, so the page reloads after it.
 
 :::code-group
 

@@ -72,6 +72,26 @@ async function run(
 // Each test bundles a Worker and starts workerd for it, several at once, which outlasts the default
 // timeout on a loaded machine.
 describe('Sessions.durableObject', { timeout: 30_000 }, () => {
+  test('POST /logout ends a session once when a pending cookie still names its ID', async () => {
+    const result = await run([
+      'const session = { accessToken: "access-token", expiresAt: Date.now() + 3600000, user: { email: "user@example.com", id: "user_1" } }',
+      'const { id } = await accounts.backend.save({ session })',
+      'const origin = "https://app.example.com"',
+      'const cookie = `__Host-tempo-id.sid=${id}; __Host-tempo-id.pending=${id}`',
+      'names.length = 0',
+      'const response = await accounts.handler.fetch(new Request(`${origin}/api/auth/logout`, { headers: { cookie, origin }, method: "POST" }))',
+      'return Response.json({ calls: names.length, signedIn: !!(await accounts.backend.get({ id })), status: response.status })',
+    ])
+
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "calls": 1,
+        "signedIn": false,
+        "status": 204,
+      }
+    `)
+  })
+
   test('behavior: redeems the callback of a sealed start in the object, which holds no stored sign-in', async () => {
     const result = await run([
       'const sealing = Accounts.create({',
