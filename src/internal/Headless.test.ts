@@ -175,6 +175,94 @@ describe('withLifetime', () => {
 })
 
 /** Returns an authorization whose access key the owner signed with \`options.expiry\`. */
+describe('complete', () => {
+  // The ceremony fails before any request, so the instance sends none.
+  const cases = [
+    {
+      expected: 'AbortError',
+      held: true,
+      name: 'throws an `AbortError` for a closed step of the passkey of the sign-in, without a session',
+      user: null,
+    },
+    {
+      expected: 'AbortError',
+      held: true,
+      name: "throws an `AbortError` for a closed step of the passkey of the sign-in, for the session's user",
+      user: 'user-1',
+    },
+    {
+      expected: 'webauthn_required true',
+      held: true,
+      name: "throws `webauthn_required` for a closed step of a sign-in of another user than the session's",
+      user: 'user-2',
+    },
+    {
+      expected: 'webauthn_required true',
+      held: true,
+      name: 'throws `webauthn_required` for a closed step without `user`',
+      user: undefined,
+    },
+    {
+      expected: 'webauthn_required true',
+      held: false,
+      name: "throws `webauthn_required` for a closed step of another passkey than the sign-in's",
+      user: null,
+    },
+  ] as const
+
+  for (const entry of cases)
+    test(entry.name, async () => {
+      const error: { name: string; reason?: string; signedIn?: boolean } =
+        await Headless.complete({} as never, {
+          accessKey: undefined,
+          authorize: {} as never,
+          body: {
+            result: {
+              authorization: {
+                next: {
+                  options: {
+                    publicKey: {
+                      allowCredentials: [
+                        { id: 'credential-1', type: 'public-key' },
+                      ],
+                      challenge: '0x00',
+                    },
+                  } as never,
+                  type: 'webAuthn',
+                },
+              },
+              type: 'authorization',
+            },
+            user: { id: 'user-1' },
+          },
+          credential: entry.held ? 'credential-1' : 'credential-2',
+          request: {
+            getFn: () =>
+              Promise.reject(
+                new DOMException(
+                  'The operation was not allowed.',
+                  'NotAllowedError',
+                ),
+              ),
+          },
+          sentAt: 0,
+          user: entry.user,
+        }).then(
+          () => {
+            throw new Error('Expected a refusal.')
+          },
+          (error: { name: string; reason?: string; signedIn?: boolean }) =>
+            error,
+        )
+
+      expect(
+        error.name === 'AbortError'
+          ? error.name
+          : [error.reason, error.signedIn].join(' '),
+      ).toBe(entry.expected)
+    })
+})
+
 function authorized(options: { expiry: number }): Authorization {
   const owner = Account.fromSecp256k1(ownerKey)
   const unsigned = KeyAuthorization.from({

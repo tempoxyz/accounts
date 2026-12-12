@@ -497,6 +497,7 @@ export function passkey(options: passkey.Options = {}) {
                   mediation: parameters.mediation,
                   organization: parameters.organization,
                   select: selecting,
+                  user: requested ?? null,
                 },
               ),
             )
@@ -554,6 +555,8 @@ export function passkey(options: passkey.Options = {}) {
                 const handle = await prepared.handle
                 const getFn = ceremony(change)
                 let call: 'account' | 'assertion' = 'assertion'
+                // A handle with `select: true` or `credentialId` outlives a change of the session's
+                // user, so the sign-in names the user of now.
                 const result = await handle
                   .signIn({
                     getFn: async (parameters) => {
@@ -568,6 +571,7 @@ export function passkey(options: passkey.Options = {}) {
                         if (running === current) running = undefined
                       }
                     },
+                    user: subject() ?? null,
                   })
                   .catch(change.fail)
                 return finish(change, result, resolved.account)
@@ -605,7 +609,8 @@ export function passkey(options: passkey.Options = {}) {
          *   - `invalid_origin`: The request came from an origin other than the redirect URI's.
          *   - `rejected`: Tempo ID refused the app or its request, or the user holds no Tempo
          *     Account.
-         *   - `webauthn_required`: Another passkey owns the Tempo Account. Authorize through
+         *   - `webauthn_required`: Another passkey owns the Tempo Account, or the prompt that
+         *     signs the access key failed while the session holds another user. Authorize through
          *     `redirect.signIn`.
          * @throws {Accounts.RequestError} When Tempo ID refuses the access key.
          *   - `invalid_chain`, `missing_key`, `missing_permissions`, `invalid_public_key`,
@@ -651,7 +656,9 @@ export function passkey(options: passkey.Options = {}) {
          *   `false` and the session does not change.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending, such as at a
-         *   second click. That prompt continues. The session does not change.
+         *   second click. That prompt continues. The session does not change. This also applies to
+         *   the prompt that signs the access key with the passkey of the sign-in, unless the
+         *   session holds another user.
          * @throws {Error} With the reason of `signal`, or an `AbortError` where the signal has no
          *   reason, when `signal` aborts before or during the passkey prompt. The session does
          *   not change.
@@ -748,6 +755,8 @@ export function passkey(options: passkey.Options = {}) {
           // An abort during the module load sends no options request.
           if (signal?.aborted) throw reason()
           const account = SignIn.withAccount(context, parameters)
+          // A closed step of the session's user keeps the session. Another user's ends it.
+          const current = context.session.get()
           const requestConfig = signal
             ? {
                 ...config,
@@ -777,6 +786,7 @@ export function passkey(options: passkey.Options = {}) {
             mediation: parameters.mediation,
             organization: parameters.organization,
             select: selecting,
+            user: current ? Session.subject(current) : null,
           }).catch((error: unknown) =>
             // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
             // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.

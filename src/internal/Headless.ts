@@ -108,7 +108,8 @@ export declare namespace authorize {
 /**
  * Returns the authorization that a sign-in returned in its own response. For a response whose
  * `result` holds none, such as a sign-in that creates the account's passkey first, it calls
- * {@link authorize}. Each refusal is marked `signedIn`.
+ * {@link authorize}. Each refusal is marked `signedIn`. A closed prompt of the passkey step for
+ * `options.credential` throws an `AbortError` instead, if `options.user` permits it.
  */
 export async function complete(
   auth: Config,
@@ -119,16 +120,43 @@ export async function complete(
     // The request's own `accessKey.account`, so an access key that the library generates keeps its
     // material.
     return await authorize(auth, { ...options.request, userId: body.user.id })
+  // A closed step of the session's user, or with no session, keeps the session, since Tempo ID
+  // issued no tokens and signed in no other user. Any other sign-in ends the session.
+  const closable =
+    options.credential !== undefined &&
+    (options.user === null || options.user === body.user.id)
+  // The `AbortError` of a closed step, which alone skips the `signedIn` refusal.
+  let aborted: unknown
   try {
     const pending = body.result.authorization
     // A passkey step's tokens come from its own request, which starts after the ceremony.
     const { sentAt, signed } = await (async () => {
       if (!('next' in pending))
         return { sentAt: options.sentAt, signed: pending }
+      const held =
+        closable &&
+        (pending.next.options.publicKey?.allowCredentials ?? []).some(
+          (entry) => entry.id === options.credential,
+        )
       const { response, sentAt } = await sign(auth, {
         getFn: options.request.getFn,
         json: options.authorize,
         step: pending,
+      }).catch((error: unknown) => {
+        // `webauthn_required` of `sign` is only its failed ceremony, before any request. The
+        // device holds the step's passkey, so a closed or pending prompt is the user's choice.
+        if (
+          !held ||
+          !(error instanceof RequestError) ||
+          error.reason !== 'webauthn_required'
+        )
+          throw error
+        try {
+          closed(error.cause)
+        } catch (thrown) {
+          if (thrown !== error.cause) aborted = thrown
+        }
+        throw aborted ?? error
       })
       return { sentAt, signed: await Api.json<Api.Headless>(response) }
     })()
@@ -158,6 +186,7 @@ export async function complete(
       upgradeAvailable: signed.upgrade_available === true,
     }
   } catch (error) {
+    if (aborted !== undefined && error === aborted) throw error
     return Api.signedIn(error)
   }
 }
@@ -176,6 +205,11 @@ export declare namespace complete {
       user: { id: string }
     }
     /**
+     * The ID of the passkey whose assertion verified the sign-in, which the device holds. Absent
+     * for a sign-in without a passkey, such as with an emailed code.
+     */
+    credential?: string | undefined
+    /**
      * The lifetime of the access key of `authorize`, from {@link prepare}. Absent, the session counts
      * it from the response.
      */
@@ -187,6 +221,12 @@ export declare namespace complete {
      * response counts from then.
      */
     sentAt: number
+    /**
+     * The user of the instance's session, or `null` for an instance without a session. A closed
+     * passkey step throws an `AbortError` only for this user, or for `null`. Absent, every closed
+     * step throws `webauthn_required` with `signedIn`.
+     */
+    user?: string | null | undefined
   }
 }
 

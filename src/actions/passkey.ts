@@ -153,6 +153,8 @@ export function prepare<
         assertion,
         getFn: signInOptions.getFn,
         prepared,
+        // The session's user can change between the handle's options and its sign-in.
+        user: 'user' in signInOptions ? signInOptions.user : options.user,
       }).catch((error: unknown) => {
         pending ??= ahead()
         throw error
@@ -220,6 +222,13 @@ export declare namespace prepare {
      * options request awaits it.
      */
     select?: boolean | Promise<boolean | undefined> | undefined
+    /**
+     * The ID of the user of the app's session, or `null` for an app without a session. If the user
+     * closes the prompt of the passkey step for the passkey that signed in, the call throws an
+     * `AbortError` for this user or `null`. For another user, or without `user`, it throws
+     * `webauthn_required` with `signedIn`, since the browser's Tempo ID session changed.
+     */
+    user?: string | null | undefined
   }
 
   /** The prepared sign-in's handle. */
@@ -238,8 +247,11 @@ export declare namespace prepare {
     ) => Promise<signIn.ReturnType<chainId, hasAccessKey>>
   }
 
-  /** The options of the handle's `signIn`. */
-  type SignInOptions = Pick<signIn.Options, 'getFn'>
+  /**
+   * The options of the handle's `signIn`. `user`, if present, replaces the handle's `user`, since
+   * the session's user can change after the handle prepared.
+   */
+  type SignInOptions = Pick<signIn.Options, 'getFn' | 'user'>
 }
 
 /**
@@ -703,7 +715,9 @@ export declare namespace register {
  * A page off the app's redirect URI origins throws `invalid_origin`, and one that the realms'
  * relying party does not cover throws `passkey_not_permitted`. A refusal after the passkey verified
  * has `signedIn: true`. An account that another passkey owns throws `webauthn_required`, so
- * authorize through `Actions.redirect.start`.
+ * authorize through `Actions.redirect.start`. If the user closes the prompt that signs the access
+ * key with the passkey of the sign-in, the call throws an `AbortError` if `user` names the
+ * verified user, or is `null`.
  *
  * A wallet.tempo passkey's account that waits for its upgrade signs the access key as the passkey's own
  * account, and `upgradeAvailable` is `true`. `Actions.account.upgrade` with the access key then upgrades
@@ -731,6 +745,7 @@ export async function signIn<
     assertion,
     getFn: options.getFn,
     prepared,
+    user: options.user,
   })) as signIn.ReturnType<ChainId<accessKey>, HasAccessKey<accessKey>>
 }
 
@@ -959,7 +974,7 @@ async function sign(prepared: Prepared, options: prepare.SignInOptions) {
 
 /** Sends the assertion, and returns the authorization, or the email step of a passkey without one. */
 async function verify(auth: Config, options: verify.Options) {
-  const { assertion, getFn, prepared } = options
+  const { assertion, getFn, prepared, user } = options
   // The access key's chain, else the instance's, selects the account's view.
   const chain = prepared.request.accessKey?.chainId ?? prepared.request.chainId
   // Tempo ID issues the tokens during the request, so their lifetime counts from its start.
@@ -991,10 +1006,13 @@ async function verify(auth: Config, options: verify.Options) {
     accessKey: prepared.accessKey,
     authorize: prepared.authorize,
     body,
+    // The device holds the passkey of the assertion, so a closed step of it is the user's choice.
+    credential: assertion.id,
     lifetime: prepared.lifetime,
     // A prepared sign-in takes its ceremony at `signIn`, so the passkey step runs the same one.
     request: getFn ? { ...prepared.request, getFn } : prepared.request,
     sentAt,
+    user,
   })
   // A response without the accounts, as from a server that predates them or where
   // `GET /v1/account` refuses them, leaves `account` out. Tempo ID lists the authorization's
@@ -1020,5 +1038,7 @@ declare namespace verify {
     getFn?: Authentication.sign.Options['getFn'] | undefined
     /** The options that the assertion signed. */
     prepared: Prepared
+    /** The user of the app's session at the sign-in, as `prepare.Options` describes it. */
+    user?: string | null | undefined
   }
 }
