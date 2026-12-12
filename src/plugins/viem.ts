@@ -922,13 +922,15 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
        * `machines.hold` describes, and at most {@link turnLimit}.
        */
       async function hold(name: string) {
-        // Two processes on one shared store, such as two runs of a CLI on `Store.file` or replicas
-        // on `Store.redis`, hold no actor in common. The node accepts both fills that carry the
-        // authorization before either lands, and drops the second transaction, whose send then
-        // waits until it times out. So the hold of an instance on a shared store also takes the
-        // store's lock of the registration, which ends with the hold.
+        // Two instances on one store, such as two runs of a CLI on `Store.file`, replicas on
+        // `Store.redis`, or the instances of a server's requests on one `Store.memory`, hold no
+        // actor in common. The node accepts both fills that carry the authorization before either
+        // lands, and drops the second transaction, whose send then waits until it times out. So the
+        // hold of an instance on a store with `lock` also takes the store's lock of the
+        // registration, which ends with the hold. The lock of a `local` store runs in memory, so it
+        // adds no round trip.
         const shared = store()
-        const locks = shared?.lock && !shared.local ? shared : undefined
+        const locks = shared?.lock ? shared : undefined
         const actor =
           filling.get(name) ??
           createActor(
@@ -956,9 +958,13 @@ export function viem(options: viem.Options | viem.Resolver = {}) {
         actor.send({ type: 'fill.start' })
         // Each result names its own hold, so a fill that outlives an expired hold ends no later one.
         const { holds } = actor.getSnapshot().context
-        // The hold waits for the store's lock until it holds it, and the wait of the store keeps the
-        // process alive. The store ends the lock of a stopped process, and its wait times out.
-        await waitFor(actor, (snapshot) => !snapshot.matches('locking'))
+        // The hold waits for the store's lock until it holds it. The lock of a `local` store waits in
+        // memory, and the hold's own timer keeps no process alive, so the timeout of the wait does.
+        // The store ends the lock of a stopped process, and its wait times out.
+        while (actor.getSnapshot().matches('locking'))
+          await waitFor(actor, (snapshot) => !snapshot.matches('locking'), {
+            timeout: turnLimit,
+          }).catch(() => undefined)
         return {
           hold: holds,
           settle: (type: 'fill.done' | 'fill.refused') =>

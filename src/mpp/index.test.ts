@@ -4761,6 +4761,102 @@ describe('mpp', () => {
     `)
   })
 
+  test('attaches the key authorization of an access key that the chain does not hold to one charge at a time across instances on one `Store.memory`', async () => {
+    // The instances of a server's requests share the store of its process.
+    const memory = Store.memory()
+    // The endpoint answers no credential until the other instance either fills its transaction or
+    // waits for the store's lock of the registration, so each instance signs before the first lands.
+    let fills = 0
+    let holds = 0
+    const { promise: ready, resolve: release } = Promise.withResolvers<void>()
+    const observe = () => {
+      if (fills >= 2 || holds >= 2) release()
+    }
+    const store = Store.from({
+      ...memory,
+      lock: (key, fn, options) => {
+        if (key.endsWith(':hold')) holds++
+        observe()
+        return memory.lock!(key, fn, options)
+      },
+    })
+    const node = fill()
+    const transport: Transport = (parameters) => {
+      const client = node(parameters)
+      return {
+        ...client,
+        request: (async (args: { method: string }) => {
+          if (args.method === 'eth_fillTransaction') {
+            fills++
+            observe()
+          }
+          return client.request(args as never)
+        }) as typeof client.request,
+      }
+    }
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    const payment = Mppx.create({
+      methods: [
+        tempo.charge({
+          chainId: 42431,
+          currency: '0x20c0000000000000000000000000000000000000',
+          getClient: () =>
+            createClient({
+              transport: http('http://127.0.0.1:9', { retryCount: 0 }),
+            }),
+          recipient: '0x00000000000000000000000000000000000000aa',
+          store: MppxStore.memory(),
+        }),
+      ],
+      realm: 'mpp.test',
+      secretKey: crypto.randomUUID(),
+    })
+    // The most credentials that attach the key authorization which the endpoint handles at once.
+    let carrying = 0
+    let most = 0
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = new Request(input, init)
+      const header = request.headers.get('authorization')
+      if (!header) {
+        const result = await payment.tempo.charge({ amount: '1' })(request)
+        if (result.status !== 402) throw new Error('Expected a challenge.')
+        return result.challenge
+      }
+      const signed = Credential.deserialize<{ signature: Hex.Hex }>(header)
+        .payload.signature as TxEnvelopeTempo.Serialized
+      const authorizes = !!TxEnvelopeTempo.deserialize(signed).keyAuthorization
+      if (authorizes) most = Math.max(most, ++carrying)
+      await ready
+      if (authorizes) carrying--
+      return new Response('paid')
+    }) as typeof globalThis.fetch
+    const instances = [
+      instance({ fetch, store, transport }),
+      instance({ fetch, store, transport }),
+    ]
+    await Promise.all(instances.map((accounts) => accounts.session.get()))
+
+    const statuses = await Promise.all(
+      instances.map(async (accounts) => {
+        const response = await accounts.fetch('http://mpp.test/paid')
+        return response.status
+      }),
+    )
+
+    expect({ most, statuses }).toMatchInlineSnapshot(`
+      {
+        "most": 1,
+        "statuses": [
+          200,
+          200,
+        ],
+      }
+    `)
+  })
+
   test('sends a charge once more without the key authorization once another transaction registered its access key', async () => {
     const result = await registration({ other: true })
 
