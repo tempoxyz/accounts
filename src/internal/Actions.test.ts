@@ -625,6 +625,66 @@ describe('fetch', () => {
 })
 
 describe('authorize', () => {
+  test('validates and revokes at the original issuer when the instance changes during authorization', async () => {
+    const requests: string[] = []
+    const other = await listen((request, response) => {
+      requests.push(`other ${request.url}`)
+      response.end('{}')
+    })
+    let valid = true
+    const original = await listen((request, response) => {
+      request.resume()
+      requests.push(`original ${request.url}`)
+      response.setHeader('content-type', 'application/json')
+      if (request.url === '/oauth2/revoke') {
+        response.end('{}')
+        return
+      }
+      auth.url = other
+      auth.clientId = 'other'
+      const claims = Base64.fromString(
+        JSON.stringify({
+          aud: 'client_test',
+          exp: Math.floor(Date.now() / 1000) + 600,
+          iss: valid ? original : other,
+          sub: 'user',
+        }),
+        { pad: false, url: true },
+      )
+      response.end(
+        JSON.stringify({
+          tokens: {
+            access_token: 'access',
+            expires_in: 600,
+            id_token: `e30.${claims}.signature`,
+            refresh_token: 'refresh',
+          },
+          type: 'tokens',
+        }),
+      )
+    })
+    const auth = Accounts.from({
+      clientId: 'client_test',
+      redirectUri: 'https://app.example.com/callback',
+      url: original,
+    })
+    const result = await Actions.authorize(auth, { check: false })
+    expect(result?.user.id).toMatchInlineSnapshot(`"user"`)
+    valid = false
+    auth.url = original
+    auth.clientId = 'client_test'
+    await expect(
+      Actions.authorize(auth, { check: false }),
+    ).rejects.toMatchObject({ code: 'server_error' })
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        "original /v1/authorize",
+        "original /v1/authorize",
+        "original /oauth2/revoke",
+      ]
+    `)
+  })
+
   test("returns no account for a keyless answer to `passkey: 'skip'` on an instance with account: false, and `account` as `undefined` for an empty list", async () => {
     const owner = '0x1234567890123456789012345678901234567890'
     const idToken = `e30.${Base64.fromString(

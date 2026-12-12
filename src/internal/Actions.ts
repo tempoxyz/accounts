@@ -46,7 +46,7 @@ export async function authorize<
   const accessKey extends WithAccount | undefined = undefined,
   const passkey extends authorize.Passkey | undefined = undefined,
 >(
-  auth: Config,
+  instance: Config,
   options: authorize.Options<accessKey, passkey> = {},
 ): Promise<
   authorize.ReturnType<
@@ -54,6 +54,9 @@ export async function authorize<
     passkey extends 'skip' ? boolean : HasAccessKey<accessKey>
   >
 > {
+  // Keep the request, claim checks and any revocation on the same client and
+  // issuer even when the app changes its configuration while awaiting the reply.
+  const auth = { ...instance }
   const { accessKey } = options
   // Tempo ID refuses a headless authorization of a third-party app, whose page also has no CORS
   // grant for the browser's session, so the request could only fail.
