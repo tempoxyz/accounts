@@ -693,6 +693,25 @@ describe('relay guard', () => {
     },
   )
 
+  test('accepts multiple spaces after the DPoP scheme', async () => {
+    const [keys, dpop] = await Promise.all([issuer(), Dpop.create()])
+    const accounts = instance(keys, {
+      authorize: () => new Response(null, { status: 204 }),
+    })
+    const token = await keys.sign({ jkt: Dpop.thumbprint(dpop) })
+    const proof = await Dpop.proof(dpop, {
+      accessToken: token,
+      method: 'POST',
+      url: 'https://app.example/api/relay',
+    })
+    const input = request({ dpop: proof })
+    input.headers.set('authorization', `DPoP  ${token}`)
+
+    const response = await accounts.relay.fetch(input)
+
+    expect(response.status).toMatchInlineSnapshot(`204`)
+  })
+
   test('verifies a DPoP proof of the public URL with `url`, behind a proxy that terminates TLS', async () => {
     const keys = await issuer()
     const dpop = await Dpop.create()

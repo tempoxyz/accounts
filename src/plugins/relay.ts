@@ -68,6 +68,8 @@ import { settings, viem } from './viem.js'
  * this in the Tempo API mode, and the `examples/sponsored-self-hosted` example in the Viem relay
  * mode.
  *
+ * In `Authorization`, one or more spaces separate `Bearer` or `DPoP` from the access token.
+ *
  * Each signed-in user of the app can spend the fee payer's balance, within the limits of
  * `authorize`, the API key, or the relay's plugins. With `verify: false`, the route checks no
  * caller, so the app guards it itself.
