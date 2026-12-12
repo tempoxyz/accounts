@@ -779,7 +779,8 @@ export function redirect(options: redirect.Options = {}) {
         const RedirectActions = await (actions ?? load())
         const { pending, url } = await RedirectActions.createUrl(config, {
           ...request(),
-          loginHint,
+          // A preset can delay the removal of the stored email until after the read.
+          loginHint: ending ? parameters.loginHint : loginHint,
           ...(signedOut ? { prompt: 'login' as const } : {}),
         })
         const callback = await open(url, {
@@ -1231,7 +1232,8 @@ export declare namespace redirect {
       /**
        * The address that Tempo ID's sign-in page fills in its email field, as OpenID Connect's
        * `login_hint`, such as the email of a session whose refresh Tempo ID refused. The field stays
-       * editable. Defaults to the saved session's email.
+       * editable. Defaults to the saved session's email. With `open`, a sign-in that starts during a
+       * sign-out uses only an explicit `loginHint`.
        */
       loginHint?: string | undefined
       /**

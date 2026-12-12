@@ -238,7 +238,9 @@ export const accounts = Accounts.create({
 
 :::
 
-The next sign-in always shows Tempo ID's sign-in page, so another user can sign in. Offline, <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink> rejects, but the session stays empty, and the next <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink> revokes the refresh token that the secure store keeps.
+The next sign-in always shows Tempo ID's sign-in page, so another user can sign in. If sign-in starts during sign-out, the app sends no saved email address.
+
+Offline, <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink> rejects, but the session stays empty, and the next <SourceLink name="signOut" path="src/Accounts.ts">`signOut`</SourceLink> revokes the refresh token that the secure store keeps.
 
 ::::
 
