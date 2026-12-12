@@ -429,6 +429,66 @@ describe('device', () => {
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
 
+  test('signIn sends no poll if the code expires during onCode', async () => {
+    const paths: string[] = []
+    const server = Http.createServer((request, response) => {
+      request.resume()
+      paths.push(request.url!)
+      response.setHeader('content-type', 'application/json')
+      if (request.url !== '/device/code') {
+        response.statusCode = 400
+        response.end(JSON.stringify({ error: 'expired_token' }))
+        return
+      }
+      response.end(
+        JSON.stringify({
+          device_code: 'code',
+          expires_in: 2,
+          interval: 1,
+          user_code: 'BCDF-GHJK',
+          verification_uri: 'https://id.test/device',
+          verification_uri_complete:
+            'https://id.test/device?user_code=BCDF-GHJK',
+        }),
+      )
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as Net.AddressInfo
+    const accounts = Accounts.create({
+      accessKey: false,
+      clientId: 'cli:acme-example',
+      plugins: [
+        device({
+          async onCode(code) {
+            const expiry = Date.now() + code.expiresIn * 1000
+            await expect
+              .poll(() => Date.now() >= expiry, { timeout: 4_000 })
+              .toBe(true)
+          },
+        }),
+      ],
+      store: Store.memory(),
+      url: `http://127.0.0.1:${port}`,
+    })
+
+    try {
+      const error = await accounts.device
+        .signIn()
+        .catch((error: unknown) => error)
+
+      expect((error as Accounts.RequestError).code).toMatchInlineSnapshot(
+        `"expired_token"`,
+      )
+      expect(paths).toMatchInlineSnapshot(`
+        [
+          "/device/code",
+        ]
+      `)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+  }, 10_000)
+
   test('signIn throws expired_token once the code expires, while a poll receives no response', async () => {
     // The server answers the code request with a code that expires in 2 seconds, and holds each poll
     // open without a response, as a stalled network does.

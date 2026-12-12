@@ -375,9 +375,11 @@ export function device(options: device.Options = {}) {
          *
          * If a poll fails with a network error, a rate limit, or a server error, the wait doubles
          * until a poll is answered, and the poll continues until the code expires. The code expires
-         * after 10 minutes. If the instance signs out first, the sign-in sends no further poll. A
-         * poll in flight finishes, and the sign-out revokes the tokens of an approval that it
-         * carries. If `signal` aborts, such as at a timeout or a Ctrl+C, the sign-in sends no
+         * after 10 minutes, including the time in `onCode`.
+         *
+         * If the instance signs out first, the sign-in sends no further poll. A poll in flight
+         * finishes, and the sign-out revokes the tokens of an approval that it carries.
+         * If `signal` aborts, such as at a timeout or a Ctrl+C, the sign-in sends no
          * further poll, changes no session, and rejects with the signal's reason. A poll in flight
          * finishes, and an approval that it carries signs in.
          *
