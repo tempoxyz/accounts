@@ -1443,6 +1443,26 @@ describe('tempoId', () => {
     expect(getConnection(config).connector?.id).toMatchInlineSnapshot(`"mock"`)
   })
 
+  test('emits one disconnect when two calls end the restored connection', async () => {
+    const tab = tabs()
+    const first = tab()
+    await connect(first, { connector: first.connectors[0]!, signIn })
+    const config = tab()
+    await reconnect(config)
+    const connector = config.connectors[0]!
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    await Promise.all([disconnect(config), disconnect(config)])
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
   test("disconnects at `reconnect` once another process's sign-out empties the shared `Store.file`", async () => {
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'

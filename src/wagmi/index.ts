@@ -192,7 +192,8 @@ export class StoreRequiredError extends Error {
  * name this connector over a wallet that this tab connected after the end.
  *
  * `disconnect` signs the user out with `accounts.signOut`. A sign-out through the instance itself
- * disconnects wagmi too. If the sign-out rejects, such as for a revocation with status 0, 429, or
+ * disconnects wagmi too. Overlapping calls that end one connection emit one connector
+ * `disconnect` event. If the sign-out rejects, such as for a revocation with status 0, 429, or
  * 5xx, the session still ends, and the provider emits `disconnect`. wagmi stays connected, so its
  * next `disconnect` revokes the refresh token. If that revocation receives no answer either, the
  * `disconnect` rejects too, and wagmi stays connected. A sign-out or a sign-in through the
@@ -2243,7 +2244,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         // A sign-in that commits during the sign-out holds a new session, which stays connected.
         if (context!.session.get()) {
           if (stale) disconnects.send({ type: 'connection.start' })
-        } else endConnection()
+        } else if (!machines.signingOut(disconnects.getSnapshot()))
+          endConnection()
       },
       getAccounts,
       getChainId,

@@ -212,7 +212,7 @@ export function App() {
 
 ### Disconnect
 
-`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>.
+`disconnect.mutate` signs the user out of the app with <SourceLink name="signOut" path="src/Accounts.ts">`accounts.signOut`</SourceLink>. If two calls overlap, the connector emits one `disconnect` event for the connection.
 
 ```tsx [Disconnect.tsx]
 import { useDisconnect } from 'wagmi'
