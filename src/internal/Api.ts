@@ -423,12 +423,14 @@ export async function tokenHeaders(
 /**
  * Returns the nonce that the response requires in the next DPoP proof: the `DPoP-Nonce` header of
  * a status 401 with a `WWW-Authenticate` challenge that names `use_dpop_nonce` (RFC 9449 §9).
+ * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2).
  * Returns `undefined` for any other response.
  */
 export function dpopNonce(response: Response) {
   if (response.status !== 401) return undefined
   const challenge = response.headers.get('www-authenticate') ?? ''
-  if (!/\berror="?use_dpop_nonce"?/i.test(challenge)) return undefined
+  if (!/\berror[ \t]*=[ \t]*"?use_dpop_nonce"?/i.test(challenge))
+    return undefined
   return response.headers.get('dpop-nonce') || undefined
 }
 
@@ -990,7 +992,8 @@ export function expired(token: string) {
 
 /**
  * Returns whether the response refuses its request's access token: status 401, with a
- * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1). Without a readable
+ * `WWW-Authenticate` challenge that names `invalid_token` (RFC 6750 §3.1).
+ * Permits spaces and tabs around the challenge separator (RFC 9110 §11.2). Without a readable
  * challenge that holds an `error`, a JSON body whose `error` is `invalid_token` refuses it too,
  * such as `Response.json({ error: 'invalid_token' }, { status: 401 })`, and so does a JSON-RPC
  * error whose `data.reason` is `invalid_token`, as the relay route answers. The read takes a clone, so
@@ -1003,8 +1006,8 @@ export async function refusesToken(response: Response) {
   // the body. A challenge without `error`, such as `Bearer resource_metadata="…"`, leaves the
   // decision to the body.
   const challenge = response.headers.get('www-authenticate') ?? ''
-  if (/\berror=/i.test(challenge))
-    return /\berror="?invalid_token"?/i.test(challenge)
+  if (/\berror[ \t]*=/i.test(challenge))
+    return /\berror[ \t]*=[ \t]*"?invalid_token"?/i.test(challenge)
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
   const body = await readBody(response)

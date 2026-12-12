@@ -101,3 +101,7 @@ pnpm waterfall:report --base base.json --json head.json   # each action's change
 - A fetch through a `Request` with a body records no body values.
 - A server that runs in the test's process, such as an MPP endpoint's `fetch`, runs inside the action's async context, so its calls record on the action's trace.
 - A dependency through a decision, such as a read whose result selects the next request's fields, links no value, so its pair lists as one without a dependency.
+
+## Recovery comparisons
+
+Compare each recovered flow with a successful equivalent on the base commit. Record early refusals separately, because a failed flow can make fewer calls than a successful recovery.
