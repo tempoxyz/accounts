@@ -37,7 +37,7 @@ export type Limit = {
   limit: bigint | `${number}`
   /**
    * The period after which the limit resets: a {@link Duration}, such as `'1d'`, or whole seconds.
-   * Absent for a one-time total. A sign-in with a fractional or negative number, or with a period
+   * Absent for a one-time total. A sign-in with a negative duration, fractional or negative seconds, or a period
    * above `Number.MAX_SAFE_INTEGER` seconds, throws `Accounts.RequestError` with
    * [`invalid_period`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_period)
    * and status 0, before the request that carries the access key.

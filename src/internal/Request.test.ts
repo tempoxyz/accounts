@@ -577,7 +577,7 @@ describe('authorizeUrl', () => {
       ]
     `)
   })
-  test('throws invalid_expiry for an expiry of fractional seconds, and invalid_period for a fractional, negative, or NaN period, and builds no request', async () => {
+  test('throws invalid_expiry for an expiry of fractional seconds, and invalid_period for a fractional period, negative seconds, a negative duration, or NaN, and builds no request', async () => {
     const auth = Accounts.from({ chain: 42431, clientId: 'client_1' })
     const expiry = Math.floor(Date.now() / 1000) + 3600.5
 
@@ -586,6 +586,10 @@ describe('authorizeUrl', () => {
         { expiry, limits: [{ limit: '10', token: 'ousd' }] },
         { expiry: '1d', limits: [{ limit: '10', period: 1.5, token: 'ousd' }] },
         { expiry: '1d', limits: [{ limit: '10', period: -60, token: 'ousd' }] },
+        {
+          expiry: '1d',
+          limits: [{ limit: '10', period: '-1m', token: 'ousd' }],
+        },
         { expiry: '1d', limits: [{ limit: '10', period: NaN, token: 'ousd' }] },
       ].map((accessKey) =>
         Request.authorizeUrl(auth, {
@@ -608,6 +612,12 @@ describe('authorizeUrl', () => {
           "field": "accessKey.expiry",
           "name": "Accounts.RequestError",
           "reason": "invalid_expiry",
+          "status": 0,
+        },
+        {
+          "field": "accessKey.limits.0.period",
+          "name": "Accounts.RequestError",
+          "reason": "invalid_period",
           "status": 0,
         },
         {
