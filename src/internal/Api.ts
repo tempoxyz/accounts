@@ -1437,7 +1437,8 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
           'Invalid ID token: the response holds no ID token whose claims parse. Sign in again.',
         status: 200,
       })
-    const payload = tokens.idToken?.split('.')[1] ?? ''
+    if (typeof tokens.idToken !== 'string') throw refusal()
+    const payload = tokens.idToken.split('.')[1] ?? ''
     if (!segment.test(payload)) throw refusal()
     const parsed = (() => {
       try {
