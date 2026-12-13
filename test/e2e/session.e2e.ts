@@ -85,6 +85,20 @@ function grants(target: BrowserContext | Page) {
 }
 
 test.describe('session', () => {
+  test('reports a rejection without a reason to the error boundary', async ({
+    capture,
+    page,
+  }) => {
+    await test.step('shows the failure of the authorization at the first mount', async () => {
+      await page.goto(`${url}?preload=0&reauthorize=reject`)
+
+      await expect(page.locator('#failure')).toHaveText(
+        '{"message":"undefined","name":null}',
+      )
+      await capture('restore failed')
+    })
+  })
+
   test('restores the session at a page load with no request for tokens', async ({
     capture,
     code,

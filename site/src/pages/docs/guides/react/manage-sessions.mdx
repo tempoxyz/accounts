@@ -53,7 +53,7 @@ export const accounts = Accounts.create({
 
 ### Read the session
 
-The hook's first render restores the saved session.
+The hook's first render restores the saved session. If an app's restore rejects, the nearest React error boundary receives the rejection, even without a reason.
 
 :::code-group
 

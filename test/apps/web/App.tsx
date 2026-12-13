@@ -27,6 +27,7 @@
  * | `message`          | The message that each "Sign a message" control signs                            |
  * | `reauthorize=0`    | `useSession` authorizes no Tempo ID session of the browser at a mount           |
  * | `reauthorize=1`    | `useSession` authorizes the Tempo ID session at a mount, also on a local store  |
+ * | `reauthorize=reject` | The app rejects the authorization without a reason                              |
  * | `resource`         | The registered resource that the tokens of the "Sign in" control are for        |
  * | `retry=0`          | The Viem client shows no screen for a refused transaction, and rejects the call |
  * | `scope`            | The scopes beyond the instance's that the tokens of "Sign in" hold              |
@@ -280,12 +281,15 @@ export declare namespace permissions {
 
 /** Returns the plugins that each page adds after its sign-in plugin: `react` and `viem`. */
 export function plugins() {
+  const reauthorize = query.get('reauthorize')
+  const reauthorizeOnMount = (() => {
+    if (reauthorize === null) return undefined
+    if (reauthorize === 'reject') return () => Promise.reject()
+    return reauthorize !== '0'
+  })()
+
   return [
-    react(
-      query.has('reauthorize')
-        ? { reauthorizeOnMount: query.get('reauthorize') !== '0' }
-        : {},
-    ),
+    react({ reauthorizeOnMount }),
     viem({
       chain: tempoLocalnet,
       ...(query.get('retry') === '0' ? { retry: false } : {}),
