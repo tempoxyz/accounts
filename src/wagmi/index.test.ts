@@ -1392,6 +1392,36 @@ describe('tempoId', () => {
     `)
   })
 
+  test('emits no second disconnect when the instance already signed out', async () => {
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          store: await sessionStore(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    await reconnect(config)
+    const connector = config.connectors[0]!
+    const instance = await connector.getInstance()
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    await instance.signOut()
+    const status = getConnection(config).status
+    await connector.disconnect()
+
+    expect(status).toMatchInlineSnapshot(`"disconnected"`)
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+  })
+
   test("connects a tab whose Tempo ID connection another tab's sign-out ended again at that tab's next sign-in", async () => {
     const create = tabs()
     const tab = create()
