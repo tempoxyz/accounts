@@ -1329,7 +1329,13 @@ describe('redirect', () => {
       setItemAsync: (key: string, value: string) =>
         Promise.resolve(void values.set(key, value)),
     }
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     const create = () =>
@@ -1385,7 +1391,13 @@ describe('redirect', () => {
   })
 
   test("sends no prompt=login from an instance whose sign-out another instance's sign-in on the same `Store.memory` already answered", async () => {
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'https://app.example.com',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     // Two instances of one page share the store, such as two of its components.
@@ -1539,7 +1551,13 @@ describe('redirect', () => {
       removeItem: (item) => memory.removeItem(item),
       setItem: (item, value) => memory.setItem(item, value),
     })
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     // Instances of one app share the store, such as those of two tabs.
@@ -1617,7 +1635,13 @@ describe('redirect', () => {
       removeItem: (key) => memory.removeItem(key),
       setItem: (key, value) => memory.setItem(key, value),
     })
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     const create = () =>
@@ -2238,7 +2262,7 @@ describe('redirect', () => {
           "  if (request.url === '/oauth2/revoke') revoked?.()",
           "  response.writeHead(200, { connection: 'close', 'content-type': 'application/json' })",
           "  if (request.url !== '/oauth2/token') return response.end('{}')",
-          "  const claims = Base64.fromString(JSON.stringify({ email: 'user@example.com', sub: 'user_1' }), { pad: false, url: true })",
+          "  const claims = Base64.fromString(JSON.stringify({ aud: 'example-web', email: 'user@example.com', exp: Math.floor(Date.now()/1000) + 600, iss: url, sub: 'user_1' }), { pad: false, url: true })",
           '  response.end(JSON.stringify({',
           "    access_token: 'access-token',",
           '    expires_in: 3600,',
