@@ -364,17 +364,62 @@ export function create(
   }
 
   /**
+   * Replaces or deletes a matching session. With `update`, the check and the write form one step.
+   * A replacement by another instance returns as it is, without a write that could change its expiry.
+   */
+  async function replace(
+    id: string,
+    options: {
+      matches: (current: Stored | undefined) => boolean
+      next?: Stored | undefined
+    },
+  ) {
+    const { matches, next } = options
+    const update = store.update?.bind(store)
+    if (update) {
+      const replaced = Symbol('replaced')
+      // A custom store's `update` can run `fn` and throw before it returns a promise, so the
+      // call runs in one, and the `catch` below also receives that throw.
+      return await Promise.resolve()
+        .then(() =>
+          update(sessionKey(id), (value) => {
+            const parsed = parse(id, value)
+            // A session of another owner reads as absent, as `read` reads it.
+            const current = parsed && owns(owner, parsed) ? parsed : undefined
+            if (!matches(current)) throw { current, tag: replaced }
+            return {
+              ...(next ? lifetime(next) : {}),
+              result: next,
+              value: next,
+            }
+          }),
+        )
+        .catch((error: unknown) => {
+          if ((error as { tag?: unknown } | null)?.tag !== replaced) throw error
+          return (error as { current: Stored | undefined }).current
+        })
+    }
+    const current = await read(id)
+    if (!matches(current)) return current
+    if (next) await store.setItem(sessionKey(id), next, lifetime(next))
+    else await store.removeItem(sessionKey(id))
+    return next
+  }
+
+  /**
    * Ends the session `id` that a read found ended and unable to refresh, without the refresh lock.
    * It reads the session again first, so a session that a save or a callback wrote after that read
    * stays, and one of them that can refresh refreshes under the lock.
    */
   async function expire(id: string) {
-    const stored = await read(id)
-    if (!stored) return stored
-    if (renewable(stored)) return usable(stored) ? stored : exclusive(id)
-    if (serves(stored)) return stored
-    await store.removeItem(sessionKey(id))
-    return undefined
+    const stored = await replace(id, {
+      matches: (current) => {
+        if (!current || renewable(current)) return false
+        return !serves(current)
+      },
+    })
+    if (!stored || usable(stored)) return stored
+    return exclusive(id)
   }
 
   /**
@@ -425,37 +470,10 @@ export function create(
      * are one step, so an `end` of another process between them keeps the session ended.
      */
     async function settle(next: Stored | undefined) {
-      const update = store.update?.bind(store)
-      if (update) {
-        const replaced = Symbol('replaced')
-        // A custom store's `update` can run `fn` and throw before it returns a promise, so the
-        // call runs in one, and the `catch` below also receives that throw.
-        return await Promise.resolve()
-          .then(() =>
-            update(sessionKey(id), (value) => {
-              const parsed = parse(id, value)
-              // A session of another owner reads as absent, as `read` reads it.
-              const current = parsed && owns(owner, parsed) ? parsed : undefined
-              if (refreshTokenOf(current) !== refreshToken)
-                throw { current, tag: replaced }
-              return {
-                ...(next ? lifetime(next) : {}),
-                result: next,
-                value: next,
-              }
-            }),
-          )
-          .catch((error: unknown) => {
-            if ((error as { tag?: unknown } | null)?.tag !== replaced)
-              throw error
-            return (error as { current: Stored | undefined }).current
-          })
-      }
-      const current = await read(id)
-      if (refreshTokenOf(current) !== refreshToken) return current
-      if (next) await store.setItem(sessionKey(id), next, lifetime(next))
-      else await store.removeItem(sessionKey(id))
-      return next
+      return replace(id, {
+        matches: (current) => refreshTokenOf(current) === refreshToken,
+        next,
+      })
     }
 
     // Tokens that another DPoP key binds, such as a key that the backend created at an earlier start,

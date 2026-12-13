@@ -42,6 +42,8 @@ A call of an action outside any trace opens a trace. A call inside another actio
 
 Each call holds its start, duration, and position in the trace's sequence of opens and settles. A call that settles after its action did is a background call, such as a refresh beside a request. A call with the same label and arguments as an earlier call of the trace names that call in `same`. The arguments and results stay in the test process. A trace holds only labels, positions, and indexes.
 
+For example, `backend.get` reads a session without a refresh token. If it has expired, `update` on `Store.memory()` checks and deletes it in one call. A separate read and deletion could remove a new sign-in under the same ID.
+
 ## Dependencies
 
 The recorder derives each call's `dependsOn` from the values that the calls pass on:

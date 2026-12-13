@@ -25,6 +25,24 @@ import { backend } from './backend.js'
 const redirectUri = 'https://app.example.com/callback'
 
 describe('backend', () => {
+  test('keeps the session another instance saves while a read expires the old session', async () => {
+    const store = Store.memory()
+    const a = instance({ store })
+    const b = instance({ store })
+    const { id } = await a.backend.save({
+      session: session({ expiresAt: Date.now(), expiry: 3600 }),
+    })
+
+    await Promise.all([
+      a.backend.get({ id }),
+      b.backend.save({ id, session: session({ expiry: 3600 }) }),
+    ])
+
+    expect((await a.backend.get({ id }))?.method).toMatchInlineSnapshot(
+      '"tempo-id"',
+    )
+  })
+
   test('returns undefined for a session whose access key expired, and deletes it', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
