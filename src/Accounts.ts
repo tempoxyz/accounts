@@ -594,6 +594,11 @@ export type Config = {
    */
   guest?: boolean | undefined
   /**
+   * The public issuer of Tempo ID when `url` reaches it at a different address.
+   * Sign-in and the token verifiers expect this origin in `iss`. Defaults to the origin of `url`.
+   */
+  issuer?: string | undefined
+  /**
    * The platform capabilities of the key set that the verifiers of Tempo ID's tokens fetch, such as
    * `AccessToken.create`: a cache that instances share, and a function that keeps background work
    * running. A verifier with `cache` starts from its copy, such as in a new Worker isolate, and
@@ -2107,7 +2112,8 @@ export function create<
     merged.clientId = `${resource.origin}${base}/client.json`
     // Tempo ID accepts only its issuer as the audience, so an instance that reaches it at another
     // address signs for `connections.issuer`.
-    const issuer = connectionsOptions.issuer
+    const issuer = connectionsOptions.issuer ?? merged.issuer
+    if (issuer) merged.issuer = issuer
     merged.clientAssertion = async (context) =>
       (await import('./internal/ClientAssertion.js')).sign({
         ...context,
@@ -2752,8 +2758,7 @@ export function create<
         basePath: handlerOptions.basePath,
         metadata: metadata && {
           ...metadata,
-          authorizationServer:
-            connectionsOptions?.issuer ?? new URL(config.url).origin,
+          authorizationServer: Api.issuer(config),
           chainId: config.chainId,
           clientId: config.clientId,
           resource: connectionsOptions.resource,

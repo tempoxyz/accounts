@@ -533,11 +533,19 @@ describe('email', () => {
     // Tempo ID refuses the chain of the account's view as unlisted, and signs in without it.
     const verifies: string[] = []
     const claims = { email: 'user@example.com', sub: 'user_1' }
-    const idToken = [
-      'e30',
-      Buffer.from(JSON.stringify(claims)).toString('base64url'),
-      'c2ln',
-    ].join('.')
+    const idToken = () =>
+      [
+        'e30',
+        Buffer.from(
+          JSON.stringify({
+            ...claims,
+            aud: 'tempo-example-web',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: `http://127.0.0.1:${port}`,
+          }),
+        ).toString('base64url'),
+        'c2ln',
+      ].join('.')
     const server = Http.createServer((request, response) => {
       let body = ''
       request.on('data', (chunk) => (body += chunk))
@@ -563,7 +571,7 @@ describe('email', () => {
                 tokens: {
                   access_token: crypto.randomUUID(),
                   expires_in: 3600,
-                  id_token: idToken,
+                  id_token: idToken(),
                   refresh_token: crypto.randomUUID(),
                 },
                 type: 'tokens',

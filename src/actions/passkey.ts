@@ -17,6 +17,7 @@ import type { Authorization } from '../internal/Authorization.js'
 import type * as AccessKey from '../internal/AccessKey.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
+import * as Callback from '../internal/Callback.js'
 import * as Headless from '../internal/Headless.js'
 import * as RegistrationOptions from '../internal/Registration.js'
 import { request } from '../internal/Request.js'
@@ -466,6 +467,8 @@ export async function register<
         signed,
         {
           ...headless.accessKey!,
+          clientId: auth.clientId,
+          issuer: Api.issuer(auth),
           sentAt,
         },
       )
@@ -540,23 +543,30 @@ async function challenge(auth: Config, options: challenge.Options) {
     })
     const body = await Api.json<Api.Headless>(response)
     const tokens = Api.headlessTokens(body.tokens)
-    // The registration's tokens hold the session, so this grant's refresh token goes.
-    if (tokens.refreshToken)
-      await Api.revoke(auth, { refreshToken: tokens.refreshToken }).catch(
-        () => undefined,
+    // Check the ID token on receipt, before the revocation can outlast it.
+    try {
+      const signed = Api.challengeSignature(body, { challenged: true })
+      if (
+        Api.user(tokens, {
+          clientId: auth.clientId,
+          issuer: Api.issuer(auth),
+        }).id !== options.userId ||
+        !Address.isEqual(signed.address!, options.account)
       )
-    const signed = Api.challengeSignature(body, { challenged: true })
-    if (
-      Api.user(tokens).id !== options.userId ||
-      !Address.isEqual(signed.address!, options.account)
-    )
-      throw new RequestError({
-        code: 'server_error',
-        message:
-          "Account mismatch: Tempo ID signed the challenge as another account or user than the new passkey's. The passkey is registered, so sign in with it and the challenge.",
-        status: 200,
-      })
-    return signed
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            "Account mismatch: Tempo ID signed the challenge as another account or user than the new passkey's. The passkey is registered, so sign in with it and the challenge.",
+          status: 200,
+        })
+      return signed
+    } finally {
+      // The registration's tokens hold the session, so this grant's refresh token goes.
+      if (tokens.refreshToken)
+        await Api.revoke(auth, { refreshToken: tokens.refreshToken }).catch(
+          () => undefined,
+        )
+    }
   } catch (error) {
     return {
       challengeError:
@@ -783,6 +793,161 @@ export declare namespace signIn {
 }
 
 /**
+ * Signs in an existing user from an attested iOS app. The app supplies the platform
+ * ceremony and proves its installation on each request. No cookie, access key, signing
+ * challenge or browser fallback participates. An unlinked passkey returns the email step.
+ *
+ * @throws {RequestError} When the issuer refuses native sign-in:
+ *   - `invalid_client_attestation`: The installation proof or App Attest assertion failed.
+ *   - `invalid_origin`, `cross_site_request`, or `rejected`: The issuer refused the app,
+ *     its origin, or its request.
+ *   - `passkey_not_permitted`, `webauthn_rejected`, or `authorization_expired`: The relying
+ *     party, passkey, or challenge did not pass verification.
+ *   - `invalid_chain`, `invalid_scope`, or `invalid_dpop_proof`: The issuer refused the
+ *     chain, scope, or token binding.
+ * @throws {RequestError} With `body_too_large`, `invalid_field`, or `malformed_body` for
+ *   an invalid request, or `rate_limited`, `upstream_unavailable`, or `unexpected` when a
+ *   retry may succeed.
+ * @throws {RequestError} With code `server_error` and status 0 for no response or
+ *   status 200 for invalid options or a response outside the native flow.
+ * @throws {Error} If the app omits the native transport, ceremony, redirect URI or proof.
+ * @example
+ * ```ts
+ * import { Actions } from 'accounts/internal'
+ * import { accounts, attest, getFn } from './ios.js'
+ *
+ * const result = await Actions.passkey.signInNative(accounts.config, { attest, getFn })
+ * ```
+ */
+export async function signInNative(
+  auth: Config,
+  options: signInNative.Options,
+): Promise<signIn.ReturnType> {
+  if (
+    !auth.redirectUri ||
+    !Callback.native(auth.redirectUri) ||
+    !auth.fetch ||
+    new URL(auth.url).protocol !== 'https:'
+  )
+    throw new Error(
+      'Native sign-in requires a custom redirect URI, an HTTPS issuer and a transport that refuses redirects.',
+    )
+  const { attest, getFn } = options
+  if (typeof getFn !== 'function')
+    throw new Error('Supply the native passkey ceremony.')
+
+  async function headers() {
+    const { attestation, proof } = await attest()
+    if (!attestation || !proof)
+      throw new Error('Supply the client attestation and a fresh proof.')
+    return {
+      'OAuth-Client-Attestation': attestation,
+      'OAuth-Client-Attestation-PoP': proof,
+    }
+  }
+
+  const authorize = { ...request(auth, {}), chain_id: auth.chainId }
+  const prepared = await Api.json<{
+    options: Types.CredentialRequestOptions<true>
+  }>(
+    await Api.post(offline(auth), '/v1/auth/passkey/options', {
+      credentials: 'omit',
+      headers: await headers(),
+      json: {
+        allow: { type: 'all' },
+        continue: { authorize, type: 'authorize' },
+      },
+    }),
+  )
+  const ceremony = Authentication.deserializeOptions(prepared.options)
+  if (
+    !ceremony.publicKey?.rpId ||
+    ceremony.publicKey.userVerification !== 'required' ||
+    ceremony.publicKey.challenge.byteLength !== 32
+  )
+    throw new RequestError({
+      code: 'server_error',
+      message: 'Invalid native passkey options. Check the issuer.',
+      status: 200,
+    })
+  const assertion = await sign({ options: ceremony }, { getFn })
+  // A platform prompt can outlast the redemption proof's freshness window.
+  const proof = await headers()
+  const redemption = await Headless.redemption(auth)
+  const sentAt = Date.now()
+  const body = await Headless.read<
+    | { result: Headless.Completion; user: { id: string } }
+    | { next: signIn.EmailStep }
+  >(
+    await Api.post(offline(auth), '/v1/auth/passkey/verify', {
+      credentials: 'omit',
+      headers: { ...proof, ...redemption },
+      json: { assertion, tempo: false },
+    }),
+  )
+  if (
+    'next' in body &&
+    !('result' in body) &&
+    body.next?.type === 'email' &&
+    typeof body.next.link === 'string'
+  )
+    return { next: { link: body.next.link, type: body.next.type } }
+
+  // A native response never continues into the browser's signing or authorization steps.
+  const authorization =
+    'result' in body && body.result && 'authorization' in body.result
+      ? body.result.authorization
+      : undefined
+  if (
+    'next' in body ||
+    body.result?.type !== 'authorization' ||
+    !body.user?.id ||
+    !authorization ||
+    !('tokens' in authorization) ||
+    authorization.type !== 'tokens' ||
+    'next' in authorization ||
+    'key_authorization' in authorization ||
+    'challenge_signature' in authorization
+  ) {
+    const error = new RequestError({
+      code: 'server_error',
+      message: 'Expected a token-only native sign-in. Check the issuer.',
+      status: 200,
+    })
+    if (authorization && 'tokens' in authorization)
+      return await Headless.revoking(auth, {
+        body: authorization,
+        fn: () => {
+          throw error
+        },
+      })
+    throw error
+  }
+  return await Headless.complete(auth, {
+    accessKey: undefined,
+    authorize,
+    body,
+    request: {},
+    sentAt,
+  })
+}
+
+export declare namespace signInNative {
+  type Options = {
+    /** Returns a fresh proof from the same installation at options and verify.
+     * The second proof includes the native callback's App Attest assertion as `app_assertion`. */
+    attest: () => Promise<{
+      /** The client attestation issued for the app installation. */
+      attestation: string
+      /** A fresh proof of possession signed by that installation. */
+      proof: string
+    }>
+    /** Runs the iOS passkey prompt for an associated relying party with user verification. */
+    getFn: NonNullable<signIn.Options['getFn']>
+  }
+}
+
+/**
  * Signals the browser to drop the passkey `credentialId`, which Tempo ID did not store, where the
  * browser supports the signal. The signal is best effort: a passkey that stays signs in nowhere.
  */
@@ -947,7 +1112,10 @@ async function requestOptions(
 }
 
 /** Runs the WebAuthn ceremony over the prepared options, and returns the serialized assertion. */
-async function sign(prepared: Prepared, options: prepare.SignInOptions) {
+async function sign(
+  prepared: Pick<Prepared, 'options'>,
+  options: prepare.SignInOptions,
+) {
   const { getFn } = options
   return Authentication.serializeResponse(
     await Authentication.sign(

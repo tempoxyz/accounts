@@ -90,6 +90,8 @@ export type ChangeOptions = {
    * Defaults to `false`.
    */
   stored?: boolean | undefined
+  /** Native passkey sign-in sets no browser session. Defaults to web. */
+  transport?: 'native' | 'web' | undefined
   /**
    * Whether the change updates the current session's tokens, such as a refresh, which any other
    * change overtakes, so an update never writes an earlier user's tokens.
@@ -2459,6 +2461,12 @@ export function create(options: create.Options): create.ReturnType {
                 to: session.refreshToken,
               })
               .catch(() => undefined)
+          return new SupersededError()
+        }
+        // A native sign-in can leave an issued token but never a browser session.
+        // Revoking a late token must not sign out another user in the browser.
+        if (options.transport === 'native') {
+          if (session) await signOut(session, { logout: false })
           return new SupersededError()
         }
         // A refresh that a sign-in overtook rotated the token of the session that the sign-in

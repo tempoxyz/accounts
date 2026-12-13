@@ -790,6 +790,51 @@ describe('user', () => {
       }
     `)
   })
+  test('requires the issuer, this app alone, and a future expiry at sign-in', () => {
+    const issuer = 'https://id.example.com'
+    const clientId = 'app'
+    const now = Math.floor(Date.now() / 1000)
+    const claims = { aud: clientId, exp: now + 60, iss: issuer, sub: 'user' }
+    const results = [
+      {},
+      { iss: 'https://other.example.com' },
+      { iss: undefined },
+      { aud: undefined },
+      { aud: [clientId, 'other'] },
+      { exp: undefined },
+      { exp: now },
+    ].map((fields) => {
+      const payload = Base64.fromString(
+        JSON.stringify({ ...claims, ...fields }),
+        { pad: false, url: true },
+      )
+      try {
+        return Api.user(
+          {
+            accessToken: 'token',
+            expiresAt: 0,
+            idToken: `e30.${payload}.signature`,
+            refreshToken: 'refresh',
+          },
+          { clientId, issuer },
+        ).id
+      } catch (error) {
+        return (error as RequestError).code
+      }
+    })
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "user",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+      ]
+    `)
+  })
+
   test('reads the organization of an ID token from org_id and org_role, and none without them', () => {
     const idToken = (claims: Record<string, unknown>) =>
       `header.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.signature`

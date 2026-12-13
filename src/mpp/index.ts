@@ -51,6 +51,7 @@ import * as Api from '../internal/Api.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
 import * as FeeAllowance from '../internal/FeeAllowance.js'
 import * as Charge from '../internal/mpp/Charge.js'
+import * as Payer from '../internal/mpp/Payer.js'
 import * as SessionManager from '../internal/mpp/SessionManager.js'
 import * as Retry from '../internal/viem/Retry.js'
 import * as Token from '../internal/viem/Token.js'
@@ -721,16 +722,12 @@ export function mpp(options: mpp.Options = {}) {
         return Retry.attempt(
           async () => {
             state = session()
-            // A screen stays open while the session can change, such as through another tab's
-            // sign-in. A session of another user, or one without the Tempo Account that the payment
-            // started with, pays nothing for it. A manager's own access key runs its own check.
+            // A retry rebuilds its payer from the active access key. Only a manager keeps
+            // its own access key across a chain switch and checks it separately.
             if (
               !options.accessKey &&
               started?.accessKey &&
-              !owns(state, {
-                account: started.accessKey.account,
-                session: started,
-              })
+              !Payer.active(state, started)
             )
               throw new Accounts.SignedOutError()
             return send()
