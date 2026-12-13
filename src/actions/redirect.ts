@@ -37,6 +37,7 @@ import type {
  * the rest of the redirect's state. It removes the redirect's state beside the code exchange, and a
  * failed removal rejects. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
+ * For an unsolicited code, cleanup keeps only the registered callback parameters present in the URL.
  * The result carries an access key when `start` received `accessKey`.
  *
  * If the tab redeemed its code and `store` holds no state of the redirect, such as after another
@@ -185,8 +186,13 @@ export function complete(
       const clean = new URL(url)
       for (const name of callback) {
         clean.searchParams.delete(name)
-        for (const value of registered.getAll(name))
+        // The issuer can replace a registered value on a return. An unsolicited code proves no
+        // return, so keep only the registered values that start this page's list.
+        const present = mine ? undefined : url.searchParams.getAll(name)
+        for (const [index, value] of registered.getAll(name).entries()) {
+          if (present && present[index] !== value) break
           clean.searchParams.append(name, value)
+        }
       }
       window.history.replaceState(
         null,
