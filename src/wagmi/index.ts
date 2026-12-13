@@ -419,7 +419,8 @@ export declare namespace tempoId {
      *   tab's session. A call whose `accessKey` names permissions throws, since that session can
      *   lack the access key.
      * @throws {SignInIncompleteError} When the sign-in set no session: a redirect that left the
-     *   page, a dismissed browser, or the email step of a passkey. After a redirect, wagmi's
+     *   page, a dismissed browser, or the email step of a passkey. A token refresh does not
+     *   complete the sign-in. After a redirect, wagmi's
      *   `reconnect` connects on the page that the browser returns to.
      * @throws {SignInRequiredError} Without `signIn`, when the instance holds no session, and each
      *   of its sign-in plugins takes input, such as `email`.
@@ -1098,33 +1099,33 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         const signIns = InternalSession.machines.signIns(
           instance.session.actor.getSnapshot(),
         )
-        await (
-          signIn
-            ? signIn(instance as tempoId.Instance<plugins>, { accessKey })
-            : (instance as unknown as Record<string, SignInFn>)[
-                fallback!
-              ]!.signIn({ accessKey })
-        ).catch(async (error: unknown) => {
-          // Another tab's sign-in closes the dialog, and the instance holds that session, so the
-          // read below connects it. That session can lack the access key that the call requests,
-          // so a call with its own `accessKey` rejects.
+        try {
+          if (signIn)
+            await signIn(instance as tempoId.Instance<plugins>, { accessKey })
+          else
+            await (instance as unknown as Record<string, SignInFn>)[
+              fallback!
+            ]!.signIn({ accessKey })
+        } catch (error) {
+          // Another tab's sign-in closes the dialog. Its session can lack the requested access key.
           if (!(error instanceof Accounts.SupersededError)) throw error
           if (accessKey !== undefined && accessKey !== false) throw error
           const next = await instance.session.get()
           if (!next || next === current) throw error
-        })
-        // A sign-in that returned without a session, such as at the email step of a passkey, leaves
-        // the held session as it was, so only a new session completes it. A sign-out that ended the
-        // sign-in's session overtakes it, as a sign-out during the account read does.
+          return next
+        }
+
+        // A refresh replaces the held session without a sign-in. Only a sign-in advances the count.
         const next = await instance.session.get()
-        if (next && next !== current) return next
+        if (!current && next) return next
         if (
           InternalSession.machines.signIns(
             instance.session.actor.getSnapshot(),
-          ) > signIns
+          ) === signIns
         )
-          throw new Accounts.SupersededError()
-        return undefined
+          return undefined
+        if (!next || next === current) throw new Accounts.SupersededError()
+        return next
       })().catch(rethrowRejection)
       if (!session) throw new SignInIncompleteError()
 

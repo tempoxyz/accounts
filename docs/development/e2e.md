@@ -326,6 +326,8 @@ To cover another option, add a parameter or a control to the page, not a second 
 
 The wagmi page shows the outcome of each hook of wagmi as the other pages show an action's. Its "Send OUSD" form sends with `Hooks.token.useTransferSync` of `wagmi/tempo`. "Sign out of the instance" calls the instance's own `signOut`, so a spec asserts that wagmi follows the session. With `second=1`, "Switch to the second chain" calls `useSwitchChain`, and `#chain` shows the chain of `useChainId`.
 
+The connector tests in `src/wagmi/index.test.ts` also cover a token refresh during sign-in. A refresh keeps the previous session and does not complete the sign-in.
+
 ## Specs
 
 - Import `test` and `expect` from `test/Playwright.ts`, and its helpers as the `Playwright` namespace, such as `Playwright.signIn`. Its `email` fixture returns a new address per test, and `code` returns the sign-in code of an address.
