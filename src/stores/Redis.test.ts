@@ -228,7 +228,7 @@ describe('Store.redis', () => {
     `)
   }, 120_000)
 
-  test('behavior: ends a session that cannot refresh in two reads and one deletion, without the refresh lock', async () => {
+  test('behavior: ends a session that cannot refresh in two reads and one conditional deletion, without the refresh lock', async () => {
     const container = await new GenericContainer('redis:7.4-alpine')
       .withExposedPorts(6379)
       .withWaitStrategy(Wait.forLogMessage('Ready to accept connections'))
@@ -272,7 +272,7 @@ describe('Store.redis', () => {
         "commands": [
           "GET",
           "GET",
-          "DEL",
+          "EVAL",
         ],
         "session": undefined,
         "stored": 0,
