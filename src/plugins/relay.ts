@@ -60,6 +60,9 @@ import { settings, viem } from './viem.js'
  * Bun. With `handler: { relay: true }`, `accounts.handler` also serves it at `/relay` under its
  * `basePath`, `POST /api/relay` by default, beside the instance's other server routes.
  *
+ * If the request body stream fails, the route answers 400 with `invalid_request` before it
+ * calls `authorize` or the sponsor. Without verification, Viem handles its own request body.
+ *
  * Each request of the page's `viem({ relay })` to a route at the app's origin carries the access
  * token of the instance's session, which `accounts.session.accessToken` returns. A route at
  * another origin, such as the app's API, receives it with `credentials: 'include'`. The route

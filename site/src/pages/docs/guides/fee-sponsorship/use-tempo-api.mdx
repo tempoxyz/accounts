@@ -98,6 +98,8 @@ On the server, the <SourceLink name="relay" path="src/plugins/relay.ts">`relay`<
 
 The route accepts only the access tokens of its <SourceLink name="Config.clientId" path="src/Accounts.ts">`clientId`</SourceLink>, here the page's origin. Each signed-in user can then spend the sponsor's balance, within the API key's limits. To limit each user, add <SourceLink name="relay.authorize" path="src/plugins/relay.ts">`authorize`</SourceLink>, as [Limit each user](#limit-each-user) shows.
 
+If the upload stops before the route reads the complete body, the route returns 400 with `invalid_request`. The sponsor receives no request.
+
 ```ts [server.ts]
 import { Accounts } from 'accounts'
 import { relay } from 'accounts/plugins'

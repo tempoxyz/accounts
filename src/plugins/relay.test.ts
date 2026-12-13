@@ -539,6 +539,30 @@ describe('relay guard', () => {
     expect((await summary(response)).status).toMatchInlineSnapshot(`503`)
   })
 
+  for (const verify of [false, true])
+    test(`refuses an interrupted body with 400 with verify: ${verify}`, async () => {
+      const keys = await issuer()
+      const accounts = instance(keys, { verify })
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(new TypeError('Connection reset'))
+        },
+      })
+      const base = request({ token: await keys.sign() })
+
+      const response = await accounts.relay.fetch(
+        new Request(base, { body, duplex: 'half' } as RequestInit),
+      )
+
+      expect(await summary(response)).toMatchInlineSnapshot(`
+        {
+          "message": "Invalid request: the body could not be read. Send the complete request again.",
+          "reason": "invalid_request",
+          "status": 400,
+        }
+      `)
+    })
+
   test('refuses a body above 1 MiB with 413, before `authorize`, and reads no more of it', async () => {
     const keys = await issuer()
     const users: string[] = []
