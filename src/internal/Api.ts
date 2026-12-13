@@ -1452,15 +1452,24 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
       parsed === null ||
       typeof (parsed as { sub?: unknown }).sub !== 'string' ||
       (issuer !== undefined &&
-        (!('iss' in parsed) ||
-          parsed.iss !== issuer ||
-          !('exp' in parsed) ||
+        (!('exp' in parsed) ||
           typeof parsed.exp !== 'number' ||
           !Number.isFinite(parsed.exp) ||
           !('aud' in parsed) ||
           !clientId))
     )
       throw refusal()
+    if (issuer !== undefined) {
+      if (!('iss' in parsed) || typeof parsed.iss !== 'string') throw refusal()
+      if (parsed.iss !== issuer)
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'Invalid ID token: the issuer differs from the expected origin. Check the `issuer` and `url` settings.',
+          status: 200,
+        })
+    }
+
     return parsed as Record<string, unknown> & {
       aud?: unknown
       email: string

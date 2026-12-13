@@ -9,6 +9,8 @@ import { SourceLink } from '../../../components/SourceLink.tsx'
 
 Each call throws <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> when Tempo ID refuses a request. Its <SourceLink name="RequestError.reason" path="src/Accounts.ts">`reason`</SourceLink> is the refusal's stable name, its <SourceLink name="RequestError.code" path="src/Accounts.ts">`code`</SourceLink> the OAuth error code, and its message the fault and the fix.
 
+If the ID token names a different issuer, another sign-in with the same settings fails. If a proxy serves Tempo ID, set <SourceLink name="Config.url" path="src/Accounts.ts">`url`</SourceLink> to the proxy and <SourceLink name="Config.issuer" path="src/Accounts.ts">`issuer`</SourceLink> to Tempo ID's public origin.
+
 The demo reads the user of an [access token](/docs/guides/api-authentication/authenticate-requests) that Tempo ID did not issue, and shows the error. The read needs no sign-in, and changes nothing.
 
 <Demo name="Errors" title="Read a refusal" />
