@@ -392,6 +392,7 @@ The wagmi page shows the outcome of each hook of wagmi as the other pages show a
 - `credentials()` returns each passkey with its `signCount`, which rises by one per ceremony. Assert it as the count of ceremonies that ran.
 - `verifies(false)` makes the authenticator refuse the user verification. The sign-in then rejects with an `AbortError`, as it does with no passkey.
 - `passkey.prepare` requests the options before the click. Assert with `page.on('request')` that the prepared sign-in sends the verification alone.
+- If the access key expires before the click, a duration such as `'30s'` starts again with new options. A past Unix expiry returns `expiry_passed` without a prompt or a verification request.
 
 ### Signatures and proofs
 

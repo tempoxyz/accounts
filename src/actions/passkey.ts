@@ -71,7 +71,9 @@ const preparedLifetime = 4 * 60 * 1000
  * ceremony without a request. With `available`, the handle uses that value and sends no
  * `GET /v1/realms`. Create a new handle when the request options change.
  *
- * The handle owns its options. A sign-in uses them once, and requests new ones after 4 minutes.
+ * A sign-in uses the options once. They expire after 4 minutes or when the access key expires,
+ * whichever comes first. A duration starts again with new options. A past Unix time throws
+ * `Accounts.RequestError` with `expiry_passed` without a prompt.
  * A ceremony that the user cancels leaves them unspent for the next sign-in. A sign-in that sends
  * its assertion spends their challenge, so after a refusal the handle prepares new options.
  *
@@ -232,7 +234,9 @@ export declare namespace prepare {
     available: Promise<boolean>
     /**
      * Signs in as {@link signIn} does, with the handle's options. Requests new options if the
-     * handle holds none, or if they are older than 4 minutes.
+     * handle holds none, after 4 minutes, or when the access key's duration ends.
+     *
+     * @throws {Accounts.RequestError} With `expiry_passed` if the access key's Unix expiry has passed.
      */
     signIn: (
       options?: SignInOptions,
@@ -1104,7 +1108,10 @@ async function requestOptions(
   return {
     accessKey,
     authorize,
-    expiresAt: requestedAt + preparedLifetime,
+    // The challenge signs the requested expiry, so it cannot authorize a later one.
+    expiresAt: lifetime
+      ? Math.min(requestedAt + preparedLifetime, lifetime.expiry * 1000)
+      : requestedAt + preparedLifetime,
     lifetime,
     options: Authentication.deserializeOptions(requested.options),
     request: options,

@@ -912,8 +912,10 @@ export declare namespace passkey {
       available: Promise<boolean>
       /**
        * Signs in as `passkey.signIn` does, with the handle's options, and sets the instance's
-       * session. Requests new options if the handle holds none, or if they are older than 4 minutes. A
-       * call during the passkey prompt of the handle's sign-in returns that sign-in's promise.
+       * session. Requests new options if the handle holds none, after 4 minutes, or when the
+       * access key's duration ends. A call during the prompt returns the same sign-in promise.
+       *
+       * @throws {Accounts.RequestError} With `expiry_passed` if the access key's Unix expiry has passed.
        *
        * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request receives
        *   no response, as `passkey.signIn` throws it.
