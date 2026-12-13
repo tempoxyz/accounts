@@ -224,7 +224,7 @@ export function email(options: email.Options = {}) {
          *   third-party app, such as an origin, without client authentication. The call sends no
          *   request.
          * @throws {Accounts.RequestError} With `invalid_field`, the field `code`, and status 0,
-         *   when `code` holds other than 6 digits. The call sends no request, and prompts for no
+         *   unless `code` is a string with 6 digits. The call sends no request, and prompts for no
          *   passkey, so the code stays valid.
          * @throws {Accounts.RequestError} When Tempo ID refuses the sign-in. After a refusal of a
          *   `link`, the code stays valid, so call again without `link`.

@@ -514,21 +514,30 @@ describe('email', () => {
     )
   })
 
-  test('signIn throws RequestError, not TypeError, for a code that is no string, such as from an untyped request body', async () => {
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'tempo-example-web',
-      plugins: [email()],
-      store: Store.memory(),
-      url: 'http://127.0.0.1:9',
-    })
+  test.each([
+    { code: null },
+    { code: { toString: null } },
+    { code: ['123', '456'] },
+    { code: 123456 },
+  ])(
+    'signIn refuses a non-string code (%j) before verification',
+    async ({ code }) => {
+      const accounts = create()
 
-    const error = await accounts.email
-      .signIn({ code: null as never, email: 'user@example.com' })
-      .catch((error: unknown) => error)
+      const error = await accounts.email
+        .signIn({ code: code as never, email: 'user@example.com' })
+        .catch((error: unknown) => error)
 
-    expect(error instanceof Accounts.RequestError).toMatchInlineSnapshot(`true`)
-  })
+      expect(error instanceof Accounts.RequestError).toMatchInlineSnapshot(
+        `true`,
+      )
+      if (!(error instanceof Accounts.RequestError)) throw error
+      expect(error.field).toMatchInlineSnapshot(`"code"`)
+      expect(error.reason).toMatchInlineSnapshot(`"invalid_field"`)
+      expect(error.status).toMatchInlineSnapshot(`0`)
+    },
+  )
+
   test('signIn on an instance that loaded the stored refusals sends no chain that another instance on the same store refused since', async () => {
     // Tempo ID refuses the chain of the account's view as unlisted, and signs in without it.
     const verifies: string[] = []
