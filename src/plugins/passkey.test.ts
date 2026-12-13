@@ -35,22 +35,31 @@ describe('passkey', () => {
     }
   })
 
-  test('signInNative stops before the options request if the installation has no proof', async () => {
-    const accounts = Accounts.create({
-      clientId: 'example',
-      fetch,
-      plugins: [passkey()],
-      redirectUri: 'example:/login',
-    })
-    await expect(
-      accounts.passkey.signInNative({
-        attest: () => Promise.resolve({ attestation: '', proof: '' }),
+  test.each([
+    { attestation: '', proof: '' },
+    { attestation: ' \t', proof: 'proof' },
+    { attestation: 'attestation', proof: '\t ' },
+  ])(
+    'signInNative rejects a blank attestation or proof before the options request (%#)',
+    async (credentials) => {
+      const accounts = Accounts.create({
+        clientId: 'example',
+        fetch,
+        plugins: [passkey()],
+        redirectUri: 'example:/login',
+        url: 'https://127.0.0.1:9',
+      })
+
+      const result = accounts.passkey.signInNative({
+        attest: () => Promise.resolve(credentials),
         getFn: () => Promise.reject(new Error('Unexpected prompt')),
-      }),
-    ).rejects.toThrowErrorMatchingInlineSnapshot(
-      `[Error: Supply the client attestation and a fresh proof.]`,
-    )
-  })
+      })
+
+      await expect(result).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Supply the client attestation and a fresh proof.]`,
+      )
+    },
+  )
 
   test('signInNative checks the ceremony before it requests a proof', async () => {
     const accounts = Accounts.create({
