@@ -285,7 +285,8 @@ export function create(
         StoreValue.stringify(value),
         expiresAt === undefined ? null : Math.ceil(expiresAt),
       ]
-      const upsert = `insert into ${table} (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at`
+      // The alias distinguishes a table named `excluded` from the proposed row of `on conflict`.
+      const upsert = `insert into ${table} as target (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at`
       if (expiresAt === undefined) {
         await query(upsert, values)
         return
@@ -358,7 +359,7 @@ export function create(
             // An absent entry that stays absent is already written.
             return { rows: [key] }
           return query(
-            `insert into ${table} (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at where ${table}.expires_at <= $4 returning key`,
+            `insert into ${table} as target (key, value, expires_at) values ($1, $2, $3) on conflict (key) do update set value = excluded.value, expires_at = excluded.expires_at where target.expires_at <= $4 returning key`,
             [key, next, expires, at],
           )
         }
@@ -476,7 +477,7 @@ export declare namespace create {
   type Options = {
     /**
      * The table, optionally with its schema, such as `auth.sessions`. Each part holds only letters,
-     * digits, and underscores. Defaults to `tempo_id_store`.
+     * digits, and underscores. SQL names such as `excluded` also work. Defaults to `tempo_id_store`.
      */
     table?: string | undefined
   }

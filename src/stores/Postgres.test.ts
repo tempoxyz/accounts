@@ -167,6 +167,32 @@ describe('Store.postgres', () => {
     `)
   })
 
+  test('behavior: a table named excluded accepts session writes and logout index updates', async () => {
+    const database = new PGlite()
+    onTestFinished(() => database.close())
+    const store = Postgres.create(
+      { query: (text, values) => database.query(text, [...values]) },
+      { table: 'excluded' },
+    )
+
+    await store.setItem('session', 'first')
+    await Promise.all([
+      store.setItem('session', 'second'),
+      store.update!('sid', () => ({ result: undefined, value: ['session'] })),
+    ])
+    const [session, sid] = await Promise.all([
+      store.getItem('session'),
+      store.getItem('sid'),
+    ])
+
+    expect(session).toMatchInlineSnapshot(`"second"`)
+    expect(sid).toMatchInlineSnapshot(`
+      [
+        "session",
+      ]
+    `)
+  })
+
   test('behavior: the first operations of two replicas on a missing table each land, with one creation for each replica', async () => {
     const database = new PGlite()
     onTestFinished(() => database.close())
@@ -416,7 +442,7 @@ describe('Store.postgres', () => {
       [
         "select value from "tempo_id_store" where",
         "delete from "tempo_id_store" where expir",
-        "insert into "tempo_id_store" (key, value",
+        "insert into "tempo_id_store" as target (",
         "select value from "tempo_id_store" where",
         "select value from "tempo_id_store" where",
       ]
