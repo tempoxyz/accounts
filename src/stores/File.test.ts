@@ -4,6 +4,7 @@
  */
 import * as Esbuild from 'esbuild'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
+import { createHook } from 'node:async_hooks'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs/promises'
 import * as Os from 'node:os'
@@ -17,6 +18,47 @@ import * as Session from '../Session.js'
 import * as File from './File.js'
 
 describe('Store.file', () => {
+  test('behavior: parallel reads of the chain and session open the file once', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = File.create(Path.join(directory, 'store.json'))
+    await store.setItem('session', { id: 'first' })
+    let opens = 0
+    const hook = createHook({
+      init(_, type) {
+        if (type === 'FILEHANDLE') opens++
+      },
+    })
+
+    hook.enable()
+    const [chain, session] = await Promise.all([
+      store.getItem('session:chain'),
+      store.getItem('session'),
+    ]).finally(() => hook.disable())
+
+    expect(opens).toMatchInlineSnapshot(`1`)
+    expect(chain).toMatchInlineSnapshot(`undefined`)
+    expect(session).toMatchInlineSnapshot(`
+      {
+        "id": "first",
+      }
+    `)
+  })
+
+  test('behavior: parallel reads of one entry return separate objects', async () => {
+    const directory = await Fs.mkdtemp(Path.join(Os.tmpdir(), 'accounts-'))
+    onTestFinished(() => Fs.rm(directory, { force: true, recursive: true }))
+    const store = File.create(Path.join(directory, 'store.json'))
+    await store.setItem('session', { id: 'first' })
+
+    const [first, second] = await Promise.all([
+      store.getItem('session'),
+      store.getItem('session'),
+    ])
+
+    expect(first === second).toMatchInlineSnapshot(`false`)
+  })
+
   test('behavior: in a Worker with `nodejs_compat`, whose file system each isolate keeps in memory, creation throws NodeRequiredError', async () => {
     // A Worker's `node:fs` writes to memory of its isolate, which other isolates never read and
     // which an eviction drops, so a session there would vanish.

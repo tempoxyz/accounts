@@ -85,7 +85,8 @@ export class NodeRequiredError extends Error {
  * write renames a temporary file beside the file, `<path>.<uuid>.tmp`, over it, and a failed write
  * removes that file. If a process ends before its rename, such as at a crash, the next write removes
  * its temporary file once it is older than 10 seconds, since it holds the tokens. Each value is
- * stored as ox's `Json`, so a `bigint` survives. A read skips an expired entry, and a
+ * stored as ox's `Json`, so a `bigint` survives. Parallel calls to `getItem` in one turn share a
+ * file read. Each call returns an independent value. A read skips an expired entry, and a
  * write deletes the expired entries. A removal of an absent entry, and a write of the value and
  * expiry that an entry holds, such as a second sign-out's, write nothing, and create no file or
  * folder. `takeItem` reads and deletes an entry under the lock, so of several processes on
@@ -142,6 +143,8 @@ export function create(path?: string): Store.Store {
 
   // Writes run in order, so a later write never lands before an earlier one.
   let pending: Promise<unknown> = Promise.resolve()
+
+  let batch: { entries: ReturnType<typeof read>; keys: Set<string> } | undefined
 
   /** Reads the file's entries, or none for a file that does not exist. */
   async function read(): Promise<Record<string, Expiry.Entry<unknown>>> {
@@ -240,9 +243,19 @@ export function create(path?: string): Store.Store {
     },
     async getItem(key) {
       await pending.catch(() => undefined)
-      const entry = (await read())[key]
+      // A restore reads the chain and the session together. Close the batch before the I/O
+      // settles, so a later read sees a write of another process even while this read runs.
+      if (!batch) {
+        batch = { entries: read(), keys: new Set() }
+        queueMicrotask(() => {
+          batch = undefined
+        })
+      }
+      const duplicate = batch.keys.has(key)
+      batch.keys.add(key)
+      const entry = (await batch.entries)[key]
       if (!entry || Expiry.expired(entry)) return undefined
-      return entry.value
+      return duplicate ? structuredClone(entry.value) : entry.value
     },
     json: true,
     // Each process holds its own Web Locks, so the processes on the file, such as two runs of a CLI,
