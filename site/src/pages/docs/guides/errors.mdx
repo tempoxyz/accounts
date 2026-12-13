@@ -125,6 +125,8 @@ Each use case reads one property of <SourceLink name="RequestError" path="src/Ac
 
 Tempo ID's OAuth endpoints return no <SourceLink name="RequestError.reason" path="src/Accounts.ts">`reason`</SourceLink>, so the app branches on the <SourceLink name="RequestError.code" path="src/Accounts.ts">`code`</SourceLink>. A refresh with a revoked or expired refresh token fails with `invalid_grant`.
 
+An expired authorization code also returns `invalid_grant`. The SDK adds recovery instructions and keeps the issuer's <SourceLink name="RequestError.field" path="src/Accounts.ts">`field`</SourceLink>, <SourceLink name="RequestError.meta" path="src/Accounts.ts">`meta`</SourceLink>, and <SourceLink name="RequestError.uri" path="src/Accounts.ts">`uri`</SourceLink>.
+
 <SourceLink name="userInfo" path="src/plugins/tokens.ts">`tokens.userInfo`</SourceLink> sets the reason `invalid_token` itself, for each access token that Tempo ID refuses.
 
 :::code-group
