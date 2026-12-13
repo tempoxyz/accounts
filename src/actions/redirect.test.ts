@@ -609,7 +609,7 @@ describe('handleCallback', () => {
           },
           {
             "code": "server_error",
-            "message": "Invalid ID token: the response holds no ID token whose claims parse. Sign in again.",
+            "message": "Invalid ID token: the issuer differs from the expected origin. Check the \`issuer\` and \`url\` settings.",
             "signedIn": true,
           },
         ],
