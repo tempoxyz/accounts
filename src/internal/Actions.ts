@@ -12,6 +12,7 @@ import * as Api from './Api.js'
 import * as ApiAccount from './ApiAccount.js'
 import * as ClientId from './ClientId.js'
 import * as Headless from './Headless.js'
+import * as Http from './Http.js'
 import * as Login from './Login.js'
 import * as Presence from './Presence.js'
 import { permissions, request } from './Request.js'
@@ -406,7 +407,7 @@ export async function fetch(
       return new URL(options.url, base)
     }
   })()
-  const method = (init.method ?? 'GET').toUpperCase()
+  const method = Http.method(init.method ?? 'GET')
   const send = async (nonce: string | undefined) => {
     const tokenHeaders = await Api.tokenHeaders(auth, {
       accessToken,

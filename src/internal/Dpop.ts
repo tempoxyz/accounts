@@ -15,6 +15,7 @@
  * @module
  */
 import { Base64, Bytes, Hash, type WebCryptoP256 } from 'ox'
+import * as Http from './Http.js'
 
 /**
  * The JWS algorithms of the DPoP proofs that a verifier of `AccessToken.create` accepts, and that
@@ -282,7 +283,7 @@ export async function proof(
             url: true,
           }),
         }),
-    htm: method.toUpperCase(),
+    htm: Http.method(method),
     // The proof names the URL without its query and fragment (RFC 9449 §4.2).
     htu: `${url.origin}${url.pathname}`,
     // The device's clock sets `iat`, so an earlier `iat` covers a clock that runs ahead of Tempo
@@ -318,7 +319,7 @@ export declare namespace proof {
      * Its proof's `iat` then lies 60 seconds before the signature. Defaults to `false`.
      */
     issuer?: boolean | undefined
-    /** The request's HTTP method, such as `POST`. */
+    /** The request's HTTP method. As in Fetch, extension methods keep their case. */
     method: string
     /**
      * The server's nonce, from the `DPoP-Nonce` header of its `use_dpop_nonce` refusal (RFC 9449

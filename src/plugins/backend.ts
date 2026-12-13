@@ -23,6 +23,7 @@ import * as BackendCookie from '../internal/BackendCookie.js'
 import * as BackendOperations from '../internal/BackendOperations.js'
 import * as BackendSessions from '../internal/BackendSessions.js'
 import * as Callback from '../internal/Callback.js'
+import * as Http from '../internal/Http.js'
 import { authorizeUrl } from '../internal/Request.js'
 import * as Seal from '../internal/Seal.js'
 import * as LogoutToken from '../LogoutToken.js'
@@ -398,7 +399,7 @@ export function backend(options: backend.Options) {
               )
             }
           })()
-          const method = (init.method ?? 'GET').toUpperCase()
+          const method = Http.method(init.method ?? 'GET')
           // The sessions sign the request with the configuration that redeemed the tokens, such as a
           // Durable Object's, whose DPoP key bound them. The proof holds `nonce`, or else the API's
           // last nonce.

@@ -38,6 +38,8 @@ export const accounts = Accounts.create({
 
 <SourceLink name="session.fetch" path="src/Accounts.ts">`session.fetch`</SourceLink> sends a bound [access token](/docs/guides/api-authentication/authenticate-requests) with the DPoP scheme and a new proof, so the call of the app does not change.
 
+Fetch uppercases `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST`, and `PUT`. The request and its proof keep the case of every other method. Use `PATCH`, not `patch`, if the API expects `PATCH`.
+
 :::code-group
 
 ```tsx [App.tsx]

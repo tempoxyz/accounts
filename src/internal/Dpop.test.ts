@@ -9,6 +9,26 @@ import { describe, expect, test } from 'vite-plus/test'
 import * as Dpop from './Dpop.js'
 
 describe('Dpop.proof', () => {
+  test('keeps the case of an extension method and normalizes a standard POST', async () => {
+    const dpop = await Dpop.create()
+    const url = 'https://api.example.com/me'
+
+    const methods = await Promise.all(
+      ['Lookup', 'post'].map(async (method) => {
+        const proof = await Dpop.proof(dpop, { method, url })
+        const { payload } = await jwtVerify(proof, EmbeddedJWK)
+        return payload.htm
+      }),
+    )
+
+    expect(methods).toMatchInlineSnapshot(`
+      [
+        "Lookup",
+        "POST",
+      ]
+    `)
+  })
+
   test("signs a proof for Tempo ID that it accepts when the device's clock runs up to 60 seconds ahead of the issuer's", async () => {
     const dpop = await Dpop.create()
     const url = 'https://id.example.com/oauth2/token'
