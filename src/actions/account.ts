@@ -532,10 +532,10 @@ export declare namespace get {
  * popup opens only within one. A page that sends `Cross-Origin-Opener-Policy: same-origin` severs
  * its handle to the popup, so a popup's call stays pending until `signal` aborts.
  *
- * @throws {RequestError} `invalid_request` with the reason `invalid_field` and the field `amount`
- * for an `amount` that is not a decimal above 0 with at most 6 decimal places, and with the field
- * `to` for a `to` that is no address, before any page opens. `invalid_request` for a `memo` over
- * 32 bytes, before any page opens, for a `challenge`
+ * @throws {RequestError} Before any page opens, `invalid_request` with the reason `invalid_field`
+ * names the first invalid field. The `amount` must be a decimal above 0 with at most 6 decimal
+ * places. The recipient `to` must be an address. The optional `memo` must be a string that encodes
+ * 1 to 32 bytes. The call also throws `invalid_request` for a `challenge`
  * that is no Sign-In with Ethereum message for the redirect URI's origin and the payment's chain
  * without resources, and for a return without a transaction hash, an account, or the challenge's
  * signature. `access_denied` when the user rejects the payment. `server_error` with status 0 in a

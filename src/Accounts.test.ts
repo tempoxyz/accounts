@@ -3431,49 +3431,62 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
-  test('rejects a memo over 32 bytes with `invalid_request`, before it reads the account', async () => {
-    const requests: string[] = []
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'client_1',
-      fetch: (input, init) => {
-        requests.push(
-          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
-        )
-        return globalThis.fetch(input, init)
-      },
-      store: Store.memory(),
-      url: 'http://127.0.0.1:9',
-    })
-
-    const error = await accounts
-      .pay({
-        account: '0x7a3f0000000000000000000000000000000000aa',
-        amount: '5',
-        memo: 'an order number that is longer than 32 bytes',
-        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
-        token: 'ousd',
+  test.each([
+    '',
+    '0x',
+    'an order number that is longer than 32 bytes',
+    // An app without types can pass the order number itself.
+    123 as never,
+  ])(
+    'rejects the memo %j with `invalid_field` before it reads the account',
+    async (memo) => {
+      const requests: string[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'client_1',
+        fetch: (input, init) => {
+          requests.push(
+            `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+          )
+          return globalThis.fetch(input, init)
+        },
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
       })
-      .then(
-        () => undefined,
-        (error: Accounts.RequestError) => error,
-      )
 
-    expect({
-      code: error?.code,
-      field: error?.field,
-      message: error?.message,
-      name: error?.name,
-    }).toMatchInlineSnapshot(`
-      {
-        "code": "invalid_request",
-        "field": "memo",
-        "message": "Invalid \`memo\`: it holds no byte, or more than 32 bytes. Pass text or hex of 1 to 32 bytes.",
-        "name": "Accounts.RequestError",
-      }
-    `)
-    expect(requests).toMatchInlineSnapshot(`[]`)
-  })
+      const error = await accounts
+        .pay({
+          account: '0x7a3f0000000000000000000000000000000000aa',
+          amount: '5',
+          memo,
+          to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+          token: 'ousd',
+        })
+        .then(
+          () => undefined,
+          (error: Accounts.RequestError) => error,
+        )
+
+      expect({
+        code: error?.code,
+        field: error?.field,
+        message: error?.message,
+        name: error?.name,
+        reason: error?.reason,
+        status: error?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "code": "invalid_request",
+          "field": "memo",
+          "message": "Invalid \`memo\`: expected a string of 1 to 32 bytes. Pass text or hex, or omit the memo.",
+          "name": "Accounts.RequestError",
+          "reason": "invalid_field",
+          "status": 0,
+        }
+      `)
+      expect(requests).toMatchInlineSnapshot(`[]`)
+    },
+  )
 
   test('rejects a `to` that is no address with `invalid_field`, before it opens a page', async () => {
     const requests: string[] = []
