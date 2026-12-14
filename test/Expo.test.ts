@@ -49,7 +49,7 @@ async function run(contents: string) {
                       // `globalThis.activate()` brings the app to the foreground.
                       'const listeners = new Set()',
                       'export const AppState = { addEventListener(type, listener) { listeners.add(listener); return { remove: () => listeners.delete(listener) } } }',
-                      'globalThis.activate = () => { for (const listener of listeners) listener("active") }',
+                      'globalThis.activate = () => { for (const listener of listeners) listener("active"); return listeners.size }',
                     ].join('\n')
                   : 'export async function openAuthSessionAsync() { return { type: "cancel" } }',
             loader: 'js',
@@ -62,7 +62,11 @@ async function run(contents: string) {
   })
   const result = ChildProcess.spawnSync(
     process.execPath,
-    ['--input-type=module', '--no-experimental-global-navigator'],
+    [
+      '--expose-gc',
+      '--input-type=module',
+      '--no-experimental-global-navigator',
+    ],
     { encoding: 'utf8', input: output.outputFiles[0]!.text },
   )
   if (result.status !== 0) throw new Error(result.stderr)
@@ -70,6 +74,43 @@ async function run(contents: string) {
 }
 
 describe('expo', () => {
+  test('drops foreground subscriptions for discarded instances and keeps the active instance', async () => {
+    const result = await run(`
+      import * as Accounts from './Accounts.ts'
+      import * as DeviceStore from './internal/DeviceStore.ts'
+      import { expo } from './plugins/expo.ts'
+      let discarded
+      const create = id => Accounts.create({
+        chain:1337, clientId:id, url:'https://id.example',
+        plugins:[expo({redirectUri:'app:/return'}), {id:'observer',setup(context) {
+          if (id === 'discarded') discarded = new WeakRef(context.session)
+        }}],
+      })
+      const live = create('live')
+      await create('discarded').session.get()
+      await live.session.get()
+      for (let i = 0; i < 10 && discarded.deref(); ++i) {
+        await new Promise(setImmediate)
+        globalThis.gc()
+      }
+      const reads = new Set()
+      globalThis.onRead = key => reads.add(key)
+      const subscriptions = globalThis.activate()
+      await new Promise(setImmediate)
+      const read = id => reads.has(DeviceStore.encode('tempo-id:session:' + JSON.stringify(['https://id.example', id, 1337]) + ':rotated') + '__journal')
+      console.log(JSON.stringify({collected:!discarded.deref(), discarded:read('discarded'), live:read('live'), subscriptions}))
+      await live.session.get()
+    `)
+    expect(result).toMatchInlineSnapshot(`
+      {
+        "collected": true,
+        "discarded": false,
+        "live": true,
+        "subscriptions": 1,
+      }
+    `)
+  })
+
   test('sends one refresh for two instances of two presets, which share the secure store of the device', async () => {
     // Two instances on one `url`, `clientId`, and chain hold one session, such as a config that
     // two modules create, or that Fast Refresh runs again while the old instance lives. Each has its

@@ -96,73 +96,12 @@ export function expo(options: expo.Options) {
       id: 'expo',
       setup(context) {
         if (context.config.store !== store) return
-        const resume = () =>
-          void context.session.resumeRevocations?.().catch(() => undefined)
-        resume()
-        AppState.addEventListener('change', (state) => {
-          if (state !== 'active') return
-          resume()
-          // Capture the change under the refresh lock, before reading the protected entries. A
-          // sign-out during the read overtakes it. The store already holds the restored material.
-          void context.session
-            .exclusive(async (hold) => {
-              const current = context.session.get()
-              if (!current) return
-              const pending = [
-                current.accessKey,
-                ...(current.accessKeys ?? []),
-              ].some((entry) => entry?.deviceKey)
-              if (!pending) return
-              const change = context.session.change({
-                hold,
-                locked: true,
-                stored: true,
-                update: true,
-              })
-              const saved = await context.session.stored()
-              if (
-                !saved ||
-                saved.refreshToken !== current.refreshToken ||
-                saved.user?.id !== current.user?.id
-              )
-                return
-              const restored = [
-                saved.accessKey,
-                ...(saved.accessKeys ?? []),
-              ].filter((entry) => entry?.privateKey)
-              const fill = (entry: AccessKey.AccessKey) => {
-                if (!entry.deviceKey) return entry
-                const match = restored.find(
-                  (other) =>
-                    other?.account === entry.account &&
-                    other.chainId === entry.chainId &&
-                    other.keyAuthorization.keyId ===
-                      entry.keyAuthorization.keyId,
-                )
-                if (!match?.privateKey) return entry
-                const { deviceKey: _, ...data } = entry
-                return {
-                  ...data,
-                  privateKey: match.privateKey,
-                } as AccessKey.AccessKey
-              }
-              const accessKey = current.accessKey && fill(current.accessKey)
-              const accessKeys = current.accessKeys?.map(fill)
-              if (
-                accessKey === current.accessKey &&
-                !accessKeys?.some(
-                  (entry, i) => entry !== current.accessKeys?.[i],
-                )
-              )
-                return
-              await change.commit({
-                ...current,
-                accessKey,
-                accessKeys,
-              } as typeof current)
-            })
-            .catch(() => undefined)
-        })
+        void context.session.resumeRevocations?.().catch(() => undefined)
+        listen(
+          typeof WeakRef === 'function'
+            ? new WeakRef(context.session)
+            : { deref: () => context.session },
+        )
       },
     }),
     redirect({
@@ -178,6 +117,71 @@ export function expo(options: expo.Options) {
       },
     }),
   ] as const
+}
+
+/** Keeps the native subscription outside the instance's scope. The next event removes a collected session's listener. */
+function listen(ref: Pick<WeakRef<Plugin.Context['session']>, 'deref'>) {
+  const subscription = AppState.addEventListener('change', (state) => {
+    const session = ref.deref()
+    if (!session) return subscription.remove()
+    if (state !== 'active') return
+    void session.resumeRevocations?.().catch(() => undefined)
+    // Capture the change under the refresh lock, before reading the protected entries. A
+    // sign-out during the read overtakes it. The store already holds the restored material.
+    void session
+      .exclusive(async (hold) => {
+        const current = session.get()
+        if (!current) return
+        const pending = [current.accessKey, ...(current.accessKeys ?? [])].some(
+          (entry) => entry?.deviceKey,
+        )
+        if (!pending) return
+        const change = session.change({
+          hold,
+          locked: true,
+          stored: true,
+          update: true,
+        })
+        const saved = await session.stored()
+        if (
+          !saved ||
+          saved.refreshToken !== current.refreshToken ||
+          saved.user?.id !== current.user?.id
+        )
+          return
+        const restored = [saved.accessKey, ...(saved.accessKeys ?? [])].filter(
+          (entry) => entry?.privateKey,
+        )
+        const fill = (entry: AccessKey.AccessKey) => {
+          if (!entry.deviceKey) return entry
+          const match = restored.find(
+            (other) =>
+              other?.account === entry.account &&
+              other.chainId === entry.chainId &&
+              other.keyAuthorization.keyId === entry.keyAuthorization.keyId,
+          )
+          if (!match?.privateKey) return entry
+          const { deviceKey: _, ...data } = entry
+          return {
+            ...data,
+            privateKey: match.privateKey,
+          } as AccessKey.AccessKey
+        }
+        const accessKey = current.accessKey && fill(current.accessKey)
+        const accessKeys = current.accessKeys?.map(fill)
+        if (
+          accessKey === current.accessKey &&
+          !accessKeys?.some((entry, i) => entry !== current.accessKeys?.[i])
+        )
+          return
+        await change.commit({
+          ...current,
+          accessKey,
+          accessKeys,
+        } as typeof current)
+      })
+      .catch(() => undefined)
+  })
 }
 
 /**
