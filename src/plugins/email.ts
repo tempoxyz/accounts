@@ -6,6 +6,7 @@
 import type * as EmailActions from '../actions/email.js'
 import type * as ApiAccount from '../internal/ApiAccount.js'
 import * as DefaultStore from '../internal/DefaultStore.js'
+import * as EmailCode from '../internal/EmailCode.js'
 import * as SignIn from '../internal/SignIn.js'
 import type * as TempoAccount from '../internal/TempoAccount.js'
 import * as Plugin from '../Plugin.js'
@@ -177,13 +178,13 @@ export function email(options: email.Options = {}) {
               userIp: parameters.userIp,
             })
           }
-          // The stored refusals and the stored chain load beside the request, so the sign-in that
-          // follows reads no store before its request. A page loads the chain with the instance. A
-          // failed read of the chain keeps it, and the sign-in reads it again.
+          // The sign-in's actions, the stored refusals, and the stored chain load beside the request,
+          // so the sign-in that follows loads no chunk and reads no store before its request. The
+          // request waits for none of them. A page loads the chain with the instance. A failed load
+          // of the actions or the chain keeps it, and the sign-in loads it again.
           await Promise.all([
-            import('../actions/email.js').then((EmailActions) =>
-              EmailActions.sendCode(config, { email: parameters.email }),
-            ),
+            EmailCode.sendCode(config, { email: parameters.email }),
+            import('../actions/email.js').catch(() => undefined),
             context.chain.load().catch(() => undefined),
             loadUnlisted(),
           ])
