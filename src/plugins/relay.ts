@@ -68,8 +68,6 @@ import { settings, viem } from './viem.js'
  * this in the Tempo API mode, and the `examples/sponsored-self-hosted` example in the Viem relay
  * mode.
  *
- * In `Authorization`, one or more spaces separate `Bearer` or `DPoP` from the access token.
- *
  * Each signed-in user of the app can spend the fee payer's balance, within the limits of
  * `authorize`, the API key, or the relay's plugins. With `verify: false`, the route checks no
  * caller, so the app guards it itself.
@@ -326,7 +324,9 @@ export declare namespace relay {
     /**
      * The handler of the app's relay route. Its `fetch` serves a request to the route, and returns
      * its JSON-RPC response. A method other than `POST` returns 405. A `POST` without a valid
-     * access token returns 401 with the reason `invalid_token`. A `POST` with the DPoP scheme
+     * access token returns 401 with the reason `invalid_token`. Without `verify: false`,
+     * one or more spaces separate `Bearer` or `DPoP` from the token in `Authorization`.
+     * A `POST` with the DPoP scheme
      * whose proof is missing or does not verify returns 401 with the reason `invalid_dpop_proof`,
      * so the caller sends a new proof and no refresh. A `POST` with a DPoP proof that the
      * route accepted before returns 401 with the reason `invalid_dpop_proof`, since a proof signs
