@@ -3722,6 +3722,41 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
+  test('reports the missing access key of a session that signs in between payment hooks', async () => {
+    const account = '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326'
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'client_1',
+      plugins: [
+        Plugin.from({
+          hooks: {
+            pay: async (context) => {
+              await context.session.change().commit(
+                Session.from({
+                  accessToken: 'access-token',
+                  expiresAt: Date.now() + 3_600_000,
+                  user: { email: 'user@example.com', id: 'user_1' },
+                }),
+              )
+              return undefined
+            },
+          },
+          id: 'test',
+        }),
+        viem(),
+      ],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    await accounts.session.get()
+
+    const error = await accounts
+      .pay({ account, amount: '1', to: account, token: 'pathusd' })
+      .catch((error: Error) => error.name)
+
+    expect(error).toMatchInlineSnapshot(`"Accounts.AccessKeyRequiredError"`)
+  })
+
   test("rejects a backend session's payment of a token that the chain does not list with invalid_field on `token`, rather than a sign-in, and sends no request", async () => {
     const owner = Account.fromSecp256k1(
       '0x0123456789012345678901234567890123456789012345678901234567890123',

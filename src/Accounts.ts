@@ -3736,7 +3736,6 @@ export function create<
           sender: false,
         })
       }
-      const sessionAtSend = fixed ?? context.session.get()
       const attempt = send(0)
       // Reserve the popup before awaiting the lazy chunk only when no plugin send is in flight.
       const reserved =
@@ -3761,10 +3760,11 @@ export function create<
                 (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
               )
               Payment.token(parameters.token, { chainId })
-              if (!sessionAtSend) return sent
+              const session = fixed ?? current
+              if (!session) return sent
               const key = [
-                sessionAtSend.accessKey,
-                ...(sessionAtSend.accessKeys ?? []),
+                session.accessKey,
+                ...(session.accessKeys ?? []),
               ].find((entry) => entry && Number(entry.chainId) === chainId)
               if (
                 !key ||
@@ -3773,7 +3773,7 @@ export function create<
                 key.account.toLowerCase() !== account.toLowerCase()
               )
                 throw new AccessKeyRequiredError()
-              if (Payment.limited(key, parameters.token, { chainId }))
+              if (Payment.limited(key, { chainId, token: parameters.token }))
                 return sent
               const AccountActions = await loadActions()
               throw new AccountActions.PageRequiredError({

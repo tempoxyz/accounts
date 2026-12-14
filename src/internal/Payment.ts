@@ -40,15 +40,14 @@ export type Payment = {
  *
  * @example
  * ```ts
- * if (!Payment.limited(accessKey, 'ousd', { chainId: tempo.id })) await signInAgain()
+ * if (!Payment.limited(accessKey, { chainId: tempo.id, token: 'ousd' })) await signInAgain()
  * ```
  */
 export function limited(
   accessKey: AccessKey,
-  token: string,
   options: limited.Options,
 ): boolean {
-  const { chainId } = options
+  const { chainId, token } = options
   const { limits } = accessKey.keyAuthorization
   if (!limits) return true
 
@@ -69,6 +68,8 @@ export declare namespace limited {
   type Options = {
     /** The payment's chain. */
     chainId: number
+    /** The symbol or address of the payment token. */
+    token: string
   }
 }
 
