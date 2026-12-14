@@ -1855,6 +1855,72 @@ describe('tempoId', () => {
     },
   )
 
+  test('keeps the requested local grant when another chain refreshes it during connect', async () => {
+    const requests: string[] = []
+    const server = await serve((request, response) => {
+      const path = recordRequest(requests, request)
+      if (path === '/oauth2/token') return writeTokens(response, requests)
+      return writeJson(response, 404, {})
+    })
+    onTestFinished(server.close)
+    const options = {
+      clientId: 'https://app.example.com',
+      store: Store.memory(),
+      url: server.url,
+    }
+    const keys = [tempo, tempoModerato].map(({ id }) =>
+      createAccessKey({ chainId: id, owner: Secp256k1.randomPrivateKey() }),
+    )
+    let writer!: Plugin.Context
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          ...options,
+          plugins: [
+            Plugin.from({
+              id: 'capture',
+              setup(context) {
+                writer = context
+              },
+            }),
+          ],
+        }),
+      ],
+      transports,
+    })
+
+    const result = await connect(config, {
+      accessKey: { expiry: Math.floor(Date.now() / 1000) + 3600 },
+      connector: config.connectors[0]!,
+      signIn: async (instance) => {
+        await writer.session.change().commit(
+          Session.from({
+            accessKey: keys[0]!,
+            accessKeys: [keys[1]!],
+            accessToken: 'access-token-0',
+            expiresAt: Date.now() + 60000,
+            refreshToken: 'refresh-token-0',
+            user: { email: 'user@example.com', id: 'user_1' },
+          }),
+        )
+        const other = Accounts.create({
+          ...options,
+          chain: tempo.id,
+          chains: [tempo.id, tempoModerato.id],
+        })
+        await other.switchChain({ chainId: tempoModerato.id })
+        const refreshed = await other.session.refresh()
+        expect(refreshed?.accessKey?.account).toBe(keys[1]!.account)
+        await expect
+          .poll(async () => (await instance.session.get())?.accessToken)
+          .toBe('access-token-1')
+      },
+    })
+
+    expect(result.accounts).toEqual([keys[0]!.account])
+  })
+
   test('throws `Accounts.SupersededError` from `connect` when a sign-out ends the session that its sign-in set', async () => {
     const holder: { context?: Plugin.Context } = {}
     const config = createConfig({

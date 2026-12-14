@@ -3573,6 +3573,66 @@ describe('machines.session', () => {
       })
   })
 
+  describe('storedGrant', () => {
+    const cases = [
+      ['same identifier', 'a', 'a', false, 'local', 1],
+      ['same identifier on another chain', 'a', 'a', true, 'local', 1],
+      ['new identifier for the same account', 'a', 'b', false, 'adopted', 2],
+      ['first identified grant', undefined, 'a', false, 'adopted', 2],
+      ['legacy refresh', undefined, undefined, false, 'local', 1],
+      ['legacy account switch', undefined, undefined, true, 'adopted', 2],
+      ['refresh from an older writer', 'a', undefined, false, 'local', 1],
+      [
+        'account switch from an older writer',
+        'a',
+        undefined,
+        true,
+        'adopted',
+        2,
+      ],
+    ] as const
+
+    for (const [name, previous, id, switched, source, version] of cases)
+      test(name, () => {
+        const grant = machines.storedGrant(
+          { id: previous, source: 'local', version: 1 },
+          id,
+          switched,
+        )
+
+        expect(grant).toEqual({ id, source, version })
+      })
+  })
+
+  describe('localGrant and granted', () => {
+    const cases = [
+      ['unchanged local grant', 'local', 1, true, undefined],
+      ['new local grant', 'local', 2, true, 'local'],
+      ['unchanged adopted grant', 'adopted', 1, false, undefined],
+      ['new adopted grant', 'adopted', 2, false, 'adopted'],
+    ] as const
+
+    for (const [name, source, version, local, completion] of cases)
+      test(name, () => {
+        const actor = createActor(machines.session).start()
+        actor.send({
+          grant: { id: 'first', source, version: 1 },
+          session: renewed,
+          type: 'set',
+        })
+        const started = actor.getSnapshot()
+        actor.send({
+          grant: { id: version === 1 ? 'first' : 'second', source, version },
+          session: renewed,
+          type: 'set',
+        })
+        const snapshot = actor.getSnapshot()
+
+        expect(machines.localGrant(snapshot)).toBe(local)
+        expect(machines.granted(snapshot, started)).toBe(completion)
+      })
+  })
+
   describe('switches', () => {
     const cases = [
       ["another user's session", other, renewed, true],

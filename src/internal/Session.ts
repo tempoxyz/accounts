@@ -993,6 +993,11 @@ export function create(options: create.Options): create.ReturnType {
     const since = obtained
     // A lapsed session showed no sign-in here, so a session that replaces it runs the hooks.
     const hidden = machines.lapsed(actor.getSnapshot())
+    const session_ = machines.arranged({
+      chainId: loaded ? chainId() : undefined,
+      current,
+      stored,
+    })
     actor.send({
       grantId: read?.grantId,
       renewing: machines.renews({
@@ -1000,12 +1005,8 @@ export function create(options: create.Options): create.ReturnType {
         expired: !!current && Session.expired(current),
         stored,
       }),
-      session: machines.arranged({
-        chainId: loaded ? chainId() : undefined,
-        current,
-        stored,
-      }),
-      signIn: machines.switches({ current, stored }),
+      session: session_,
+      signIn: machines.switches({ current, stored: session_ }),
       type: 'adopt',
     })
     revokeDropped(current, { read: options.rotations, since })
@@ -1168,7 +1169,6 @@ export function create(options: create.Options): create.ReturnType {
     })
     if (!adopted) return undefined
     if (stored && Session.expired(stored)) return undefined
-    const signIn = machines.switches({ current, stored })
     // The hooks receive the session that the instance holds, with its own chain's access key.
     const session = machines.arranged({
       chainId: loaded ? chainId() : undefined,
@@ -1186,7 +1186,7 @@ export function create(options: create.Options): create.ReturnType {
         stored,
       }),
       session,
-      signIn,
+      signIn: machines.switches({ current, stored: session }),
       type: 'adopt',
     })
     // A session that the first read set came from the store too, so its drop revokes it as before.
@@ -2086,12 +2086,12 @@ export function create(options: create.Options): create.ReturnType {
   /** Reads the session and its grant together. */
   async function readRecord(options: { onError?: () => void } = {}) {
     if (!writes) return undefined
-    const { storage } = writes
-    const stored = await (async () => storage.getItem(name))().catch(() => {
+    try {
+      return await writes.storage.getItem(name)
+    } catch {
       options.onError?.()
       return undefined
-    })
-    return stored
+    }
   }
 
   /**
@@ -2840,7 +2840,7 @@ export function create(options: create.Options): create.ReturnType {
             grant:
               kept && !options.update
                 ? {
-                    id: crypto.randomUUID(),
+                    id: Bytes.toHex(Bytes.random(16)),
                     source: 'local',
                     version: context().grant.version + 1,
                   }
@@ -6973,7 +6973,8 @@ export namespace machines {
     id: string | undefined,
     switched: boolean,
   ): session.Context['grant'] {
-    if (switched || (id !== undefined && id !== current.id))
+    if (id !== undefined && id === current.id) return current
+    if (switched || id !== undefined)
       return { id, source: 'adopted', version: current.version + 1 }
     return id === current.id ? current : { ...current, id }
   }
