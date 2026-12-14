@@ -730,10 +730,13 @@ async function redeem(auth: Config, options: redeem.Options) {
       throw new RequestError({
         cause: error,
         code: error.code,
+        field: error.field,
         message:
           'Invalid code: the code is wrong, expired, or already redeemed. Start sign-in again.',
+        meta: error.meta,
         signedIn: true,
         status: error.status,
+        uri: error.uri,
       })
     // The issuer refuses the client authentication of a confidential app, such as a rotated secret,
     // with `invalid_client` and a description that names no fix.
