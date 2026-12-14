@@ -60,9 +60,6 @@ import { settings, viem } from './viem.js'
  * Bun. With `handler: { relay: true }`, `accounts.handler` also serves it at `/relay` under its
  * `basePath`, `POST /api/relay` by default, beside the instance's other server routes.
  *
- * If the request body stream fails, the route answers 400 with `invalid_request` before it
- * calls `authorize` or the sponsor. Without verification, Viem handles its own request body.
- *
  * Each request of the page's `viem({ relay })` to a route at the app's origin carries the access
  * token of the instance's session, which `accounts.session.accessToken` returns. A route at
  * another origin, such as the app's API, receives it with `credentials: 'include'`. The route
@@ -335,7 +332,9 @@ export declare namespace relay {
      * it expires, also of a request that `authorize` refuses. While one DPoP key holds 1,000 unexpired proofs, its new one returns 429 with the
      * reason `rate_limited`. While the process holds 100,000, a new one returns 503 with the reason
      * `temporarily_unavailable`. A body above 1 MiB returns 413,
-     * with the reason `body_too_large`. Only Viem's relay with `verify: false` reads the body
+     * with the reason `body_too_large`. If the body stream fails, the route returns 400 with
+     * the reason `invalid_request` before it calls `authorize` or the sponsor.
+     * Only Viem's relay with `verify: false` reads the body
      * itself, and returns its own 413 for a body above 16 MiB. A body that is not one JSON object,
      * such as a JSON-RPC batch, returns 400 with the reason `invalid_request`, since `authorize`
      * decides once for each request. `authorize` and the relay then receive that object in the
