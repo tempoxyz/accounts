@@ -806,6 +806,33 @@ describe('user', () => {
       }
     `)
   })
+
+  test('names the issuer setting instead of asking for another sign-in when the issuer differs', () => {
+    const clientId = 'app'
+    const claims = {
+      aud: clientId,
+      exp: Math.floor(Date.now() / 1000) + 60,
+      iss: 'https://id.example.com',
+      sub: 'user',
+    }
+    const payload = Base64.fromString(JSON.stringify(claims), {
+      pad: false,
+      url: true,
+    })
+    const tokens = {
+      accessToken: 'access-token',
+      expiresAt: 0,
+      idToken: `header.${payload}.signature`,
+      refreshToken: 'refresh-token',
+    }
+
+    expect(() =>
+      Api.user(tokens, { clientId, issuer: 'https://proxy.example.com' }),
+    ).toThrowErrorMatchingInlineSnapshot(
+      `[Accounts.RequestError: Invalid ID token: the issuer differs from the expected origin. Check the \`issuer\` and \`url\` settings.]`,
+    )
+  })
+
   test('requires the issuer, this app alone, and a future expiry at sign-in', () => {
     const issuer = 'https://id.example.com'
     const clientId = 'app'
