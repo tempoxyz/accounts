@@ -1679,6 +1679,29 @@ describe('tempoId', () => {
     expect(config.state.connections.has(connector.uid)).toBe(false)
   })
 
+  test('emits one disconnect when an earlier observer detaches the wagmi handler', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => {
+      events.push('disconnect')
+      connector.emitter.off('disconnect', config._internal.events.disconnect)
+    })
+    await connect(config, { connector, signIn } as never)
+
+    await (await connector.getInstance()).signOut()
+    expect(config.state.connections.has(connector.uid)).toMatchInlineSnapshot(
+      `false`,
+    )
+    await connector.disconnect()
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+  })
+
   test('keeps a completed disconnect when a later observer throws', async () => {
     const config = tabs()()
     const connector = config.connectors[0]!

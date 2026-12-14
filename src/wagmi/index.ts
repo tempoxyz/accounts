@@ -1019,10 +1019,6 @@ function emitConnection(
       options.type === 'connect' &&
       listener.fn === options.setup &&
       !source.listenerCount('disconnect')
-    const following =
-      options.type === 'disconnect' &&
-      listener.fn === options.handler &&
-      source.listeners('disconnect').includes(listener.fn)
     try {
       listener.fn.call(listener.context, event)
       if (setup) handler = source.listeners('disconnect')[0]
@@ -1030,7 +1026,12 @@ function emitConnection(
       if (options.type === 'connect') throw error
       errors.push(error)
     } finally {
-      if (following && !source.listeners('disconnect').includes(listener.fn))
+      // A prior observer can detach wagmi's handler without cancelling this delivery.
+      if (
+        options.type === 'disconnect' &&
+        listener.fn === options.handler &&
+        !source.listeners('disconnect').includes(listener.fn)
+      )
         options.removed()
     }
   }
@@ -2837,7 +2838,7 @@ export namespace machines {
       connect: (() => void) | undefined
       /** Wagmi's disconnect handler, identified during connect or reconnect. */
       handler: object | undefined
-      /** Whether wagmi detached its own disconnect handler for this connection. */
+      /** Whether wagmi received the disconnect and its handler no longer follows it. */
       removed: boolean
       /** The sign-outs of `disconnect` in progress. */
       runs: number
@@ -2858,7 +2859,7 @@ export namespace machines {
           type: 'listeners.setup'
         }
       | {
-          /** Wagmi detached its own handler while processing a disconnect. */
+          /** Wagmi received the disconnect and its handler no longer follows it. */
           type: 'connection.removed'
         }
       | {
