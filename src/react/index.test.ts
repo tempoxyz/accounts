@@ -54,6 +54,22 @@ describe('machines.restore', () => {
       expect(restores.actor.getSnapshot().value).toBe('idle')
     })
 
+    test('distinguishes a restore that rejects without a reason from a success', () => {
+      const [initial] = initialTransition(machines.restore)
+
+      const failed = step(
+        initial,
+        { type: 'component.mount' },
+        {
+          error: undefined,
+          type: 'xstate.error.actor.restore',
+        },
+      )
+
+      expect(failed.value).toMatchInlineSnapshot(`"idle"`)
+      expect(failed.context.error !== undefined).toMatchInlineSnapshot(`true`)
+    })
+
     test('records the error of a failed restore, which the next mount clears as it authorizes again', async () => {
       const error = new Error('The store is unavailable.')
       const restores = start([error, signedIn])
@@ -327,7 +343,7 @@ describe('machines.restore', () => {
     | machines.restore.Event
     | ReturnType<typeof done>
     | typeof delay
-    | typeof failure
+    | { error: unknown; type: typeof failure.type }
 
   /** Returns the snapshot after `steps`, in order, from `snapshot`. */
   function step(

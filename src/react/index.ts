@@ -26,6 +26,9 @@ import type * as Core from '../internal/Core.js'
 import * as Plugin from '../Plugin.js'
 import type * as Session from '../Session.js'
 
+// The machine reserves `undefined` for success. A promise can reject with that same value.
+const noReason = Symbol('noReason')
+
 /**
  * Returns the plugin of React, from `accounts/react`, which adds `accounts.useSession()` to the
  * instance itself. React is an optional peer dependency of `accounts`, so an app with React shares
@@ -147,7 +150,8 @@ export function react(options: react.Options = {}) {
           actor,
           (snapshot) => !machines.running(snapshot),
         )
-        if (snapshot.context.error !== undefined) throw snapshot.context.error
+        const { error } = snapshot.context
+        if (error !== undefined) throw error === noReason ? undefined : error
       }
 
       return {
@@ -163,7 +167,7 @@ export function react(options: react.Options = {}) {
          * then keeps the status `signedOut`. After one with `everywhere`, it authorizes nothing until the logout's
          * answer. After a reload during that logout, it authorizes nothing until the next sign-in.
          * Every component's first render shares one restore. A failed restore,
-         * such as a refused callback, throws to the nearest error boundary, and the status shows
+         * even one that rejects without a reason, throws to the nearest error boundary. The status shows
          * the saved session, or `signedOut` without one. On a server render, the
          * status is `pending`.
          *
@@ -186,13 +190,14 @@ export function react(options: react.Options = {}) {
             () => pending,
           )
           const flagged = React.useMemo(() => withFlags(status), [status])
-          const [error, setError] = React.useState<unknown>()
+          const [error, setError] = React.useState<{ reason: unknown }>()
 
           React.useEffect(() => {
-            restore().catch(setError)
+            // React calls a function that the setter receives as an updater.
+            restore().catch((reason: unknown) => setError({ reason }))
           }, [])
 
-          if (error) throw error
+          if (error) throw error.reason
           return flagged
         },
       }
@@ -296,7 +301,7 @@ export namespace machines {
     actions: {
       /** Records the error of the restore. */
       fail: assign((_, params: { error: unknown }) => ({
-        error: params.error,
+        error: params.error === undefined ? noReason : params.error,
       })),
       /** Records whether the decline came from a transient failure. */
       decline: assign((_, params: machines.restore.Output) => ({
@@ -430,7 +435,7 @@ export namespace machines {
        * the machine leaves `declined` once that check settles.
        */
       ended: boolean
-      /** The error of the last restore, which every mount that awaited it throws. Absent after a success. */
+      /** The rejection of the last restore, or `noReason` for one without a reason. Absent after a success. */
       error: unknown
       /**
        * Whether the last decline came from a transient failure, such as an unreachable Tempo ID, so the
