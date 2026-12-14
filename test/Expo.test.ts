@@ -249,7 +249,8 @@ describe('expo', () => {
       const replay = await create().session.refresh().then(() => 'sent', () => 'blocked')
       globalThis.locked = false
       const opened = await store.getItem(name + ':rotated')
-      console.log(JSON.stringify({calls, completed: locked[0].toDigest === digest('successor'), hidden: !locked[0].to, opened: opened[0].to, refused, replay}))
+      const recovered = await create().session.refresh()
+      console.log(JSON.stringify({calls, recovered: recovered.refreshToken, completed: locked[0].toDigest === digest('successor'), hidden: !locked[0].to, opened: opened[0].to, refused, replay}))
     `)
     expect(output).toMatchInlineSnapshot(`
       {
@@ -258,10 +259,15 @@ describe('expo', () => {
             "predecessor",
             true,
           ],
+          [
+            "successor",
+            true,
+          ],
         ],
         "completed": true,
         "hidden": true,
         "opened": "successor",
+        "recovered": "successor",
         "refused": "journal refused",
         "replay": "blocked",
       }
@@ -455,6 +461,142 @@ describe('expo', () => {
                 ],
               ],
       })
+    },
+    20_000,
+  )
+
+  test('keeps the revocation queued through dispatch and finishes it from the saved state on restart', async () => {
+    const result = await run(`
+      import * as Accounts from './Accounts.ts'
+      import { Bytes, Hash } from 'ox'
+      import { expo } from './plugins/expo.ts'
+      const name = 'tempo-id:session:' + JSON.stringify(['https://id.example', 'client', 1337])
+      const journal = name + ':rotated'
+      const digest = token => Hash.sha256(Bytes.fromString(token), {as: 'Hex'})
+      const store = expo({redirectUri:'app:/return'})[0].config().store
+      const requests = []
+      let context, snapshot
+      const create = () => Accounts.create({
+        chain:1337, clientId:'client', url:'https://id.example',
+        plugins:[expo({redirectUri:'app:/return'}), {id:'observer',setup(current){context=current}}],
+        async fetch(input, init) {
+          snapshot ??= await store.getItem(journal)
+          requests.push(new URLSearchParams(init.body).get('token'))
+          return new Response(null, {status:200})
+        },
+      })
+      await store.setItem(journal,[{at:Date.now(), from:digest('predecessor'), to:'terminal', deferred:'signedOut'}])
+      create()
+      await context.session.resumeRevocations()
+      // Restore the durable state at dispatch, without an acknowledgement, as after a process stop.
+      await store.removeItem(name + ':revoked')
+      await store.setItem(journal,snapshot)
+      create()
+      await context.session.resumeRevocations()
+      await context.session.resumeRevocations()
+      console.log(JSON.stringify(requests))
+    `)
+    expect(result).toEqual(['terminal', 'terminal'])
+  }, 20_000)
+
+  test.each([
+    'refusal',
+    'unread',
+    'unread-rotated',
+    'expired-unread',
+    'logout-refused',
+    'logout-confirmed',
+  ] as const)(
+    'finishes Expo revocation after %s without sending a spent token',
+    async (mode) => {
+      const result = await run(`
+      import * as Accounts from './Accounts.ts'
+      import * as Session from './Session.ts'
+      import { Bytes, Hash } from 'ox'
+      import { expo } from './plugins/expo.ts'
+      const mode = ${JSON.stringify(mode)}
+      const name = 'tempo-id:session:' + JSON.stringify(['https://id.example', 'client', 1337])
+      const journal = name + ':rotated'
+      const digest = token => Hash.sha256(Bytes.fromString(token), {as:'Hex'})
+      const requests = []
+      let context
+      const create = () => Accounts.create({
+        chain:1337, clientId:'client', url:'https://id.example',
+        plugins:[expo({redirectUri:'app:/return'}),{id:'observer',setup(current){context=current}}],
+        async fetch(input,init) {
+          const path = new URL(input).pathname
+          const form = new URLSearchParams(init.body)
+          requests.push([path,form.get('token') ?? form.get('refresh_token')])
+          if (path === '/oauth2/token' || (path.endsWith('/logout') && mode !== 'logout-confirmed'))
+            return Response.json({error:'invalid_client'}, {status:400})
+          return Response.json({})
+        }
+      })
+      const accounts = create()
+      const store = accounts.config.store
+      await store.setItem(name,{version:0,state:{session:Session.from({accessToken:'access',expiresAt:Date.now()+3600000,refreshToken:'original',user:{id:'old'}})}})
+      if(mode === 'expired-unread') {
+        const value = await store.getItem(name)
+        value.state.session.accessKey = {account:'0x0000000000000000000000000000000000000002',chainId:1337,keyAuthorization:{keyId:'0x0000000000000000000000000000000000000001',expiry:1,chainId:'0x539',signature:{type:'secp256k1'}},privateKey:'0x01'}
+        await store.setItem(name,value)
+        globalThis.onRead = key => {if(key.endsWith('rotated__journal')) throw new Error('journal unavailable')}
+      }
+      await accounts.session.get()
+      if(mode === 'refusal') await accounts.session.refresh().catch(() => {})
+      if (mode === 'unread-rotated' || mode.startsWith('logout')) {
+        await store.setItem(journal,[
+          {at:Date.now(),from:digest('original'),to:'terminal'},
+          ...(mode.startsWith('logout') ? [{at:Date.now(),from:digest('previous'),to:'prior-terminal',deferred:digest('original')}] : []),
+        ])
+      }
+      if (mode.startsWith('unread')) {
+        await store.setItem(name+':unanswered',['unrelated'])
+        globalThis.onRead = key => {if(key.endsWith('rotated__journal')) throw new Error('journal unavailable')}
+      }
+      if (mode.startsWith('logout')) globalThis.locked=true
+      if(mode === 'expired-unread') { await context.session.load(); await context.session.exclusive(async()=>{}) }
+      else await accounts.signOut({everywhere:mode.startsWith('logout')}).catch(() => {})
+      const before = requests.slice()
+      if(mode.startsWith('unread') || mode === 'expired-unread') {
+        globalThis.locked=true
+        const queue = await store.getItem(name + ':unchecked')
+        if (!queue.some(row => row.toDigest === digest('original')) || queue.some(row => row.to))
+          throw new Error('Expected only the digest of the sealed token')
+      }
+      globalThis.locked=false
+      globalThis.onRead=undefined
+      create()
+      await context.session.resumeRevocations()
+      await context.session.resumeRevocations()
+      console.log(JSON.stringify({before,after:requests.slice(before.length)}))
+    `)
+      const revoke = '/oauth2/revoke'
+      if (mode === 'refusal')
+        expect(result).toEqual({
+          before: [
+            ['/oauth2/token', 'original'],
+            [revoke, 'original'],
+          ],
+          after: [],
+        })
+      else if (mode === 'expired-unread')
+        expect(result).toEqual({ before: [], after: [[revoke, 'original']] })
+      else if (mode.startsWith('unread'))
+        expect(result).toEqual({
+          before: [[revoke, 'unrelated']],
+          after: [[revoke, mode === 'unread' ? 'original' : 'terminal']],
+        })
+      else
+        expect(result).toEqual({
+          before: [['/v1/auth/logout', null]],
+          after:
+            mode === 'logout-refused'
+              ? [
+                  [revoke, 'terminal'],
+                  [revoke, 'prior-terminal'],
+                ]
+              : [[revoke, 'prior-terminal']],
+        })
     },
     20_000,
   )

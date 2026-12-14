@@ -118,6 +118,25 @@ export type Hold = {
   store: boolean
 }
 
+/** Returns the SHA-256 digest of `token`. React Native has no `crypto.subtle`, so ox hashes it. */
+function digest(token: string) {
+  return Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
+}
+
+/** Follows completed links by digest, including a predecessor whose successor value is locked. */
+export function lastRotation(entries: readonly Rotation[], from: string) {
+  let last: Rotation | undefined
+  for (const _ of entries) {
+    const entry = entries.find((entry) => entry.from === from)
+    if (!entry) break
+    last = entry
+    const next = entry.toDigest ?? (entry.to && digest(entry.to))
+    if (!next || next === from) break
+    from = next
+  }
+  return last
+}
+
 /** One refresh token rotation that the store records. */
 export type Rotation = {
   /** When the refresh saved the new refresh token, in milliseconds since the epoch. */
@@ -1322,21 +1341,8 @@ export function create(options: create.Options): create.ReturnType {
      * it, or `refreshToken` itself. Returns `undefined` for a lineage whose last rotation is unknown.
      */
     successor(entries: readonly Rotation[], refreshToken: string) {
-      const entry = rotations.last(entries, digest(refreshToken))
+      const entry = lastRotation(entries, digest(refreshToken))
       return entry ? entry.to : refreshToken
-    },
-    /** Follows completed links by digest, including a predecessor whose successor value is locked. */
-    last(entries: readonly Rotation[], from: string) {
-      let last: Rotation | undefined
-      for (const _ of entries) {
-        const entry = entries.find((entry) => entry.from === from)
-        if (!entry) break
-        last = entry
-        const next = entry.toDigest ?? (entry.to && digest(entry.to))
-        if (!next || next === from) break
-        from = next
-      }
-      return last
     },
     /**
      * Reads the rotations in a conditional write of the list that it read, so the read returns the
@@ -1455,8 +1461,8 @@ export function create(options: create.Options): create.ReturnType {
         let live = refreshToken
         if (store?.protectedRotations) {
           const entries = await rotations.read()
-          if (!entries) return
-          const last = rotations.last(entries, digest(refreshToken))
+          if (!entries) return deferCheck(refreshToken)
+          const last = lastRotation(entries, digest(refreshToken))
           if (last) {
             if (!last.toDigest || digests.includes(last.toDigest)) return
             if (!last.to) {
@@ -1627,7 +1633,7 @@ export function create(options: create.Options): create.ReturnType {
         // sign-in, so the revocation ends the token that replaced it, unless the store holds it.
         // Without the rotations, another context's rotation of the token is unknown.
         if (!entries) return
-        const successor = rotations.last(entries, digest(refreshToken))
+        const successor = lastRotation(entries, digest(refreshToken))
         const live = successor ? successor.to : refreshToken
         // An unanswered send has no known successor. A sealed successor, by contrast, can
         // be queued by digest without sending the spent token or persisting another credential.
@@ -1703,14 +1709,51 @@ export function create(options: create.Options): create.ReturnType {
     ).catch(() => undefined)
   }
 
+  // This queue has its own sealed entry, independent of a rotation journal that refuses a read.
+  // An unverified predecessor never enters the unanswered queue: it might already be spent.
+  const unchecked = new Set<string>()
+
+  async function deferCheck(token: string) {
+    const from = digest(token)
+    unchecked.add(token)
+    await store
+      ?.update?.(`${name}:unchecked`, (value) => ({
+        result: undefined,
+        value: [
+          ...(Array.isArray(value)
+            ? value.filter((row: Rotation) => row.from !== from)
+            : []),
+          { at: Date.now(), from, to: token },
+        ],
+      }))
+      .then(() => unchecked.delete(token))
+      .catch(() => undefined)
+  }
+
   /** Retries a replaced session's revocation only while its replacement still owns the store. */
   async function resumeRevocations() {
-    const readAhead = await rotations.read()
-    if (!readAhead?.some((entry) => entry.deferred && entry.to)) return
+    if (!store?.protectedRotations) return
+    const key = `${name}:unchecked`
+    const readQueue = async (): Promise<readonly Rotation[]> => {
+      const value = await store.getItem(key).catch(() => undefined)
+      return Array.isArray(value) ? value : []
+    }
+    const [readAhead, queue] = await Promise.all([
+      rotations.read(),
+      readQueue(),
+    ])
+    if (
+      !readAhead ||
+      (!readAhead.some((row) => row.deferred && row.to) &&
+        !queue.some((row) => row.to) &&
+        !unchecked.size)
+    )
+      return
     await exclusive(
       async () => {
         let unread = false
-        const [known, stored, digests, earlier] = await Promise.all([
+        for (const token of unchecked) await deferCheck(token)
+        const [known, stored, digests, queued] = await Promise.all([
           rotations.read(),
           read({
             onError: () => {
@@ -1718,15 +1761,55 @@ export function create(options: create.Options): create.ReturnType {
             },
           }),
           revoked.read(),
-          unanswered.read(),
+          readQueue(),
         ])
-        if (unread || !known || !earlier) return
+        if (unread || !known) return
         let entries = known
         const active = stored?.refreshToken && digest(stored.refreshToken)
-        for (const entry of known) {
+        if (!active) {
+          for (const { to: token } of queued) {
+            if (!token) continue
+            const from = digest(token)
+            const last = lastRotation(entries, from)
+            // An incomplete history cannot establish that the predecessor is still live.
+            if (
+              !last &&
+              (entries.length >= rotationLimit ||
+                entries.some((row) => row.truncated))
+            )
+              continue
+            if (!last || (last.toDigest && !digests.includes(last.toDigest))) {
+              entries = last
+                ? entries.map((row) =>
+                    row === last ? { ...row, deferred: 'signedOut' } : row,
+                  )
+                : [
+                    ...entries,
+                    {
+                      at: Date.now(),
+                      deferred: 'signedOut',
+                      from,
+                      to: token,
+                      toDigest: from,
+                    },
+                  ]
+              await store.setItem(`${name}:rotated`, entries)
+            }
+            if (last && !last.toDigest) continue
+            await store.update?.(key, (value) => ({
+              result: undefined,
+              value: Array.isArray(value)
+                ? value.filter((row: Rotation) => row.from !== from)
+                : value,
+            }))
+            unchecked.delete(token)
+          }
+        }
+        const handled = new Set(digests)
+        for (const entry of entries) {
           if (!entry.deferred || !entry.to || !entry.toDigest) continue
           const target = entry.to
-          const replacement = rotations.last(entries, entry.deferred)
+          const replacement = lastRotation(entries, entry.deferred)
           const owner = replacement ? replacement.toDigest : entry.deferred
           if (
             (entry.deferred === 'signedOut'
@@ -1736,32 +1819,35 @@ export function create(options: create.Options): create.ReturnType {
             entries.some(
               (other) =>
                 other.from === entry.toDigest && other.toDigest !== other.from,
-            ) ||
-            digests.includes(entry.toDigest)
+            )
           )
             continue
-          // Claim the token before dispatch. Other instances and future activations then skip it.
+          // The device lock serializes dispatch. Keep the durable intent until an answer:
+          // revoking an unrotated terminal token is idempotent, revoking its predecessor is not.
+          if (!handled.has(entry.toDigest)) {
+            let answered = false
+            await signOut(undefined, {
+              logout: false,
+              pending: [
+                {
+                  refreshToken: target,
+                  onRevoked: () => {
+                    answered = true
+                    return Promise.resolve()
+                  },
+                },
+              ],
+            })
+            if (!answered) continue
+            handled.add(entry.toDigest)
+            await revoked.write(await revoked.read(), [target])
+          }
           entries = await rotations.write(
             entries.map((row) =>
               row.from === entry.from ? { ...row, deferred: undefined } : row,
             ),
             { from: target },
           )
-          let answered = false
-          await signOut(undefined, {
-            logout: false,
-            pending: [
-              {
-                refreshToken: target,
-                onRevoked: () => {
-                  answered = true
-                  return Promise.resolve()
-                },
-              },
-            ],
-          })
-          if (answered) await revoked.write(await revoked.read(), [target])
-          else await retain(target, { logouts: obtainedLogouts })
         }
       },
       { counted: false },
@@ -2156,11 +2242,6 @@ export function create(options: create.Options): create.ReturnType {
       )
       if (settled) return
     }
-  }
-
-  /** Returns the SHA-256 digest of `token`. React Native has no `crypto.subtle`, so ox hashes it. */
-  function digest(token: string) {
-    return Hash.sha256(Bytes.fromString(token), { as: 'Hex' })
   }
 
   /**
@@ -3263,7 +3344,14 @@ export function create(options: create.Options): create.ReturnType {
                   ? (value as readonly Rotation[])
                   : undefined
                 if (!current || !matches(current)) throw unchanged
-                const next = rotations.next(current, { from: sent })
+                const next = rotations.next(current, {
+                  from: sent,
+                  // A definite refusal of our uncontested send left the same token live.
+                  to:
+                    store.protectedRotations && recorded === record.id
+                      ? sent
+                      : undefined,
+                })
                 return { result: next, value: next }
               })
               .catch((error: unknown) => {
@@ -3741,9 +3829,15 @@ export function create(options: create.Options): create.ReturnType {
       if (revoking?.refreshToken && store?.protectedRotations) {
         // After a crash the saved primary may still name a spent predecessor. The journal is
         // authoritative even for a freshly launched instance that never saw the write fail.
-        if (!entries) throw deferredReadError ?? lockedRotation
-        const last = rotations.last(entries, digest(revoking.refreshToken))
-        if (last) {
+        if (!entries) {
+          await deferCheck(revoking.refreshToken)
+          revoking = undefined
+        }
+        const last =
+          entries && revoking?.refreshToken
+            ? lastRotation(entries, digest(revoking.refreshToken))
+            : undefined
+        if (last && entries && revoking) {
           if (!last.toDigest || digests.includes(last.toDigest))
             revoking = undefined
           else if (
@@ -3752,7 +3846,7 @@ export function create(options: create.Options): create.ReturnType {
           )
             revoking = undefined
           else if (!last.to) {
-            if (!erased && !ending.kept && !options.everywhere)
+            if (!erased && !ending.kept)
               await store.setItem(
                 `${name}:rotated`,
                 entries.map((row) =>
@@ -3766,18 +3860,25 @@ export function create(options: create.Options): create.ReturnType {
           }
         }
       }
+      // A replacement that just signed out no longer owns the store. Keep its queued work
+      // recoverable on restart, even when the following remote logout refuses or never dispatches.
+      const owner = ended?.refreshToken && digest(ended.refreshToken)
       if (
-        options.everywhere &&
-        entries?.some((row) => row.deferred) &&
-        store?.protectedRotations
-      ) {
-        await store.update?.(`${name}:rotated`, (value) => ({
+        !erased &&
+        !ending.kept &&
+        owner &&
+        entries?.some((row) => row.deferred === owner)
+      )
+        await store?.update?.(`${name}:rotated`, (value) => ({
           result: undefined,
           value: Array.isArray(value)
-            ? value.map((row: Rotation) => ({ ...row, deferred: undefined }))
+            ? value.map((row: Rotation) =>
+                row.deferred === owner
+                  ? { ...row, deferred: 'signedOut' }
+                  : row,
+              )
             : value,
         }))
-      }
       // The revocations of earlier sign-outs without an answer run beside this one.
       // A token that the revoked digests hold received its answer, though its entry stayed, such as
       // after a failed write, so it is sent no more.
@@ -3884,6 +3985,7 @@ export function create(options: create.Options): create.ReturnType {
       const answered = new Set<string>()
       // The errors of the pending revocations without an answer, by token.
       const errors = new Map<string, unknown>()
+      let covered = false
       const signedOut = await settle(
         signOut(revoking, {
           // A later sign-in in this instance owns the Tempo ID session, so the sign-out then ends no
@@ -3901,6 +4003,7 @@ export function create(options: create.Options): create.ReturnType {
           // restore that the sign-out overtook reads. Only after a logout that Tempo ID refused,
           // that restore revokes its own tokens.
           onLoggedOut: () => {
+            covered = true
             actor?.send({ type: 'logout.succeed' })
             ends(true)
           },
@@ -3932,6 +4035,21 @@ export function create(options: create.Options): create.ReturnType {
           keepalive,
         }),
       )
+      const terminal =
+        entries && owner ? lastRotation(entries, owner) : undefined
+      if (covered && terminal?.toDigest && store?.protectedRotations)
+        await store.update?.(`${name}:rotated`, (value) => ({
+          result: undefined,
+          value: Array.isArray(value)
+            ? value.map((row: Rotation) =>
+                row.from === terminal.from &&
+                row.toDigest === terminal.toDigest &&
+                row.deferred === 'signedOut'
+                  ? { ...row, deferred: undefined }
+                  : row,
+              )
+            : value,
+        }))
       if (actor && deferredSuccessors.size > 0) {
         const after = context()
         for (const [token, meta] of deferredSuccessors) {

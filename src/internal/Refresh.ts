@@ -63,11 +63,11 @@ export async function refresh(
     // then sends no request, since each change below starts after that sign-out, and its commit
     // would set the session again. No step from here to the start of a change waits.
     if (signedOut()) return context.session.get()
-    const refreshToken = current?.refreshToken
-    if (!current || !refreshToken) return undefined
+    const primary = current?.refreshToken
+    if (!current || !primary) return undefined
     // The reads end together, so a change in this instance, such as a sign-in, can commit after the
     // read of the session. The refresh then returns its session, and sends no request.
-    if (context.session.get()?.refreshToken !== refreshToken)
+    if (context.session.get()?.refreshToken !== primary)
       return context.session.get()
     // A session that the reload read from the store, in place of the loaded one, is saved already,
     // so its commit writes nothing.
@@ -77,7 +77,7 @@ export async function refresh(
     // with `margin` does.
     if (
       options.refreshToken !== undefined &&
-      refreshToken !== options.refreshToken
+      primary !== options.refreshToken
     ) {
       await context.session
         .change({ hold, locked: true, stored: adopted, update: true })
@@ -141,6 +141,17 @@ export async function refresh(
       committed = true
       return context.session.get()
     }
+    // A crash can leave the primary one or more completed rotations behind. The device
+    // authenticates the opened successor against the journal digest; a sealed one stays unusable.
+    const last =
+      context.config.store?.protectedRotations && rotations
+        ? InternalSession.lastRotation(
+            rotations,
+            Hash.sha256(Bytes.fromString(primary), { as: 'Hex' }),
+          )
+        : undefined
+    const refreshToken =
+      last?.toDigest && !last.deferred ? (last.to ?? primary) : primary
     // Another context saved other tokens during the reads, so its rotation can have completed
     // after the read of the rotations. The refresh then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation, and the replay window of another
@@ -506,7 +517,7 @@ export async function refresh(
           stored = await context.session.reload().catch(() => undefined)
           // Only a store that still holds the sent token receives it again. Other tokens come from
           // another process's saved rotation, and an empty store or a failed read can be a sign-out.
-          if (stored?.refreshToken !== refreshToken || change.overtaken())
+          if (stored?.refreshToken !== primary || change.overtaken())
             throw end()
           stored = undefined
           // A process that paused, or a send that hung, can pass the 30 seconds in which a rotated
@@ -549,7 +560,7 @@ export async function refresh(
       if (refusal || refused) {
         const latest =
           stored ?? (await context.session.reload().catch(() => undefined))
-        if (latest && latest.refreshToken !== refreshToken) {
+        if (latest && latest.refreshToken !== primary) {
           // The change still completes, so a sign-out that overtook it skips the sent token, which
           // an unanswered attempt may have rotated. The newer session moved the version, so the
           // commit leaves it.

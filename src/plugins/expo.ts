@@ -26,6 +26,7 @@ const keys = '__keys.'
 const primary = '__session'
 const rotated = DeviceStore.encode(':rotated')
 const unanswered = DeviceStore.encode(':unanswered')
+const unchecked = DeviceStore.encode(':unchecked')
 
 /**
  * Returns the plugins of an Expo app, from `accounts/expo`. The first sets the instance's `store`,
@@ -235,7 +236,10 @@ function keychain() {
       value.state?.session?.refreshToken &&
       !previous?.state?.session?.refreshToken
     )
-      await RotationJournal.initialize(key + rotated)
+      await Promise.all([
+        RotationJournal.initialize(key + rotated),
+        RotationJournal.initialize(key + unchecked),
+      ])
     const existing = references(previous)
     const added = new Map<string, string>()
     for (const entry of entries(value)) {
@@ -370,7 +374,8 @@ function keychain() {
 
   const store: DeviceStore.create.SecureStore = {
     async deleteItemAsync(key) {
-      if (auxiliary(key, rotated)) return RotationJournal.removeItem(key)
+      if (auxiliary(key, rotated) || auxiliary(key, unchecked))
+        return RotationJournal.removeItem(key)
       if (auxiliary(key, unanswered)) {
         await SecureStore.deleteItemAsync(key)
         return SecureStore.deleteItemAsync(key + '__protected')
@@ -381,7 +386,8 @@ function keychain() {
       await SecureStore.deleteItemAsync(key + primary)
     },
     async getItemAsync(key) {
-      if (auxiliary(key, rotated)) return RotationJournal.getItem(key)
+      if (auxiliary(key, rotated) || auxiliary(key, unchecked))
+        return RotationJournal.getItem(key)
       if (auxiliary(key, unanswered)) return protectedValue(key)
       if (!isSession(key)) return SecureStore.getItemAsync(key)
       const value = await read(key)
@@ -420,7 +426,8 @@ function keychain() {
       return JSON.stringify(value)
     },
     async setItemAsync(key, text) {
-      if (auxiliary(key, rotated)) return RotationJournal.setItem(key, text)
+      if (auxiliary(key, rotated) || auxiliary(key, unchecked))
+        return RotationJournal.setItem(key, text)
       if (auxiliary(key, unanswered)) {
         await SecureStore.setItemAsync(key + '__protected', text)
         return SecureStore.deleteItemAsync(key)
