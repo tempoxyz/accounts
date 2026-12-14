@@ -24,6 +24,7 @@ describe('machines.dialog', () => {
             ? [{ options: {}, type: 'visible' as const }]
             : []),
           { type: 'discard' as const },
+          { call: snapshot.context.call ?? 0, type: 'dismiss' as const },
           { entry: entry('a'), type: 'preload' as const },
           ...(machines.running(snapshot)
             ? [{ options: { redirectUri: 'q' }, type: 'queue' as const }]
@@ -105,6 +106,44 @@ describe('machines.dialog', () => {
         call: 'idle',
         frame: 'empty',
       })
+    })
+
+    test('keeps an owned frame while its preload waits for visibility', () => {
+      const actor = createActor(machines.dialog).start()
+      actor.send({ options: {}, type: 'defer' })
+      actor.send({ type: 'start' })
+
+      const { keep } = machines.ending(actor.getSnapshot(), {
+        call: 1,
+        framed: true,
+      })
+      actor.send({
+        call: 1,
+        kept: keep ? entry('kept') : undefined,
+        type: 'end',
+      })
+
+      expect(machines.entry(actor.getSnapshot())?.redirectUri).toBe('kept')
+    })
+
+    test('resumes the latest queued preload when the prompt that owns it closes', () => {
+      const actor = createActor(machines.dialog).start()
+      actor.send({ options: {}, type: 'defer' })
+      actor.send({ type: 'start' })
+      actor.send({ options: { redirectUri: 'a' }, type: 'queue' })
+      actor.send({ options: { redirectUri: 'b' }, type: 'queue' })
+
+      const resumed: string[] = []
+      actor.on('dismissed', (event) => {
+        if (event.queued && !machines.running(actor.getSnapshot()))
+          resumed.push(event.queued.redirectUri ?? '')
+      })
+      actor.send({ call: 0, type: 'dismiss' })
+      expect(resumed).toEqual([])
+      actor.send({ call: 1, type: 'dismiss' })
+
+      expect(resumed).toEqual(['b'])
+      expect(machines.running(actor.getSnapshot())).toBe(false)
     })
 
     test('holds a preload that the page asks for during a sign-in, and drops it when the sign-in ends', () => {

@@ -638,7 +638,7 @@ async function authorize<
         subscription.unsubscribe()
         signal?.removeEventListener('abort', abort)
         cancel?.removeEventListener('abort', cancelOffer)
-        actor.send({ call, kept: undefined, type: 'end' })
+        actor.send({ call, type: 'dismiss' })
         fn()
       }
       const abort = () => settle(() => reject(signal?.reason))
@@ -1535,6 +1535,9 @@ function slot(auth: Config) {
       },
     }),
   ).start()
+  actor.on('dismissed', (event) => {
+    if (event.queued) preload(auth, event.queued)
+  })
   actor.on('resume', (event) => preload(auth, event.options))
   slots.set(auth, actor)
   // The approval pages, such as the payment's, frame Tempo ID where the preloaded frame does.
@@ -1611,6 +1614,11 @@ export namespace machines {
     actions: {
       /** Closes the preloaded frame. `dialog.ts` provides it. */
       close: () => {},
+      /** Passes the waiting preload to the runner once the prompt closes. */
+      dismiss: emit(({ context }) => ({
+        queued: context.queued,
+        type: 'dismissed' as const,
+      })),
       /** Ends the sign-in that holds the dialog, and drops the preload that waited for it. */
       finish: assign({ call: undefined, queued: undefined }),
       /** Holds the frame that the sign-in kept, or the new preload. */
@@ -1657,7 +1665,8 @@ export namespace machines {
       kept: ({ event }) => event.type === 'end' && event.kept !== undefined,
       /** Whether the sign-in that ended still holds the dialog. */
       owned: ({ context, event }) =>
-        event.type === 'end' && event.call === context.call,
+        (event.type === 'dismiss' || event.type === 'end') &&
+        event.call === context.call,
       /**
        * Whether the sign-in closes a frame that failed to load, to load a new one in its place. A
        * sign-in does so once, so a page whose frames always fail offers the popup at later clicks.
@@ -1695,6 +1704,11 @@ export namespace machines {
           },
           running: {
             on: {
+              dismiss: {
+                actions: ['dismiss', 'finish'],
+                guard: 'owned',
+                target: 'idle',
+              },
               end: { actions: 'finish', guard: 'owned', target: 'idle' },
               queue: { actions: 'queue' },
               replace: { actions: 'replace' },
@@ -1813,6 +1827,12 @@ export namespace machines {
           type: 'discard'
         }
       | {
+          /** The token of the prompt that closed. */
+          call: number
+          /** The prompt for a popup closed without a frame. */
+          type: 'dismiss'
+        }
+      | {
           /** The token of the sign-in that ended. */
           call: number
           /** The frame that the sign-in kept loaded for the next one, which it hid, if any. */
@@ -1858,6 +1878,12 @@ export namespace machines {
     /** An event that the machine emits. */
     export type Emitted =
       | {
+          /** The latest preload that waited for the prompt, if any. */
+          queued: preload.Options | undefined
+          /** The prompt closed, so the waiting preload can run. */
+          type: 'dismissed'
+        }
+      | {
           /** The token of the sign-in that the next one replaced. */
           call: number
           /** A later sign-in replaced the sign-in of `call`, which rejects. */
@@ -1898,7 +1924,8 @@ export namespace machines {
   ): machines.ending.ReturnType {
     const owned = options.call === snapshot.context.call
     return {
-      keep: owned && options.framed && snapshot.matches({ frame: 'empty' }),
+      keep:
+        owned && options.framed && !snapshot.matches({ frame: 'preloaded' }),
       owned,
       queued: owned ? snapshot.context.queued : undefined,
     }
