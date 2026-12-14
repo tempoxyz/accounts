@@ -187,9 +187,7 @@ Each use case sets one option of <SourceLink name="pay" path="src/Accounts.ts">`
 
 ### Attach a memo
 
-The chain records the <SourceLink name="pay.memo" path="src/actions/account.ts">`memo`</SourceLink> of a transfer, such as an order ID. Pass a string that encodes 1 to 32 bytes, or omit the memo. The SDK reads `0x` followed by an even number of hex digits as hex, and other strings as UTF-8.
-
-An invalid memo rejects before the transfer with <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink>, code `invalid_request`, and reason `invalid_field`.
+Use the <SourceLink name="pay.memo" path="src/actions/account.ts">`memo`</SourceLink> to record an order ID or another reference onchain with the transfer.
 
 :::code-group
 
