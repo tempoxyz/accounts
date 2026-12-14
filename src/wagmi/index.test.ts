@@ -37,7 +37,7 @@ import {
   tempoModerato,
 } from 'viem/tempo/chains'
 import { rolldown } from 'vite/rolldown'
-import { describe, expect, test } from 'vite-plus/test'
+import { describe, expect, onTestFinished, test } from 'vite-plus/test'
 import { createActor, getNextSnapshot, initialTransition } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
@@ -1763,6 +1763,95 @@ describe('tempoId', () => {
 
       if (succeeds) expect(typeof result).toMatchInlineSnapshot(`"object"`)
       else expect(result).toMatchInlineSnapshot(`"wagmi.SignInIncompleteError"`)
+    },
+  )
+
+  test.each([
+    { kind: 'sign-in', requested: false, outcome: 'connected' },
+    { kind: 'sign-in', requested: true, outcome: 'Accounts.SupersededError' },
+    {
+      kind: 'refresh',
+      requested: false,
+      outcome: 'wagmi.SignInIncompleteError',
+    },
+  ] as const)(
+    "checks a second instance's same-account $kind with requested permissions: $requested",
+    async ({ kind, requested, outcome }) => {
+      const requests: string[] = []
+      const server = await serve((request, response) => {
+        const path = recordRequest(requests, request)
+        if (path === '/oauth2/token') return writeTokens(response, requests)
+        return writeJson(response, 200, {})
+      })
+      onTestFinished(server.close)
+      const options = {
+        clientId: 'https://app.example.com',
+        store: Store.memory(),
+        url: server.url,
+      }
+      let writer!: Plugin.Context
+      const other = Accounts.create({
+        ...options,
+        chain: tempo.id,
+        plugins: [
+          Plugin.from({
+            id: 'capture',
+            setup(context) {
+              writer = context
+            },
+          }),
+        ],
+      })
+      const original = Session.from({
+        accessKey: createAccessKey({
+          chainId: tempo.id,
+          owner: Secp256k1.randomPrivateKey(),
+        }),
+        accessToken: 'access-token-0',
+        expiresAt: Date.now() + 60000,
+        refreshToken: 'refresh-token-0',
+        user: { email: 'user@example.com', id: 'user_1' },
+      })
+      await writer.session.change().commit(original)
+
+      const config = createConfig({
+        chains,
+        connectors: [tempoId({ ...options, plugins: [email()] })],
+        transports,
+      })
+      const connector = config.connectors[0]!
+      const result = await connect(config, {
+        accessKey: requested
+          ? { expiry: Math.floor(Date.now() / 1000) + 86400 }
+          : false,
+        connector,
+        signIn: async (instance) => {
+          if (kind === 'refresh') await other.session.refresh()
+          else
+            await writer.session.change().commit(
+              Session.from({
+                ...original,
+                accessToken: 'access-token-1',
+                expiresAt: original.expiresAt + 60000,
+                refreshToken: 'refresh-token-1',
+              }),
+            )
+          await expect
+            .poll(async () => (await instance.session.get())?.accessToken)
+            .toBe('access-token-1')
+        },
+      }).then(
+        () => 'connected',
+        (error: Error) => error.name,
+      )
+
+      expect(
+        requests.filter((entry) => entry.startsWith('POST /oauth2/token')),
+      ).toHaveLength(kind === 'refresh' ? 1 : 0)
+      expect(result).toBe(outcome)
+      expect(getConnection(config).status).toBe(
+        outcome === 'connected' ? 'connected' : 'disconnected',
+      )
     },
   )
 

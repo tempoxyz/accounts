@@ -1094,9 +1094,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
               )
             : defaultSignIn
         if (!signIn && !fallback) throw new SignInRequiredError()
-        // The session machine counts each sign-in, so a count that grew shows a sign-in that set a
-        // session, which a sign-out can end before the read below.
-        const started = instance.session.actor.getSnapshot().context
+        const started = instance.session.actor.getSnapshot()
+        let superseded: Accounts.SupersededError | undefined
         try {
           if (signIn)
             await signIn(instance as tempoId.Instance<plugins>, { accessKey })
@@ -1108,21 +1107,23 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           // Another tab's sign-in closes the dialog. Its session can lack the requested access key.
           if (!(error instanceof Accounts.SupersededError)) throw error
           if (accessKey !== undefined && accessKey !== false) throw error
-          const next = await instance.session.get()
-          if (!next || next === current) throw error
-          return next
+          superseded = error
         }
 
-        // A headless authorization commits a grant without an interactive sign-in. A refresh does neither.
         const next = await instance.session.get()
-        if (!current && next) return next
-        const settled = instance.session.actor.getSnapshot().context
-        if (
-          settled.signIns === started.signIns &&
-          settled.grants === started.grants
+        const grant = InternalSession.machines.granted(
+          instance.session.actor.getSnapshot(),
+          started,
         )
+        if (grant === 'adopted' && accessKey)
+          throw new Accounts.SupersededError()
+        if (!current && next) return next
+        if (!grant) {
+          if (superseded) throw superseded
           return undefined
-        if (!next || next === current) throw new Accounts.SupersededError()
+        }
+        if (!next || next === current)
+          throw superseded ?? new Accounts.SupersededError()
         return next
       })().catch(rethrowRejection)
       if (!session) throw new SignInIncompleteError()
@@ -2209,6 +2210,15 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         // that landed while the account read or a superseded sign-in settled.
         const session = context!.session.get()
         if (!session) throw new Accounts.SupersededError()
+        if (
+          'accessKey' in parameters &&
+          parameters.accessKey &&
+          !parameters.isReconnecting
+        ) {
+          const snapshot = getInstance().session.actor?.getSnapshot()
+          if (snapshot && !InternalSession.machines.localGrant(snapshot))
+            throw new Accounts.SupersededError()
+        }
         const held = addressOf(session) ?? address
         disconnects.send({ type: 'connection.start' })
         return {
