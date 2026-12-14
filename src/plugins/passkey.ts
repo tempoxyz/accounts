@@ -74,14 +74,6 @@ export function passkey(options: passkey.Options = {}) {
         return entry.promise
       }
 
-      // Only a closed second prompt needs the session user. Join the saved-session read first,
-      // then inspect the current session in case another sign-in finished during the prompt.
-      async function cancellationUser() {
-        await context.session.load()
-        const session = context.session.get()
-        return session && Session.tempoId(session) ? session.user.id : null
-      }
-
       // Returns the ceremony of a sign-in or of a registration's proof, whose first call throws once
       // a sign-out overtakes the sign-in, also during the prompt. Its commit would throw and revoke
       // the tokens, so an overtaken sign-in shows no prompt, sends no assertion, and `change.fail`
@@ -507,7 +499,7 @@ export function passkey(options: passkey.Options = {}) {
                   mediation: parameters.mediation,
                   organization: parameters.organization,
                   select: selecting,
-                  user: cancellationUser,
+                  user: () => SignIn.cancellationUser(context.session),
                 },
               ),
             )
@@ -794,7 +786,7 @@ export function passkey(options: passkey.Options = {}) {
             mediation: parameters.mediation,
             organization: parameters.organization,
             select: selecting,
-            user: cancellationUser,
+            user: () => SignIn.cancellationUser(context.session),
           }).catch((error: unknown) =>
             // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
             // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.
