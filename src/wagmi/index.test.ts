@@ -1683,11 +1683,15 @@ describe('tempoId', () => {
     const config = tabs()()
     const connector = config.connectors[0]!
     const events: string[] = []
-    connector.emitter.on('disconnect', () => {
+    function observe() {
       events.push('disconnect')
-      connector.emitter.off('disconnect', config._internal.events.disconnect)
-    })
+      connector.emitter.off('disconnect', handler)
+    }
+    connector.emitter.on('disconnect', observe)
     await connect(config, { connector, signIn } as never)
+    const handler = connector.emitter._emitter
+      .listeners('disconnect')
+      .find((listener) => listener !== observe)!
 
     await (await connector.getInstance()).signOut()
     expect(config.state.connections.has(connector.uid)).toMatchInlineSnapshot(
