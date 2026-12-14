@@ -31,7 +31,7 @@ export type Limit = {
   /**
    * The total that the access key may spend: a decimal string in the token's units, such as `'10'`,
    * or a bigint in base units, such as `10_000_000n`. A decimal string needs a listed token. A
-   * sign-in with a negative limit throws `Accounts.RequestError` with `invalid_field` before the
+   * sign-in with a limit outside the uint256 range throws `Accounts.RequestError` with `invalid_field` before the
    * request that carries the access key.
    */
   limit: bigint | `${number}`
