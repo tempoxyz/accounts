@@ -61,7 +61,6 @@ import { Receipt } from 'mppx'
 import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
 import * as Readline from 'node:readline'
-import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { createClient, http, parseUnits } from 'viem'
 import { generatePrivateKey } from 'viem/accounts'
@@ -306,7 +305,7 @@ const commands = {
     prompt(grant)
     const controller = new AbortController()
     controller.abort(new Error('The app cancelled the wait.'))
-    await delay(grant.expiresIn * 1000)
+    await expired(grant.expiresIn)
     await grant.wait({ signal: controller.signal })
     return null
   },
@@ -356,7 +355,7 @@ function create(flags: Flags, label = 'login') {
         device: flags['instance-device'],
         onCode(code) {
           prompt(code)
-          if (flags['expire-code']) return delay(code.expiresIn * 1000)
+          if (flags['expire-code']) return expired(code.expiresIn)
         },
       }),
       ...(flags.hooks
@@ -477,6 +476,15 @@ function permissions(flags: Flags): Permissions.Permissions {
     expiry: flags.expiry as Permissions.Duration,
     limits: [{ limit: flags.limit as `${number}`, token: 'ousd' }],
   }
+}
+
+/** Waits until the short lifetime advertised by the CLI has elapsed. */
+async function expired(seconds: number) {
+  const deadline = Date.now() + seconds * 1000
+  const { expect } = await import('@playwright/test')
+  await expect
+    .poll(Date.now, { timeout: 5_000 })
+    .toBeGreaterThanOrEqual(deadline)
 }
 
 /** Prints the page that approves a grant's code, and the code. */
