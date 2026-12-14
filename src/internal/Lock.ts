@@ -42,16 +42,25 @@ export function create(): NonNullable<Store.Store['lock']> {
         if (!queue.has(turn)) return lock(name, fn, options)
         const owner = queue.values().next().value!
         if (owner === turn) {
+          turn.claimed = true
           grant(turn)
           return await fn()
         }
         // A Worker's time is sampled per request. No waiter arms a timer beyond the full lease.
+        const duration = lease(owner)
         const left =
-          owner.lease === undefined
+          duration === undefined
             ? undefined
-            : Math.min(owner.lease, owner.expiresAt! - performance.now())
+            : Math.min(duration, owner.expiresAt! - performance.now())
         if (left !== undefined && left <= 0) release(owner)
-        else await wait(turn, { left, signal })
+        else {
+          const waiting = wait(turn, { left, signal })
+          try {
+            await waiting.promise
+          } finally {
+            waiting.dispose()
+          }
+        }
       }
     } finally {
       release(turn)
@@ -64,14 +73,21 @@ export function create(): NonNullable<Store.Store['lock']> {
       if (!next) queues.delete(name)
       else if (held === owner) {
         grant(next)
-        // Each waiter has a relative timer in its own request. Compare durations, not absolute
-        // deadlines: a Worker clock can jump between requests without advancing that timer.
-        if (
-          next.lease !== undefined &&
-          (held.lease === undefined || next.lease < held.lease)
-        )
-          for (const pending of queue) pending.wake?.()
-        else next.wake?.()
+        next.wake?.()
+        if (next.lease === undefined) return
+        if (held.lease === undefined || next.lease < held.lease) wakeFollowers()
+        else {
+          // A live successor claims its turn in the microtask scheduled by wake(). If it
+          // did not resume, let the followers observe the shorter handoff deadline.
+          queueMicrotask(() => {
+            if (!next.claimed && queue.values().next().value === next)
+              wakeFollowers()
+          })
+        }
+
+        function wakeFollowers() {
+          for (const pending of queue) if (pending !== next) pending.wake?.()
+        }
       }
     }
   }
@@ -79,33 +95,40 @@ export function create(): NonNullable<Store.Store['lock']> {
 
 /** A queued or granted call. Only a granted call with a lease has a deadline. */
 type Turn = {
+  claimed?: true
   expiresAt?: number
   lease: number | undefined
   wake?: (() => void) | undefined
 }
 
-/** Starts the lease at acquisition, not when the call joined the queue. */
+/** A leased turn gets a short handoff window until its own request starts the callback. */
+function lease(turn: Turn) {
+  if (turn.claimed || turn.lease === undefined) return turn.lease
+  return Math.min(turn.lease, 50)
+}
+
+/** Sets the deadline of the current handoff or callback. */
 function grant(turn: Turn) {
-  if (turn.lease !== undefined) turn.expiresAt = performance.now() + turn.lease
+  const duration = lease(turn)
+  if (duration !== undefined) turn.expiresAt = performance.now() + duration
 }
 
 /** Waits for a grant, a cancellation, or the current owner's deadline in the waiter's request. */
-async function wait(turn: Turn, options: wait.Options) {
+function wait(turn: Turn, options: wait.Options) {
   const { left, signal } = options
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    await new Promise<void>((resolve) => {
-      turn.wake = resolve
-      if (left !== undefined) timer = setTimeout(resolve, left)
-      signal?.addEventListener('abort', resolveWake, { once: true })
-    })
-  } finally {
-    clearTimeout(timer)
-    signal?.removeEventListener('abort', resolveWake)
-    turn.wake = undefined
-  }
-  function resolveWake() {
-    turn.wake?.()
+  const promise = new Promise<void>((resolve) => {
+    turn.wake = resolve
+  })
+  const wake = () => turn.wake?.()
+  const timer = left === undefined ? undefined : setTimeout(wake, left)
+  signal?.addEventListener('abort', wake, { once: true })
+  return {
+    dispose() {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', wake)
+      turn.wake = undefined
+    },
+    promise,
   }
 }
 declare namespace wait {

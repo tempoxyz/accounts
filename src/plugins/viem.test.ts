@@ -3705,7 +3705,7 @@ describe('viem', () => {
 })
 
 describe('viem on a Worker', () => {
-  test('recovers a local registration hold after the owning Worker request ends', async () => {
+  test('recovers a local registration hold after its owner and queued Worker requests end', async () => {
     const bundle = await Esbuild.build({
       bundle: true,
       conditions: ['workerd', 'worker', 'browser'],
@@ -3718,10 +3718,16 @@ describe('viem on a Worker', () => {
           import { memory } from '../Store.ts'
           import { machines } from './viem.ts'
           const store = memory()
-          const machine = machines.hold.provide({ actors: { lock: machines.locked(store, 'key:hold') } })
           let first
           export default {
-            async fetch() {
+            async fetch(request) {
+              const entered = Promise.withResolvers()
+              const lock = (...args) => {
+                const result = store.lock(...args)
+                entered.resolve()
+                return result
+              }
+              const machine = machines.hold.provide({ actors: { lock: machines.locked({ ...store, lock }, 'key:hold') } })
               const start = () => {
                 const actor = createActor(machine, { input: { shared: true } }).start()
                 actor.send({ type: 'fill.start' })
@@ -3733,6 +3739,11 @@ describe('viem on a Worker', () => {
                 await held(actor)
                 first = actor
                 return Response.json(first.getSnapshot().value)
+              }
+              if (new URL(request.url).pathname === '/queue') {
+                // End the request after the lock invocation has joined the shared queue.
+                await entered.promise
+                return Response.json(actor.getSnapshot().value)
               }
               // The first request ended before its timer ran. The waiter acquired on its own.
               const later = start()
@@ -3762,6 +3773,10 @@ describe('viem on a Worker', () => {
 
     const first = await worker.dispatchFetch('http://localhost/first')
     expect(await first.json()).toMatchInlineSnapshot(`"filling"`)
+    for (let i = 0; i < 3; i++) {
+      const queued = await worker.dispatchFetch('http://localhost/queue')
+      expect(await queued.json()).toMatchInlineSnapshot(`"locking"`)
+    }
     const next = await worker.dispatchFetch('http://localhost/next')
     expect(await next.json()).toMatchInlineSnapshot(`
       [
