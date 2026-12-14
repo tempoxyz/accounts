@@ -185,8 +185,6 @@ export const accounts = Accounts.create({ chain: 'testnet' })
 
 <SourceLink name="RequestError.field" path="src/Accounts.ts">`field`</SourceLink> names the request field at fault as a dotted path, such as the limit of an access key. A form shows the message beside that field.
 
-Pass the emailed code as a string to preserve leading zeros. For a number or an array, <SourceLink name="email" path="src/plugins/email.ts">`email.signIn`</SourceLink> reports `invalid_field` for `code` without a request.
-
 ```ts [main.ts]
 import { Accounts } from 'accounts'
 
