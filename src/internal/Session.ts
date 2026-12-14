@@ -1451,20 +1451,23 @@ export function create(options: create.Options): create.ReturnType {
           ...(to ? { to } : {}),
         },
       ]
-      // Keep both the sealed target and the evidence of any later send. Keeping only the
-      // original link could make a spent successor appear current when its later row ages out.
+      // An unanswered send can complete after sign-out. Keep each link from the queued digest,
+      // including later sends that would otherwise make a spent successor appear current.
       const pinned = new Set<string>()
       if (updated.length > rotationLimit && checks)
-        for (const { deferred, from } of checks) {
-          if (!deferred || deferred === 'signedOut') continue
+        for (const check of checks) {
+          const { deferred, from } = check
+          const start = pendingCheck(check) ? from : deferred
+          if (!start || start === 'signedOut') continue
           if (
+            deferred &&
             updated.some(
               (row) => row.from === from && row.toDigest === deferred,
             )
           )
             pinned.add(from)
-          pinned.add(deferred)
-          rotationTail(updated, { from: deferred, owners: pinned })
+          pinned.add(start)
+          rotationTail(updated, { from: start, owners: pinned })
         }
       const [first, ...rest] = updated.filter(
         (entry, index) =>

@@ -678,8 +678,8 @@ describe('expo', () => {
     20_000,
   )
 
-  test.each(['unspent', 'sent'] as const)(
-    'retains the sealed sign-out target and its later sends while another session fills the journal: %s',
+  test.each(['unspent', 'sent', 'late completion'] as const)(
+    'retains the queued sign-out target and its later sends while another session fills the journal: %s',
     async (mode) => {
       const result = await run(`
       import * as Accounts from './Accounts.ts'
@@ -713,11 +713,24 @@ describe('expo', () => {
       })}})
       await save('spent')
       await first.session.get()
-      await store.setItem(name+':rotated',[{at:Date.now(),from:digest('spent'),to:'terminal'}])
+      const late = ${JSON.stringify(mode)} === 'late completion'
+      const send = {at:Date.now(),from:digest('spent'),id:crypto.randomUUID(),sentAt:Date.now()}
+      const link = {at:Date.now(),from:digest('spent'),to:'terminal'}
+      await store.setItem(name+':rotated',[late ? send : link])
       globalThis.locked = true
       globalThis.beforeWrite = key => { if (key.endsWith('rotated__journal')) throw new Error('journal unavailable') }
-      await first.signOut()
+      if (late) {
+        await first.signOut().then(() => { throw new Error('Unexpected confirmation') }, error => {
+          if (!(error instanceof Accounts.RequestError) || error.status !== 0) throw error
+        })
+        const [queued] = await store.getItem(name+':unchecked')
+        if (queued.id !== send.id || queued.deferred) throw new Error('Missing unanswered send')
+      } else await first.signOut()
       globalThis.beforeWrite = undefined
+      if (late) {
+        // Another runtime finishes the send and rotates its successor after the sign-out.
+        await store.setItem(name+':rotated',[link,{at:Date.now(),from:digest('terminal'),to:'later'}])
+      }
       if (${JSON.stringify(mode)} === 'sent') {
         // The queue still names the original successor, but another context has since sent its replacement.
         await store.update(name+':rotated', rows => ({result:undefined,value:[
@@ -752,10 +765,17 @@ describe('expo', () => {
             'new-' + index,
           ]),
           ['/oauth2/revoke', 'new-10'],
-          ...(mode === 'unspent' ? [['/oauth2/revoke', 'terminal']] : []),
+          ...(mode === 'sent'
+            ? []
+            : [
+                [
+                  '/oauth2/revoke',
+                  mode === 'late completion' ? 'later' : 'terminal',
+                ],
+              ]),
         ],
         retained: 1,
-        rows: mode === 'sent' ? 11 : 9,
+        rows: { 'late completion': 10, sent: 11, unspent: 9 }[mode],
       })
     },
     20_000,
