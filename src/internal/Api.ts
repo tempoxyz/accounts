@@ -1212,9 +1212,13 @@ export async function dpop(
  * authentication, and returns the `request_uri` that `/oauth2/authorize` takes in their place. A push
  * without a response, such as offline, throws `Accounts.RequestError` with status 0.
  */
-export async function par(auth: Accounts.Config, parameters: URLSearchParams) {
-  const body = new URLSearchParams(parameters)
-  for (const [name, value] of Object.entries(await clientAuthentication(auth)))
+export async function par(
+  auth: Accounts.Config,
+  parameters: () => URLSearchParams,
+) {
+  const authentication = await clientAuthentication(auth)
+  const body = new URLSearchParams(parameters())
+  for (const [name, value] of Object.entries(authentication))
     body.set(name, value)
 
   // Only a fetch that rejects is a push without a response. A fault in the client assertion keeps

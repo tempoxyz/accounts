@@ -57,6 +57,7 @@ import type { viem } from './plugins/viem.js'
 import type * as React from './react/index.js'
 import * as Session from './Session.js'
 import * as SignIn from './internal/SignIn.js'
+import * as SignOut from './internal/SignOut.js'
 import type { Store } from './Store.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 
@@ -2430,6 +2431,8 @@ export function create<
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let exchanging: Promise<Session.Any | undefined> | undefined
 
+  const signOuts = SignOut.create()
+
   const context: Plugin.Context = {
     accessKey,
     defaultAccessKey: () =>
@@ -2515,6 +2518,7 @@ export function create<
       rotations: session.rotations,
       settled: session.settled,
       signedOut: session.signedOut,
+      signOutVersion: signOuts.version,
       status: session.status,
       stored: session.stored,
       unmark: session.unmark,
@@ -4622,25 +4626,31 @@ export function create<
       document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
-    const before = (async () => {
-      for (const plugin of plugins) await plugin.hooks?.beforeSignOut?.(context)
-    })()
-    before.catch(() => undefined)
-    // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
-    // that joins a sign-out in progress receives the sign-in page of its logout.
-    // The function catches a synchronous throw too, so the hooks settle before it rejects.
-    const signInUrl = await (async () => session.signOut(options))().catch(
-      async (error: unknown) => {
-        await before.catch(() => undefined)
-        throw error
-      },
-    )
-    await before
-    for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
-    // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
-    // page, and resolves an object without `signInUrl`.
-    if (options.returnTo === undefined) return undefined
-    return signInUrl ? { signInUrl } : {}
+    signOuts.start()
+    try {
+      const before = (async () => {
+        for (const plugin of plugins)
+          await plugin.hooks?.beforeSignOut?.(context)
+      })()
+      before.catch(() => undefined)
+      // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
+      // that joins a sign-out in progress receives the sign-in page of its logout.
+      // The function catches a synchronous throw too, so the hooks settle before it rejects.
+      const signInUrl = await (async () => session.signOut(options))().catch(
+        async (error: unknown) => {
+          await before.catch(() => undefined)
+          throw error
+        },
+      )
+      await before
+      for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
+      // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
+      // page, and resolves an object without `signInUrl`.
+      if (options.returnTo === undefined) return undefined
+      return signInUrl ? { signInUrl } : {}
+    } finally {
+      signOuts.finish()
+    }
   }
 
   // `pay.preload` loads the frame that the next `pay` of the payment takes.

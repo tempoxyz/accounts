@@ -382,6 +382,8 @@ export type Context = {
      * instance's later sign-in, which runs `afterSignIn`. Never rejects.
      */
     signedOut: () => Promise<boolean>
+    /** Returns the number of sign-outs started, or no version while a sign-out or its hooks run. */
+    signOutVersion?: (() => number | undefined) | undefined
     /**
      * The session's status, as `accounts.session.status` returns it: `pending` before the instance
      * reads its saved session, and while a sign-in runs.
