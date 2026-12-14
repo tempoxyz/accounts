@@ -37,6 +37,7 @@ import type {
  * the rest of the redirect's state. It removes the redirect's state beside the code exchange, and a
  * failed removal rejects. A callback that denies the
  * redirect, such as `error=access_denied`, throws a `RequestError` with that `code` and status 0.
+ * For an unsolicited code, cleanup keeps only the registered callback parameters present in the URL.
  * A callback with stored state but no code, error, or guest selection throws a `RequestError` with
  * `invalid_request` and the `field` `code`. The result carries an access key when `start`
  * received `accessKey`.
@@ -185,10 +186,36 @@ export function complete(
     ]
     if (mine || url.searchParams.has('code')) {
       const clean = new URL(url)
+      // Count only registered values, in one pass over the incoming query.
+      const received = new Map<string, Map<string, number>>()
+      if (!mine) {
+        for (const [name, value] of registered) {
+          if (!callback.includes(name)) continue
+          const counts = received.get(name)
+          if (counts) counts.set(value, 0)
+          else received.set(name, new Map([[value, 0]]))
+        }
+        if (received.size > 0)
+          for (const [name, value] of url.searchParams) {
+            const counts = received.get(name)
+            if (!counts) continue
+            const count = counts.get(value)
+            if (count !== undefined) counts.set(value, count + 1)
+          }
+      }
       for (const name of callback) {
         clean.searchParams.delete(name)
-        for (const value of registered.getAll(name))
+        const counts = received.get(name)
+        for (const value of registered.getAll(name)) {
+          // An issuer can replace a registered value. On an unsolicited return, restore
+          // at most the number of copies of each registered value the page received.
+          if (counts) {
+            const count = counts.get(value)
+            if (!count) continue
+            counts.set(value, count - 1)
+          }
           clean.searchParams.append(name, value)
+        }
       }
       window.history.replaceState(
         null,

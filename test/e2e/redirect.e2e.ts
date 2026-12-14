@@ -590,6 +590,30 @@ test.describe('redirect', () => {
     })
   })
 
+  test('drops an unsolicited code without adding absent redirect parameters', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      sessionStorage.setItem(
+        'tempo-id-test:redirect-query',
+        '?error=notice&iss=checkout&state=checkout&state=checkout',
+      )
+    })
+
+    await test.step('keeps only the app parameters on the page', async () => {
+      await page.goto(
+        `${url}?tab=send&code=unrequested&state=other&iss=checkout&state=checkout#amount`,
+      )
+
+      await expect(page.locator('#status')).toHaveText('signedOut')
+      expect(page.url()).toBe(
+        `${url}?tab=send&iss=checkout&state=checkout#amount`,
+      )
+      await capture('clean URL')
+    })
+  })
+
   test('drops a code with Tempo ID as its issuer that the page did not request, and keeps the session', async ({
     capture,
     code,
