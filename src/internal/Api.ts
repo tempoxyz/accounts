@@ -432,6 +432,19 @@ export function dpopNonce(response: Response) {
   return response.headers.get('dpop-nonce') || undefined
 }
 
+/** Returns the `nonce` claim of a DPoP proof, or `undefined` for a proof without one. */
+export function proofNonce(proof: string) {
+  const [, payload = ''] = proof.split('.')
+  try {
+    const { nonce } = JSON.parse(Base64.toString(payload)) as {
+      nonce?: unknown
+    }
+    return typeof nonce === 'string' ? nonce : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Returns the headers of a request that sends an access token: the headers of `init`, without its
  * `DPoP` header, and with `tokenHeaders`, which {@link tokenHeaders} returns. A Bearer request sends
@@ -536,7 +549,6 @@ export async function tokenFetch(
   let referrer = init.referrer
   let referrerPolicy = init.referrerPolicy
   let current = url
-  let retried = false
   for (let redirects = 0; ; redirects++) {
     const send = () =>
       fn(current, {
@@ -550,26 +562,26 @@ export async function tokenFetch(
       })
     let response = await send()
     // Retry the challenged hop, not a previous request that may already have committed a write.
-    if (
-      redirects > 0 &&
-      !retried &&
-      sign &&
-      headers.has('dpop') &&
-      resendable(body)
-    ) {
+    if (redirects > 0 && sign && headers.has('dpop') && resendable(body)) {
       const nonce = dpopNonce(response)
       if (nonce !== undefined) {
-        const next = await sign({
-          method: method ?? 'GET',
-          nonce,
-          refused: true,
-          url: current,
-        })
-        for (const [name, value] of Object.entries(next))
-          headers.set(name, value)
-        void response.body?.cancel().catch(() => undefined)
-        retried = true
-        response = await send()
+        try {
+          const next = await sign({
+            method: method ?? 'GET',
+            nonce,
+            refused: true,
+            url: current,
+          })
+          if (next.dpop && proofNonce(next.dpop) === nonce) {
+            for (const [name, value] of Object.entries(next))
+              headers.set(name, value)
+            void response.body?.cancel().catch(() => undefined)
+            response = await send()
+          }
+        } catch (error) {
+          void response.body?.cancel().catch(() => undefined)
+          throw error
+        }
       }
     }
     const location = response.headers.get('location')

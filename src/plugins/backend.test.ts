@@ -1632,14 +1632,16 @@ describe('backend', () => {
                   location: '/final',
                 })
                 .end()
-            if (bound && nonce === 'nonce-1') {
+            if (bound && request.url === '/final' && nonce === 'nonce-1')
+              return response.writeHead(303, { location: '/read' }).end()
+            if (bound && request.url === '/read' && nonce === 'nonce-2') {
               response.writeHead(200, { 'content-type': 'application/json' })
               return response.end('{"ok":true}')
             }
             response.writeHead(401, {
               'content-encoding': 'gzip',
               'content-type': 'application/json',
-              'dpop-nonce': 'nonce-1',
+              'dpop-nonce': request.url === '/read' ? 'nonce-2' : 'nonce-1',
               'www-authenticate': 'DPoP error="use_dpop_nonce"',
             })
             response.end('{"error":"use_dpop_nonce"}')
@@ -1717,9 +1719,13 @@ describe('backend', () => {
           "GET /me bound=true nonce=undefined",
           "GET /final bound=true nonce=redirect",
           "GET /final bound=true nonce=nonce-1",
-          "GET /me bound=true nonce=nonce-1",
+          "GET /read bound=true nonce=nonce-1",
+          "GET /read bound=true nonce=nonce-2",
+          "GET /me bound=true nonce=nonce-2",
           "GET /final bound=true nonce=redirect",
           "GET /final bound=true nonce=nonce-1",
+          "GET /read bound=true nonce=nonce-1",
+          "GET /read bound=true nonce=nonce-2",
         ],
         "statuses": [
           200,
@@ -2027,6 +2033,80 @@ describe('backend', () => {
       }
     `)
   })
+
+  test.for(['declines', 'throws'] as const)(
+    'preserves the challenge body or releases it when the redirected nonce signer %s',
+    async (mode) => {
+      const requests: string[] = []
+      const api = await listen((request, response) => {
+        requests.push(String(request.url))
+        if (request.url === '/start')
+          return response.writeHead(303, { location: '/final' }).end()
+        response
+          .writeHead(401, {
+            'dpop-nonce': 'required',
+            'www-authenticate': 'DPoP error="use_dpop_nonce"',
+          })
+          .end('original challenge')
+      })
+      const store = Store.memory()
+      const dpop = await Dpop.create()
+      let challenge: Response | undefined
+      const accounts = Accounts.create({
+        clientId: 'https://app.example.com',
+        dpop,
+        fetch: (async (input, init) => {
+          const response = await fetch(input, init)
+          if (response.status === 401) challenge = response
+          return response
+        }) as typeof globalThis.fetch,
+        plugins: [
+          backend({
+            sessions(config) {
+              const sessions = BackendSessions.create(Accounts.from(config), {
+                store,
+              })
+              return {
+                ...sessions,
+                headers(options) {
+                  if (options.nonce && mode === 'throws')
+                    throw new Error('signing failed')
+                  return sessions.headers({ ...options, nonce: undefined })
+                },
+              }
+            },
+          }),
+        ],
+      })
+      const { id } = await accounts.backend.save({
+        session: {
+          ...session({ expiry: 3600 }),
+          accessToken: boundToken(dpop),
+        },
+      })
+      const result = accounts.backend.fetch({ id, url: `${api}/start` })
+
+      if (mode === 'throws') {
+        await expect(result).rejects.toThrow('signing failed')
+        expect(challenge?.bodyUsed).toMatchInlineSnapshot(`true`)
+      } else {
+        const response = await result
+        expect([response?.status, await response?.text()])
+          .toMatchInlineSnapshot(`
+          [
+            401,
+            "original challenge",
+          ]
+        `)
+      }
+      expect(requests).toMatchInlineSnapshot(`
+        [
+          "/start",
+          "/final",
+        ]
+      `)
+    },
+  )
 
   test('rejects at abort while the redirected session headers are pending', async () => {
     const requests: string[] = []

@@ -429,7 +429,7 @@ export function backend(options: backend.Options) {
           }
           const send = async (tokenHeaders: Record<string, string>) => {
             let current = tokenHeaders.dpop
-              ? nonceOf(tokenHeaders.dpop)
+              ? Api.proofNonce(tokenHeaders.dpop)
               : undefined
             const response = await Api.tokenFetch(
               config.fetch ?? globalThis.fetch,
@@ -515,7 +515,7 @@ export function backend(options: backend.Options) {
             const provedToken = proved && accessTokenOf(proved)
             if (
               !proved?.dpop ||
-              nonceOf(proved.dpop) !== nonce ||
+              Api.proofNonce(proved.dpop) !== nonce ||
               (firstToken &&
                 provedToken &&
                 !Api.sameAudience(firstToken, { other: provedToken }))
@@ -1505,19 +1505,6 @@ function abortable<value>(
  */
 function accessTokenOf(headers: Record<string, string>) {
   return new Headers(headers).get('authorization')?.split(' ')[1]
-}
-
-/** Returns the `nonce` claim of a DPoP proof, or `undefined` for a proof without one. */
-function nonceOf(proof: string) {
-  const [, payload = ''] = proof.split('.')
-  try {
-    const { nonce } = JSON.parse(Base64.toString(payload)) as {
-      nonce?: unknown
-    }
-    return typeof nonce === 'string' ? nonce : undefined
-  } catch {
-    return undefined
-  }
 }
 
 /** Returns a new session ID: 32 random bytes in unpadded URL-safe Base64. */
