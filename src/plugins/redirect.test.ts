@@ -10,7 +10,8 @@ import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
-import { Base64 } from 'ox'
+import { Base64, PublicKey, Secp256k1 } from 'ox'
+import { Account } from 'viem/tempo'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as DeviceStore from '../internal/DeviceStore.js'
@@ -493,6 +494,55 @@ describe('redirect', () => {
           },
         ]
       `)
+  })
+
+  test('uses the default access key’s signer before its public key', async () => {
+    const account = Account.fromSecp256k1(Secp256k1.randomPrivateKey(), {
+      access: '0x1111111111111111111111111111111111111111',
+    })
+    const publicKey = PublicKey.toHex(
+      Secp256k1.getPublicKey({ privateKey: Secp256k1.randomPrivateKey() }),
+    )
+    const requests: { owner: string; signer: boolean }[] = []
+    const accounts = Accounts.create({
+      accessKey: () => ({
+        account,
+        expiry: '1d',
+        limits: [{ limit: '1', token: 'ousd' }],
+        publicKey,
+      }),
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const authorization = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as { account: string; address: string }
+            requests.push({
+              owner: authorization.account,
+              signer: authorization.address === account.accessKeyAddress,
+            })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await accounts.redirect.signIn()
+
+    expect(requests).toMatchInlineSnapshot(`
+      [
+        {
+          "owner": "0x1111111111111111111111111111111111111111",
+          "signer": true,
+        },
+      ]
+    `)
   })
 
   test('reads the access key once for a system browser sign-in', async () => {

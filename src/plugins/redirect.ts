@@ -1130,8 +1130,10 @@ function copyPermissions(
       const { access, address, type, witness } = value
       return { access, address, type, witness }
     }
-    const { account, publicKey, type } = value
-    return publicKey === undefined ? { account } : { publicKey, type }
+    const { account } = value
+    if (account) return { account }
+    const { publicKey } = value
+    return publicKey ? { publicKey, type: value.type } : {}
   })()
   return {
     ...key,
