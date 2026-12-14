@@ -18,7 +18,7 @@ const sharedReadLifetime = 5_000
 
 /**
  * Returns the plugin of sign-in with a passkey, and of the registration of one, which adds
- * `passkey.available`, `passkey.prepare`, `passkey.register`, and `passkey.signIn`. The browser
+ * `passkey.available`, `passkey.prepare`, `passkey.register`, `passkey.signIn`, and `passkey.signInNative`. The browser
  * offers every passkey of the relying party of the app's realms, so the form needs no email. Only a
  * [first-party app](https://github.com/tempoxyz/id/blob/main/docs/apps.md#first-party-apps) signs
  * in this way, on a page that the relying party covers.
@@ -259,7 +259,9 @@ export function passkey(options: passkey.Options = {}) {
          *     token the call revokes. Sign in with the new passkey.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. If the last request receives no response, Tempo
-         *   ID can hold the passkey, so the authenticator keeps it.
+         *   ID can hold the passkey, so the authenticator keeps it. A page of no first-party app
+         *   receives no CORS grant, so its options request also receives no response, and the
+         *   message names that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending. The session
          *   does not change.
@@ -598,7 +600,8 @@ export function passkey(options: passkey.Options = {}) {
          *   - `passkey_not_permitted`: No realm's relying party covers both the page and Tempo ID.
          *   - `invalid_origin`: The page's origin is missing, or is no redirect URI's origin.
          *   - `rejected`: The app is not a first-party app, or is a native app, which signs in
-         *     through `redirect.signIn`.
+         *     through `redirect.signIn`. On a page, the browser refuses the response of an app
+         *     that is not first-party, so the call throws with `status` 0 instead.
          * @throws {Accounts.RequestError} When Tempo ID refuses the authorization. The user is
          *   signed in, and `signedIn` is `true`.
          *   - `foreign_account`: The access key names a Tempo Account that is not the user's.
@@ -648,7 +651,9 @@ export function passkey(options: passkey.Options = {}) {
          *   authorization, saves no new session, and empties the current one.
          * @throws {Accounts.RequestError} With `server_error` and `status` 0, when a request
          *   receives no response, such as offline. Before the sign-in verifies, `signedIn` is
-         *   `false` and the session does not change.
+         *   `false` and the session does not change. A page of no first-party app receives no
+         *   CORS grant, so its options request also receives no response, and the message names
+         *   that cause.
          * @throws {Error} Named `AbortError`, when the user closes the passkey prompt, or
          *   lets it time out, or when another passkey prompt of the page is pending, such as at a
          *   second click. That prompt continues. The session does not change.
@@ -787,6 +792,79 @@ export function passkey(options: passkey.Options = {}) {
             ),
           )
           return finish(change, result, account)
+        },
+        /**
+         * Signs in an existing passkey holder on an attested iOS installation. The
+         * configured fetch must omit cookies and refuse redirects. The session has
+         * API tokens but no access key, even if the instance defaults to one.
+         * An email step leaves the session unchanged. No browser opens.
+         *
+         * @throws {Accounts.RequestError} When the issuer refuses native sign-in:
+         *   - `invalid_client_attestation`: The installation proof or App Attest assertion failed.
+         *   - `invalid_origin`, `cross_site_request`, or `rejected`: The issuer refused the app,
+         *     its origin, or its request.
+         *   - `passkey_not_permitted`, `webauthn_rejected`, or `authorization_expired`: The relying
+         *     party, passkey, or challenge did not pass verification.
+         *   - `invalid_chain`, `invalid_scope`, or `invalid_dpop_proof`: The issuer refused the
+         *     chain, scope, or token binding.
+         * @throws {Accounts.RequestError} With `body_too_large`, `invalid_field`, or `malformed_body` for
+         *   an invalid request, or `rate_limited`, `upstream_unavailable`, or `unexpected` when a
+         *   retry may succeed.
+         * @throws {Accounts.RequestError} With code `server_error` and status 0 for no response or
+         *   status 200 for invalid options or a response outside the native flow.
+         * @throws {Error} If the app omits the native transport, ceremony, redirect URI or proof.
+         * @throws {Accounts.SupersededError} If a later session change overtakes the sign-in.
+         * @example
+         * ```ts
+         * import { Accounts } from 'accounts'
+         * import { passkey } from 'accounts/plugins'
+         * import { attest, getFn, store, transport } from './ios.js'
+         *
+         * const accounts = Accounts.create({
+         *   clientId: 'example-ios',
+         *   fetch: transport,
+         *   plugins: [passkey()],
+         *   redirectUri: 'com.example.app:/callback',
+         *   store,
+         * })
+         * const result = await accounts.passkey.signInNative({ attest, getFn })
+         * ```
+         */
+        async signInNative(
+          parameters: PasskeyActions.signInNative.Options,
+        ): Promise<passkey.signIn.ReturnType> {
+          if (typeof parameters.getFn !== 'function')
+            throw new Error('Supply the native passkey ceremony.')
+          const loading = context.chain.load().catch((error: unknown) => {
+            if (!(error instanceof StoreValue.InvalidValueError)) throw error
+          })
+          const change = context.session.change({
+            loading: loading.catch(() => undefined),
+            signIn: true,
+            transport: 'native',
+          })
+          const result = await (async () => {
+            const [, , actions] = await Promise.all([
+              loading,
+              context.session.emptied(),
+              import('../actions/passkey.js'),
+            ])
+            await change.check()
+            return await actions.signInNative(config, {
+              attest: async () => {
+                await change.check()
+                const proof = await parameters.attest()
+                await change.check()
+                return proof
+              },
+              getFn: async (request) => {
+                await change.check()
+                return await parameters.getFn(request)
+              },
+            })
+          })().catch(change.fail)
+          if ('next' in result) change.release()
+          return finish(change, result, false)
         },
       }
     },

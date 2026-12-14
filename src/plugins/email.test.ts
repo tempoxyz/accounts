@@ -4,8 +4,12 @@
  * before its body.
  * @module
  */
+import * as Fs from 'node:fs'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Os from 'node:os'
+import * as Path from 'node:path'
+import { rolldown } from 'vite/rolldown'
 import { describe, expect, test } from 'vite-plus/test'
 import * as Accounts from '../Accounts.js'
 import * as Session from '../Session.js'
@@ -533,11 +537,19 @@ describe('email', () => {
     // Tempo ID refuses the chain of the account's view as unlisted, and signs in without it.
     const verifies: string[] = []
     const claims = { email: 'user@example.com', sub: 'user_1' }
-    const idToken = [
-      'e30',
-      Buffer.from(JSON.stringify(claims)).toString('base64url'),
-      'c2ln',
-    ].join('.')
+    const idToken = () =>
+      [
+        'e30',
+        Buffer.from(
+          JSON.stringify({
+            ...claims,
+            aud: 'tempo-example-web',
+            exp: Math.floor(Date.now() / 1000) + 600,
+            iss: `http://127.0.0.1:${port}`,
+          }),
+        ).toString('base64url'),
+        'c2ln',
+      ].join('.')
     const server = Http.createServer((request, response) => {
       let body = ''
       request.on('data', (chunk) => (body += chunk))
@@ -563,7 +575,7 @@ describe('email', () => {
                 tokens: {
                   access_token: crypto.randomUUID(),
                   expires_in: 3600,
-                  id_token: idToken,
+                  id_token: idToken(),
                   refresh_token: crypto.randomUUID(),
                 },
                 type: 'tokens',
@@ -609,5 +621,61 @@ describe('email', () => {
       server.closeAllConnections()
       await new Promise((resolve) => server.close(resolve))
     }
+  })
+
+  test('sendCode sends its request from the chunks that a page loads with the plugin, so the code request waits for no chunk of the sign-in', async () => {
+    // A page's bundler splits each dynamic import into chunks, which the browser fetches at the
+    // import. The page loads the entry's chunks and their static imports before any call.
+    const directory = Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-'))
+    const input = Path.join(directory, 'app.ts')
+    const { output } = await (async () => {
+      try {
+        Fs.writeFileSync(
+          input,
+          [
+            `import { email } from ${JSON.stringify(Path.join(import.meta.dirname, 'index.ts'))}`,
+            'export const plugin = email()',
+          ].join('\n'),
+        )
+        const build = await rolldown({
+          input,
+          onLog: () => undefined,
+          platform: 'browser',
+        })
+        try {
+          return await build.generate({ format: 'esm' })
+        } finally {
+          await build.close()
+        }
+      } finally {
+        Fs.rmSync(directory, { force: true, recursive: true })
+      }
+    })()
+    const chunks = new Map(
+      output.flatMap((chunk) =>
+        chunk.type === 'chunk' ? [[chunk.fileName, chunk] as const] : [],
+      ),
+    )
+    const loaded = new Set<string>()
+    const pending = [...chunks.values()]
+      .filter((chunk) => chunk.isEntry)
+      .map((chunk) => chunk.fileName)
+    while (pending.length > 0) {
+      const file = pending.pop()!
+      if (loaded.has(file)) continue
+      loaded.add(file)
+      pending.push(...(chunks.get(file)?.imports ?? []))
+    }
+    const code = [...loaded].map((file) => chunks.get(file)?.code).join('\n')
+
+    expect(
+      ['/v1/auth/code', '/v1/auth/code/verify'].filter((path) =>
+        code.includes(JSON.stringify(path)),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        "/v1/auth/code",
+      ]
+    `)
   })
 })

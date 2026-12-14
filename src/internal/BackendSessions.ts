@@ -83,36 +83,10 @@ export type Challenge = {
   statement?: string | undefined
 }
 
-/**
- * Creates the sessions of one backend. Concurrent `get` calls of one session share one refresh. The
- * instance holds the refreshes in progress, so one instance serves every request of a session: one
- * for a single process, or one per Durable Object on Cloudflare Workers. Several processes or
- * replicas that share `store` need session affinity, so each session reaches one process, since
- * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
- * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
- * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
- * lands only over the index it read, so no session drops out either. A refresh then writes its
- * tokens only over the session it read, so an `end` of another process keeps the session ended.
- * Without either, instances that share `store` can lose a `link` that runs at the same time as another write to the same index, so
- * `end` writes no index there, and the ended session's entry stays until a logout token drops it.
- *
- * @example
- * ```ts
- * const sessions = BackendSessions.create(accounts.config, { store })
- * ```
+/** Creates the in-flight operations of one store, client ID and transport origin.
+ * Issuer settings for that same owner coordinate refresh, callback and sign-out here.
  */
-export function create(
-  auth: Config,
-  options: create.Options,
-): create.ReturnType {
-  const { indexes = true, shared = false, store } = options
-  // The app and the Tempo ID deployment of this instance. Each Tempo ID session that it stores
-  // records both, and each SIWE session records the app, so another owner on the store reads none.
-  const owner: Owner = {
-    clientId: auth.clientId,
-    issuer: Verifier.issuerOf(auth),
-  }
-
+export function operations() {
   // The `complete` call in progress for each session ID, so a second callback redeems no code, and
   // `end` awaits it before it deletes the session.
   const completing = new Map<string, Promise<BackendSession>>()
@@ -156,6 +130,68 @@ export function create(
   // rewrites the index, so each waits for the one before it. The store's `lock` also orders the
   // writes of other instances on `store`.
   const indexing = new Map<string, Promise<unknown>>()
+
+  return {
+    completing,
+    ending,
+    endingIssuedAt,
+    endingSid,
+    indexing,
+    refreshes,
+    revoked,
+    saving,
+    spent,
+    taking,
+    unknown,
+    unrevoked,
+    unrevokedSids,
+  }
+}
+
+/**
+ * Creates the sessions of one backend. Concurrent `get` calls of one session share one refresh. The
+ * instances of a session must share `operations` when a Durable Object serves several issuer settings. Several processes or
+ * replicas that share `store` need session affinity, so each session reaches one process, since
+ * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
+ * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
+ * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
+ * lands only over the index it read, so no session drops out either. A refresh then writes its
+ * tokens only over the session it read, so an `end` of another process keeps the session ended.
+ * Without either, instances that share `store` can lose a `link` that runs at the same time as another write to the same index, so
+ * `end` writes no index there, and the ended session's entry stays until a logout token drops it.
+ *
+ * @example
+ * ```ts
+ * const sessions = BackendSessions.create(accounts.config, { store })
+ * ```
+ */
+export function create(
+  auth: Config,
+  options: create.Options,
+): create.ReturnType {
+  const { indexes = true, shared = false, store } = options
+  // The app and the Tempo ID deployment of this instance. Each Tempo ID session that it stores
+  // records both, and each SIWE session records the app, so another owner on the store reads none.
+  const owner: Owner = {
+    clientId: auth.clientId,
+    issuer: Verifier.issuerOf(auth),
+  }
+
+  const {
+    completing,
+    ending,
+    endingIssuedAt,
+    endingSid,
+    indexing,
+    refreshes,
+    revoked,
+    saving,
+    spent,
+    taking,
+    unknown,
+    unrevoked,
+    unrevokedSids,
+  } = options.operations ?? operations()
 
   /** Runs `fn` on the index of `sid` after the call before it, and returns its result. */
   function queue<result>(sid: string, fn: () => Promise<result>) {
@@ -1077,6 +1113,9 @@ export function create(
   return sessions
 }
 
+/** The operations that coordinate one session owner. */
+type ReturnTypeOfOperations = ReturnType<typeof operations>
+
 export declare namespace create {
   type Options = {
     /**
@@ -1085,6 +1124,8 @@ export declare namespace create {
      * session object passes `false`, since each index lives in another object.
      */
     indexes?: boolean | undefined
+    /** Shared only by instances with the same store and session owner. */
+    operations?: ReturnTypeOfOperations | undefined
     /**
      * Whether other processes can share `store` and refresh a session at the same time. If so, a
      * refresh that Tempo ID refuses with `invalid_grant` goes once more after one second, which
