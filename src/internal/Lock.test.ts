@@ -4,6 +4,8 @@
  */
 import * as AsyncHooks from 'node:async_hooks'
 import { describe, expect, test } from 'vite-plus/test'
+import { createActor } from 'xstate'
+import { getShortestPaths } from 'xstate/graph'
 
 import * as Lock from './Lock.js'
 
@@ -235,6 +237,124 @@ describe('create', () => {
       { signal: controller.signal },
     )
     expect(await result).toBe('done')
+  })
+})
+
+describe('sweepPass', () => {
+  test('revisits existing names despite a fresh arrival at every visit', () => {
+    const names = new Set(['owner', 'other'])
+    const pass = Lock.sweepPass(names)
+    const visited: string[] = []
+    // Cap the test too: a native iterator never finishes under these arrivals.
+    for (const name of pass) {
+      visited.push(name)
+      names.add(String(visited.length))
+      if (visited.length === 5) break
+    }
+    expect([visited, Lock.sweepPass(names).next().value])
+      .toMatchInlineSnapshot(`
+      [
+        [
+          "owner",
+          "other",
+        ],
+        "owner",
+      ]
+    `)
+  })
+})
+
+describe('machines.lease', () => {
+  test('starts the full lease at claim and retires its owner at the deadline', () => {
+    const actor = createActor(Lock.machines.lease, { input: 1000 }).start()
+    actor.send({ at: 100, type: 'turn.granted' })
+    const granted = actor.getSnapshot()
+    actor.send({ at: 130, type: 'turn.claimed' })
+    actor.send({ at: 1129, type: 'lease.checked' })
+    const owned = actor.getSnapshot()
+    actor.send({ at: 1130, type: 'lease.checked' })
+
+    expect([
+      granted.value,
+      granted.context.expiresAt,
+      owned.value,
+      owned.context.expiresAt,
+      actor.getSnapshot().value,
+    ]).toMatchInlineSnapshot(`
+        [
+          "granted",
+          150,
+          "owned",
+          1130,
+          "retired",
+        ]
+      `)
+  })
+
+  test('retires an unclaimed grant at the shorter handoff deadline', () => {
+    const actor = createActor(Lock.machines.lease, { input: 10 }).start()
+    actor.send({ at: 5, type: 'turn.granted' })
+    actor.send({ at: 14, type: 'lease.checked' })
+    const live = actor.getSnapshot()
+    actor.send({ at: 15, type: 'lease.checked' })
+
+    expect([
+      live.value,
+      actor.getSnapshot().value,
+      actor.getSnapshot().context.expiresAt,
+    ]).toMatchInlineSnapshot(`
+        [
+          "granted",
+          "retired",
+          15,
+        ]
+      `)
+  })
+
+  test('cancels a queued call before it receives a grant', () => {
+    const actor = createActor(Lock.machines.lease, { input: 1000 }).start()
+    actor.send({ type: 'call.ended' })
+
+    expect(actor.getSnapshot().value).toMatchInlineSnapshot(`"retired"`)
+  })
+
+  test('reaches every state on its shortest paths and handles every input', () => {
+    type Snapshot = Lock.machines.lease.Snapshot
+    type Event = Lock.machines.lease.Event
+    const inputs = {
+      'call.ended': (s) =>
+        s.status === 'active' ? [{ type: 'call.ended' }] : [],
+      'lease.checked': (s) =>
+        s.matches('granted') || s.matches('owned')
+          ? [{ at: s.context.expiresAt, type: 'lease.checked' }]
+          : [],
+      'turn.claimed': (s) =>
+        s.matches('granted') ? [{ at: 10, type: 'turn.claimed' }] : [],
+      'turn.granted': (s) =>
+        s.matches('queued') ? [{ at: 0, type: 'turn.granted' }] : [],
+    } satisfies Record<Event['type'], (s: Snapshot) => Event[]>
+    const events = (s: Snapshot): Event[] =>
+      Object.values(inputs).flatMap((input): Event[] => input(s))
+    const paths = getShortestPaths(Lock.machines.lease, {
+      events,
+      input: 1000,
+      serializeState: (s) => JSON.stringify(s.value),
+    })
+    const handled = paths.flatMap(({ state }) =>
+      events(state)
+        .filter((event) => state.can(event))
+        .map((event) => event.type),
+    )
+
+    expect(paths.map(({ state }) => state.value).sort()).toMatchInlineSnapshot(`
+      [
+        "granted",
+        "owned",
+        "queued",
+        "retired",
+      ]
+    `)
+    expect([...new Set(handled)].sort()).toEqual(Object.keys(inputs).sort())
   })
 })
 

@@ -3722,17 +3722,31 @@ describe('viem on a Worker', () => {
           const idleLock = Lock.create(queues)
           const store = memory()
           let first
+          let fresh = 0
+          const names = ['unused', 'revisit', 'queued', 'live']
+          const abandon = (name, lease) => {
+            void idleLock(name, () => new Promise(() => {}), { lease })
+          }
+          const arrivals = () => {
+            for (let i = 0; i < 64; i++) abandon(String(++fresh), 10)
+          }
           export default {
             async fetch(request) {
               const path = new URL(request.url).pathname
               if (path === '/idle') {
-                for (const name of ['unused', 'live'])
-                  void idleLock(name, () => new Promise(() => {}), { lease: name === 'unused' ? 10 : 60_000 })
-                return Response.json([...queues.keys()])
+                abandon('unused', 10)
+                abandon('revisit', 2000)
+                abandon('queued', 10)
+                abandon('queued', 10)
+                abandon('live', 60_000)
+                arrivals()
+                return Response.json(names.filter((name) => queues.has(name)))
               }
               if (path === '/sweep') {
                 await idleLock('unrelated', async () => {})
-                return Response.json([...queues.keys()])
+                // Add a batch after each sweep, even if the previous pass never wrapped.
+                if (!queues.has('unused')) arrivals()
+                return Response.json(names.filter((name) => queues.has(name)))
               }
               const entered = Promise.withResolvers()
               const lock = (...args) => {
@@ -3785,11 +3799,24 @@ describe('viem on a Worker', () => {
     onTestFinished(() => worker.dispose())
 
     const idle = await worker.dispatchFetch('http://localhost/idle')
-    expect(await idle.json()).toEqual(['unused', 'live'])
-    // The Worker drops the first request's sweep timer. A different lock name resumes it.
-    await new Promise((resolve) => setTimeout(resolve, 1100))
-    const swept = await worker.dispatchFetch('http://localhost/sweep')
-    expect(await swept.json()).toEqual(['live'])
+    expect(await idle.json()).toMatchInlineSnapshot(`
+      [
+        "unused",
+        "revisit",
+        "queued",
+        "live",
+      ]
+    `)
+    // Each new request resumes the sweep on an unrelated name. Arrivals outpace each batch.
+    await expect
+      .poll(
+        async () => {
+          const swept = await worker.dispatchFetch('http://localhost/sweep')
+          return swept.json()
+        },
+        { interval: 100, timeout: 10_000 },
+      )
+      .toEqual(['live'])
 
     const first = await worker.dispatchFetch('http://localhost/first')
     expect(await first.json()).toMatchInlineSnapshot(`"filling"`)
