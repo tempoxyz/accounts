@@ -598,6 +598,54 @@ describe('audience', () => {
 })
 
 describe('refusesToken', () => {
+  test('ignores a padded error and an unterminated parameter with escaped quotes', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate': `DPoP error =${' '.repeat(15_000)}"invalid_dpop_proof", realm="${String.raw`\"`.repeat(2_000)}, error=invalid_token`,
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('reads quoted pairs and ignores error text inside other parameters', async () => {
+    const results = []
+    for (const challenge of [
+      String.raw`Bearer error="invalid\_token"`,
+      'Bearer realm="error = invalid_token"',
+      'Bearer error_description="not closed, error=invalid_token',
+      'Bearer x-error = invalid_token',
+      'Bearer error=invalid_token_suffix',
+    ]) {
+      const response = new Response(null, {
+        headers: { 'www-authenticate': challenge },
+        status: 401,
+      })
+      results.push(await Api.refusesToken(response))
+    }
+    expect(results).toMatchInlineSnapshot(`
+      [
+        true,
+        false,
+        false,
+        false,
+        false,
+      ]
+    `)
+  })
+
+  test('reads the JSON refusal when another parameter contains error text', async () => {
+    const response = Response.json(
+      { error: 'invalid_token' },
+      {
+        headers: { 'www-authenticate': 'Bearer realm="error = another"' },
+        status: 401,
+      },
+    )
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
   for (const space of [' ', '\t']) {
     test(`reads invalid_token with ${JSON.stringify(space)} around the challenge separator`, async () => {
       const response = new Response(null, {
