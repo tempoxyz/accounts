@@ -1469,6 +1469,53 @@ describe('tempoId', () => {
     expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
   })
 
+  test('delivers disconnect to listeners registered before the connector factory', async () => {
+    const events: string[] = []
+    const factory = tempoId({
+      clientId: 'https://app.example.com',
+      plugins: [Test.dialog()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+    const config = createConfig({
+      chains,
+      connectors: [
+        (options) => {
+          const record = () => {
+            events.push('record')
+          }
+          options.emitter.on('disconnect', record)
+          options.emitter.once('disconnect', () => {
+            events.push('once')
+            throw new Error('Interrupted.')
+          })
+          options.emitter.once('disconnect', record)
+          return factory(options)
+        },
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn })
+
+    const results = await Promise.allSettled([
+      connector.disconnect(),
+      connector.disconnect(),
+    ])
+
+    expect(results.map((result) => result.status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ])
+    expect(events).toEqual(['record', 'once', 'record'])
+    expect(getConnection(config).status).toBe('disconnected')
+
+    await connect(config, { connector, signIn })
+    await connector.disconnect()
+    expect(events).toEqual(['record', 'once', 'record', 'record'])
+    expect(getConnection(config).status).toBe('disconnected')
+  })
+
   test('does not replay a disconnect when a listener after wagmi throws', async () => {
     const tab = tabs()
     const first = tab()

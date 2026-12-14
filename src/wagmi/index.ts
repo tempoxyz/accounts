@@ -973,60 +973,36 @@ type Refusal = {
 }
 
 /**
- * Returns a disconnect dispatch that calls every listener, then rethrows the first listener error.
- * wagmi owns the emitter. Keep its registration order, one-shot removal, and callback identity for
- * `off`, so a failed listener neither skips nor repeats another listener.
+ * Delivers wagmi's disconnect in registration order before surfacing the first listener error.
+ * EventEmitter3's public listener list omits the receiver and one-shot flag. Read its records at
+ * dispatch, since a composed connector can register listeners before this factory even runs.
  */
-function disconnectDispatch(
-  emitter: Parameters<CreateConnectorFn>[0]['emitter'],
-) {
-  type Listener = (event: { uid: string }) => void
-  const wrapped = new WeakMap<Listener, Listener>()
-  let errors: unknown[] | undefined
-
-  function wrap(listener: Listener) {
-    const existing = wrapped.get(listener)
-    if (existing) return existing
-    function invoke(this: unknown, event: { uid: string }) {
-      try {
-        listener.call(this, event)
-      } catch (error) {
-        if (!errors) throw error
-        errors.push(error)
-      }
-    }
-    wrapped.set(listener, invoke)
-    return invoke
+function emitDisconnect(emitter: Parameters<CreateConnectorFn>[0]['emitter']) {
+  type Listener = {
+    context: unknown
+    fn: (event: { uid: string }) => void
+    once: boolean
   }
-
-  for (const method of ['on', 'once'] as const) {
-    const register = emitter[method].bind(emitter)
-    emitter[method] = (event, listener) => {
-      if (event === 'disconnect')
-        register('disconnect', wrap(listener as Listener))
-      else register(event, listener)
-    }
+  const source = emitter._emitter as typeof emitter._emitter & {
+    _events?: { disconnect?: Listener | Listener[] }
   }
-  const off = emitter.off.bind(emitter)
-  emitter.off = (event, listener) => {
-    if (event === 'disconnect')
-      off(
-        'disconnect',
-        wrapped.get(listener as Listener) ?? (listener as Listener),
-      )
-    else off(event, listener)
-  }
+  const records = source?._events?.disconnect
+  if (!records) return emitter.emit('disconnect')
 
-  return () => {
-    const previous = errors
-    errors = []
+  // Additions and removals during delivery affect the next event, not this snapshot.
+  const listeners = Array.isArray(records) ? records.slice() : [records]
+  const event = { uid: emitter.uid }
+  const errors: unknown[] = []
+  for (const listener of listeners) {
+    if (listener.once)
+      source.removeListener('disconnect', listener.fn, undefined, true)
     try {
-      emitter.emit('disconnect')
-      if (errors.length) throw errors[0]
-    } finally {
-      errors = previous
+      listener.fn.call(listener.context, event)
+    } catch (error) {
+      errors.push(error)
     }
   }
+  if (errors.length) throw errors[0]
 }
 
 /**
@@ -1095,7 +1071,6 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
     const disconnects = createActor(machines.disconnect).start()
-    const endConnection = disconnectDispatch(config.emitter)
     // The `connect` calls with `chainId` that switched the chain, so a failed one selects the
     // earlier chain again.
     const connects = createActor(machines.connect).start()
@@ -1198,7 +1173,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (!machines.held(disconnects.getSnapshot()) || context?.session.get())
         return
       disconnects.send({ addressed: false, type: 'session.change' })
-      endConnection()
+      emitDisconnect(config.emitter)
     }
 
     // The account that each named chain's provider last reported.
@@ -1298,7 +1273,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           // access key, has no address until its account is read. The account's commit notifies
           // this subscriber again.
           if (shown) endSession()
-          else if (stale) endConnection()
+          else if (stale) emitDisconnect(config.emitter)
           // A failed read leaves wagmi disconnected, and `connect` reads the account again.
           void withAccount(session).catch(() => undefined)
           return
@@ -1730,7 +1705,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /** Emits the end of the session to wagmi and to the providers' listeners. */
     function onDisconnect() {
-      endConnection()
+      emitDisconnect(config.emitter)
       onSignOut()
     }
 
@@ -2297,7 +2272,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         if (!context!.session.get()) {
           const ended = disconnects.getSnapshot().matches('settled')
           disconnects.send({ type: 'signOut.end' })
-          if (!ended) endConnection()
+          if (!ended) emitDisconnect(config.emitter)
           return
         }
         // A sign-in that commits during the sign-out holds a new session, which stays connected.
