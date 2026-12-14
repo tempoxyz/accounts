@@ -2322,7 +2322,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       setup() {
         // createConfig installs its connect handler immediately before setup, before the
         // connector is visible to consumers. With no identifiable handler, retry cleanup.
-        const [connect] = config.emitter._emitter.listeners('connect')
+        const connect = config.emitter._emitter.listeners('connect').at(0)
         if (connect) disconnects.send({ connect, type: 'listeners.setup' })
         // In a browser, the instance preloads its sign-in as it is created. A server render creates
         // none, since it has no page origin for the client ID. wagmi does not await `setup`, so a

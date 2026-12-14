@@ -1510,6 +1510,9 @@ describe('tempoId', () => {
     const events: string[] = []
     connector.emitter.on('disconnect', () => events.push('disconnect'))
 
+    // Reconnect detached wagmi's connect handler. Repeating setup keeps its original identity.
+    expect(connector.emitter.listenerCount('connect')).toBe(0)
+    await connector.setup?.()
     await instance.signOut()
     const status = getConnection(config).status
     await connector.disconnect()
