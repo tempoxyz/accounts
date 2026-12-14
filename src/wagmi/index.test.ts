@@ -1435,6 +1435,25 @@ describe('tempoId', () => {
     expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
   })
 
+  test('emits no second disconnect for a connection started by an instance event', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    const instance = await connector.getInstance()
+    await instance.dialog.signIn()
+    await expect.poll(() => getConnection(config).status).toBe('connected')
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    await instance.signOut()
+    await connector.disconnect()
+
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+  })
+
   test('emits no second disconnect when the instance already signed out', async () => {
     const config = createConfig({
       chains,

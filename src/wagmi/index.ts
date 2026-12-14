@@ -1025,6 +1025,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     const providers = new Map<number | 'instance', tempoId.Provider>()
     let context: Plugin.Context | undefined
     let instance: Base | undefined
+    let followsChanges: (() => boolean) | undefined
     let waitingForConnect: (() => boolean) | undefined
     // The account reads of the instance's sessions, which the connectors of several configs share.
     const reads: Reads = source.reads ?? {
@@ -1640,10 +1641,23 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       // `isAuthorized` refuses such a session, so a late read connects it neither.
       if (foreign(session!)) return
       disconnects.send({ type: 'connection.start' })
+      // When wagmi alone receives this event, any newly installed change listener is its own.
+      // Its event-driven path can leave the original connect listener attached.
+      const emitter = config.emitter._emitter
+      const track =
+        !followsChanges &&
+        waitingForConnect?.() &&
+        emitter.listenerCount('connect') === 1 &&
+        emitter.listenerCount('change') === 0
       config.emitter.emit('connect', {
         accounts: addresses,
         chainId: getInstance().chain.get(),
       })
+      if (track) {
+        const [change] = emitter.listeners('change')
+        if (change)
+          followsChanges = () => emitter.listeners('change').includes(change)
+      }
     }
 
     /**
@@ -1677,11 +1691,15 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /** Emits the end of wagmi's connection to wagmi. */
     function endConnection() {
-      // Only wagmi reattaching its own setup listener confirms that it removed the connection.
+      // Only a change in wagmi's own listeners confirms that it removed the connection.
       // App listeners can unsubscribe during dispatch, even before wagmi publishes its connection.
       const waiting = waitingForConnect?.()
+      const following = followsChanges?.()
       config.emitter.emit('disconnect')
-      if (waiting === false && waitingForConnect?.())
+      if (
+        (waiting === false && waitingForConnect?.()) ||
+        (following && !followsChanges?.())
+      )
         disconnects.send({ type: 'connection.removed' })
     }
 
