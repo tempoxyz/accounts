@@ -3958,7 +3958,9 @@ describe('machines.hold', () => {
           ]
         : [],
     'fill.refused': (snapshot) =>
-      snapshot.matches('filling')
+      snapshot.matches('locking') ||
+      snapshot.matches('filling') ||
+      snapshot.matches('filled')
         ? [
             { hold: snapshot.context.holds, type: 'fill.refused' },
             { hold: snapshot.context.holds - 1, type: 'fill.refused' },

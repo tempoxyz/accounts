@@ -506,6 +506,7 @@ export function mpp(options: mpp.Options = {}) {
       // A client without an account reads the chain and broadcasts. The access key signs. The
       // clients of a fixed session, whose relay route receives no access token, have keys of their own.
       const clients = new Map<string, Client<Transport, Chain>>()
+      const requestClients = new WeakMap<AbortSignal, typeof clients>()
       // The payers of each access key, one for each setting of the charges.
       const payers = new WeakMap<AccessKey.AccessKey, Map<string, mpp.Payer>>()
       // The node's refusal of a charge of each access key that the chain holds revoked, with the
@@ -617,13 +618,19 @@ export function mpp(options: mpp.Options = {}) {
       function getClient(
         parameters: {
           chainId?: number | undefined
+          signal?: AbortSignal | undefined
           token?: boolean | undefined
         } = {},
       ) {
-        const { token = true } = parameters
+        const { signal, token = true } = parameters
         const chainId = parameters.chainId ?? instance.config.chainId
         const key = `${chainId}:${token}`
-        const existing = clients.get(key)
+        const cache = signal
+          ? (requestClients.get(signal) ??
+            new Map<string, Client<Transport, Chain>>())
+          : clients
+        if (signal) requestClients.set(signal, cache)
+        const existing = cache.get(key)
         if (existing) return existing
         const chain = chainOf(chainId)
         if (!chain)
@@ -637,10 +644,10 @@ export function mpp(options: mpp.Options = {}) {
         const client = createClient({
           chain,
           transport: retry.transport(
-            registrations.watch(transport(chainId, { token }), chainId),
+            registrations.watch(transport(chainId, { token }), chainId, signal),
           ),
         }).extend(() => ({ getChainId: () => Promise.resolve(chain.id) }))
-        clients.set(key, client)
+        cache.set(key, client)
         return client
       }
 
@@ -1332,10 +1339,15 @@ export function mpp(options: mpp.Options = {}) {
         })()
         // A fixed session's client sends no access token of the instance's session to the relay
         // route, as the viem plugin's client of a fixed session does.
-        const getClient_payer = overrides.session
-          ? (parameters: { chainId?: number | undefined }) =>
-              getClient({ ...parameters, token: false })
-          : getClient
+        const getClient_payer =
+          overrides.session || signing.signal
+            ? (parameters: { chainId?: number | undefined }) =>
+                getClient({
+                  ...parameters,
+                  signal: signing.signal,
+                  token: !overrides.session,
+                })
+            : getClient
         // The payment page pays a charge outside the access key's limits.
         const remote = paged
           ? (transfer: Charge.Transfer) =>
@@ -1344,7 +1356,7 @@ export function mpp(options: mpp.Options = {}) {
         // A payer of an app's own access key is not cached, since the session's access key does not
         // name it. Nor is a payer of a call's own `autoSwap`, `orderChallenges`, or
         // `resolveAccount`, which no name holds, a payer whose access key runs a check, a payer
-        // whose payment page closes at a request's abort, or a payer of an untyped `maxAmount` that
+        // whose registration hold ends at a request's abort, or a payer of an untyped `maxAmount` that
         // is not a string, whose name could match a valid payer's.
         if (
           overrides.signer ||
@@ -1352,7 +1364,7 @@ export function mpp(options: mpp.Options = {}) {
           overrides.orderChallenges ||
           overrides.resolveAccount ||
           signing.check ||
-          (paged && signing.signal) ||
+          signing.signal ||
           (maxAmount !== undefined && typeof maxAmount !== 'string')
         )
           return recording(
@@ -1496,7 +1508,10 @@ export function mpp(options: mpp.Options = {}) {
               await load({ signal: signalOf(input, init) })
             // A fixed session signs for a backend, which shows no screen.
             if (overrides.session)
-              return payer(overrides, { resend: copyable(input, init) })
+              return payer(overrides, {
+                resend: copyable(input, init),
+                signal: signalOf(input, init),
+              })
                 .fetch(input, init)
                 .catch((error: unknown) => {
                   throw revoked(error)
@@ -1549,7 +1564,7 @@ export function mpp(options: mpp.Options = {}) {
             async callTool(params, resultSchema, options) {
               if (!overrides.session && !overrides.account)
                 await load({ signal: options?.signal })
-              return payer(overrides)
+              return payer(overrides, { signal: options?.signal })
                 .mcp(client)
                 .callTool(params, resultSchema, options)
                 .catch((error: unknown) => {
