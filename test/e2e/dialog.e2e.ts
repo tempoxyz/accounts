@@ -418,6 +418,55 @@ test.describe('dialog', () => {
     await capture('newer preload')
   })
 
+  test('keeps the queued frame unloaded from Continue until the popup closes', async ({
+    capture,
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      Reflect.deleteProperty(IntersectionObserverEntry.prototype, 'isVisible')
+    })
+    await page.goto(`${url}?preload=0`)
+    await expect(page.locator('#status')).toHaveText('signedOut')
+    await Playwright.idle(page)
+    // CDP without userGesture starts the implicit popup outside a click.
+    const session = await page.context().newCDPSession(page)
+    await session.send('Runtime.evaluate', {
+      expression: `Array.from(document.querySelectorAll('button')).find(button => button.textContent === 'Sign in').click()`,
+    })
+    await session.detach()
+    await Playwright.offered(page)
+    await expect(Playwright.prompt(page)).toContainText(
+      'Continue in a Tempo ID window',
+    )
+
+    let attached = 0
+    page.on('frameattached', (frame) => {
+      if (frame.parentFrame() === page.mainFrame()) attached++
+    })
+    for (const name of [
+      'Preload the isolated callback',
+      'Preload a relative callback',
+    ])
+      await page.getByText(name, { exact: true }).dispatchEvent('click')
+    expect(
+      await Playwright.outcome(page, { name: 'Preload a relative callback' }),
+    ).toMatchObject({ state: 'rejected', value: { name: 'TypeError' } })
+
+    await Playwright.popup(page, {
+      open: () => Playwright.choose(page, { name: 'Continue' }),
+    })
+    expect(attached).toBe(0)
+    await capture('popup without a frame')
+
+    await Playwright.choose(page, { name: 'Cancel' })
+    await expect(Playwright.frame(page)).toHaveAttribute(
+      'src',
+      /redirect_uri=.*isolated/,
+    )
+    expect(attached).toBe(1)
+    await capture('queued frame')
+  })
+
   test('loads the frame before a sign-in, and signs in without it with `preload: false`', async ({
     capture,
     code,

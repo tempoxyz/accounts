@@ -102,6 +102,10 @@ export async function start() {
       'Preload the payment of 150 OUSD': async () => {
         preloaded = await accounts.pay.preload({ ...payment, amount: '150' })
       },
+      'Preload a relative callback': () => {
+        Actions.dialog.preload(accounts.config, { redirectUri: '/callback' })
+        return Promise.resolve()
+      },
       'Preload the isolated callback': () => {
         Actions.dialog.preload(accounts.config, {
           redirectUri: new URL('/isolated/', location.origin).href,

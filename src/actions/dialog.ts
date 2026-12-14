@@ -173,10 +173,15 @@ export function preload(auth: Config, options: preload.Options = {}): void {
   if (entry?.redirectUri === redirectUri && entry.sheet.usable()) return
   // A sign-in that holds the dialog keeps its own frame for the next one, so the preload waits for
   // it to end, and loads only if it kept none.
+  // Check the URI at the call site, not in the event that later resumes the preload.
+  const eligible = framed(auth, { redirectUri }) && !pushes(auth)
   if (machines.running(slot(auth).getSnapshot()))
-    return slot(auth).send({ options, type: 'queue' })
+    return slot(auth).send({
+      options: { ...options, redirectUri },
+      type: 'queue',
+    })
   slot(auth).send({ type: 'discard' })
-  if (!framed(auth, { redirectUri }) || pushes(auth)) return
+  if (!eligible) return
 
   // A script that runs before the body parses, such as one in the head, preloads once it parses.
   if (!document.body) {
@@ -638,7 +643,9 @@ async function authorize<
         subscription.unsubscribe()
         signal?.removeEventListener('abort', abort)
         cancel?.removeEventListener('abort', cancelOffer)
-        actor.send({ call, type: 'dismiss' })
+        // Continue or a replacement sign-in takes the queue in this turn. If neither
+        // starts (including a blocked popup), the prompt still owns it and drains it.
+        queueMicrotask(() => actor.send({ call, type: 'dismiss' }))
         fn()
       }
       const abort = () => settle(() => reject(signal?.reason))
@@ -1060,7 +1067,7 @@ async function authorize<
       // through a popup, so it preloads no frame for that app again. A preload that the page asked
       // for during the sign-in loads now.
       const usable = visibility() || trusted !== false
-      const next = entry?.options ?? queued
+      const next = queued ?? entry?.options
       if (owned && next && usable && !machines.entry(actor.getSnapshot()))
         preload(auth, next)
     }
