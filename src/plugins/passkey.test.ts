@@ -16,6 +16,100 @@ import * as Store from '../Store.js'
 import { passkey } from './index.js'
 
 describe('passkey', () => {
+  test('signInNative requires a native client and an explicit transport before any proof or prompt', async () => {
+    for (const redirectUri of ['https://app.example.com', 'example:/login']) {
+      const accounts = Accounts.create({
+        clientId: 'example',
+        plugins: [passkey()],
+        redirectUri,
+        ...(redirectUri.startsWith('https') ? { fetch } : {}),
+      })
+      await expect(
+        accounts.passkey.signInNative({
+          attest: () => Promise.reject(new Error('Unexpected attestation')),
+          getFn: () => Promise.reject(new Error('Unexpected prompt')),
+        }),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Native sign-in requires a custom redirect URI, an HTTPS issuer and a transport that refuses redirects.]`,
+      )
+    }
+  })
+
+  test.each([
+    { attestation: '', proof: '' },
+    { attestation: ' \t', proof: 'proof' },
+    { attestation: 'attestation', proof: '\t ' },
+  ])(
+    'signInNative rejects a blank attestation or proof before the options request (%#)',
+    async (credentials) => {
+      const accounts = Accounts.create({
+        clientId: 'example',
+        fetch,
+        plugins: [passkey()],
+        redirectUri: 'example:/login',
+        url: 'https://127.0.0.1:9',
+      })
+
+      const result = accounts.passkey.signInNative({
+        attest: () => Promise.resolve(credentials),
+        getFn: () => Promise.reject(new Error('Unexpected prompt')),
+      })
+
+      await expect(result).rejects.toThrowErrorMatchingInlineSnapshot(
+        `[Error: Supply the client attestation and a fresh proof.]`,
+      )
+    },
+  )
+
+  test('signInNative checks the ceremony before it requests a proof', async () => {
+    const accounts = Accounts.create({
+      clientId: 'example',
+      fetch,
+      plugins: [passkey()],
+      redirectUri: 'example:/login',
+    })
+    await expect(
+      accounts.passkey.signInNative({
+        attest: () => Promise.reject(new Error('Unexpected proof')),
+        getFn: undefined as never,
+      }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Supply the native passkey ceremony.]`,
+    )
+  })
+
+  test('signInNative tolerates a corrupt chain selection and preserves other storage errors', async () => {
+    for (const error of [
+      new Store.InvalidValueError(),
+      new Error('Unavailable'),
+    ]) {
+      const memory = Store.memory()
+      const accounts = Accounts.create({
+        clientId: 'example',
+        fetch,
+        plugins: [passkey()],
+        redirectUri: 'example:/login',
+        store: Store.from({
+          ...memory,
+          getItem: (name) =>
+            name.endsWith(':chain')
+              ? Promise.reject(error)
+              : memory.getItem(name),
+        }),
+      })
+      await expect(
+        accounts.passkey.signInNative({
+          attest: () => Promise.reject(new Error('Proof requested')),
+          getFn: () => Promise.reject(new Error('Unexpected prompt')),
+        }),
+      ).rejects.toThrow(
+        error instanceof Store.InvalidValueError
+          ? 'Proof requested'
+          : 'Unavailable',
+      )
+    }
+  })
+
   // Nothing listens at the URL, so each request rejects with a network error.
   function create() {
     return Accounts.create({
@@ -53,7 +147,7 @@ describe('passkey', () => {
       .catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The sign-in received no response. Check the connection, and sign in again.]`,
+      `[Accounts.RequestError: The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.]`,
     )
     expect({
       session: await accounts.session.get(),
@@ -295,7 +389,7 @@ describe('passkey', () => {
 
     expect(available).toMatchInlineSnapshot(`false`)
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The sign-in received no response. Check the connection, and sign in again.]`,
+      `[Accounts.RequestError: The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
   })
@@ -954,7 +1048,7 @@ describe('passkey', () => {
     await expect.poll(() => signIns.length).toBe(3)
     expect({ after, during, locked, paths, signIns }).toMatchInlineSnapshot(`
       {
-        "after": "The registration received no response. Check the connection, and register the passkey again.",
+        "after": "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
         "during": "session_required",
         "locked": true,
         "paths": [
@@ -1625,9 +1719,44 @@ describe('passkey', () => {
       .catch((error: unknown) => error)
 
     expect(error).toMatchInlineSnapshot(
-      `[Accounts.RequestError: The registration received no response. Check the connection, and register the passkey again.]`,
+      `[Accounts.RequestError: The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.]`,
     )
     expect((error as Accounts.RequestError).status).toMatchInlineSnapshot(`0`)
+  })
+
+  test('signIn, prepare, and register name a page of no first-party app in the error of an options request without a response, since the browser reads a refused CORS preflight as no response', async () => {
+    const accounts = create()
+
+    const errors = await Promise.all(
+      [
+        accounts.passkey.signIn({ accessKey: false }),
+        accounts.passkey.prepare({ accessKey: false }).signIn(),
+        accounts.passkey.register(),
+      ].map((call) =>
+        call.then(
+          () => undefined,
+          (error: unknown) => error as Accounts.RequestError,
+        ),
+      ),
+    )
+
+    expect(errors.map((error) => [error?.status, error?.message]))
+      .toMatchInlineSnapshot(`
+        [
+          [
+            0,
+            "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+          ],
+          [
+            0,
+            "The sign-in received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, or sign in through a redirect.",
+          ],
+          [
+            0,
+            "The registration received no response, such as offline or on a page of no first-party app, which receives no CORS grant. Check the connection, and register the passkey again on a page of a first-party app.",
+          ],
+        ]
+      `)
   })
 
   test('throws invalid_public_key, which quotes no part of the value, for a private key passed as `accessKey.publicKey` to `passkey.signIn` and `passkey.register`', async () => {

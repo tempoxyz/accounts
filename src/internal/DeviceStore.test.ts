@@ -44,6 +44,23 @@ describe('create', () => {
     expect(await other.session.get()).toMatchInlineSnapshot(`undefined`)
   })
 
+  test("keeps a preset's writes independent of an app lock on another preset", async () => {
+    const secureStore = memory()
+    const store = DeviceStore.create(secureStore)
+    const other = DeviceStore.create(secureStore)
+
+    await store.lock!('session:write', async () => {
+      const write = other.setItem('session', 'saved')
+
+      await expect
+        .poll(() => other.getItem('session'), { timeout: 1_000 })
+        .toBe('saved')
+      await write
+    })
+
+    expect(secureStore.writes.length).toMatchInlineSnapshot(`1`)
+  })
+
   test("keeps another preset's write that starts during update, after the write of update", async () => {
     const name = 'tempo-id:signed-out:["http://127.0.0.1:9","example-mobile"]'
     const secureStore = memory()

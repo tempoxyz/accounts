@@ -138,6 +138,7 @@ export function backend(options: backend.Options) {
           sessions: options.sessions({
             clientId: config.clientId,
             dpop: config.dpop,
+            issuer: config.issuer,
             scope: config.scope,
             url: config.url,
           }),
@@ -403,22 +404,27 @@ export function backend(options: backend.Options) {
           // last nonce.
           const headers = async (
             options: {
+              method?: string | undefined
               nonce?: string | undefined
               refused?: string | undefined
+              url?: URL | undefined
             } = {},
           ) => {
             const tokenHeaders = await sessions.headers({
               id: parameters.id,
-              method,
+              method: options.method ?? method,
               nonce: options.nonce ?? nonces.get(url.origin),
               refused: options.refused,
-              url: url.href,
+              url: (options.url ?? url).href,
             })
             // An adapter can name the headers in any case, such as `DPoP`, so the call reads them
             // in lower case.
             return tokenHeaders && Object.fromEntries(new Headers(tokenHeaders))
           }
           const send = async (tokenHeaders: Record<string, string>) => {
+            let current = tokenHeaders.dpop
+              ? nonceOf(tokenHeaders.dpop)
+              : undefined
             const response = await Api.tokenFetch(
               config.fetch ?? globalThis.fetch,
               {
@@ -427,13 +433,41 @@ export function backend(options: backend.Options) {
                   headers: Api.requestHeaders(init.headers, { tokenHeaders }),
                   method,
                 },
+                sign: tokenHeaders.dpop
+                  ? async (request) => {
+                      current = request.nonce ?? current
+                      if (
+                        request.nonce &&
+                        (request.refused || nonces.has(request.url.origin))
+                      )
+                        nonces.set(request.url.origin, request.nonce)
+                      const next = await headers({
+                        method: request.method,
+                        nonce: current,
+                        url: request.url,
+                      })
+                      if (
+                        !next?.dpop ||
+                        next.authorization !== tokenHeaders.authorization
+                      )
+                        throw new TypeError(
+                          'The session changed before the redirected request.',
+                        )
+                      return { dpop: next.dpop }
+                    }
+                  : undefined,
                 url,
               },
             )
             // Only an API that refused a proof with `use_dpop_nonce` requires a nonce. After the
             // refusal, each `DPoP-Nonce` header names the next nonce (RFC 9449 §8.2).
+            const sameOrigin =
+              !response.redirected ||
+              (response.url && new URL(response.url).origin === url.origin)
             const next =
-              'dpop' in tokenHeaders ? response.headers.get('dpop-nonce') : null
+              'dpop' in tokenHeaders && sameOrigin
+                ? response.headers.get('dpop-nonce')
+                : null
             if (next && (nonces.has(url.origin) || Api.dpopNonce(response)))
               nonces.set(url.origin, next)
             return response
@@ -453,7 +487,12 @@ export function backend(options: backend.Options) {
             // replace the last nonce of its origin first.
             const nonce =
               'dpop' in tokenHeaders ? Api.dpopNonce(response) : undefined
-            if (nonce === undefined || !Api.resendable(init.body)) return first
+            if (
+              response.redirected ||
+              nonce === undefined ||
+              !Api.resendable(init.body)
+            )
+              return first
             // The request reached the API, so a failed read of the session returns its refusal.
             const proved = await abortable(
               () => headers({ nonce }).catch(() => undefined),
@@ -471,12 +510,13 @@ export function backend(options: backend.Options) {
                 !Api.sameAudience(firstToken, { other: provedToken }))
             )
               return first
-            await response.body?.cancel()
+            void response.body?.cancel().catch(() => undefined)
             return { response: await send(proved), sent: proved }
           }
           const tokenHeaders = await abortable(() => headers(), signal)
           if (!tokenHeaders) return undefined
           const { response, sent } = await attempt(tokenHeaders)
+          if (response.redirected && !response.ok) return response
           const refuses = await abortable(
             () => Api.refusesToken(response),
             signal,
@@ -502,7 +542,7 @@ export function backend(options: backend.Options) {
             !Api.resendable(init.body)
           )
             return response
-          await response.body?.cancel()
+          void response.body?.cancel().catch(() => undefined)
           return (await attempt(renewed)).response
         },
         /**
@@ -1210,6 +1250,8 @@ export declare namespace backend {
          * to the DPoP key of that process, which must be the same. Absent without a DPoP key.
          */
         dpop?: Accounts.Config['dpop']
+        /** Public issuer of tokens when different from the transport origin. */
+        issuer?: string | undefined
         /**
          * The scopes of the instance's tokens, separated by spaces, such as
          * `openid email offline_access`. A sign-in requests them.

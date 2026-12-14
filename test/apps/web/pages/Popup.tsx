@@ -58,12 +58,28 @@ export async function start(options: start.Options = {}) {
             ...mode,
           }),
         ),
+      'Sign in with a pending challenge': async () =>
+        App.describe(
+          await accounts.dialog.signIn({
+            ...mode,
+            challenge: (signal) =>
+              new Promise<string>((_, reject) => {
+                document.body.dataset.challenge = 'pending'
+                signal.addEventListener('abort', () => {
+                  document.body.dataset.challenge = 'aborted'
+                  reject(signal.reason)
+                })
+              }),
+          }),
+        ),
       'Sign in with a signal': async () =>
         App.describe(
           await accounts.dialog.signIn({ ...mode, signal: App.signal() }),
         ),
       'Update the access key to a limit of 50': () =>
         accounts.dialog.updateAccessKey({ ...mode, limits: [App.limit] }),
+      'Update without limits or scopes': () =>
+        accounts.dialog.updateAccessKey(mode),
     },
   })
 }

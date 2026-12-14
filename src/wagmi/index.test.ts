@@ -48,6 +48,7 @@ import { relay } from '../plugins/relay.js'
 import { viem } from '../plugins/viem.js'
 import * as Dpop from '../internal/Dpop.js'
 import * as InternalSession from '../internal/Session.js'
+import * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
 import * as Store from '../Store.js'
@@ -61,6 +62,226 @@ describe('tempoId', () => {
     [tempoDevnet.id]: http(),
     [tempoModerato.id]: http(),
   }
+
+  test.each(['address', 'signer'])(
+    'reports a named account after its saved %s is corrected',
+    async (field) => {
+      const owner = Secp256k1.randomPrivateKey()
+      const store = await sessionStore({ owner })
+      const key =
+        'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+      const saved = (await store.getItem(key)) as {
+        state: { session: Session.Session }
+        version: number
+      }
+      const other = createAccessKey({ chainId: tempoModerato.id, owner })
+      await store.setItem(key, {
+        ...saved,
+        state: {
+          session: {
+            ...saved.state.session,
+            accessKeys: [
+              field === 'address'
+                ? { ...other, account: '0xdead' }
+                : { ...other, privateKey: '0x01' },
+            ],
+          },
+        },
+      })
+      let context: Plugin.Context
+      const config = createConfig({
+        chains,
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              Plugin.from({
+                id: 'capture',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store,
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports,
+      })
+      const connector = config.connectors[0]!
+      await reconnect(config)
+      const provider = await connector.getProvider({
+        chainId: tempoModerato.id,
+      })
+      if (field === 'signer')
+        expect(
+          await provider.request({ method: 'eth_accounts' }),
+        ).toMatchInlineSnapshot(`[]`)
+      const changes: string[] = []
+      provider.on('accountsChanged', (accounts) => changes.push(...accounts))
+
+      await context!.session
+        .change()
+        .commit(Session.from({ ...saved.state.session, accessKeys: [other] }))
+
+      await expect
+        .poll(() => changes)
+        .toEqual([Address.checksum(other.account)])
+    },
+  )
+
+  test('reports a guest account when its saved public key becomes readable', async () => {
+    let context: Plugin.Context
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          guest: true,
+          plugins: [
+            Plugin.from({
+              id: 'capture',
+              setup(value) {
+                context = value
+              },
+            }),
+          ],
+          store: Store.memory(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await connector.getInstance()
+    const guest = await SignIn.guest(context!, {
+      change: context!.session.change(),
+    })
+    await context!.session.change().commit({ ...guest, publicKey: '0x04' })
+    const provider = await connector.getProvider({ chainId: tempoModerato.id })
+    const changes: string[] = []
+    provider.on('accountsChanged', (accounts) => changes.push(...accounts))
+
+    await SignIn.guest(context!, { change: context!.session.change() })
+
+    await expect.poll(() => changes).toEqual([guest.address])
+  })
+
+  test('returns one provider when the chain resolver requests it again', async () => {
+    let lookup: (() => void) | undefined
+    let nested: Promise<tempoId.Provider> | undefined
+    const chain = { ...tempo, id: 123456 }
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            viem((id) => {
+              if (id !== chain.id) return {}
+              lookup?.()
+              return { chain }
+            }),
+          ],
+          store: await sessionStore(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await reconnect(config)
+    lookup = () => {
+      lookup = undefined
+      nested = connector.getProvider({ chainId: chain.id })
+    }
+
+    const provider = await connector.getProvider({ chainId: chain.id })
+
+    expect((await nested) === provider).toMatchInlineSnapshot(`true`)
+  })
+
+  test.each(['creation', 'account read'])(
+    'reports a named account when its chain was unavailable at %s',
+    async (phase) => {
+      const chain = { ...tempo, id: 123456 }
+      let available = phase === 'account read'
+      let context: Plugin.Context
+      const config = createConfig({
+        chains,
+        connectors: [
+          tempoId({
+            clientId: 'https://app.example.com',
+            plugins: [
+              viem((id) => (available && id === chain.id ? { chain } : {})),
+              Plugin.from({
+                id: 'capture',
+                setup(value) {
+                  context = value
+                },
+              }),
+            ],
+            store: await sessionStore(),
+            url: 'http://127.0.0.1:9',
+          }),
+        ],
+        transports,
+      })
+      const connector = config.connectors[0]!
+      await reconnect(config)
+      const provider = await connector.getProvider({ chainId: chain.id })
+      const changes: string[] = []
+      provider.on('accountsChanged', (accounts) => changes.push(...accounts))
+      if (phase === 'account read') {
+        available = false
+        expect(
+          await provider.request({ method: 'eth_accounts' }),
+        ).toMatchInlineSnapshot(`[]`)
+      }
+
+      available = true
+      const session = context!.session.get()!
+      await context!.session.change().commit(Session.from({ ...session }))
+      const accounts = await provider.request({ method: 'eth_accounts' })
+
+      expect(accounts.length).toMatchInlineSnapshot(`1`)
+      await expect.poll(() => changes).toEqual(accounts)
+    },
+  )
+
+  test("keeps a named provider's account when a new access key raises its limit", async () => {
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          accessKey: {
+            expiry: '1d',
+            limits: [{ limit: '100', token: 'ousd' }],
+          },
+          clientId: 'https://app.example.com',
+          plugins: [Test.dialog()],
+          store: Store.memory(),
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await connector.connect({ signIn })
+    const provider = await connector.getProvider({ chainId: tempo.id })
+    const changes: (readonly string[])[] = []
+    provider.on('accountsChanged', (accounts) => changes.push(accounts))
+    const before = await provider.request({ method: 'eth_accounts' })
+
+    await connector.connect({
+      accessKey: { expiry: '1d', limits: [{ limit: '200', token: 'ousd' }] },
+      signIn: (instance, parameters) => instance.dialog.signIn(parameters),
+    })
+    const after = await provider.request({ method: 'eth_accounts' })
+
+    expect(before.length).toMatchInlineSnapshot(`1`)
+    expect(after[0] === before[0]).toMatchInlineSnapshot(`true`)
+    expect(changes.length).toMatchInlineSnapshot(`0`)
+  })
 
   test("uses the config's first chain without `chainId`", async () => {
     const config = createConfig({
@@ -1959,6 +2180,9 @@ describe('tempoId', () => {
     const { config, connector, events, store } = await expiring({ owner })
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const named = await connector.getProvider({ chainId: tempo.id })
+    const changes: string[] = []
+    named.on('accountsChanged', (accounts) => changes.push(...accounts))
     const emptied = await connector.getAccounts()
 
     // Another tab saves a valid session of the same account, which a later read adopts.
@@ -1966,6 +2190,9 @@ describe('tempoId', () => {
     const accounts = await connector.getAccounts()
 
     await expect.poll(() => getConnection(config).status).toBe('connected')
+    await expect
+      .poll(() => changes)
+      .toEqual(accounts.map((address) => Address.checksum(address)))
     expect({
       accounts: accounts.length,
       emptied: emptied.length,
