@@ -32,7 +32,7 @@
  * | `--abort`           | Aborts the sign-in at the first line of the input, before the sign-out       |
  * | `--challenge`       | A message that the sign-in signs                                             |
  * | `--device`          | The name of the sign-in's access key. Defaults to the hostname               |
- * | `--expire-code`     | Advances the program clock by the code lifetime during `onCode`               |
+ * | `--expire-code`     | Reads a short code lifetime and waits it out in `onCode`                     |
  * | `--expiry`          | The expiry of each access key, such as `15s`. Defaults to `1d`               |
  * | `--funding`         | The amount that the sign-in needs in the account, as JSON                    |
  * | `--hooks`           | Prints a line at each `afterSignOut` of an instance of the program           |
@@ -61,7 +61,7 @@ import { Receipt } from 'mppx'
 import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
 import * as Readline from 'node:readline'
-import { mock } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { createClient, http, parseUnits } from 'viem'
 import { generatePrivateKey } from 'viem/accounts'
@@ -306,7 +306,7 @@ const commands = {
     prompt(grant)
     const controller = new AbortController()
     controller.abort(new Error('The app cancelled the wait.'))
-    advance(grant.expiresIn)
+    await delay(grant.expiresIn * 1000)
     await grant.wait({ signal: controller.signal })
     return null
   },
@@ -327,12 +327,27 @@ function create(flags: Flags, label = 'login') {
     chain: tempoLocalnet.id,
     clientId: process.env.CLIENT_ID!,
     ...(flags.resource === undefined ? {} : { resource: flags.resource }),
-    ...(flags.polls
+    ...(flags.polls || flags['expire-code']
       ? {
-          fetch: ((input, init) => {
-            if (new Request(input).url.endsWith('/oauth2/token'))
+          fetch: (async (input, init) => {
+            const request = new Request(input, init)
+            const path = new URL(request.url).pathname
+            if (flags.polls && path === '/oauth2/token')
               console.log(`Poll ${++polls}.`)
-            return fetch(input, init)
+            const response = await fetch(request)
+            if (
+              !flags['expire-code'] ||
+              path !== '/device/code' ||
+              !response.ok
+            )
+              return response
+            // Keep the issued grant but shorten its advertised lifetime. A fresh wait would
+            // have time for a poll, while a wait after onCode has none.
+            const body = (await response.json()) as Record<string, unknown>
+            return Response.json(
+              { ...body, expires_in: 2, interval: 1 },
+              { headers: response.headers, status: response.status },
+            )
           }) satisfies typeof fetch,
         }
       : {}),
@@ -341,8 +356,7 @@ function create(flags: Flags, label = 'login') {
         device: flags['instance-device'],
         onCode(code) {
           prompt(code)
-          // Advance only this command's clock. Tempo ID issues the code and keeps its own clock.
-          if (flags['expire-code']) advance(code.expiresIn)
+          if (flags['expire-code']) return delay(code.expiresIn * 1000)
         },
       }),
       ...(flags.hooks
@@ -463,12 +477,6 @@ function permissions(flags: Flags): Permissions.Permissions {
     expiry: flags.expiry as Permissions.Duration,
     limits: [{ limit: flags.limit as `${number}`, token: 'ousd' }],
   }
-}
-
-/** Moves this command's clock forward without changing the lifetime on Tempo ID. */
-function advance(seconds: number) {
-  const now = Date.now
-  mock.method(Date, 'now', () => now() + seconds * 1000)
 }
 
 /** Prints the page that approves a grant's code, and the code. */
