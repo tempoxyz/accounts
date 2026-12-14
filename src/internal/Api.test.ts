@@ -1025,6 +1025,23 @@ describe('user', () => {
 })
 
 describe('tokens', () => {
+  test('keeps the rotated refresh token and omits a non-string ID token', () => {
+    const response = {
+      access_token: 'access-token',
+      expires_in: 300,
+      id_token: {},
+      refresh_token: 'rotated',
+    } as unknown as Api.TokenResponse
+    const { idToken, refreshToken } = Api.tokens(response)
+
+    expect({ idToken, refreshToken }).toMatchInlineSnapshot(`
+      {
+        "idToken": undefined,
+        "refreshToken": "rotated",
+      }
+    `)
+  })
+
   test('counts expires_in from sentAt, the start of the request that issued the tokens', () => {
     const sentAt = Date.now() - 1_000
 
