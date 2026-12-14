@@ -1521,31 +1521,6 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
       const listeners =
         chainId === undefined ? emitter : Provider.createEmitter()
-      emitters.add(listeners)
-      if (chainId !== undefined) {
-        named.set(listeners, accountsOf)
-        // A provider created after connect missed the session's first account notification.
-        const session = context?.session.get()
-        if (session) {
-          // Resolve the same signer as the client, without starting a client or its background work.
-          try {
-            const instance = getInstance()
-            const options = instance.viem[settings as never] as viem.Settings
-            if (!Session.expired(session) && options.chain(chainId)) {
-              const address = Session.guest(session)
-                ? GuestKey.account(instance.config, { session }).address
-                : Signer.fromSession(instance.config, session, {
-                    chainId,
-                    signer: 'fallback',
-                  })?.address
-              if (address && Address.validate(address, { strict: false }))
-                reported.set(listeners, address)
-            }
-          } catch {
-            // An unreadable saved signer reports no account until a valid session replaces it.
-          }
-        }
-      }
       const provider = {
         ...listeners,
         async request(parameters: {
@@ -1598,7 +1573,34 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           }
         },
       } as unknown as tempoId.Provider
+      // The app's chain resolver can request this provider while its account is being seeded.
       providers.set(chainId ?? 'instance', provider)
+      emitters.add(listeners)
+      if (chainId !== undefined) {
+        named.set(listeners, accountsOf)
+        // A provider created after connect missed the session's first account notification.
+        const session = context?.session.get()
+        if (session) {
+          // Resolve the same signer as the client, without starting a client or its background work.
+          try {
+            const instance = getInstance()
+            const options = instance.viem[settings as never] as viem.Settings
+            if (!Session.expired(session) && options.chain(chainId)) {
+              const address = Session.guest(session)
+                ? GuestKey.account(instance.config, { session }).address
+                : Signer.fromSession(instance.config, session, {
+                    chainId,
+                    signer: 'fallback',
+                  })?.address
+              if (address && Address.validate(address, { strict: false }))
+                reported.set(listeners, address)
+            }
+          } catch {
+            // An unreadable saved signer reports no account until a valid session replaces it.
+          }
+        }
+      }
+
       return provider
     }
 

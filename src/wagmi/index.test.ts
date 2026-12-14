@@ -167,6 +167,40 @@ describe('tempoId', () => {
     await expect.poll(() => changes).toEqual([guest.address])
   })
 
+  test('returns one provider when the chain resolver requests it again', async () => {
+    let lookup: (() => void) | undefined
+    let nested: Promise<tempoId.Provider> | undefined
+    const chain = { ...tempo, id: 123456 }
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            viem((id) => {
+              if (id !== chain.id) return {}
+              lookup?.()
+              return { chain }
+            }),
+          ],
+          store: await sessionStore(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    const connector = config.connectors[0]!
+    await reconnect(config)
+    lookup = () => {
+      lookup = undefined
+      nested = connector.getProvider({ chainId: chain.id })
+    }
+
+    const provider = await connector.getProvider({ chainId: chain.id })
+
+    expect((await nested) === provider).toMatchInlineSnapshot(`true`)
+  })
+
   test.each(['creation', 'account read'])(
     'reports a named account when its chain was unavailable at %s',
     async (phase) => {
