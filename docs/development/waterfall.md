@@ -40,6 +40,8 @@ The plugin rewrites each module of `src/` but its tests. Each rewrite keeps the 
 
 The waterfall counts store calls, not file reads. A CLI restore makes two parallel calls to `getItem` on `Store.file` for the chain and session. Both share one file read.
 
+If a signal already aborted, `Store.file` rejects the lock request without file I/O. The waterfall does not count directory creation or lock files.
+
 A call of an action outside any trace opens a trace. A call inside another action's trace records on the outer trace, and its calls name the inner action in `within`. A call inside another recorded call records nothing more, such as a custom store over `Store.memory`, or an instance's `fetch` over the global one. A path segment that holds an identifier, such as an address, reads as `:id`.
 
 Each call holds its start, duration, and position in the trace's sequence of opens and settles. A call that settles after its action did is a background call, such as a refresh beside a request. A call with the same label and arguments as an earlier call of the trace names that call in `same`. The arguments and results stay in the test process. A trace holds only labels, positions, and indexes.
