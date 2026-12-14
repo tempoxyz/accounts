@@ -1799,43 +1799,64 @@ describe('tempoId', () => {
     expect(events).toEqual(['disconnect'])
   })
 
-  test('clears a replacement published after its previous connection ended', async () => {
-    const config = tabs()()
-    const connector = config.connectors[0]!
-    const instance = await connector.getInstance()
-    await instance.dialog.signIn()
-    await expect.poll(() => getConnection(config).status).toBe('connected')
-    await connect(config, { connector: config.connectors[1]! })
+  test.each(['removed', 'retained'] as const)(
+    'clears a replacement once when an observer moves during reconnect and is %s',
+    async (subscription) => {
+      const config = tabs()()
+      const connector = config.connectors[0]!
+      const instance = await connector.getInstance()
+      await instance.dialog.signIn()
+      await expect.poll(() => getConnection(config).status).toBe('connected')
+      await connect(config, { connector: config.connectors[1]! })
 
-    const ready = Promise.withResolvers<void>()
-    const publish = Promise.withResolvers<void>()
-    const connecting = reconnect(config, {
-      connectors: [
-        {
-          ...connector,
-          async connect(options) {
-            const result = await connector.connect(options)
-            ready.resolve()
-            await publish.promise
-            return result
+      const ready = Promise.withResolvers<void>()
+      const publish = Promise.withResolvers<void>()
+      const events: string[] = []
+      connector.emitter.on('disconnect', () => events.push('disconnect'))
+      const observe = () => {}
+      connector.emitter.on('connect', observe)
+      const connecting = reconnect(config, {
+        connectors: [
+          {
+            ...connector,
+            async connect(options) {
+              const result = await connector.connect(options)
+              ready.resolve()
+              await publish.promise
+              return result
+            },
           },
-        },
-      ],
-    })
-    await ready.promise
-    try {
-      await instance.signOut()
+        ],
+      })
+      await ready.promise
+      try {
+        await instance.signOut()
+        expect(config.state.connections.has(connector.uid)).toBe(false)
+        connector.emitter.off('connect', observe)
+        connector.emitter.on('change', observe)
+        connector.emitter.on('disconnect', observe)
+        if (subscription === 'removed') {
+          connector.emitter.off('change', observe)
+          connector.emitter.off('disconnect', observe)
+        }
+      } finally {
+        publish.resolve()
+        await connecting
+      }
+      expect(config.state.connections.has(connector.uid)).toBe(true)
+
+      await connector.disconnect()
       expect(config.state.connections.has(connector.uid)).toBe(false)
-    } finally {
-      publish.resolve()
-      await connecting
-    }
-    expect(config.state.connections.has(connector.uid)).toBe(true)
+      await connector.disconnect()
 
-    await connector.disconnect()
-
-    expect(config.state.connections.has(connector.uid)).toBe(false)
-  })
+      expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+        "disconnect",
+      ]
+    `)
+    },
+  )
 
   test.each(['before', 'during'] as const)(
     'emits one disconnect with a change observer added %s instance connection',
