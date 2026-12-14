@@ -1997,6 +1997,174 @@ describe('backend', () => {
     },
   )
 
+  test.for([
+    'same',
+    'sid',
+    'sub',
+    'aud',
+    'client_id',
+    'iss',
+    'cnf',
+    'missing sid',
+    'replaced after refusal',
+    'hidden redirect',
+  ] as const)(
+    'follows a write across token renewal only with the same binding: %s',
+    async (kind) => {
+      const dpop = await Dpop.create()
+      const claims = {
+        aud: ['resource', 'userinfo'],
+        client_id: 'app',
+        iss: 'issuer',
+        sid: 'session',
+        sub: 'user',
+      }
+      const original = boundToken(dpop, claims)
+      const other = kind === 'cnf' ? await Dpop.create() : dpop
+      const renewed = boundToken(other, {
+        ...claims,
+        aud: ['userinfo', 'resource'],
+        jti: 'next',
+        ...(['aud', 'client_id', 'iss', 'sid', 'sub'].includes(kind)
+          ? { [kind]: 'changed' }
+          : {}),
+        ...(kind === 'missing sid' ? { sid: undefined } : {}),
+      })
+      const last = boundToken(dpop, {
+        ...claims,
+        jti: 'last',
+        sub: kind === 'replaced after refusal' ? 'other' : claims.sub,
+      })
+      let refreshes = 0
+      const requests: string[] = []
+      const store = Store.memory()
+      const api = await listen((request, response) => {
+        const handle = async () => {
+          if (request.url === '/oauth2/token')
+            return response
+              .writeHead(200, { 'content-type': 'application/json' })
+              .end(
+                JSON.stringify({
+                  access_token: ++refreshes === 1 ? renewed : last,
+                  expires_in: 3600,
+                  refresh_token: 'next',
+                  token_type: 'DPoP',
+                }),
+              )
+          const token = request.headers.authorization?.slice(5)
+          const { payload, protectedHeader } = await jwtVerify(
+            String(request.headers.dpop),
+            EmbeddedJWK,
+          )
+          const hash = await crypto.subtle.digest(
+            'SHA-256',
+            new TextEncoder().encode(token),
+          )
+          const valid =
+            payload.ath === Buffer.from(hash).toString('base64url') &&
+            payload.htm === request.method &&
+            payload.htu === `${api}${request.url}` &&
+            (await calculateJwkThumbprint(protectedHeader.jwk!)) ===
+              Dpop.thumbprint(dpop)
+          const used = new Map([
+            [original, 'original'],
+            [renewed, 'renewed'],
+            [last, 'last'],
+          ]).get(token ?? '')
+          requests.push(`${request.method} ${request.url} ${used} ${valid}`)
+          if (request.url === '/start') {
+            // The credential enters the refresh window after the first hop sends it.
+            const stored = (await store.getItem(key)) as Record<string, unknown>
+            await store.setItem(key, {
+              ...stored,
+              expiresAt: Date.now() + 1000,
+            })
+            if (kind === 'hidden redirect')
+              return response.writeHead(307, { location: '/write' }).end()
+            return response.writeHead(303, { location: '/read' }).end()
+          }
+          if (request.url === '/write' && kind === 'hidden redirect')
+            return response.writeHead(303, { location: '/tail' }).end()
+          if (request.url === '/tail')
+            return response
+              .writeHead(401, {
+                'dpop-nonce': 'tail',
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              })
+              .end()
+          if (request.url === '/read' && token === renewed)
+            return response
+              .writeHead(401, {
+                'www-authenticate': 'DPoP error="invalid_token"',
+              })
+              .end()
+          response.end('ok')
+        }
+        handle().catch(() => response.writeHead(500).end())
+      })
+      const accounts = Accounts.create({
+        clientId: 'app',
+        dpop,
+        fetch: (async (input, init) =>
+          fetch(
+            input,
+            kind === 'hidden redirect' && String(input) === `${api}/write`
+              ? { ...init, redirect: 'follow' }
+              : init,
+          )) as typeof globalThis.fetch,
+        plugins: [backend({ store })],
+        url: api,
+      })
+      const { id } = await accounts.backend.save({
+        session: {
+          ...session({ expiry: 3600, refreshToken: 'refresh' }),
+          accessToken: original,
+        },
+      })
+      const key = `tempo-id:session:${id}`
+      const result = accounts.backend.fetch({
+        id,
+        init: { body: 'note', method: 'POST' },
+        url: `${api}/start`,
+      })
+
+      if (kind === 'same') {
+        expect((await result)?.status).toMatchInlineSnapshot(`200`)
+        expect(requests).toMatchInlineSnapshot(`
+          [
+            "POST /start original true",
+            "GET /read renewed true",
+            "GET /read last true",
+          ]
+        `)
+      } else if (kind === 'replaced after refusal') {
+        expect((await result)?.status).toMatchInlineSnapshot(`401`)
+        expect(requests).toMatchInlineSnapshot(`
+          [
+            "POST /start original true",
+            "GET /read renewed true",
+          ]
+        `)
+      } else if (kind === 'hidden redirect') {
+        expect((await result)?.status).toMatchInlineSnapshot(`401`)
+        expect(requests).toMatchInlineSnapshot(`
+          [
+            "POST /start original true",
+            "POST /write renewed true",
+            "GET /tail renewed false",
+          ]
+        `)
+      } else {
+        await expect(result).rejects.toThrow()
+        expect(requests).toMatchInlineSnapshot(`
+          [
+            "POST /start original true",
+          ]
+        `)
+      }
+    },
+  )
+
   test('does not renew a refused token after a redirect strips it and returns to the original origin', async () => {
     const requests: string[] = []
     const other = await listen((request, response) => {
@@ -3467,12 +3635,12 @@ describe('session.get', () => {
 })
 
 /** Returns an unsigned access token whose `cnf.jkt` names `dpop`, as a DPoP token of Tempo ID's does. */
-function boundToken(dpop: Dpop.Dpop) {
+function boundToken(dpop: Dpop.Dpop, claims: Record<string, unknown> = {}) {
   const part = (value: unknown) =>
     Base64.fromString(JSON.stringify(value), { pad: false, url: true })
   return [
     part({ alg: 'ES256', typ: 'at+jwt' }),
-    part({ cnf: { jkt: Dpop.thumbprint(dpop) } }),
+    part({ ...claims, cnf: { jkt: Dpop.thumbprint(dpop) } }),
     'signature',
   ].join('.')
 }

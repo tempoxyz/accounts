@@ -561,8 +561,18 @@ export async function tokenFetch(
         ...(referrerPolicy !== undefined ? { referrerPolicy } : {}),
       })
     let response = await send()
+    const reached = (response: Response) =>
+      !response.redirected &&
+      (!response.url ||
+        response.url.split('#')[0] === current.href.split('#')[0])
     // Retry the challenged hop, not a previous request that may already have committed a write.
-    if (redirects > 0 && sign && headers.has('dpop') && resendable(body)) {
+    if (
+      redirects > 0 &&
+      sign &&
+      reached(response) &&
+      headers.has('dpop') &&
+      resendable(body)
+    ) {
       const nonce = dpopNonce(response)
       if (nonce !== undefined) {
         try {
@@ -595,7 +605,7 @@ export async function tokenFetch(
       location === null ||
       (!changes && !resendable(body))
     ) {
-      const authenticated = !response.redirected && headers.has('authorization')
+      const authenticated = reached(response) && headers.has('authorization')
       const result = await final(response, {
         integrity,
         redirected: redirects > 0,

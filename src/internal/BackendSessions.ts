@@ -1827,6 +1827,42 @@ function claims(token: string | undefined) {
   }
 }
 
+/**
+ * Returns whether two authorization headers from the session adapter represent the same credential
+ * or a renewal of the same DPoP grant. A changed token without a complete binding never matches.
+ */
+export function sameCredential(first: string, next: string) {
+  if (first === next) return true
+  const binding = (authorization: string) => {
+    const match = /^DPoP ([^ ]+)$/i.exec(authorization)
+    const value = claims(match?.[1])
+    if (!value) return undefined
+    const { aud, client_id, cnf, iss, sid, sub } = value
+    const jkt = (cnf as { jkt?: unknown } | null)?.jkt
+    const audiences = Array.isArray(aud) ? aud : [aud]
+    if (
+      ![client_id, iss, sid, sub, jkt].every(
+        (part) => typeof part === 'string' && part.length > 0,
+      ) ||
+      !audiences.length ||
+      !audiences.every(
+        (part): part is string => typeof part === 'string' && part.length > 0,
+      )
+    )
+      return undefined
+    return JSON.stringify([
+      client_id,
+      iss,
+      sid,
+      sub,
+      jkt,
+      [...new Set(audiences)].sort(),
+    ])
+  }
+  const left = binding(first)
+  return left !== undefined && left === binding(next)
+}
+
 /** Returns the refresh token of a stored session, or `undefined` for a SIWE session or none. */
 function refreshTokenOf(stored: Stored | undefined) {
   return stored?.method === 'siwe' ? undefined : stored?.refreshToken

@@ -370,8 +370,9 @@ export function backend(options: backend.Options) {
          * response. A refused refresh token ends the session. An abort of `init.signal` rejects at
          * once with its reason, also during a refresh, which continues for the session's other reads.
          *
-         * After a redirect outside a page, only the hop that sent the token retries. In a page,
-         * the browser hides the hops. Only a GET or HEAD that ends at the original origin can retry,
+         * After a redirect outside a page, only the hop that sent the token retries. A renewed DPoP
+         * token may follow the redirect if its issuer, app, session, subject, audiences and key match.
+         * In a page, the browser hides the hops. Only a GET or HEAD that ends at the original origin can retry,
          * and it starts at the original URL.
          *
          * @throws {Accounts.RequestError} With `invalid_dpop_proof` and status 400, if another DPoP
@@ -405,6 +406,11 @@ export function backend(options: backend.Options) {
           })()
           let method = (init.method ?? 'GET').toUpperCase()
           const redirects: Api.tokenFetch.Redirects = new WeakMap()
+          let credential: string | undefined
+          const matches = (authorization: string | undefined) =>
+            credential === undefined ||
+            (authorization !== undefined &&
+              BackendSessions.sameCredential(credential, authorization))
           // The sessions sign the request with the configuration that redeemed the tokens, such as a
           // Durable Object's, whose DPoP key bound them. The proof holds `nonce`, or else the API's
           // last nonce.
@@ -457,14 +463,20 @@ export function backend(options: backend.Options) {
                           }),
                         signal,
                       )
+                      credential ??= tokenHeaders.authorization
                       if (
+                        !credential ||
                         !next?.dpop ||
-                        next.authorization !== tokenHeaders.authorization
+                        !next.authorization ||
+                        !matches(next.authorization)
                       )
                         throw new TypeError(
                           'The session changed before the redirected request.',
                         )
-                      return { dpop: next.dpop }
+                      return {
+                        authorization: next.authorization,
+                        dpop: next.dpop,
+                      }
                     }
                   : undefined,
                 url,
@@ -515,6 +527,7 @@ export function backend(options: backend.Options) {
             const provedToken = proved && accessTokenOf(proved)
             if (
               !proved?.dpop ||
+              !matches(proved.authorization) ||
               Api.proofNonce(proved.dpop) !== nonce ||
               (firstToken &&
                 provedToken &&
@@ -539,8 +552,11 @@ export function backend(options: backend.Options) {
           // request already reached the API, so a failed refresh returns its response. Sessions that
           // ignore `refused` return the same token, and the call returns the first response.
           // The refused token is the one of the last send, which a nonce's resend can read anew.
-          const refused = accessTokenOf(sent)
+          const refused =
+            target?.init.headers.get('authorization')?.split(' ')[1] ??
+            accessTokenOf(sent)
           if (target) {
+            if (sent.dpop) credential ??= sent.authorization
             // The adapter supplies fresh token headers. Carry forward only the caller's headers
             // that the redirect kept, not other credentials from the adapter's earlier read.
             const headers = new Headers()
@@ -557,6 +573,8 @@ export function backend(options: backend.Options) {
           const nextToken = renewed && accessTokenOf(renewed)
           if (
             !renewed ||
+            (credential !== undefined && !renewed.dpop) ||
+            !matches(renewed.authorization) ||
             nextToken === refused ||
             (refused &&
               nextToken &&
