@@ -678,6 +678,89 @@ describe('expo', () => {
     20_000,
   )
 
+  test.each(['unspent', 'sent'] as const)(
+    'retains the sealed sign-out target and its later sends while another session fills the journal: %s',
+    async (mode) => {
+      const result = await run(`
+      import * as Accounts from './Accounts.ts'
+      import * as Session from './Session.ts'
+      import { createServer } from 'node:http'
+      import { Bytes, Hash } from 'ox'
+      import { expo } from './plugins/expo.ts'
+      const name = 'tempo-id:session:' + JSON.stringify(['https://id.example', 'client', 1337])
+      const digest = token => Hash.sha256(Bytes.fromString(token), {as:'Hex'})
+      const requests = []
+      let next = 0, context
+      const issuer = createServer(async (request, response) => {
+        let body = ''
+        for await (const chunk of request) body += chunk
+        const form = new URLSearchParams(body)
+        requests.push([request.url, form.get('refresh_token') ?? form.get('token')])
+        response.setHeader('content-type', 'application/json')
+        response.end(request.url === '/oauth2/token'
+          ? JSON.stringify({access_token:'access',expires_in:3600,refresh_token:'new-'+(++next),token_type:'Bearer'})
+          : '{}')
+      })
+      await new Promise(resolve => issuer.listen(0, '127.0.0.1', resolve))
+      const create = () => Accounts.create({
+        chain:1337, clientId:'client', url:'https://id.example',
+        fetch:(input,init) => fetch('http://127.0.0.1:'+issuer.address().port+new URL(input).pathname,init),
+        plugins:[expo({redirectUri:'app:/return'}), {id:'observer',setup(current){context=current}}],
+      })
+      const first = create(), store = first.config.store
+      const save = token => store.setItem(name,{version:0,state:{session:Session.from({
+        accessToken:'access',expiresAt:Date.now()+3600000,refreshToken:token,user:{id:token},
+      })}})
+      await save('spent')
+      await first.session.get()
+      await store.setItem(name+':rotated',[{at:Date.now(),from:digest('spent'),to:'terminal'}])
+      globalThis.locked = true
+      globalThis.beforeWrite = key => { if (key.endsWith('rotated__journal')) throw new Error('journal unavailable') }
+      await first.signOut()
+      globalThis.beforeWrite = undefined
+      if (${JSON.stringify(mode)} === 'sent') {
+        // The queue still names the original successor, but another context has since sent its replacement.
+        await store.update(name+':rotated', rows => ({result:undefined,value:[
+          ...rows,{at:Date.now(),from:digest('terminal'),to:'later'},
+          {at:Date.now(),from:digest('later'),id:crypto.randomUUID(),sentAt:Date.now()},
+        ]}))
+      }
+      await save('new-0')
+      const second = create()
+      await second.session.get()
+      for (let i = 0; i < 10; ++i) await second.session.refresh()
+      const rows = await store.getItem(name+':rotated')
+      const retained = rows.filter(row => row.from === digest('spent') && row.toDigest === digest('terminal') && !row.to).length
+      globalThis.locked = false
+      await context.session.resumeRevocations()
+      const early = requests.filter(([path]) => path === '/oauth2/revoke')
+      await second.signOut()
+      create()
+      await context.session.resumeRevocations()
+      await context.session.resumeRevocations()
+      const queue = await store.getItem(name+':unchecked')
+      const pending = queue.map(row => [row.from === digest('later'), !!row.id])
+      issuer.close()
+      console.log(JSON.stringify({early,pending,retained,rows:rows.length,requests}))
+    `)
+      expect(result).toEqual({
+        early: [],
+        pending: mode === 'sent' ? [[true, true]] : [],
+        requests: [
+          ...Array.from({ length: 10 }, (_, index) => [
+            '/oauth2/token',
+            'new-' + index,
+          ]),
+          ['/oauth2/revoke', 'new-10'],
+          ...(mode === 'unspent' ? [['/oauth2/revoke', 'terminal']] : []),
+        ],
+        retained: 1,
+        rows: mode === 'sent' ? 11 : 9,
+      })
+    },
+    20_000,
+  )
+
   test.each(['writable', 'refused'] as const)(
     'recovers an opened successor when the process stops before revocation dispatch with journal writes %s',
     async (writes) => {

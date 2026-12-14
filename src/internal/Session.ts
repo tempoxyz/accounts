@@ -1395,6 +1395,22 @@ export function create(options: create.Options): create.ReturnType {
         }))
         .catch(() => undefined)
     },
+    /** Reads independent sign-out intents only when the next write could evict their evidence. */
+    async checks(entries: readonly Rotation[] | undefined, from: string) {
+      if (!store?.protectedRotations) return undefined
+      if (entries && entries.length <= rotationLimit) {
+        const key = digest(from)
+        if (
+          entries.length < rotationLimit ||
+          entries.some((row) => row.from === key)
+        )
+          return undefined
+      }
+      return store.getItem(`${name}:unchecked`).then(
+        (value): readonly Rotation[] => (Array.isArray(value) ? value : []),
+        () => undefined,
+      )
+    },
     /**
      * Returns `entries` with the rotation of `from` to `to` at the end, in place of an earlier entry
      * of `from`. Without `entries`, after a failed read, the rotation starts a list that marks
@@ -1404,6 +1420,7 @@ export function create(options: create.Options): create.ReturnType {
     next(
       entries: readonly Rotation[] | undefined,
       options: {
+        checks?: readonly Rotation[] | undefined
         expiresAt?: number | undefined
         from: string
         id?: string | undefined
@@ -1411,9 +1428,9 @@ export function create(options: create.Options): create.ReturnType {
         to?: string | undefined
       },
     ): readonly Rotation[] {
-      const { expiresAt, from, id, sentAt, to } = options
+      const { checks, expiresAt, from, id, sentAt, to } = options
       const key = digest(from)
-      const updated = [
+      const updated: Rotation[] = [
         ...(entries ?? [])
           .filter((entry) => entry.from !== key)
           .map((entry) => {
@@ -1434,11 +1451,28 @@ export function create(options: create.Options): create.ReturnType {
           ...(to ? { to } : {}),
         },
       ]
-      // A sealed successor stays queued across unrelated rotations, including after a restart.
+      // Keep both the sealed target and the evidence of any later send. Keeping only the
+      // original link could make a spent successor appear current when its later row ages out.
+      const pinned = new Set<string>()
+      if (updated.length > rotationLimit && checks)
+        for (const { deferred, from } of checks) {
+          if (!deferred || deferred === 'signedOut') continue
+          if (
+            updated.some(
+              (row) => row.from === from && row.toDigest === deferred,
+            )
+          )
+            pinned.add(from)
+          pinned.add(deferred)
+          rotationTail(updated, { from: deferred, owners: pinned })
+        }
       const [first, ...rest] = updated.filter(
         (entry, index) =>
           index >= updated.length - rotationLimit ||
-          ('deferred' in entry && entry.deferred),
+          entry.deferred ||
+          pinned.has(entry.from) ||
+          // A queue read can fail, or a conditional write can find more rows than its first read.
+          (store?.protectedRotations && !checks),
       )
       // A list that lacks earlier rotations keeps its mark on its first entry, also after the entry
       // that carried it moves or leaves, until the list fills.
@@ -1459,7 +1493,10 @@ export function create(options: create.Options): create.ReturnType {
         to?: string | undefined
       },
     ): Promise<readonly Rotation[]> {
-      const next = rotations.next(entries, options)
+      const checks = store?.protectedRotations
+        ? await rotations.checks(entries, options.from)
+        : undefined
+      const next = rotations.next(entries, { ...options, checks })
       await store?.setItem(`${name}:rotated`, next)
       return next
     },
@@ -3316,6 +3353,9 @@ export function create(options: create.Options): create.ReturnType {
               throw lockedRotation
             }
             if ((atomic || join || store.protectedRotations) && store.update) {
+              const checks = store.protectedRotations
+                ? await rotations.checks(await history, sent)
+                : undefined
               const aborted = Symbol('aborted')
               const completed = Symbol('completed')
               const outcome = await store
@@ -3336,6 +3376,7 @@ export function create(options: create.Options): create.ReturnType {
                   const openedAt =
                     decision.sentAt === undefined ? Date.now() : undefined
                   const next = rotations.next(known, {
+                    checks,
                     from: sent,
                     id,
                     sentAt: decision.sentAt ?? openedAt,
@@ -3482,6 +3523,9 @@ export function create(options: create.Options): create.ReturnType {
             )
           }
           if (store.update) {
+            const checks = store.protectedRotations
+              ? await rotations.checks(await history, sent)
+              : undefined
             const unchanged = Symbol('unchanged')
             const entries = await store
               .update(`${name}:rotated`, (value) => {
@@ -3490,6 +3534,7 @@ export function create(options: create.Options): create.ReturnType {
                   : undefined
                 if (!current || !matches(current)) throw unchanged
                 const next = rotations.next(current, {
+                  checks,
                   from: sent,
                   // A definite refusal of our uncontested send left the same token live.
                   to:
@@ -4223,6 +4268,9 @@ export function create(options: create.Options): create.ReturnType {
       )
       const target = terminal?.to
       const retired = target && answered.has(target) ? target : undefined
+      const checks = retired
+        ? await rotations.checks(entries, retired)
+        : undefined
       const retirement =
         (covered || retired) && terminal?.toDigest && store?.protectedRotations
           ? settle(
@@ -4236,7 +4284,7 @@ export function create(options: create.Options): create.ReturnType {
                 return {
                   result: undefined,
                   value: retired
-                    ? rotations.next(value, { from: retired })
+                    ? rotations.next(value, { checks, from: retired })
                     : value.map((row: Rotation) =>
                         matches(row) ? { ...row, deferred: undefined } : row,
                       ),
