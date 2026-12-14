@@ -17,6 +17,7 @@
  * ```
  * @module
  */
+import type * as Claim from './internal/Claim.js'
 import type * as ClientAssertion from './internal/ClientAssertion.js'
 import type * as BackendHandler from './internal/handlers/Backend.js'
 import type * as ServerHandler from './internal/handlers/Server.js'
@@ -38,6 +39,8 @@ import * as CliStore from './internal/CliStore.js'
 import type * as Core from './internal/Core.js'
 import * as Refresh from './internal/Refresh.js'
 import * as DefaultStore from './internal/DefaultStore.js'
+// The request of `session.fetch` is small, so its first call loads no chunk.
+import * as Fetch from './internal/Fetch.js'
 import * as Hint from './internal/Hint.js'
 import * as Login from './internal/Login.js'
 import * as InstanceChain from './internal/InstanceChain.js'
@@ -54,6 +57,7 @@ import type { viem } from './plugins/viem.js'
 import type * as React from './react/index.js'
 import * as Session from './Session.js'
 import * as SignIn from './internal/SignIn.js'
+import * as SignOut from './internal/SignOut.js'
 import type { Store } from './Store.js'
 import type * as TempoAccount from './internal/TempoAccount.js'
 
@@ -210,14 +214,15 @@ export class LocalSessionError extends Error {
 
 /**
  * A backend's `complete` received a session ID without a redirect in progress, such as a callback
- * that arrived twice, or more than 10 minutes after `start`. Start the sign-in again.
+ * that arrived twice, or more than 10 minutes after `start`, or 20 with `funding`. Start the
+ * sign-in again.
  */
 export class PendingNotFoundError extends Error {
   override readonly name = 'Accounts.PendingNotFoundError'
 
   constructor() {
     super(
-      'No sign-in in progress for this session ID, or it started more than 10 minutes ago. Start the sign-in again.',
+      'No sign-in in progress for this session ID, or it started more than 10 minutes ago, or 20 with a funding hint. Start the sign-in again.',
     )
   }
 }
@@ -264,6 +269,11 @@ export class RedirectUriRequiredError extends Error {
 export class RequestError extends Error {
   override readonly name = 'Accounts.RequestError'
   /**
+   * The pending claim of a `claim_pending` refusal, or the fresh one of a `claim_expired` refusal
+   * whose transaction expired. `Actions.account.claim` submits its signature.
+   */
+  readonly claim: Claim.Pending | undefined
+  /**
    * The OAuth error code, such as `invalid_authorization_details`, or `server_error` for a refusal
    * without a JSON body, or for a success response without one. A redirect in place of a response
    * has `redirect_refused`, and a retry meets the same redirect.
@@ -298,6 +308,7 @@ export class RequestError extends Error {
 
   constructor(options: RequestError.Options) {
     super(options.message, { cause: options.cause })
+    this.claim = options.claim
     this.code = options.code
     this.field = options.field
     this.meta = options.meta
@@ -312,6 +323,8 @@ export declare namespace RequestError {
   type Options = {
     /** The error that caused this one. */
     cause?: unknown
+    /** The pending claim that the refusal carries. */
+    claim?: Claim.Pending | undefined
     /** The OAuth `error`. */
     code: string
     /** The request field at fault. */
@@ -343,6 +356,9 @@ export declare namespace RequestError {
     | 'body_too_large'
     | 'challenge_not_permitted'
     | 'checkout_cancelled'
+    | 'claim_conflict'
+    | 'claim_expired'
+    | 'claim_pending'
     | 'config_conflict'
     | 'configurable_accounts_disabled'
     | 'connection_mismatch'
@@ -364,6 +380,7 @@ export declare namespace RequestError {
     | 'invalid_access_key_endpoint'
     | 'invalid_app'
     | 'invalid_chain'
+    | 'invalid_claim'
     | 'invalid_client'
     | 'invalid_client_attestation'
     | 'invalid_client_metadata'
@@ -381,6 +398,7 @@ export declare namespace RequestError {
     | 'invalid_resource'
     | 'invalid_scope'
     | 'invalid_session_grant'
+    | 'invalid_signature'
     | 'invalid_target'
     | 'invalid_token'
     | 'limit_exceeds_maximum'
@@ -389,6 +407,7 @@ export declare namespace RequestError {
     | 'malformed_body'
     | 'missing_key'
     | 'missing_permissions'
+    | 'organization_membership_required'
     | 'origin_required'
     | 'owner_exists'
     | 'passkey_limit'
@@ -549,6 +568,8 @@ export type Config = {
    * sets its own `createFn`.
    */
   createFn?: PasskeyActions.register.Options['createFn'] | undefined
+  /** Millisecond clock for the local expiry of device codes. Defaults to `Date.now`. */
+  deviceCodeNow?: (() => number) | undefined
   /**
    * The DPoP key that binds the app's tokens ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)).
    * Each token request sends a proof from it, and Tempo ID issues `DPoP` tokens. Absent, the tokens
@@ -577,6 +598,11 @@ export type Config = {
    * the store.
    */
   guest?: boolean | undefined
+  /**
+   * The public issuer of Tempo ID when `url` reaches it at a different address.
+   * Sign-in and the token verifiers expect this origin in `iss`. Defaults to the origin of `url`.
+   */
+  issuer?: string | undefined
   /**
    * The platform capabilities of the key set that the verifiers of Tempo ID's tokens fetch, such as
    * `AccessToken.create`: a cache that instances share, and a function that keeps background work
@@ -855,7 +881,7 @@ export type Accounts<
      *     without a Tempo ID session.
      *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
      *     33658.
-     *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative. The call throws
+     *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits. The call throws
      *     before any request, also without a Tempo ID session.
      *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or `accessKey.scopes`
      *     is empty. The call throws before any request, also without a Tempo ID session.
@@ -878,6 +904,8 @@ export type Accounts<
      *   - `access_key_pending`: The access key has a key authorization with other limits or
      *     scopes, which the chain has not registered. Send a new access key.
      *   - `challenge_not_permitted`: The app sent a `challenge` without the `tempo-id:sign` scope.
+     *   - `organization_membership_required`: The user is not a member of `organization`, which
+     *     `meta.organization` names.
      * @throws {RequestError} With `invalid_field`, `rate_limited`, `upstream_unavailable`, or
      *   `unexpected`, when a field is missing or malformed, or a retry later may succeed.
      * @throws {RequestError} With `server_error` and status 0, when the check of the browser's
@@ -1233,8 +1261,10 @@ export type Accounts<
      * such as one above its limits, throws `Actions.account.PageRequiredError` once the access key's
      * attempt ends. A payment above what is left of a limit, which only the node knows, throws it
      * with the node's refusal as its `cause`. So does a call outside the access key's scopes, with
-     * a message that names the scopes. A payment of an access key that the chain holds
-     * revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
+     * a message that names the scopes. A payment of a token that the access key's limits leave out
+     * throws it without a viem transaction attempt. Without `session`, resolving the payer can
+     * first read Tempo ID.
+     * A payment of an access key that the chain holds revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
      * the node's refusal. Examples are a revocation on Tempo ID's connections page, and a device
      * whose clock is behind the chain's. On an instance without a plugin that sends a payment,
      * such as `viem`, it throws at once outside a page, with a message that names the missing plugin.
@@ -1414,7 +1444,7 @@ export type Accounts<
        * with a proof of the nonce, as `Actions.fetch` does. The instance keeps the last nonce of
        * each API origin, so later requests send it in their first proof.
        *
-       * If the response has status 401 and `WWW-Authenticate` names `invalid_token`, the call
+       * If a 401 challenge has `error="invalid_token"`, the call
        * refreshes the tokens once. If another refresh replaced the refused access token, such
        * as one that started beside the request, the call sends its tokens, and rotates the refresh
        * token no more. Tempo ID did not issue those tokens since the refusal, so if the API refuses
@@ -1425,7 +1455,9 @@ export type Accounts<
        * audience, later calls to that URL's origin and path with that access token return the
        * refusal with no refresh, until the API accepts the token.
        *
-       * New tokens send the request again, if its body reads twice, such as a string or a `Blob`.
+       * A readable challenge still applies if the response body fails to decode.
+       * New tokens send the request again if its body reads twice. Examples include a string,
+       * a `Blob` from the current realm, and an `ArrayBuffer` from the page or an iframe.
        * A stream body returns the first response after the refresh, so the next call sends the new
        * tokens.
        *
@@ -2087,7 +2119,8 @@ export function create<
     merged.clientId = `${resource.origin}${base}/client.json`
     // Tempo ID accepts only its issuer as the audience, so an instance that reaches it at another
     // address signs for `connections.issuer`.
-    const issuer = connectionsOptions.issuer
+    const issuer = connectionsOptions.issuer ?? merged.issuer
+    if (issuer) merged.issuer = issuer
     merged.clientAssertion = async (context) =>
       (await import('./internal/ClientAssertion.js')).sign({
         ...context,
@@ -2400,11 +2433,13 @@ export function create<
   // request, also before the instance first reads the store, or while that refresh saves its tokens.
   let exchanging: Promise<Session.Any | undefined> | undefined
 
+  const signOuts = SignOut.create()
+
   const context: Plugin.Context = {
     accessKey,
     defaultAccessKey: () =>
       accessKey_option === undefined && merged.account !== false
-        ? defaultAccessKey()
+        ? AccessKey_internal.defaultAccessKey()
         : undefined,
     chain: {
       configured: chain.configured,
@@ -2485,6 +2520,7 @@ export function create<
       rotations: session.rotations,
       settled: session.settled,
       signedOut: session.signedOut,
+      signOutVersion: signOuts.version,
       status: session.status,
       stored: session.stored,
       unmark: session.unmark,
@@ -2732,8 +2768,7 @@ export function create<
         basePath: handlerOptions.basePath,
         metadata: metadata && {
           ...metadata,
-          authorizationServer:
-            connectionsOptions?.issuer ?? new URL(config.url).origin,
+          authorizationServer: Api.issuer(config),
           chainId: config.chainId,
           clientId: config.clientId,
           resource: connectionsOptions.resource,
@@ -3741,19 +3776,26 @@ export function create<
                 (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
               )
               Payment.token(parameters.token, { chainId })
-              if (fixed || !current) return sent
-              const live = [
-                current.accessKey,
-                ...(current.accessKeys ?? []),
-              ].some(
-                (entry) =>
-                  entry &&
-                  Number(entry.chainId) === chainId &&
-                  AccessKey_internal.held(entry) &&
-                  !AccessKey_internal.expired(entry),
+              const session = fixed ?? current
+              if (!session) return sent
+              const key = [
+                session.accessKey,
+                ...(session.accessKeys ?? []),
+              ].find((entry) => entry && Number(entry.chainId) === chainId)
+              if (
+                !key ||
+                !AccessKey_internal.held(key) ||
+                AccessKey_internal.expired(key) ||
+                key.account.toLowerCase() !== account.toLowerCase()
               )
-              if (!live) throw new AccessKeyRequiredError()
-              return sent
+                throw new AccessKeyRequiredError()
+              if (Payment.limited(key, { chainId, token: parameters.token }))
+                return sent
+              const AccountActions = await loadActions()
+              throw new AccountActions.PageRequiredError({
+                payment: true,
+                token: false,
+              })
             })
           : attempt
       // Attach a rejection handler synchronously before awaiting the lazy chunk so a fast plugin
@@ -3836,17 +3878,10 @@ export function create<
               .finally(() => signal.removeEventListener('abort', abort))
           })
         }
-        // Capture the active or renewing session before loading the fetch action so a renewal or
-        // sign-in that commits during the chunk load cannot supply another user's or audience's
-        // token to this request.
+        // Capture the active or renewing session at the call, so a renewal or sign-in that commits
+        // during the read of the store cannot supply another user's or audience's token to this
+        // request.
         const captured = context.session.renewing() ?? context.session.get()
-        // Load the fetch action before selecting an access token so a slow first chunk load cannot
-        // age a near-expiry token before the request leaves.
-        const Actions = await until(
-          import('./internal/Actions.js').catch((error: unknown) =>
-            Api.unloaded(error, { noun: 'request' }),
-          ),
-        )
         // The refresh beside the request, for an access token that expires within 30 seconds.
         let beside: Promise<Session.Any | undefined> | undefined
         const initial = await until(
@@ -3973,16 +4008,15 @@ export function create<
             return response
           // When the resend read its token, for the refresh after a refusal of it.
           const renewedAt = Date.now()
-          await response.body?.cancel()
+          void response.body?.cancel().catch(() => undefined)
           // The check of this call's own refresh starts before the resend, so a success of the API
           // with the token while the resend waits ends it unrecorded. A token that another call
-          // replaced during the cancel starts no check, so it never replaces the record of the
-          // newer token.
+          // replaced starts no check, so it never replaces the record of the newer token.
           const finish =
             refreshed && context.session.get()?.accessToken === renewed
               ? refused.check(key, renewed)
               : undefined
-          const resent = await Actions.fetch(config, {
+          const resent = await Fetch.fetch(config, {
             ...request,
             accessToken: renewed,
             nonces,
@@ -4025,7 +4059,7 @@ export function create<
           return resent
         }
 
-        const response = await Actions.fetch(config, {
+        const response = await Fetch.fetch(config, {
           ...request,
           accessToken: token,
           nonces,
@@ -4594,25 +4628,31 @@ export function create<
       document.cookie = `${name}=; Path=/; Max-Age=0; Secure; SameSite=Lax`
     // The hooks start before the session's sign-out, which starts at once, so a sign-in that starts
     // after this call meets both. The sign-out's own rejection wins over a hook's.
-    const before = (async () => {
-      for (const plugin of plugins) await plugin.hooks?.beforeSignOut?.(context)
-    })()
-    before.catch(() => undefined)
-    // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
-    // that joins a sign-out in progress receives the sign-in page of its logout.
-    // The function catches a synchronous throw too, so the hooks settle before it rejects.
-    const signInUrl = await (async () => session.signOut(options))().catch(
-      async (error: unknown) => {
-        await before.catch(() => undefined)
-        throw error
-      },
-    )
-    await before
-    for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
-    // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
-    // page, and resolves an object without `signInUrl`.
-    if (options.returnTo === undefined) return undefined
-    return signInUrl ? { signInUrl } : {}
+    signOuts.start()
+    try {
+      const before = (async () => {
+        for (const plugin of plugins)
+          await plugin.hooks?.beforeSignOut?.(context)
+      })()
+      before.catch(() => undefined)
+      // The hooks settle before `signOut` settles, also when the session's sign-out rejects. A call
+      // that joins a sign-out in progress receives the sign-in page of its logout.
+      // The function catches a synchronous throw too, so the hooks settle before it rejects.
+      const signInUrl = await (async () => session.signOut(options))().catch(
+        async (error: unknown) => {
+          await before.catch(() => undefined)
+          throw error
+        },
+      )
+      await before
+      for (const plugin of plugins) await plugin.hooks?.afterSignOut?.(context)
+      // Without `returnTo`, the call resolves `undefined`, as its type states. An empty one names no
+      // page, and resolves an object without `signInUrl`.
+      if (options.returnTo === undefined) return undefined
+      return signInUrl ? { signInUrl } : {}
+    } finally {
+      signOuts.finish()
+    }
   }
 
   // `pay.preload` loads the frame that the next `pay` of the payment takes.
@@ -4987,17 +5027,6 @@ export type SessionGet<
     parameters?: Core.getSession.Parameters,
   ) => Promise<Session.Of<plugins, guest> | undefined>)
 
-/**
- * Returns the access key of each sign-in of an instance without `accessKey`. A function, since a
- * module that imports `AccessKey` first evaluates this module before `AccessKey`'s constants.
- */
-function defaultAccessKey(): Permissions {
-  return {
-    expiry: AccessKey_internal.defaultExpiry,
-    limits: [{ limit: '5', token: 'ousd' }],
-  }
-}
-
 /** Where Tempo ID runs unless `create` receives a `url`. */
 const defaultUrl = 'https://id.tempo.xyz'
 
@@ -5120,6 +5149,9 @@ function interactiveRefusal(error: unknown) {
 /** The reasons of a refusal that only an interactive sign-in resolves, which `session.get` returns as no session. */
 const interactive = new Set<RequestError.Reason>([
   // `rejected` also covers an app's registration or scope, which no sign-in resolves, so it throws.
+  // A renewal refused for an organization that the user left leaves them signed out, so the page
+  // shows its sign-in.
+  'organization_membership_required',
   'upgrade_required',
   'webauthn_required',
 ])

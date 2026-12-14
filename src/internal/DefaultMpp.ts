@@ -7,6 +7,7 @@ import * as Accounts from '../Accounts.js'
 import type { mpp } from '../mpp/index.js'
 import * as Plugin from '../Plugin.js'
 import * as Session from '../Session.js'
+import * as PaymentSession from './mpp/PaymentSession.js'
 import * as SessionManager from './mpp/SessionManager.js'
 
 /** The MPP plugin, with its default options. */
@@ -74,7 +75,8 @@ export function plugin(): Mpp {
         // fixed session or a named account pays without the instance's session.
         const call = async () => {
           const own = !overrides?.session && !overrides?.account
-          if (own) await context.session.load()
+          if (own && (await PaymentSession.empty(context)))
+            throw PaymentSession.signedOut(context)
           const held = own ? context.session.get() : undefined
           const started = ends
           const payer = await get()

@@ -318,7 +318,7 @@ export function redirect(options: redirect.Options = {}) {
          *     for an `accessKey.limits` `period` that is fractional, negative, or above
          *     `Number.MAX_SAFE_INTEGER` seconds,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field)
-         *     for a negative `accessKey.limits` entry, or for a `funding` amount, currency, or token
+         *     for an `accessKey.limits` entry outside the uint256 range, or for a `funding` amount, currency, or token
          *     that Tempo ID refuses, with the `field`, such as `funding.amount`,
          *     [`duplicate_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_limit)
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
@@ -364,6 +364,7 @@ export function redirect(options: redirect.Options = {}) {
          *   - With `open`, with `invalid_grant`, when the code was already redeemed, expired, or
          *     carried no key authorization. Only the first redemption, within 10 minutes of the
          *     approval, returns the access key. Start the sign-in again.
+         *     For a refused code, the error keeps the issuer's `field`, `meta`, and `uri`.
          *   - With `open`, with `invalid_client`, when the code exchange's client authentication
          *     fails, such as for a rotated `clientSecret`. Check `clientSecret` or
          *     `clientAssertion`.
@@ -378,7 +379,9 @@ export function redirect(options: redirect.Options = {}) {
          *     an unexpected failure of the redemption. Retry the request.
          *
          *   Without `open`, `session.get()` on the callback's page throws the refusals of the
-         *   callback and of the redemption instead. It throws `invalid_request` when the store
+         *   callback and of the redemption instead. If the callback matches stored state but lacks
+         *   a code, error, or guest selection, it throws `invalid_request` with the `field` `code`.
+         *   It throws `invalid_request` when the store
          *   holds no state of the redirect whose code the tab redeemed, such as after another tab
          *   completed it. If the tab started the redirect with a custom `store` that holds no
          *   state of it, such as one that expired the state, it throws `invalid_request` with
@@ -436,7 +439,8 @@ export function redirect(options: redirect.Options = {}) {
           // the request reports the error.
           const defaults = {
             accessKey: (() => {
-              if (copy.accessKey !== undefined) return undefined
+              if (copy.prompt === 'none' || copy.accessKey !== undefined)
+                return undefined
               try {
                 return context.accessKey()
               } catch {
@@ -546,6 +550,16 @@ export function redirect(options: redirect.Options = {}) {
         // that the server refuses erases the session, so the stored email of the last sign-in
         // follows it. A failed read only drops the hint. The app's `loginHint` comes first.
         // The store reads both in one round.
+        const versionOf = context.session.signOutVersion ?? (() => 0)
+        const version = versionOf()
+        const requestHint = (email: string | undefined) => {
+          const explicit = parameters.loginHint
+          if (!email || email === explicit || version === undefined)
+            return { loginHint: explicit }
+          return {
+            readLoginHint: () => (version === versionOf() ? email : explicit),
+          }
+        }
         const hint = async () => {
           if (parameters.loginHint) return parameters.loginHint
           const current = context.session.get() ?? context.session.renewing()
@@ -596,6 +610,7 @@ export function redirect(options: redirect.Options = {}) {
               }),
           challenge: parameters.challenge,
           funding: parameters.funding,
+          organization: parameters.organization,
           ...(silent ? { prompt: 'none' as const } : {}),
           resource: parameters.resource,
         })
@@ -622,7 +637,10 @@ export function redirect(options: redirect.Options = {}) {
           // A sign-out that started during the reads keeps the Tempo ID session too.
           if (silent && (await context.session.signedOut())) return undefined
           if (!silent) {
-            await RedirectActions.start(config, { ...request(), loginHint })
+            await RedirectActions.start(config, {
+              ...request(),
+              ...requestHint(loginHint),
+            })
             return undefined
           }
           // The copy and the mark read the configuration in one tick, after the last await, so an
@@ -686,7 +704,7 @@ export function redirect(options: redirect.Options = {}) {
           try {
             await RedirectActions.start(startConfig, {
               ...request(),
-              loginHint,
+              ...requestHint(loginHint),
             })
             return undefined
           } catch (error) {
@@ -776,12 +794,19 @@ export function redirect(options: redirect.Options = {}) {
           return undefined
         }
         const RedirectActions = await (actions ?? load())
-        const { pending, url } = await RedirectActions.createUrl(config, {
-          ...request(),
-          loginHint,
-          ...(signedOut ? { prompt: 'login' as const } : {}),
-        })
-        const callback = await open(url, {
+        const { pending, refresh, url } = await RedirectActions.createUrl(
+          config,
+          {
+            ...request(),
+            // A preset can delay the removal of the stored email until after the read.
+            ...requestHint(
+              ending || unread !== undefined ? parameters.loginHint : loginHint,
+            ),
+            ...(signedOut ? { prompt: 'login' as const } : {}),
+          },
+        )
+        const refreshed = refresh?.()
+        const callback = await open(refreshed ? await refreshed : url, {
           redirectUri: pending.redirectUri,
         }).finally(shown)
         if (!callback) return undefined
@@ -1230,13 +1255,24 @@ export declare namespace redirect {
       /**
        * The address that Tempo ID's sign-in page fills in its email field, as OpenID Connect's
        * `login_hint`, such as the email of a session whose refresh Tempo ID refused. The field stays
-       * editable. Defaults to the saved session's email.
+       * editable. Defaults to the saved session's email. A sign-in that overlaps a
+       * sign-out uses only an explicit `loginHint`.
        */
       loginHint?: string | undefined
       /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
+      /**
        * `none` signs in only a browser that holds a Tempo ID session, and shows no Tempo ID page, as
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
-       * and no error. It requests no access key, and takes no `accessKey`, `challenge`, or
+       * and no error. It skips the default access key and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
        * loops. After a failed pushed request, it waits a minute.
        *

@@ -15,6 +15,7 @@ import * as Permissions from '../Permissions.js'
 import type * as Plugin from '../Plugin.js'
 import * as Request from './Request.js'
 import * as Session from '../Session.js'
+import * as InternalSession from './Session.js'
 import type * as TempoAccount from './TempoAccount.js'
 import * as SignIn from './SignIn.js'
 
@@ -76,6 +77,15 @@ export declare namespace authorize {
      * Defaults to `true` for Tempo's Tempo ID at `id.tempo.xyz`, and `false` for another.
      */
     hint?: boolean | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+     * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+     * `openid` scope. A user who is not a member fails with `organization_membership_required`.
+     * Absent, a renewal of an expired session's account names that session's organization, and
+     * any other request names none. `null` names none, also on a renewal, so a user who left the
+     * organization signs in without it.
+     */
+    organization?: string | null | undefined
     /**
      * Whether a passkey that owns the account signs the access key on the page, so a call with
      * `true` runs from a click. With `'skip'`, a call with an access key and without a challenge
@@ -187,6 +197,15 @@ export async function runAuthorize(
         }
       : undefined
 
+  // A renewal keeps the organization of the expired session, unless the call names another
+  // organization, `null` for none, or another account.
+  const implicit = parameters.organization === undefined
+  const organization = InternalSession.machines.organization({
+    account: parameters.account,
+    organization: parameters.organization,
+    renewed,
+  })
+
   // The app's own access key, which the sign-in named by its public key or as a Viem account, leaves
   // no material in the session, which keeps neither its public key nor its signer. A revoked access
   // key keeps none either. Its renewal could only request a new access key in its place, which the
@@ -229,6 +248,9 @@ export async function runAuthorize(
               (renewed === undefined && held === undefined ? undefined : false),
             getFn: parameters.getFn ?? config.getFn,
             hint: parameters.hint,
+            // A renewal keeps the organization of the expired session, unless the call names another
+            // organization or another account.
+            organization,
             // A renewal never continues without the access key that the sign-in named, so it never
             // drops a derived access key.
             passkey:
@@ -317,9 +339,15 @@ export async function runAuthorize(
       (parameters.accessKey !== false || !!parameters.restore)
     // The result keeps the same user's session that another context saved with an access key
     // during the call, such as another tab's sign-in, only for the account that the call names, or
-    // that the result holds.
+    // that the result holds. A call that names an organization, or `null` for none, keeps only a
+    // session of that organization. A call that names none keeps any, such as a background restore.
     const kept = (latest: Session.Any): latest is Session.TempoIdSession => {
       if (!keeps || !Session.tempoId(latest) || !latest.accessKey) return false
+      if (
+        parameters.organization !== undefined &&
+        latest.user?.organization?.id !== session.user?.organization?.id
+      )
+        return false
       const wanted = parameters.account ?? session.account?.address
       const account = latest.accessKey.account ?? latest.account?.address
       return (
@@ -331,15 +359,27 @@ export async function runAuthorize(
     const latest = await context.session
       .reload({
         hooks: (latest) =>
-          Session.subject(latest) !== Session.subject(session) || kept(latest),
+          InternalSession.machines.supersedes({
+            held,
+            implicit,
+            latest,
+            renewed,
+            session,
+          }) || kept(latest),
       })
       .catch(() => undefined)
-    if (latest && latest !== held) {
-      if (Session.subject(latest) !== Session.subject(session))
-        throw new SupersededError()
-      if (kept(latest))
-        return { ...latest, upgradeAvailable: result.upgradeAvailable }
-    }
+    if (
+      InternalSession.machines.supersedes({
+        held,
+        implicit,
+        latest,
+        renewed,
+        session,
+      })
+    )
+      throw new SupersededError()
+    if (latest && latest !== held && kept(latest))
+      return { ...latest, upgradeAvailable: result.upgradeAvailable }
   }
   await change.commit(session)
   return { ...session, upgradeAvailable: result.upgradeAvailable }
@@ -405,6 +445,13 @@ function holds(session: Session.Session, parameters: authorize.Options) {
   if (parameters.accessKey !== undefined) return false
   // `'skip'` runs no ceremony, so it holds the session as `false` does.
   if (parameters.passkey === true) return false
+  // A session of another organization, or of none, holds no claims of the requested one, and a
+  // session of an organization holds claims that a call naming none (`null`) leaves out.
+  if (
+    parameters.organization !== undefined &&
+    session.user?.organization?.id !== (parameters.organization ?? undefined)
+  )
+    return false
   if (parameters.account === undefined) return true
   const { account } = parameters
   return [

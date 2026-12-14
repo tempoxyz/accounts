@@ -138,6 +138,7 @@ export function backend(options: backend.Options) {
           sessions: options.sessions({
             clientId: config.clientId,
             dpop: config.dpop,
+            issuer: config.issuer,
             scope: config.scope,
             url: config.url,
           }),
@@ -471,7 +472,7 @@ export function backend(options: backend.Options) {
                 !Api.sameAudience(firstToken, { other: provedToken }))
             )
               return first
-            await response.body?.cancel()
+            void response.body?.cancel().catch(() => undefined)
             return { response: await send(proved), sent: proved }
           }
           const tokenHeaders = await abortable(() => headers(), signal)
@@ -502,7 +503,7 @@ export function backend(options: backend.Options) {
             !Api.resendable(init.body)
           )
             return response
-          await response.body?.cancel()
+          void response.body?.cancel().catch(() => undefined)
           return (await attempt(renewed)).response
         },
         /**
@@ -518,6 +519,9 @@ export function backend(options: backend.Options) {
          * within that day still revokes the refresh token, and a later one returns `undefined`
          * without a revocation. A SIWE session returns until its `expiresAt`, without a refresh,
          * and then `undefined`.
+         *
+         * With a store that has `update`, such as `Store.memory`, expiry of a session without a
+         * refresh token keeps a new session that another instance saves under the same ID.
          *
          * With a `store` that has `lock`, such as `Store.file` or `Store.redis`, the instances on
          * the store refresh a session one at a time, so they send one refresh. With `store`, if
@@ -704,6 +708,7 @@ export function backend(options: backend.Options) {
                 // No backend sign-in starts a guest session, so none offers one.
                 guest: false,
                 loginHint: parameters.loginHint,
+                organization: parameters.organization,
                 par: parameters.par,
                 prompt: parameters.prompt,
                 redirectUri: parameters.redirectUri ?? config.redirectUri,
@@ -735,6 +740,7 @@ export function backend(options: backend.Options) {
             funding: parameters.funding,
             id,
             loginHint: parameters.loginHint,
+            organization: parameters.organization,
             par: parameters.par,
             prompt: parameters.prompt,
             redirectUri: parameters.redirectUri ?? config.redirectUri,
@@ -1208,6 +1214,8 @@ export declare namespace backend {
          * to the DPoP key of that process, which must be the same. Absent without a DPoP key.
          */
         dpop?: Accounts.Config['dpop']
+        /** Public issuer of tokens when different from the transport origin. */
+        issuer?: string | undefined
         /**
          * The scopes of the instance's tokens, separated by spaces, such as
          * `openid email offline_access`. A sign-in requests them.
@@ -1337,6 +1345,16 @@ export declare namespace backend {
        * field is empty.
        */
       loginHint?: string | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member returns with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * Whether the request goes to `POST /oauth2/par` first
        * ([RFC 9126](https://www.rfc-editor.org/rfc/rfc9126)). The dialog's frame takes only a

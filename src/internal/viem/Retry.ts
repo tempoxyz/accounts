@@ -742,7 +742,7 @@ export declare namespace counted {
 /**
  * Returns whether the call of `options.parameters` sends at most the whole limit of its token in
  * `limits`, with `options.fees` on top, which a new access key with the same limits can send.
- * Returns `undefined` for a call without a `bigint` `amount` and the address of a limited token.
+ * Returns `undefined` for a call without a `bigint` `amount` and the ID or address of a limited token.
  *
  * @example
  * ```ts
@@ -758,9 +758,20 @@ export function within(
   const { fees = 0n, parameters } = options
   if (!parameters || typeof parameters !== 'object') return undefined
   const { amount, token } = parameters as { amount?: unknown; token?: unknown }
-  if (typeof amount !== 'bigint' || typeof token !== 'string') return undefined
-  if (!Address.validate(token, { strict: false })) return undefined
-  const entry = limits?.find((limit) => Address.isEqual(limit.token, token))
+  if (typeof amount !== 'bigint') return undefined
+  const address = (() => {
+    if (typeof token === 'string' && Address.validate(token, { strict: false }))
+      return token
+    if (typeof token !== 'bigint') return undefined
+    try {
+      return TokenId.toAddress(token)
+    } catch {
+      // An action can name a value outside the range of token IDs.
+      return undefined
+    }
+  })()
+  if (!address) return undefined
+  const entry = limits?.find((limit) => Address.isEqual(limit.token, address))
   if (!entry) return undefined
   return amount + fees <= BigInt(entry.limit)
 }
@@ -949,6 +960,85 @@ export declare namespace sponsored {
     account: `0x${string}`
     /** Whether the plugin's relay route sponsors the call's transactions. */
     relayed: boolean
+  }
+}
+
+/**
+ * Returns whether the headless renewal of an expired access key keeps that access key's holder: the
+ * same user, the same organization or none on both, and an access key on the same account. The retry
+ * commits only a renewal that keeps it, so a renewal for another context never signs the resend.
+ *
+ * @example
+ * ```ts
+ * const kept = Retry.keeps({
+ *   expired: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ *   renewed: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ * })
+ * // true
+ * ```
+ */
+export function keeps(options: keeps.Options): boolean {
+  const { expired, renewed } = options
+  if (!renewed?.account || !expired.account || !expired.user) return false
+  return (
+    renewed.user === expired.user &&
+    renewed.organization === expired.organization &&
+    Address.isEqual(renewed.account, expired.account)
+  )
+}
+
+export declare namespace keeps {
+  type Options = {
+    /** The holder of the expired access key: its account on chain, and the session's user and organization. */
+    expired: Holder
+    /** The holder of the renewal's access key. Absent for a renewal that returned nothing. */
+    renewed: Holder | undefined
+  }
+
+  /** The user, organization, and account that an access key belongs to. */
+  type Holder = {
+    /** The account of the access key. Absent for a session without one. */
+    account: Address.Address | undefined
+    /** The organization ID. Absent for a session of no organization. */
+    organization: string | undefined
+    /** The user's ID. Absent for a session without one. */
+    user: string | undefined
+  }
+}
+
+/**
+ * Returns whether a retry accepts the replacement session of a sign-in or a device grant: the same
+ * user, the same organization or none on both, an access key, and the expected account if the retry
+ * names one. The retry discards any other replacement and rejects with `RetryAccountError`.
+ *
+ * @example
+ * ```ts
+ * const accepted = Retry.accepts({
+ *   expected: '0x…',
+ *   original: { organization: 'org_…', user: 'user_1' },
+ *   replacement: { account: '0x…', organization: 'org_…', user: 'user_1' },
+ * })
+ * // true
+ * ```
+ */
+export function accepts(options: accepts.Options): boolean {
+  const { expected, original, replacement } = options
+  if (!replacement.account) return false
+  return (
+    replacement.user === original.user &&
+    replacement.organization === original.organization &&
+    (expected === undefined || Address.isEqual(replacement.account, expected))
+  )
+}
+
+export declare namespace accepts {
+  type Options = {
+    /** The account that the replacement's access key must hold. Absent, any account. */
+    expected: Address.Address | undefined
+    /** The user and organization of the session that the retry replaces. */
+    original: Omit<keeps.Holder, 'account'>
+    /** The holder of the replacement's access key. */
+    replacement: keeps.Holder
   }
 }
 

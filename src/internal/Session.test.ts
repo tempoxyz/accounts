@@ -1784,6 +1784,119 @@ describe('machines.session', () => {
       })
   })
 
+  describe('supersedes', () => {
+    const organization = {
+      id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB',
+      role: 'member',
+    } as const
+    /** The renewal's session, which kept the expired session's organization. */
+    const kept = Session.from({
+      ...renewed,
+      user: { ...renewed.user!, organization },
+    })
+    /** A sign-in of the same user that named no organization, during the renewal. */
+    const switched = Session.from({ ...renewed, accessToken: 'switched' })
+    /** A refresh of the held session, which keeps its organization. */
+    const refreshed = Session.from({ ...kept, accessToken: 'refreshed' })
+    const base = {
+      held: kept,
+      implicit: true,
+      latest: kept,
+      renewed: undefined,
+      session: renewed,
+    } as const
+    const cases = [
+      ['the held session', {}, false],
+      ['an empty store', { latest: undefined }, false],
+      ["another user's sign-in", { latest: other }, true],
+      [
+        'a refresh of the held session, with no renewal',
+        { latest: refreshed },
+        false,
+      ],
+      [
+        'a sign-in that switched the organization during a renewal',
+        { held: undefined, latest: switched, renewed: expired, session: kept },
+        true,
+      ],
+      [
+        'the same switch, for a call that names its organization',
+        {
+          held: undefined,
+          implicit: false,
+          latest: switched,
+          renewed: expired,
+          session: kept,
+        },
+        false,
+      ],
+      [
+        'the renewed session itself',
+        { held: undefined, latest: expired, renewed: expired, session: kept },
+        false,
+      ],
+    ] as const
+
+    for (const [name, overrides, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        expect(machines.supersedes({ ...base, ...overrides })).toBe(expected)
+      })
+  })
+
+  describe('organization', () => {
+    const organization = {
+      id: 'org_4Fq2zX8mN1pR7tY0wK3hJ6vB',
+      role: 'member',
+    } as const
+    /** The expired account's address, as the session stores it. */
+    const address = '0x8C3b5d0e2A4f6B1c9D7e3F5a0B2c4D6e8F1a3B5c'
+    /** An expired session of the organization, whose account the renewal may name. */
+    const member = Session.from({
+      ...expired,
+      address,
+      user: { ...expired.user!, organization },
+    })
+    const base = {
+      account: undefined,
+      organization: undefined,
+      renewed: member,
+    } as const
+    const cases = [
+      ['a renewal that names no account', {}, organization.id],
+      [
+        'a renewal of the expired account, in another letter case',
+        { account: address.toLowerCase() as `0x${string}` },
+        organization.id,
+      ],
+      [
+        'a renewal of another account',
+        { account: '0x1111111111111111111111111111111111111111' },
+        undefined,
+      ],
+      [
+        'a renewal that names another organization',
+        { organization: 'org_7Hq2LmN9pR4sT6vW8xY0zA1b' },
+        'org_7Hq2LmN9pR4sT6vW8xY0zA1b',
+      ],
+      [
+        'a renewal that names none, as `null`',
+        { organization: null },
+        undefined,
+      ],
+      ['a call that renews no session', { renewed: undefined }, undefined],
+      [
+        'a renewal of a session of no organization',
+        { renewed: expired },
+        undefined,
+      ],
+    ] as const
+
+    for (const [name, overrides, expected] of cases)
+      test(`returns ${expected} for ${name}`, () => {
+        expect(machines.organization({ ...base, ...overrides })).toBe(expected)
+      })
+  })
+
   describe('overwrites', () => {
     const cases = [
       [

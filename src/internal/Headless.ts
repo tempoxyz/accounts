@@ -13,6 +13,7 @@ import * as ApiAccount from './ApiAccount.js'
 import * as Login from './Login.js'
 import { request } from './Request.js'
 import type { Tokens } from './Tokens.js'
+import * as User from './User.js'
 
 /**
  * A headless authorization, without its access key for a sign-in without `accessKey`, and whether
@@ -35,12 +36,13 @@ async function authorize(
   auth: Config,
   options: authorize.Options,
 ): Promise<Result> {
-  const { accessKey, challenge, getFn } = options
+  const { accessKey, challenge, getFn, organization } = options
   const resolved = accessKey ? await AccessKey.resolve(accessKey) : undefined
   const json = request(auth, {
     accessKey: resolved &&
       accessKey && { ...accessKey, account: resolved.signer },
     challenge,
+    organization,
   })
   // The access key's lifetime counts from the request, so a slow response leaves it whole.
   const span = lifetime(json)
@@ -59,13 +61,18 @@ async function authorize(
         ? ApiAccount.authorization(body, {
             ...resolved,
             challenged: challenge !== undefined,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
             sentAt,
           })
         : Api.withoutAccessKey(body, {
             challenged: challenge !== undefined,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
             sentAt,
           })
       if (authorization.user.id !== options.userId) throw sessionChanged()
+      User.assertOrganization(authorization.user, organization)
       return authorization
     },
   })
@@ -138,13 +145,21 @@ export async function complete(
           ? ApiAccount.authorization(signed, {
               ...resolved,
               challenged: options.request.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
           : Api.withoutAccessKey(signed, {
               challenged: options.request.challenge !== undefined,
+              clientId: auth.clientId,
+              issuer: Api.issuer(auth),
               sentAt,
             })
         if (authorization.user.id !== body.user.id) throw sessionChanged()
+        User.assertOrganization(
+          authorization.user,
+          options.request.organization,
+        )
         return authorization
       },
     })
@@ -232,6 +247,7 @@ export async function prepare(auth: Config, options: prepare.Options) {
     accessKey: resolved &&
       accessKey && { ...accessKey, account: resolved.signer },
     challenge: options.challenge,
+    organization: options.organization,
   })
   return { accessKey: resolved, authorize, lifetime: lifetime(authorize) }
 }
@@ -306,6 +322,11 @@ export declare namespace prepare {
     challenge?: string | undefined
     /** Runs the ceremony of the passkey that owns the account. Defaults to `navigator.credentials.get`. */
     getFn?: Authentication.sign.Options['getFn'] | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
+     * scope. Absent, the request names no organization.
+     */
+    organization?: string | undefined
   }
 }
 

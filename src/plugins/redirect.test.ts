@@ -7,6 +7,7 @@ import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
 import * as ChildProcess from 'node:child_process'
 import * as Fs from 'node:fs'
+import * as Http from 'node:http'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
 import { Base64 } from 'ox'
@@ -999,6 +1000,220 @@ describe('redirect', () => {
     `)
   })
 
+  test.each([undefined, 'next@example.com'])(
+    'uses only the explicit login hint (%s) when a sign-in starts in the same tick as a sign-out',
+    async (loginHint) => {
+      const store = Store.memory()
+      await store.setItem(
+        'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]',
+        'user@example.com',
+      )
+      const hints: (string | null)[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          Plugin.from({
+            config: () => ({ redirectUri: 'com.example.app:/callback' }),
+            id: 'preset',
+          }),
+          redirect({
+            open(url) {
+              hints.push(new URL(url).searchParams.get('login_hint'))
+              return Promise.resolve(undefined)
+            },
+          }),
+        ],
+        store,
+        url: 'http://127.0.0.1:9',
+      })
+
+      await Promise.all([
+        accounts.signOut(),
+        accounts.redirect.signIn({ accessKey: false, loginHint }),
+      ])
+
+      if (loginHint)
+        expect(hints).toMatchInlineSnapshot(`
+      [
+        "next@example.com",
+      ]
+    `)
+      else
+        expect(hints).toMatchInlineSnapshot(`
+      [
+        null,
+      ]
+    `)
+    },
+  )
+
+  test.each(['before', 'during'] as const)(
+    'drops the saved hint when sign-out starts %s the sign-in reads',
+    async (when) => {
+      const memory = Store.memory()
+      const key = 'tempo-id:login-hint:["http://127.0.0.1:9","example-mobile"]'
+      await memory.setItem(key, 'previous@example.com')
+      const read = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const hook = Promise.withResolvers<void>()
+      const hints: (string | null)[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'example-mobile',
+        plugins: [
+          Plugin.from({
+            actions: (context) => ({ ended: context.session.ended }),
+            hooks: { beforeSignOut: () => hook.promise },
+            id: 'preset',
+          }),
+          redirect({
+            open(url) {
+              hints.push(new URL(url).searchParams.get('login_hint'))
+              return Promise.resolve(undefined)
+            },
+          }),
+        ],
+        redirectUri: 'com.example.app:/callback',
+        store: Store.from({
+          ...memory,
+          async getItem(name) {
+            const value = await memory.getItem(name)
+            if (name === key) {
+              read.resolve()
+              await resume.promise
+            }
+            return value
+          },
+        }),
+        url: 'http://127.0.0.1:9',
+      })
+
+      const before = when === 'before' ? accounts.signOut() : undefined
+      if (before) await accounts.preset.ended()
+      const signIn = accounts.redirect.signIn({ accessKey: false })
+      await read.promise
+      const signOut = before ?? accounts.signOut()
+      resume.resolve()
+      try {
+        await signIn
+      } finally {
+        hook.resolve()
+        await signOut
+      }
+
+      expect(hints).toMatchInlineSnapshot(`
+        [
+          null,
+        ]
+      `)
+    },
+  )
+
+  test.each(['client assertion', 'push'] as const)(
+    'opens only the current request when sign-out starts during the %s',
+    async (phase) => {
+      const held = Promise.withResolvers<void>()
+      const resume = Promise.withResolvers<void>()
+      const hints: (string | null)[] = []
+      const opened: (string | null)[] = []
+      const server = Http.createServer((request, response) => {
+        const chunks: string[] = []
+        request
+          .setEncoding('utf8')
+          .on('data', (chunk: string) => chunks.push(chunk))
+        request.on('end', () => {
+          hints.push(new URLSearchParams(chunks.join('')).get('login_hint'))
+          const send = () => {
+            response.setHeader('content-type', 'application/json')
+            response.end(
+              JSON.stringify({
+                expires_in: 60,
+                request_uri: `urn:request:${hints.length}`,
+              }),
+            )
+          }
+          if (phase === 'push' && hints.length === 1) {
+            held.resolve()
+            // The test releases the first response after sign-out starts.
+            void resume.promise.then(send)
+          } else send()
+        })
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+
+      try {
+        const address = server.address()
+        if (!address || typeof address === 'string')
+          throw new Error('Missing port')
+        const url = `http://127.0.0.1:${address.port}`
+        const store = Store.memory()
+        await store.setItem(
+          `tempo-id:login-hint:${JSON.stringify([url, 'example-mobile'])}`,
+          'previous@example.com',
+        )
+        const accounts = Accounts.create({
+          chain: 42431,
+          clientAssertion: async () => {
+            if (phase === 'client assertion') {
+              held.resolve()
+              await resume.promise
+            }
+            return 'assertion'
+          },
+          clientId: 'example-mobile',
+          plugins: [
+            redirect({
+              open(url) {
+                opened.push(new URL(url).searchParams.get('request_uri'))
+                return Promise.resolve(undefined)
+              },
+              par: true,
+            }),
+          ],
+          redirectUri: 'com.example.app:/callback',
+          store,
+          url,
+        })
+        const signingIn = accounts.redirect.signIn({ accessKey: false })
+        await held.promise
+        const signingOut = accounts.signOut()
+        resume.resolve()
+        await Promise.all([signingIn, signingOut])
+
+        if (phase === 'client assertion')
+          expect({ hints, opened }).toMatchInlineSnapshot(`
+            {
+              "hints": [
+                null,
+              ],
+              "opened": [
+                "urn:request:1",
+              ],
+            }
+          `)
+        else
+          expect({ hints, opened }).toMatchInlineSnapshot(`
+            {
+              "hints": [
+                "previous@example.com",
+                null,
+              ],
+              "opened": [
+                "urn:request:2",
+              ],
+            }
+          `)
+      } finally {
+        resume.resolve()
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+    },
+  )
+
   test('requests prompt=login for a sign-in that starts in the same tick as a sign-out, after a preset', async () => {
     const prompts: (string | null)[] = []
     const accounts = Accounts.create({
@@ -1212,6 +1427,40 @@ describe('redirect', () => {
       `)
   })
 
+  test('joins silent sign-ins without reading the default access key, also after sign-out', async () => {
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey: () => ({
+        expiry: '1d',
+        limits: [{ limit: `${++reads}`, token: 'ousd' }],
+      }),
+      chain: 42431,
+      clientId: 'example-web',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'https://app.example/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await Promise.all([
+      accounts.redirect.signIn({ prompt: 'none' }),
+      accounts.redirect.signIn({ prompt: 'none' }),
+    ])
+    await accounts.signOut()
+    await accounts.redirect.signIn({ prompt: 'none' })
+
+    expect(opens).toMatchInlineSnapshot(`1`)
+    expect(reads).toMatchInlineSnapshot(`0`)
+  })
+
   test('prompt none: opens with prompt=none and no access key, returns no session at login_required, and opens nothing after a sign-out', async () => {
     const urls: URL[] = []
     const accounts = Accounts.create({
@@ -1329,7 +1578,13 @@ describe('redirect', () => {
       setItemAsync: (key: string, value: string) =>
         Promise.resolve(void values.set(key, value)),
     }
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     const create = () =>
@@ -1385,7 +1640,13 @@ describe('redirect', () => {
   })
 
   test("sends no prompt=login from an instance whose sign-out another instance's sign-in on the same `Store.memory` already answered", async () => {
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'https://app.example.com',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     // Two instances of one page share the store, such as two of its components.
@@ -1539,7 +1800,13 @@ describe('redirect', () => {
       removeItem: (item) => memory.removeItem(item),
       setItem: (item, value) => memory.setItem(item, value),
     })
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     // Instances of one app share the store, such as those of two tabs.
@@ -1617,7 +1884,13 @@ describe('redirect', () => {
       removeItem: (key) => memory.removeItem(key),
       setItem: (key, value) => memory.setItem(key, value),
     })
-    const claims = { email: 'user@example.com', sub: 'user_1' }
+    const claims = {
+      aud: 'example-mobile',
+      email: 'user@example.com',
+      exp: Math.floor(Date.now() / 1000) + 600,
+      iss: 'http://127.0.0.1:9',
+      sub: 'user_1',
+    }
     const idToken = `e30.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.e30`
     const prompts: (string | null)[] = []
     const create = () =>
@@ -2238,7 +2511,7 @@ describe('redirect', () => {
           "  if (request.url === '/oauth2/revoke') revoked?.()",
           "  response.writeHead(200, { connection: 'close', 'content-type': 'application/json' })",
           "  if (request.url !== '/oauth2/token') return response.end('{}')",
-          "  const claims = Base64.fromString(JSON.stringify({ email: 'user@example.com', sub: 'user_1' }), { pad: false, url: true })",
+          "  const claims = Base64.fromString(JSON.stringify({ aud: 'example-web', email: 'user@example.com', exp: Math.floor(Date.now()/1000) + 600, iss: url, sub: 'user_1' }), { pad: false, url: true })",
           '  response.end(JSON.stringify({',
           "    access_token: 'access-token',",
           '    expires_in: 3600,',

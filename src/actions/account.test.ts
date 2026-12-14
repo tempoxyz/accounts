@@ -175,9 +175,46 @@ describe('Actions.account.PageRequiredError', () => {
       `"No browser window: the payment page opens only from a page. Outside a page, the session's access key makes only the calls that its scopes allow, so this payment needs a sign-in for an access key whose scopes allow it."`,
     )
   })
+
+  test("names the payment's token, not an amount, for a payment page whose token the access key's limits leave out", () => {
+    const error = new AccountActions.PageRequiredError({
+      payment: true,
+      token: false,
+    })
+
+    expect(error.message).toMatchInlineSnapshot(
+      `"No browser window: the payment page opens only from a page. Outside a page, only the session's access key sends a payment, and its limits leave out the payment's token, so this payment needs a sign-in for an access key whose limits name the token."`,
+    )
+  })
 })
 
 describe('Actions.account.updateAccessKey', () => {
+  test('refuses an update without limits or scopes instead of returning an approval URL', async () => {
+    const { auth, requests } = recording()
+
+    const result = await AccountActions.updateAccessKey(auth, {
+      accessKey: '0x9f10000000000000000000000000000000000f08',
+      account: '0xff5deded16eb46018387144ff8bf41f26afb41af',
+      chainId: 42431,
+      mode: 'redirect',
+      redirectUri: 'https://app.example/callback',
+    }).catch((error: unknown) => {
+      if (!(error instanceof Accounts.RequestError)) throw error
+      return { field: error.field, reason: error.reason, status: error.status }
+    })
+
+    expect({ requests, result }).toMatchInlineSnapshot(`
+      {
+        "requests": [],
+        "result": {
+          "field": "update",
+          "reason": "invalid_field",
+          "status": 0,
+        },
+      }
+    `)
+  })
+
   test('refuses a negative limit and a repeated token before any request', async () => {
     const { auth, requests } = recording()
     const token = '0x20c0000000000000000000000000000000000000'

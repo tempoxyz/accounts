@@ -4,7 +4,7 @@
  * order of its writes.
  * @module
  */
-import { Bytes, Hash } from 'ox'
+import { Address, Bytes, Hash } from 'ox'
 import {
   type Actor as XStateActor,
   assertEvent,
@@ -90,6 +90,8 @@ export type ChangeOptions = {
    * Defaults to `false`.
    */
   stored?: boolean | undefined
+  /** Native passkey sign-in sets no browser session. Defaults to web. */
+  transport?: 'native' | 'web' | undefined
   /**
    * Whether the change updates the current session's tokens, such as a refresh, which any other
    * change overtakes, so an update never writes an earlier user's tokens.
@@ -419,8 +421,16 @@ export function create(options: create.Options): create.ReturnType {
       await hooks?.()
     })().catch(() => undefined)
   }
-  if (channel)
-    channel.onmessage = (event: MessageEvent<Message>) => receive(event.data)
+  // The instance keeps its listener alive through the connection. The browser keeps the channel
+  // alive while it has a listener, so the channel must not hold the connection back.
+  const connection = channel && { channel, receive }
+  if (connection) {
+    if (typeof WeakRef === 'function')
+      listen(connection.channel, { ref: new WeakRef(connection) })
+    else
+      connection.channel.onmessage = (event: MessageEvent<Message>) =>
+        receive(event.data)
+  }
   // Without a page's channel, other instances in the process on the same store hear each saved
   // change directly, so one instance's sign-out empties the others' sessions at once, as across tabs.
   // The store holds `receive` weakly, and the `post` that it returns holds `receive` while the
@@ -431,7 +441,7 @@ export function create(options: create.Options): create.ReturnType {
       : undefined
   /** Posts `message` to the instance's other tabs, and to the other instances on the store. */
   const broadcast = (message: Message) => {
-    channel?.postMessage(message)
+    connection?.channel.postMessage(message)
     post?.(message)
   }
   const actor = enabled
@@ -681,15 +691,17 @@ export function create(options: create.Options): create.ReturnType {
   function startHydrate(
     actor: machines.session.Actor,
     writes: ReturnType<typeof queue>,
+    onRead?: () => void,
   ): Promise<Session.Any | undefined> {
     if (hydrating === 'read') return Promise.resolve(undefined)
+    if (hydrating) return hydrating
     // After a change, such as a sign-in, `hydrate` keeps the instance's newer session, so a read
     // that starts then sets nothing, and none runs.
-    if (!hydrating && actor.getSnapshot().context.version > 0) {
+    if (actor.getSnapshot().context.version > 0) {
       hydrating = 'read'
       return Promise.resolve(undefined)
     }
-    hydrating ??= (async () => {
+    hydrating = (async () => {
       // The stored chain selection loads beside the session, so the session selects the access
       // key of the instance's chain. After a failed read of the selection, the chain can still
       // change, so the session stays as the store holds it.
@@ -727,6 +739,7 @@ export function create(options: create.Options): create.ReturnType {
       hydrating = 'read'
       return stored?.session
     })()
+    onRead?.()
     return hydrating
   }
 
@@ -737,13 +750,13 @@ export function create(options: create.Options): create.ReturnType {
    * the stored session when the call awaited the read, which then holds the store's latest copy, or
    * `undefined` otherwise.
    */
-  async function hydrate(): Promise<
-    { stored: Session.Any | undefined } | undefined
-  > {
+  async function hydrate(
+    onRead?: () => void,
+  ): Promise<{ stored: Session.Any | undefined } | undefined> {
     if (!actor) return undefined
     if (!writes) return undefined
     if (hydrating === 'read') return undefined
-    const attempt = startHydrate(actor, writes)
+    const attempt = startHydrate(actor, writes, onRead)
     return await attempt.then(
       (stored) => ({ stored }),
       (error: unknown) => {
@@ -2219,7 +2232,7 @@ export function create(options: create.Options): create.ReturnType {
     if (!actor) return undefined
     // A failed read rejects, so the status stays `pending`. A device's secure store fails while
     // the device is locked, and a returning user never shows as signed out.
-    await hydrate()
+    await hydrate(options.onRead)
     const session = context().session
     // Another context can save the user's newer session after `load` emptied an expired one here,
     // and that session can expire too. It then replaces the session that the next authorization renews.
@@ -2459,6 +2472,12 @@ export function create(options: create.Options): create.ReturnType {
                 to: session.refreshToken,
               })
               .catch(() => undefined)
+          return new SupersededError()
+        }
+        // A native sign-in can leave an issued token but never a browser session.
+        // Revoking a late token must not sign out another user in the browser.
+        if (options.transport === 'native') {
+          if (session) await signOut(session, { logout: false })
           return new SupersededError()
         }
         // A refresh that a sign-in overtook rotated the token of the session that the sign-in
@@ -4089,6 +4108,8 @@ export declare namespace create {
        */
       expired?: 'empty' | 'keep' | 'show' | undefined
       locked?: boolean | undefined
+      /** Runs only when this load starts the initial store read. */
+      onRead?: (() => void) | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of a
@@ -4447,6 +4468,33 @@ async function fromSaved(
     ...(accessKeys ? { accessKeys } : {}),
     ...(deserialized ? { account: deserialized } : {}),
   } as Session.Any)
+}
+
+/**
+ * Listens outside the instance's scope, so the callback holds only a weak reference to it.
+ * A message can arrive after collection but before the finalizer runs.
+ */
+function listen(channel: BroadcastChannel, options: listen.Options) {
+  const { ref } = options
+  const registry =
+    typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry<BroadcastChannel>((channel) => channel.close())
+      : undefined
+  // The caller just made the weak reference, so its target lives through this job.
+  registry?.register(ref.deref()!, channel, channel)
+  channel.onmessage = (event: MessageEvent<Message>) => {
+    const connection = ref.deref()
+    if (connection) return connection.receive(event.data)
+    registry?.unregister(channel)
+    channel.close()
+  }
+}
+
+declare namespace listen {
+  type Options = {
+    /** The connection that the instance keeps alive while it can receive messages. */
+    ref: WeakRef<{ receive: (data: unknown) => void }>
+  }
 }
 
 /**
@@ -6389,6 +6437,79 @@ export namespace machines {
     if (!stored || !current) return stored !== current
     if (Session.subject(stored) !== Session.subject(current)) return true
     return later(stored, { other: current })
+  }
+
+  /**
+   * Returns whether `latest`, the stored session that an authorization reads before its commit,
+   * supersedes the authorization's `session`. A sign-in of another user does. So does a sign-in
+   * that names its organization, which completed during a renewal of `renewed` that kept the
+   * expired session's organization, so the switch stays. A refresh of the held session, or a call
+   * that renews no session, never counts as such a switch.
+   */
+  export function supersedes(
+    options: machines.supersedes.Options,
+  ): machines.supersedes.ReturnType {
+    const { held, implicit, latest, renewed, session } = options
+    if (!latest || latest === held) return false
+    if (Session.subject(latest) !== Session.subject(session)) return true
+    if (!renewed || !implicit) return false
+    if (latest.accessToken === renewed.accessToken) return false
+    return latest.user?.organization?.id !== session.user?.organization?.id
+  }
+
+  export declare namespace supersedes {
+    type Options = {
+      /** The session that the instance held when the authorization started. */
+      held: Session.Any | undefined
+      /** Whether the authorization names no `organization`, so a renewal keeps the organization. */
+      implicit: boolean
+      /** The stored session, read again before the commit. */
+      latest: Session.Any | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+      /** The authorization's session. */
+      session: Session.Any
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns the organization that an authorization names. A call's `organization` comes first, and
+   * `null` names none. Without it, a renewal of the expired session `renewed` keeps that session's
+   * organization, unless the call names another account. Any other call names none.
+   */
+  export function organization(
+    options: machines.organization.Options,
+  ): machines.organization.ReturnType {
+    const { account, organization, renewed } = options
+    if (organization !== undefined) return organization ?? undefined
+    if (!renewed) return undefined
+    // Only a renewal of the expired session's account keeps its organization, whatever the
+    // instance's `accessKey`, which decides only whether the renewal derives an access key.
+    const kept =
+      account === undefined ||
+      [
+        renewed.accessKey?.account,
+        renewed.account?.address,
+        renewed.address,
+      ].some(
+        (address) => address !== undefined && Address.isEqual(account, address),
+      )
+    return kept ? renewed.user?.organization?.id : undefined
+  }
+
+  export declare namespace organization {
+    type Options = {
+      /** The account that the call names. Absent for any account. */
+      account: `0x${string}` | undefined
+      /** The call's `organization`. `null` names none, and absent defers to the renewal. */
+      organization: string | null | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+    }
+
+    type ReturnType = string | undefined
   }
 
   /**

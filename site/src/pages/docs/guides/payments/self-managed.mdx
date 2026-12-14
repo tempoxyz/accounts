@@ -187,7 +187,7 @@ Each use case sets one option of <SourceLink name="pay" path="src/Accounts.ts">`
 
 ### Attach a memo
 
-<SourceLink name="pay.memo" path="src/actions/account.ts">`memo`</SourceLink> is the transfer's memo, which the chain records, such as an order ID: text, sent as its UTF-8 bytes, or hex, of 1 to 32 bytes. A value is hex only if it is `0x` and an even count of hex digits. A memo over 32 bytes rejects with <SourceLink name="RequestError" path="src/Accounts.ts">`Accounts.RequestError`</SourceLink> and the code `invalid_request`, before any transfer.
+Use the <SourceLink name="pay.memo" path="src/actions/account.ts">`memo`</SourceLink> to record an order ID or another reference onchain with the transfer.
 
 :::code-group
 
@@ -561,6 +561,8 @@ export const accounts = Accounts.create({
 ### Send with Viem's token actions
 
 `accounts.token.transferSync` is Viem's `Actions.token.transferSync`, signed by the access key. It takes Viem's parameters, such as an amount in the token's units, and resolves with the receipt.
+
+Viem accepts a token ID or a token address. The retry checks the same spending limit for both forms.
 
 Each transfer and its network fee count against the limit. On a page, a transfer above what is left opens Tempo ID's sign-in for a new access key, in place of the payment page, then sends again. If the user closes the sign-in, the transfer rejects with <SourceLink name="RetryClosedError" path="src/plugins/viem.ts">`Plugins.viem.RetryClosedError`</SourceLink>. With <SourceLink name="viem.retry" path="src/plugins/viem.ts">`retry: { limit: false }`</SourceLink>, the transfer rejects with the chain's error, with no sign-in.
 

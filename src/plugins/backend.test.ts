@@ -25,6 +25,87 @@ import { backend } from './backend.js'
 const redirectUri = 'https://app.example.com/callback'
 
 describe('backend', () => {
+  test('keeps the session another instance saves while a read expires the old session', async () => {
+    const store = Store.memory()
+    const a = instance({ store })
+    const b = instance({ store })
+    const { id } = await a.backend.save({
+      session: session({ expiresAt: Date.now(), expiry: 3600 }),
+    })
+
+    await Promise.all([
+      a.backend.get({ id }),
+      b.backend.save({ id, session: session({ expiry: 3600 }) }),
+    ])
+
+    expect((await a.backend.get({ id }))?.method).toMatchInlineSnapshot(
+      '"tempo-id"',
+    )
+  })
+
+  test('keeps a fresh save between the refresh read and the expiry of its access key', async () => {
+    const base = Store.memory()
+    const peer = instance({ store: base })
+    const id = 'existing_session'
+    const store = Store.from({
+      ...base,
+      async update(key, fn) {
+        await peer.backend.save({ id, session: session({ expiry: 3600 }) })
+        return base.update!(key, fn)
+      },
+    })
+    const accounts = instance({ store })
+    await accounts.backend.save({
+      id,
+      session: session({ expiry: -60, refreshToken: 'refresh-token' }),
+    })
+
+    const read = await accounts.backend.get({ id })
+    const saved = await peer.backend.get({ id })
+
+    expect(read?.method).toBe('tempo-id')
+    expect(saved?.method).toBe('tempo-id')
+  })
+
+  test('stops refresh when the read and the conditional deletion keep finding different expired access keys', async () => {
+    const primary = Store.memory()
+    const replica = Store.memory()
+    const id = 'existing_session'
+    let comparisons = 0
+    const accounts = instance({
+      store: Store.from({
+        ...replica,
+        update(key, fn) {
+          if (++comparisons > 3) throw new Error('Unexpected extra comparison.')
+          return primary.update!(key, fn)
+        },
+      }),
+    })
+    await Promise.all([
+      instance({ store: primary }).backend.save({
+        id,
+        session: session({ expiry: -60, refreshToken: 'primary-token' }),
+      }),
+      accounts.backend.save({
+        id,
+        session: session({ expiry: -60, refreshToken: 'replica-token' }),
+      }),
+    ])
+
+    await expect(
+      accounts.backend.get({ id }),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: Session expiry could not confirm the stored session.]`,
+    )
+    expect(comparisons).toMatchInlineSnapshot(`3`)
+    expect(await primary.getItem(`tempo-id:session:${id}`)).toBeDefined()
+
+    await accounts.backend.save({ id, session: session({ expiry: 3600 }) })
+    expect((await accounts.backend.get({ id }))?.method).toMatchInlineSnapshot(
+      `"tempo-id"`,
+    )
+  })
+
   test('returns undefined for a session whose access key expired, and deletes it', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -1630,6 +1711,7 @@ describe('backend', () => {
               return response.end('{"ok":true}')
             }
             response.writeHead(401, {
+              'content-encoding': 'gzip',
               'content-type': 'application/json',
               'dpop-nonce': 'nonce-1',
               'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -1672,6 +1754,16 @@ describe('backend', () => {
       const accounts = Accounts.create({
         clientId: 'https://app.example.com',
         dpop,
+        fetch: (async (input, init) => {
+          const response = await fetch(input, init)
+          if (response.status === 401)
+            await expect(
+              response.clone().text(),
+            ).rejects.toThrowErrorMatchingInlineSnapshot(
+              `[TypeError: terminated]`,
+            )
+          return response
+        }) as typeof globalThis.fetch,
         plugins: [
           backend(kind === 'a store' ? { store } : { sessions: adapter }),
         ],
@@ -2297,6 +2389,36 @@ describe('backend', () => {
     `)
   })
 
+  test('start names the organization in the authorization request of a sealed start without an access key', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [
+        backend({
+          secret: 'a-secret-of-at-least-32-characters!',
+          store: Store.memory(),
+        }),
+      ],
+      url: 'http://127.0.0.1:9',
+    })
+
+    const { sealed, url } = await accounts.backend.start({
+      accessKey: false,
+      organization: 'org_7Hq2LmN9pR4sT6vW8xY0zA1b',
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+
+    expect({
+      organization: new URL(url).searchParams.get('organization'),
+      sealed: typeof sealed,
+    }).toMatchInlineSnapshot(`
+      {
+        "organization": "org_7Hq2LmN9pR4sT6vW8xY0zA1b",
+        "sealed": "string",
+      }
+    `)
+  })
+
   test('complete redeems no sealed start of another app with the same secret, and sends no request', async () => {
     const secret = 'a-secret-of-at-least-32-characters!'
     const [first, second] = [
@@ -2328,6 +2450,36 @@ describe('backend', () => {
       )
 
     expect(error).toMatchInlineSnapshot(`"Accounts.PendingNotFoundError"`)
+  })
+
+  test('complete names the lifetime of a sign-in with `funding` in Accounts.PendingNotFoundError after a denial', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id, url } = await accounts.backend.start({
+      accessKey: false,
+      funding: { amount: '5' },
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+    const callback = `https://app.example.com/callback?error=access_denied&state=${state}`
+
+    const denied = await accounts.backend.complete({ id, url: callback }).then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.code,
+    )
+    const again = await accounts.backend.complete({ id, url: callback }).then(
+      () => undefined,
+      (error: Error) => error.message,
+    )
+
+    expect(denied).toMatchInlineSnapshot(`"access_denied"`)
+    expect(again).toMatchInlineSnapshot(
+      `"No sign-in in progress for this session ID, or it started more than 10 minutes ago, or 20 with a funding hint. Start the sign-in again."`,
+    )
   })
 
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {

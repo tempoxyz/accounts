@@ -14,6 +14,7 @@ import {
 } from 'xstate'
 import { getShortestPaths } from 'xstate/graph'
 import * as Accounts from '../Accounts.js'
+import * as Api from '../internal/Api.js'
 import * as Store from '../Store.js'
 import { machines } from './index.js'
 
@@ -51,6 +52,22 @@ describe('machines.restore', () => {
         { reauthorize: true },
       ])
       expect(restores.actor.getSnapshot().value).toBe('idle')
+    })
+
+    test('distinguishes a restore that rejects without a reason from a success', () => {
+      const [initial] = initialTransition(machines.restore)
+
+      const failed = step(
+        initial,
+        { type: 'component.mount' },
+        {
+          error: undefined,
+          type: 'xstate.error.actor.restore',
+        },
+      )
+
+      expect(failed.value).toMatchInlineSnapshot(`"idle"`)
+      expect(failed.context.error !== undefined).toMatchInlineSnapshot(`true`)
     })
 
     test('records the error of a failed restore, which the next mount clears as it authorizes again', async () => {
@@ -199,6 +216,22 @@ describe('machines.restore', () => {
       ).toBe(true)
     })
 
+    test('authorizes on a mount after the delay when the session check returns HTTP 408', async () => {
+      const [initial] = initialTransition(machines.restore)
+      const error = await Api.json(new Response(null, { status: 408 })).catch(
+        (error: unknown) => error,
+      )
+
+      const failed = step(
+        initial,
+        { type: 'component.mount' },
+        done({ declined: true, transient: machines.transient(error) }),
+      )
+      const next = step(failed, delay, { type: 'component.mount' })
+
+      expect(next.value).toMatchInlineSnapshot(`"authorizing"`)
+    })
+
     test('declines a refusal that repeats at every attempt', () => {
       expect(
         machines.transient(
@@ -310,7 +343,7 @@ describe('machines.restore', () => {
     | machines.restore.Event
     | ReturnType<typeof done>
     | typeof delay
-    | typeof failure
+    | { error: unknown; type: typeof failure.type }
 
   /** Returns the snapshot after `steps`, in order, from `snapshot`. */
   function step(

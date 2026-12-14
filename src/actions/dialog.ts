@@ -11,9 +11,11 @@
 /* istanbul ignore file -- Each action needs a browser window, for the dialog or the popup. */
 import {
   type Actor as XStateActor,
+  assertEvent,
   assign,
   createActor,
   emit,
+  fromCallback,
   setup,
 } from 'xstate'
 import { type Config, RequestError } from '../Accounts.js'
@@ -171,25 +173,40 @@ export function preload(auth: Config, options: preload.Options = {}): void {
   if (entry?.redirectUri === redirectUri && entry.sheet.usable()) return
   // A sign-in that holds the dialog keeps its own frame for the next one, so the preload waits for
   // it to end, and loads only if it kept none.
+  // Check the URI at the call site, not in the event that later resumes the preload.
+  const request = { redirectUri, whenVisible: options.whenVisible }
+  const eligible = framed(auth, { redirectUri }) && !pushes(auth)
   if (machines.running(slot(auth).getSnapshot()))
-    return slot(auth).send({ options, type: 'queue' })
+    return slot(auth).send({
+      options: request,
+      type: 'queue',
+    })
   slot(auth).send({ type: 'discard' })
-  if (!framed(auth, { redirectUri }) || pushes(auth)) return
+  if (!eligible) return
 
   // A script that runs before the body parses, such as one in the head, preloads once it parses.
   if (!document.body) {
     document.addEventListener(
       'DOMContentLoaded',
-      () => preload(auth, options),
+      () => preload(auth, request),
       {
         once: true,
       },
     )
     return
   }
+  // A resource supplied only at sign-in can need the frame’s report too. Load eagerly unless
+  // the caller opts into waiting for the page to show.
+  if (
+    request.whenVisible &&
+    document.visibilityState === 'hidden' &&
+    visibility() &&
+    resources(auth).length === 0
+  )
+    return slot(auth).send({ options: request, type: 'defer' })
   slot(auth).send({
     entry: {
-      options,
+      options: request,
       redirectUri,
       sheet: Sheet.create({
         onDropped: (callback) => revokeDropped(auth, callback),
@@ -201,7 +218,10 @@ export function preload(auth: Config, options: preload.Options = {}): void {
 }
 
 export declare namespace preload {
-  type Options = Pick<signIn.Options, 'redirectUri'>
+  type Options = Pick<signIn.Options, 'redirectUri'> & {
+    /** Whether the frame can wait until the page shows if no instance resource needs its report. */
+    whenVisible?: boolean | undefined
+  }
 }
 
 /**
@@ -624,7 +644,9 @@ async function authorize<
         subscription.unsubscribe()
         signal?.removeEventListener('abort', abort)
         cancel?.removeEventListener('abort', cancelOffer)
-        actor.send({ call, kept: undefined, type: 'end' })
+        // Continue or a replacement sign-in takes the queue in this turn. If neither
+        // starts (including a blocked popup), the prompt still owns it and drains it.
+        queueMicrotask(() => actor.send({ call, type: 'dismiss' }))
         fn()
       }
       const abort = () => settle(() => reject(signal?.reason))
@@ -767,6 +789,22 @@ async function authorize<
           challenge(ending.signal))(rest.challenge)
       : undefined
   message?.catch(() => {})
+  // Only the blank popup has a handle that always reports a user close. Navigation can sever it.
+  function prepare<value extends Promise<unknown>>(...promises: value[]) {
+    const result = Promise.race([
+      ...promises,
+      aborted,
+      cancelled,
+      closed,
+      replaced,
+    ])
+    if (!popup) return result
+    return PopupWindow.until(result, undefined, undefined, {
+      noun: 'sign-in',
+      popup,
+    })
+  }
+
   // Preload the callback handler while the user signs in, so handling the posted authorization
   // adds no round trip.
   const redirectModule = backend ? undefined : import('./redirect.js')
@@ -784,7 +822,7 @@ async function authorize<
       pending: built,
       state,
       url: popupUrl,
-    } = await Promise.race([
+    } = await prepare(
       backend
         ? login(auth, backend)
         : (async () =>
@@ -803,11 +841,7 @@ async function authorize<
               redirectUri,
               ...(responseMode ? { responseMode } : {}),
             }))().then((value) => ({ ...value, state: value.pending.state })),
-      aborted,
-      cancelled,
-      closed,
-      replaced,
-    ])
+    )
     // A deferred request names its challenge once it arrives, so its callback carries the
     // challenge's signature.
     const pending =
@@ -867,18 +901,7 @@ async function authorize<
     early?.catch(() => {})
     // A failed challenge ends the call at once, without the write.
     const failed = message?.then(() => new Promise<never>(() => {}))
-    await Promise.race([
-      written,
-      aborted,
-      cancelled,
-      closed,
-      ...(failed ? [failed] : []),
-      replaced,
-    ])
-    // The blank popup reads closed only after the user closes it, since it navigates next. Once it
-    // navigates, a close counts only after Tempo ID's page reports.
-    if (popup?.closed)
-      throw new DOMException('The user closed the sign-in.', 'AbortError')
+    await prepare(written, ...(failed ? [failed] : []))
 
     // The channel opens before any popup navigates, so it receives the callback however fast the
     // popup returns.
@@ -1045,7 +1068,7 @@ async function authorize<
       // through a popup, so it preloads no frame for that app again. A preload that the page asked
       // for during the sign-in loads now.
       const usable = visibility() || trusted !== false
-      const next = entry?.options ?? queued
+      const next = queued ?? entry?.options
       if (owned && next && usable && !machines.entry(actor.getSnapshot()))
         preload(auth, next)
     }
@@ -1505,8 +1528,25 @@ function slot(auth: Config) {
   const actor = createActor(
     machines.dialog.provide({
       actions: { close: ({ context }) => context.entry?.sheet.close() },
+      actors: {
+        visibility: fromCallback<{ type: 'visible' }, preload.Options>(
+          (args) => {
+            const resume = () =>
+              args.sendBack({ options: args.input, type: 'visible' })
+            document.addEventListener('visibilitychange', resume, {
+              once: true,
+            })
+            return () =>
+              document.removeEventListener('visibilitychange', resume)
+          },
+        ),
+      },
     }),
   ).start()
+  actor.on('dismissed', (event) => {
+    if (event.queued) preload(auth, event.queued)
+  })
+  actor.on('resume', (event) => preload(auth, event.options))
   slots.set(auth, actor)
   // The approval pages, such as the payment's, frame Tempo ID where the preloaded frame does.
   FrameTrust.register(auth, {
@@ -1571,6 +1611,7 @@ export namespace machines {
    *
    * | State               | Meaning                                                              |
    * | ------------------- | -------------------------------------------------------------------- |
+   * | `frame.deferred`    | The preload waits for a visibility change, unless another supersedes it. |
    * | `frame.empty`       | No frame is preloaded. A sign-in that holds one owns it.             |
    * | `frame.preloaded`   | A hidden frame waits for the next sign-in, in `context.entry`.       |
    * | `call.idle`         | No sign-in holds the dialog.                                         |
@@ -1581,6 +1622,11 @@ export namespace machines {
     actions: {
       /** Closes the preloaded frame. `dialog.ts` provides it. */
       close: () => {},
+      /** Passes the waiting preload to the runner once the prompt closes. */
+      dismiss: emit(({ context }) => ({
+        queued: context.queued,
+        type: 'dismissed' as const,
+      })),
       /** Ends the sign-in that holds the dialog, and drops the preload that waited for it. */
       finish: assign({ call: undefined, queued: undefined }),
       /** Holds the frame that the sign-in kept, or the new preload. */
@@ -1598,6 +1644,11 @@ export namespace machines {
         call: context.call ?? 0,
         type: 'replaced' as const,
       })),
+      /** Resumes the preload whose visibility listener fired. */
+      resume: emit(({ event }) => {
+        assertEvent(event, 'visible')
+        return { options: event.options, type: 'resume' as const }
+      }),
       /** Gives the sign-in that starts the next token. */
       start: assign(({ context }) => ({
         call: context.calls + 1,
@@ -1613,12 +1664,17 @@ export namespace machines {
         type: 'taken' as const,
       })),
     },
+    actors: {
+      /** The runner listens for a visibility change and removes the listener on exit. */
+      visibility: fromCallback<{ type: 'visible' }, preload.Options>(() => {}),
+    },
     guards: {
       /** Whether the sign-in that ended kept its frame loaded for the next one. */
       kept: ({ event }) => event.type === 'end' && event.kept !== undefined,
       /** Whether the sign-in that ended still holds the dialog. */
       owned: ({ context, event }) =>
-        event.type === 'end' && event.call === context.call,
+        (event.type === 'dismiss' || event.type === 'end') &&
+        event.call === context.call,
       /**
        * Whether the sign-in closes a frame that failed to load, to load a new one in its place. A
        * sign-in does so once, so a page whose frames always fail offers the popup at later clicks.
@@ -1656,6 +1712,11 @@ export namespace machines {
           },
           running: {
             on: {
+              dismiss: {
+                actions: ['dismiss', 'finish'],
+                guard: 'owned',
+                target: 'idle',
+              },
               end: { actions: 'finish', guard: 'owned', target: 'idle' },
               queue: { actions: 'queue' },
               replace: { actions: 'replace' },
@@ -1669,8 +1730,24 @@ export namespace machines {
       frame: {
         initial: 'empty',
         states: {
+          deferred: {
+            invoke: {
+              input: ({ event }) => {
+                assertEvent(event, 'defer')
+                return event.options
+              },
+              src: 'visibility',
+            },
+            on: {
+              discard: 'empty',
+              end: { actions: 'hold', guard: 'kept', target: 'preloaded' },
+              queue: 'empty',
+              visible: { actions: 'resume', target: 'empty' },
+            },
+          },
           empty: {
             on: {
+              defer: 'deferred',
               end: { actions: 'hold', guard: 'kept', target: 'preloaded' },
               preload: { actions: 'hold', target: 'preloaded' },
             },
@@ -1721,10 +1798,7 @@ export namespace machines {
     /** A frame that the instance preloaded, which the next sign-in of the same redirect URI takes. */
     export type Entry = {
       /** The options of the preload, which the next one reuses. */
-      options: {
-        /** The redirect URI that the preload named, if any. */
-        redirectUri?: string | undefined
-      }
+      options: preload.Options
       /** The redirect URI of the frame, with the default filled. */
       redirectUri: string
       /** The hidden dialog that frames the sign-in. */
@@ -1751,8 +1825,20 @@ export namespace machines {
     /** An event of the machine. */
     export type Event =
       | {
+          /** The options to use once the page shows. */
+          options: preload.Options
+          /** The hidden page requested a deferred preload. */
+          type: 'defer'
+        }
+      | {
           /** The preloaded frame closes, such as for a new preload. */
           type: 'discard'
+        }
+      | {
+          /** The token of the prompt that closed. */
+          call: number
+          /** The prompt for a popup closed without a frame. */
+          type: 'dismiss'
         }
       | {
           /** The token of the sign-in that ended. */
@@ -1790,14 +1876,32 @@ export namespace machines {
           /** A sign-in takes the preloaded frame, which it then shows and owns, or closes. */
           type: 'take'
         }
+      | {
+          /** The options of the waiting preload. */
+          options: preload.Options
+          /** The page's visibility changed. */
+          type: 'visible'
+        }
 
     /** An event that the machine emits. */
     export type Emitted =
+      | {
+          /** The latest preload that waited for the prompt, if any. */
+          queued: preload.Options | undefined
+          /** The prompt closed, so the waiting preload can run. */
+          type: 'dismissed'
+        }
       | {
           /** The token of the sign-in that the next one replaced. */
           call: number
           /** A later sign-in replaced the sign-in of `call`, which rejects. */
           type: 'replaced'
+        }
+      | {
+          /** The options of the preload to resume. */
+          options: preload.Options
+          /** The deferred preload can check the page again. */
+          type: 'resume'
         }
       | {
           /** Whether the sign-in shows the preloaded frame, or closed it. */
@@ -1828,7 +1932,8 @@ export namespace machines {
   ): machines.ending.ReturnType {
     const owned = options.call === snapshot.context.call
     return {
-      keep: owned && options.framed && snapshot.matches({ frame: 'empty' }),
+      keep:
+        owned && options.framed && !snapshot.matches({ frame: 'preloaded' }),
       owned,
       queued: owned ? snapshot.context.queued : undefined,
     }

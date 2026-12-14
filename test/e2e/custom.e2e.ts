@@ -5,6 +5,7 @@
  * A virtual authenticator of the browser holds each passkey, and answers each ceremony.
  * @module
  */
+import * as Assert from 'node:assert/strict'
 import type { Page } from '@playwright/test'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -81,6 +82,11 @@ async function sent(page: Page) {
   expect(await Chain.balance({ address: recipient, token: Chain.ousd })).toBe(
     2_500_000n,
   )
+}
+
+/** Compares one JSON value with its inline snapshot. Playwright stores text snapshots in separate files. */
+function snapshot(value: unknown, expected: string) {
+  Assert.strictEqual(JSON.stringify(value), expected)
 }
 
 /** Returns the number of assertions that the one passkey of `authenticator` signed. */
@@ -424,6 +430,76 @@ test.describe('custom', () => {
         await capture('signed in and sent')
       })
     })
+
+    for (const kind of ['duration', 'timestamp'] as const)
+      test(`discards prepared options when the access key's ${kind} expires`, async ({
+        authenticator,
+        capture,
+        code,
+        email,
+        page,
+      }) => {
+        await Web.enroll(page, { authenticator, capture, code, email })
+        await Playwright.run(page, { name: 'Sign out everywhere' })
+        await expect(page.locator('#status')).toHaveText('signedOut')
+        await page.goto(
+          Web.url({
+            accessKey: {
+              expiry:
+                kind === 'duration' ? '5s' : Math.floor(Date.now() / 1000) + 12,
+            },
+            clientId: Apps.web.clientIdSign,
+          }),
+        )
+        const requests = ceremonies(page)
+        const before = await signed(authenticator)
+
+        await test.step('waits for the requested access key to expire', async () => {
+          const [response, prepared] = await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.request().method() === 'POST' &&
+                response.url() ===
+                  new URL('/v1/auth/passkey/options', TempoId.url).href,
+            ),
+            Playwright.run(page, { name: 'Prepare a passkey sign-in' }),
+          ])
+          snapshot(prepared.state, '"fulfilled"')
+          snapshot(prepared.value.available, 'true')
+          snapshot(response.ok(), 'true')
+          const request = response.request().postDataJSON()
+          const expiry = Number(
+            request.continue.authorize.key_authorization.expiry,
+          )
+          snapshot(Number.isFinite(expiry), 'true')
+          await expect
+            .poll(() => Date.now(), { timeout: 20_000 })
+            .toBeGreaterThanOrEqual(expiry * 1000)
+          snapshot(requests.splice(0), '["POST /v1/auth/passkey/options"]')
+          await capture('prepared access key expired')
+        })
+
+        await test.step('signs in only with a fresh expiry', async () => {
+          const result = await Playwright.run(page, {
+            name: 'Sign in with the prepared passkey',
+          })
+          if (kind === 'duration') {
+            snapshot(result.state, '"fulfilled"')
+            snapshot(result.value.email === email, 'true')
+            snapshot(
+              requests,
+              '["POST /v1/auth/passkey/options","POST /v1/auth/passkey/verify"]',
+            )
+            expect(await signed(authenticator)).toBeGreaterThan(before!)
+          } else {
+            snapshot(result.state, '"rejected"')
+            snapshot(result.value.reason, '"expiry_passed"')
+            snapshot(requests, '[]')
+            snapshot((await signed(authenticator)) === before, 'true')
+          }
+          await capture('sign-in result')
+        })
+      })
 
     test('offers every passkey after a sign-out that keeps the session of Tempo ID, also through a prepared sign-in', async ({
       authenticator,

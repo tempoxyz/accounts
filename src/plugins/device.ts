@@ -2,13 +2,14 @@
  * The plugin of sign-in with the device grant (RFC 8628), such as for a CLI.
  * @module
  */
+import type { Account } from 'viem/tempo'
 import { type Config, SupersededError } from '../Accounts.js'
 import * as DeviceActions from '../actions/device.js'
 import type * as Funding from '../internal/Funding.js'
 import * as SignIn from '../internal/SignIn.js'
 import * as StoreValue from '../internal/StoreValue.js'
 import * as Plugin from '../Plugin.js'
-import type { WithAccount } from '../Permissions.js'
+import type { Permissions, WithAccount } from '../Permissions.js'
 import type * as Session from '../Session.js'
 
 /**
@@ -167,9 +168,15 @@ export function device(options: device.Options = {}) {
          *
          * @throws {Accounts.RequestError} When Tempo ID refuses the code request, or the code request
          *   receives no response, as `device.signIn` lists.
+         * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, when the code response holds
+         *   no device code, user code, verification URI, or positive lifetime. Check `url`.
          * @throws {Accounts.RequestError} With `invalid_public_key` and status 0, before any request,
          *   when `accessKey.publicKey` holds no uncompressed public key, such as a private key in its
          *   place. The error quotes none of the value.
+         * @throws {Accounts.RequestError} With `invalid_claim` and status 0, before any request, for a
+         *   `claim` without exactly one local secp256k1 owner that meets its threshold. A grant with
+         *   `claim` returns `claim`, which `poll` passes again, and which `Claim.verify` checks a
+         *   `claim_pending` poll against.
          *
          * @example
          * ```ts
@@ -185,11 +192,22 @@ export function device(options: device.Options = {}) {
         async authorize(
           parameters: device.authorize.Parameters,
         ): Promise<device.authorize.ReturnType> {
+          // A claim's access key takes the instance's access key, or the default one.
           const grant = await DeviceActions.authorize(context.config, {
             ...parameters,
+            ...(parameters.claim
+              ? {
+                  accessKey:
+                    parameters.accessKey ??
+                    (SignIn.accessKey(context, undefined) as
+                      | Permissions
+                      | undefined),
+                }
+              : {}),
             device: parameters.device ?? name,
           })
           return {
+            claim: grant.claim,
             deviceCode: grant.deviceCode,
             expiresIn: grant.expiresIn,
             interval: grant.interval,
@@ -277,7 +295,10 @@ export function device(options: device.Options = {}) {
         /**
          * Sends one poll of a device code that `authorize` started, as `Actions.device.poll` does.
          * Returns `pending` until the user decides, with `slowDown` when the poll came before the
-         * interval, and `approved` with the authorization once. Sets no session.
+         * interval, and `approved` with the authorization once. Sets no session. For a grant with
+         * `claim`, a poll that passes `authorize`'s `claim` returns `claim_pending` once the user
+         * approves, until the owner key's signature of the claim is submitted, as
+         * `Actions.device.poll` describes.
          *
          * `accessKey` names the same access key as `authorize`, or `false` for a grant that signs a
          * challenge alone. The authorization of such a grant holds the tokens, the user, `address`,
@@ -305,6 +326,9 @@ export function device(options: device.Options = {}) {
          *   key of `authorize`, then start a new grant.
          * @throws {Accounts.RequestError} With `invalid_public_key` and status 0, before any request,
          *   as `device.authorize` throws it.
+         * @throws {Accounts.RequestError} For a grant with `claim`, as `Actions.device.poll` lists:
+         *   `claim_pending` for a poll without `claim`, and `server_error` with status 200 for tokens
+         *   of another account than the claimed one.
          *
          * @example
          * ```ts
@@ -319,10 +343,9 @@ export function device(options: device.Options = {}) {
           const parameters extends device.poll.Parameters =
             device.poll.Parameters,
         >(parameters: parameters): Promise<device.poll.ReturnType<parameters>> {
-          return DeviceActions.poll<number, parameters['accessKey']>(
-            context.config,
-            parameters,
-          )
+          return DeviceActions.poll(context.config, parameters) as Promise<
+            device.poll.ReturnType<parameters>
+          >
         },
         /**
          * Starts the device grant, and passes its code to `onCode`. It then polls until the user
@@ -354,9 +377,12 @@ export function device(options: device.Options = {}) {
          *
          * If a poll fails with a network error, a rate limit, or a server error, the wait doubles
          * until a poll is answered, and the poll continues until the code expires. The code expires
-         * after 10 minutes. If the instance signs out first, the sign-in sends no further poll. A
-         * poll in flight finishes, and the sign-out revokes the tokens of an approval that it
-         * carries. If `signal` aborts, such as at a timeout or a Ctrl+C, the sign-in sends no
+         * after 10 minutes, including the time in `onCode`.
+         *
+         * If the instance signs out first, the sign-in sends no further poll. A poll in flight
+         * finishes, and the sign-out revokes the tokens of an approval that it carries.
+         *
+         * If `signal` aborts, such as at a timeout or a Ctrl+C, the sign-in sends no
          * further poll, changes no session, and rejects with the signal's reason. A poll in flight
          * finishes, and an approval that it carries signs in.
          *
@@ -382,7 +408,7 @@ export function device(options: device.Options = {}) {
          *     carries the access key.
          *     `invalid_expiry` also covers an `accessKey.expiry` duration that ends after the year
          *     33658.
-         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative, or a `funding`
+         *   - `invalid_field` with status 0: An `accessKey.limits` entry is negative or exceeds 256 bits, or a `funding`
          *     amount, currency, or token is malformed, with the `field`, such as `funding.amount`. The
          *     call throws before the request that carries the access key.
          *   - `empty_limits` or `empty_scopes` with status 0: `accessKey.limits` or
@@ -401,14 +427,17 @@ export function device(options: device.Options = {}) {
          *   receives no response, such as offline. `cause` holds the platform's error.
          * @throws {Accounts.RequestError} With `redirect_refused` and status 0, before `onCode`, when
          *   `url` answers the code request with a redirect. Set `url` to the origin of Tempo ID.
+         * @throws {Accounts.RequestError} With `server_error` and the HTTP response status, before `onCode`, when the
+         *   code response holds no device code, user code, verification URI, or positive lifetime.
+         *   Check `url`.
          * @throws {Accounts.RequestError} While the call polls, with one of the `code` values of
          *   `device.poll` from the token endpoint: `access_denied`, `expired_token`, or
          *   `invalid_grant`.
          * @throws {Accounts.RequestError} With `server_error` and status 200, after the approval, when
          *   the token response holds a key authorization that does not parse, such as of a newer
          *   signature type. The error quotes none of it. Update the package, then sign in again.
-         * @throws {Accounts.RequestError} With `expired_token`, when the call polled until
-         *   `expiresIn` passed. A poll without a response by then ends at the expiry. If the last
+         * @throws {Accounts.RequestError} With `expired_token`, when the code expires, even during `onCode` before the
+         *   first poll. A poll without a response by then ends at the expiry. If the last
          *   poll failed with a network error, a rate limit, or a server error, `cause` holds that
          *   error. Request a new code.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this
@@ -602,15 +631,32 @@ export declare namespace device {
   }
 
   namespace authorize {
-    type Parameters = Omit<DeviceActions.authorize.Options, 'accessKey'> & {
-      /**
-       * The access key to request: what it may do, and the app's own access key as `account` or
-       * `publicKey`, which `poll` names again, such as a public key whose private key the backend
-       * holds elsewhere. Defaults to a new access key, which `poll` cannot name. `undefined`
-       * requests none, for a grant that signs `challenge` alone.
-       */
-      accessKey: WithAccount | undefined
-    }
+    type Parameters = DeviceActions.authorize.Base &
+      (
+        | {
+            /**
+             * The access key to request: what it may do, and the app's own access key as `account`
+             * or `publicKey`, which `poll` names again, such as a public key whose private key the
+             * backend holds elsewhere. Defaults to a new access key, which `poll` cannot name.
+             * `undefined` requests none, for a grant that signs `challenge` alone.
+             */
+            accessKey: WithAccount | undefined
+            claim?: undefined
+          }
+        | {
+            /**
+             * What the claim's access key, the account's owner key, may do after the claim. Defaults
+             * to the instance's `accessKey`, or its default access key.
+             */
+            accessKey?: Permissions | undefined
+            /**
+             * An account that the program configured for the user, from `Account.fromConfig` with
+             * one local secp256k1 owner, whose owner key becomes the access key, as
+             * `Actions.device.authorize` describes.
+             */
+            claim: Account.ConfigurableAccount
+          }
+      )
 
     type ReturnType = Omit<DeviceActions.authorize.ReturnType, 'wait'>
   }
@@ -624,15 +670,24 @@ export declare namespace device {
   namespace poll {
     type Parameters = DeviceActions.poll.Options
 
-    /** The poll's result, keyed unless `accessKey` is `false`. A union of both stays a union. */
+    /**
+     * The poll's result, keyed unless `accessKey` is `false`, with `claim_pending` only for a poll
+     * with `claim`. A union of both stays a union.
+     */
     type ReturnType<parameters extends Parameters = Parameters> =
       DeviceActions.poll.ReturnType<
         number,
-        HasAccessKey<parameters['accessKey']>
+        HasAccessKey<parameters['accessKey']>,
+        'claim' extends keyof parameters
+          ? IsClaimed<parameters['claim']>
+          : false
       >
 
     /** Whether `accessKey` names an access key, distributed over a union. */
     type HasAccessKey<accessKey> = accessKey extends false ? false : true
+
+    /** Whether the poll names a claim, distributed over a union. */
+    type IsClaimed<claim> = claim extends undefined ? false : true
   }
 
   /** A device grant's code. */

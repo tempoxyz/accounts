@@ -8,13 +8,11 @@ on:
   workflow_dispatch:
 
 jobs:
-  # Each release waits for the earlier ones, in push order, so none cancels a publish. The default
-  # queue keeps only one pending job, so `max` keeps every one.
+  # Let an active publish finish. Only the newest pending release needs to run.
   release:
     concurrency:
       cancel-in-progress: false
       group: ${{ github.workflow }}-release
-      queue: max
     name: Release
     # A called workflow's jobs get only what the caller grants. `contents: write` creates the GitHub
     # release.
@@ -27,6 +25,9 @@ jobs:
   # A squash commit's tree can differ from the one that its pull request verified, since main can
   # move between that run and the merge. No job needs this one.
   verify:
+    concurrency:
+      cancel-in-progress: true
+      group: ${{ github.workflow }}-verify-${{ github.ref }}
     name: Verify
     # A called workflow's jobs get only what the caller grants. The end-to-end job pulls private
     # images. The proof job runs only for a pull request, and GitHub refuses a called workflow whose
