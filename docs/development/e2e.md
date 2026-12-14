@@ -284,6 +284,8 @@ One build serves every page. The server answers each path with the app's entry, 
 | `/mpp/`           | `dialog()`, then `mpp()`: each control pays one route of the MPP app                     |
 | `/wagmi/`         | The `tempoId` connector of a wagmi config: "Connect" signs in through the dialog         |
 
+On `/redirect/`, a callback with pending state but no code, error, or guest selection shows `invalid_request` without a token exchange.
+
 The page's query sets the options that a spec varies. Tempo ID matches a redirect URI exactly, so a page that is its own redirect URI, such as `/redirect/`, returns without its query. Its query thus sets only the request items of "Sign in" and the options of "Deposit".
 
 | Parameter          | Effect                                                                          |

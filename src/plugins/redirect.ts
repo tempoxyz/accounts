@@ -378,7 +378,9 @@ export function redirect(options: redirect.Options = {}) {
          *     an unexpected failure of the redemption. Retry the request.
          *
          *   Without `open`, `session.get()` on the callback's page throws the refusals of the
-         *   callback and of the redemption instead. It throws `invalid_request` when the store
+         *   callback and of the redemption instead. If the callback matches stored state but lacks
+         *   a code, error, or guest selection, it throws `invalid_request` with the `field` `code`.
+         *   It throws `invalid_request` when the store
          *   holds no state of the redirect whose code the tab redeemed, such as after another tab
          *   completed it. If the tab started the redirect with a custom `store` that holds no
          *   state of it, such as one that expired the state, it throws `invalid_request` with
