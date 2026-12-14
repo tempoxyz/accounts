@@ -21,9 +21,9 @@ const maxNameSize = 1024
  * `namespace` that its session ID names, whose class `DurableObject.sessions` returns. An object's
  * name holds the app's client ID beside the session ID, so one namespace serves several apps.
  *
- * The plugin calls the returned function once with the instance's `clientId`, `dpop`, `scope`, and
+ * The plugin calls the returned function once with the instance's `clientId`, `dpop`, `issuer`, `scope`, and
  * `url`. It returns the operations of the sessions, each of which calls the RPC method of the same
- * name on the object of its session ID, with the instance's `scope` and `url`. The object uses each
+ * name on the object of its session ID, with the instance's `issuer`, `scope` and `url`. The object uses each
  * of the two that its `config` does not name. The object signs each DPoP proof with the `dpop` of
  * its `config`, since no `CryptoKey` crosses RPC. Each call thus names the thumbprint of the
  * instance's DPoP key, and the object refuses a call that issues or uses tokens if `config` holds
@@ -39,7 +39,10 @@ const maxNameSize = 1024
  * methods of `store`, so those calls throw. Its `start` drops `loginHint` and `prompt` without an
  * error, so during a rollout such a sign-in reuses the browser's Tempo ID session, and a silent
  * sign-in of `handler.authenticate` may show Tempo ID's sign-in page. Deploy the object before a
- * page that runs `authenticate` in `silent` mode.
+ * page that runs `authenticate` in `silent` mode. Such an object drops `organization` too, and its
+ * `complete` checks no organization, so the tokens of such a sign-in name no organization. An
+ * object of this release refuses the callback of a sign-in that named `organization` with tokens
+ * of another organization, or none.
  *
  * A value that is no session ID, or whose object name exceeds 1024 bytes, such as the value of a
  * crafted cookie, names no session, since no object stores one under it. `get`, `headers`,
@@ -90,6 +93,7 @@ export function durableObject(
     // No `CryptoKey` crosses RPC, so each call names the instance's DPoP key by its thumbprint,
     // and the object refuses the call if its own DPoP key differs.
     const jkt = app.dpop && Dpop.thumbprint(app.dpop)
+    const settings = { issuer: app.issuer, jkt, scope, tempoIdUrl }
     const stub = (id: string) =>
       namespace.getByName(Rpc.name({ clientId: app.clientId, id }))
     const index = (sid: string) =>
@@ -106,7 +110,7 @@ export function durableObject(
       async complete(options) {
         if (!named(options.id)) throw new PendingNotFoundError()
         const { pending, ...rest } = options
-        const call = { ...rest, jkt, scope, tempoIdUrl }
+        const call = { ...rest, ...settings }
         // An object of an earlier release reads no `pending`, and would find no sign-in in its
         // store. It has no `redeem`, so a sealed sign-in's call throws there instead.
         return current(
@@ -131,11 +135,9 @@ export function durableObject(
             await stub(id).endSid({
               id,
               issuedAt,
-              jkt,
+              ...settings,
               revoke,
-              scope,
               sid,
-              tempoIdUrl,
             }),
           )
         else {
@@ -144,8 +146,8 @@ export function durableObject(
           // or `end` ends the session of any issue.
           const ended = Rpc.unwrap(
             revoke === false
-              ? await stub(id).discard({ id, issuedAt, jkt, scope, tempoIdUrl })
-              : await stub(id).end({ id, issuedAt, jkt, scope, tempoIdUrl }),
+              ? await stub(id).discard({ id, issuedAt, ...settings })
+              : await stub(id).end({ id, issuedAt, ...settings }),
           )
           // The object of the `sid` drops the entry of the tag, so each sign-in again of the `sid`
           // leaves no entry. An entry that a sign-in links again under the ID holds another tag, and
@@ -157,11 +159,9 @@ export function durableObject(
             await index(ended.sid)
               .unlinkTag({
                 id,
-                jkt,
-                scope,
+                ...settings,
                 sid: ended.sid,
                 tag: ended.tag,
-                tempoIdUrl,
               })
               .then(Rpc.unwrap)
               .catch(() => undefined)
@@ -170,7 +170,7 @@ export function durableObject(
       async get(options) {
         if (!named(options.id)) return undefined
         const wire = Rpc.unwrap(
-          await stub(options.id).get({ ...options, jkt, scope, tempoIdUrl }),
+          await stub(options.id).get({ ...options, ...settings }),
         )
         return wire && current(Rpc.fromWire(wire), options.id)
       },
@@ -179,24 +179,18 @@ export function durableObject(
         return Rpc.unwrap(
           await stub(options.id).headers({
             ...options,
-            jkt,
-            scope,
-            tempoIdUrl,
+            ...settings,
           }),
         )
       },
       async issue(options) {
-        Rpc.unwrap(
-          await stub(options.id).issue({ ...options, jkt, scope, tempoIdUrl }),
-        )
+        Rpc.unwrap(await stub(options.id).issue({ ...options, ...settings }))
       },
       async close(options) {
         return Rpc.unwrap(
           await index(options.sid).close({
             ...options,
-            jkt,
-            scope,
-            tempoIdUrl,
+            ...settings,
           }),
         )
       },
@@ -204,9 +198,7 @@ export function durableObject(
         return Rpc.unwrap(
           await index(options.sid).link({
             ...options,
-            jkt,
-            scope,
-            tempoIdUrl,
+            ...settings,
           }),
         )
       },
@@ -215,11 +207,9 @@ export function durableObject(
         const saved = Rpc.unwrap(
           await stub(options.id).save({
             id: options.id,
-            jkt,
-            scope,
+            ...settings,
             session: Rpc.toWire(session),
             ...(tag ? { tag } : {}),
-            tempoIdUrl,
           }),
         )
         // An object of an earlier release returns only `id`, while a deployment runs both releases.
@@ -234,10 +224,8 @@ export function durableObject(
         return Rpc.unwrap(
           await stub(options.id).start({
             ...options,
-            jkt,
+            ...settings,
             permissionsErrors: true,
-            scope,
-            tempoIdUrl,
           }),
         )
       },
@@ -258,16 +246,14 @@ export function durableObject(
       async take(options) {
         if (!named(options.id)) return undefined
         return Rpc.unwrap(
-          await stub(options.id).take({ ...options, jkt, scope, tempoIdUrl }),
+          await stub(options.id).take({ ...options, ...settings }),
         )
       },
       async unlink(options) {
         Rpc.unwrap(
           await index(options.sid).unlink({
             ...options,
-            jkt,
-            scope,
-            tempoIdUrl,
+            ...settings,
           }),
         )
       },

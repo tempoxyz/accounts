@@ -144,4 +144,103 @@ describe('expo', () => {
       }
     `)
   }, 20_000)
+
+  test('keeps the DPoP key in the secure store beside the session, so a session that the app restores after a relaunch refreshes', async () => {
+    // Tempo ID binds the tokens to the DPoP key of the sign-in, and refuses a refresh with a proof of
+    // another DPoP key. Each `dpop` call is a launch of the app, which reads the secure store again.
+    const output = await run(
+      [
+        "import * as Accounts from './Accounts.ts'",
+        "import * as Session from './Session.ts'",
+        "import { dpop } from './plugins/dpop.ts'",
+        "import { expo, secureStore } from './plugins/expo.ts'",
+        'const requests = []',
+        'let bound',
+        'const launch = async () => Accounts.create({',
+        '  chain: 1337,',
+        "  clientId: 'client_1',",
+        '  async fetch(input, init) {',
+        "    const proof = new Headers(init?.headers).get('dpop')",
+        "    const { jwk } = JSON.parse(Buffer.from(proof.split('.')[0], 'base64url').toString())",
+        '    bound ??= jwk.x',
+        "    requests.push(new URL(String(input)).pathname + (jwk.x === bound ? ' bound' : ' other'))",
+        "    if (jwk.x !== bound) return Response.json({ error: 'invalid_dpop_proof' }, { status: 400 })",
+        "    return Response.json({ access_token: 'access-token-1', expires_in: 3600, refresh_token: 'refresh-token-' + requests.length, token_type: 'DPoP' })",
+        '  },',
+        "  plugins: [expo({ redirectUri: 'com.example.app:/callback' }), await dpop({ store: secureStore() })],",
+        "  url: 'http://127.0.0.1:9',",
+        '})',
+        'const first = await launch()',
+        'await first.config.store.setItem(\'tempo-id:session:["http://127.0.0.1:9","client_1",1337]\', {',
+        "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+        '  version: 0,',
+        '})',
+        'await first.session.refresh()',
+        'const second = await launch()',
+        'await second.session.get()',
+        'const refreshed = await second.session.refresh().then((session) => session.refreshToken, (error) => error.message)',
+        'console.log(JSON.stringify({ refreshed, requests }))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "refreshed": "refresh-token-2",
+        "requests": [
+          "/oauth2/token bound",
+          "/oauth2/token bound",
+        ],
+      }
+    `)
+  }, 20_000)
+
+  test('throws for the `dpop` plugin with the secure store under a WebCrypto polyfill without a global CryptoKey, before any write, and holds a DPoP key of the process without a store', async () => {
+    // A WebCrypto polyfill of React Native can define no global `CryptoKey`, so no stored DPoP key
+    // would pass as one at the next launch.
+    const output = await run(
+      [
+        "import { dpop } from './plugins/dpop.ts'",
+        "import { secureStore } from './plugins/expo.ts'",
+        'delete globalThis.CryptoKey',
+        'const store = secureStore()',
+        'const error = await dpop({ store }).then(() => null, (error) => error.message)',
+        // Without a store, the plugin keeps no DPoP key, so it holds one for the process.
+        'const lifetime = await dpop().then((plugin) => plugin.config().dpop.lifetime, (error) => error.message)',
+        "console.log(JSON.stringify({ error, lifetime, stored: await store.getItem('tempo-id:dpop') ?? null }))",
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "error": "Invalid DPoP key: the runtime has no global \`CryptoKey\`, which identifies a stored DPoP key. Install a WebCrypto polyfill that defines it, or create the instance without \`dpop\`.",
+        "lifetime": "process",
+        "stored": null,
+      }
+    `)
+  }, 20_000)
+
+  test('throws for the `dpop` plugin without a store beside the preset, whose next launch could not refresh the session', async () => {
+    const output = await run(
+      [
+        "import * as Accounts from './Accounts.ts'",
+        "import { dpop } from './plugins/dpop.ts'",
+        "import { expo } from './plugins/expo.ts'",
+        'const plugin = await dpop()',
+        'const error = (() => {',
+        '  try {',
+        "    Accounts.create({ chain: 1337, clientId: 'client_1', plugins: [expo({ redirectUri: 'com.example.app:/callback' }), plugin], url: 'http://127.0.0.1:9' })",
+        '  } catch (error) {',
+        '    return error.name',
+        '  }',
+        '})()',
+        'console.log(JSON.stringify({ error: error ?? null }))',
+      ].join('\n'),
+    )
+
+    expect(output).toMatchInlineSnapshot(`
+      {
+        "error": "TypeError",
+      }
+    `)
+  }, 20_000)
 })

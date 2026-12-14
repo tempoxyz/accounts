@@ -52,7 +52,9 @@ import * as Api from '../internal/Api.js'
 import * as Callback from '../internal/Callback.js'
 import * as ClientId from '../internal/ClientId.js'
 import * as DefaultDialog from '../internal/DefaultDialog.js'
+import * as GuestKey from '../internal/GuestKey.js'
 import * as InternalSession from '../internal/Session.js'
+import * as Signer from '../internal/Signer.js'
 import type * as SignIn from '../internal/SignIn.js'
 import * as Plugin from '../Plugin.js'
 import { pluginOptions, settings, viem } from '../plugins/viem.js'
@@ -159,9 +161,10 @@ export class StoreRequiredError extends Error {
  * `dialog` has no page to show, so a `connect` without `signIn` or another such plugin throws
  * {@link SignInRequiredError} and sends no request. Outside a browser
  * without `store`, the instance holds no session, so a sign-in throws {@link StoreRequiredError} and
- * sends no request. Outside a page, `connect` and wagmi's `reconnect` read the store again without
- * a session, so a session that another instance saved to a shared store since, such as another
- * process's, connects with no sign-in. A session without an access key receives the Tempo Account
+ * sends no request. Outside a page, `connect` and wagmi's `reconnect` read the store again, so a
+ * session that another instance saved to a shared store since, such as another process's, connects
+ * with no sign-in. A `local` store with `connect`, such as `Store.memory`, tells the instance of
+ * each change, so they read it no more. A session without an access key receives the Tempo Account
  * that Tempo ID selects for the app, as `accounts.account.get` returns it.
  *
  * On a page of a first-party app, wagmi's `reconnect` renews a Tempo ID session whose access key
@@ -191,7 +194,8 @@ export class StoreRequiredError extends Error {
  * name this connector over a wallet that this tab connected after the end.
  *
  * `disconnect` signs the user out with `accounts.signOut`. A sign-out through the instance itself
- * disconnects wagmi too. If the sign-out rejects, such as for a revocation with status 0, 429, or
+ * disconnects wagmi too. Overlapping calls that end one connection emit one connector
+ * `disconnect` event. If the sign-out rejects, such as for a revocation with status 0, 429, or
  * 5xx, the session still ends, and the provider emits `disconnect`. wagmi stays connected, so its
  * next `disconnect` revokes the refresh token. If that revocation receives no answer either, the
  * `disconnect` rejects too, and wagmi stays connected. A sign-out or a sign-in through the
@@ -481,8 +485,8 @@ export declare namespace tempoId {
    * - `eth_signTypedData_v4`: the signature of the typed data.
    * - `personal_sign`: the signature of the message.
    *
-   * The provider emits `accountsChanged` at a new session's account, and `disconnect` at a
-   * sign-out.
+   * The provider emits `accountsChanged` for a new account and `disconnect` at a sign-out.
+   * A new access key for the same account on the provider's chain emits neither event.
    *
    * @throws {Provider.UnauthorizedError} From `personal_sign`, `eth_signTypedData_v4`,
    *   `eth_sendTransaction`, and `eth_signTransaction`, for an address other than the session's
@@ -971,6 +975,39 @@ type Refusal = {
 }
 
 /**
+ * Delivers wagmi's disconnect in registration order before surfacing the first listener error.
+ * EventEmitter3's public listener list omits the receiver and one-shot flag. Read its records at
+ * dispatch, since a composed connector can register listeners before this factory even runs.
+ */
+function emitDisconnect(emitter: Parameters<CreateConnectorFn>[0]['emitter']) {
+  type Listener = {
+    context: unknown
+    fn: (event: { uid: string }) => void
+    once: boolean
+  }
+  const source = emitter._emitter as typeof emitter._emitter & {
+    _events?: { disconnect?: Listener | Listener[] }
+  }
+  const records = source?._events?.disconnect
+  if (!records) return emitter.emit('disconnect')
+
+  // Additions and removals during delivery affect the next event, not this snapshot.
+  const listeners = Array.isArray(records) ? records.slice() : [records]
+  const event = { uid: emitter.uid }
+  const errors: unknown[] = []
+  for (const listener of listeners) {
+    if (listener.once)
+      source.removeListener('disconnect', listener.fn, undefined, true)
+    try {
+      listener.fn.call(listener.context, event)
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  if (errors.length) throw errors[0]
+}
+
+/**
  * Returns a connector over the instance that `source.create` returns. The connector calls it once,
  * at the first use of the instance.
  */
@@ -1035,9 +1072,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // ends only once the sign-out settles, so a failed revocation leaves wagmi connected, and wagmi's
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
-    const disconnects = createActor(
-      machines.disconnect.provide({ actions: { end: () => onDisconnect() } }),
-    ).start()
+    const disconnects = createActor(machines.disconnect).start()
     // The `connect` calls with `chainId` that switched the chain, so a failed one selects the
     // earlier chain again.
     const connects = createActor(machines.connect).start()
@@ -1140,7 +1175,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (!machines.held(disconnects.getSnapshot()) || context?.session.get())
         return
       disconnects.send({ addressed: false, type: 'session.change' })
-      endConnection()
+      emitDisconnect(config.emitter)
     }
 
     // The account that each named chain's provider last reported.
@@ -1154,7 +1189,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       for (const [entry, accountsOf] of named)
         void accountsOf()
           .then((own) => {
-            if (!own[0] || own[0] === reported.get(entry)) return
+            if (!own[0] || !Address.validate(own[0], { strict: false })) {
+              reported.delete(entry)
+              return
+            }
+            const previous = reported.get(entry)
+            if (previous && Address.isEqual(own[0], previous)) return
             reported.set(entry, own[0])
             entry.emit('accountsChanged', own)
           })
@@ -1240,7 +1280,7 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           // access key, has no address until its account is read. The account's commit notifies
           // this subscriber again.
           if (shown) endSession()
-          else if (stale) endConnection()
+          else if (stale) emitDisconnect(config.emitter)
           // A failed read leaves wagmi disconnected, and `connect` reads the account again.
           void withAccount(session).catch(() => undefined)
           return
@@ -1268,8 +1308,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           status.status === 'signedOut' &&
           snapshot &&
           InternalSession.machines.expired(snapshot)
-        )
-          disconnects.send({ type: 'session.expire' })
+        ) {
+          const event = { type: 'session.expire' } as const
+          const expires = disconnects.getSnapshot().can(event)
+          disconnects.send(event)
+          if (expires) onDisconnect()
+        }
         if (
           previous.status === 'reauthorizing' &&
           status.status !== 'reauthorizing' &&
@@ -1466,16 +1510,19 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
        * the instance chain's. Empty while signed out.
        */
       async function accountsOf(): Promise<readonly Address.Address[]> {
-        if (!(await restoredSession())) return []
-        // The client's account reads the session at each use, and throws while signed out.
-        const address = (() => {
-          try {
-            return getInstance().viem({ chainId: chainOf() }).account?.address
-          } catch {
-            return undefined
-          }
-        })()
-        return address ? [address] : []
+        const address = (await restoredSession()) && currentAddress()
+        if (address) return [address]
+        reported.delete(listeners)
+        return []
+      }
+
+      /** Returns the account of the held session on the provider's chain, without a restore. */
+      function currentAddress() {
+        try {
+          return getInstance().viem({ chainId: chainOf() }).account?.address
+        } catch {
+          return undefined
+        }
       }
 
       /**
@@ -1510,8 +1557,6 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
       const listeners =
         chainId === undefined ? emitter : Provider.createEmitter()
-      emitters.add(listeners)
-      if (chainId !== undefined) named.set(listeners, accountsOf)
       const provider = {
         ...listeners,
         async request(parameters: {
@@ -1564,7 +1609,34 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           }
         },
       } as unknown as tempoId.Provider
+      // The app's chain resolver can request this provider while its account is being seeded.
       providers.set(chainId ?? 'instance', provider)
+      emitters.add(listeners)
+      if (chainId !== undefined) {
+        named.set(listeners, accountsOf)
+        // A provider created after connect missed the session's first account notification.
+        const session = context?.session.get()
+        if (session) {
+          // Resolve the same signer as the client, without starting a client or its background work.
+          try {
+            const instance = getInstance()
+            const options = instance.viem[settings as never] as viem.Settings
+            if (!Session.expired(session) && options.chain(chainId)) {
+              const address = Session.guest(session)
+                ? GuestKey.account(instance.config, { session }).address
+                : Signer.fromSession(instance.config, session, {
+                    chainId,
+                    signer: 'fallback',
+                  })?.address
+              if (address && Address.validate(address, { strict: false }))
+                reported.set(listeners, address)
+            }
+          } catch {
+            // An unreadable saved signer reports no account until a valid session replaces it.
+          }
+        }
+      }
+
       return provider
     }
 
@@ -1668,13 +1740,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
 
     /** Emits the end of the session to wagmi and to the providers' listeners. */
     function onDisconnect() {
-      endConnection()
+      emitDisconnect(config.emitter)
       onSignOut()
-    }
-
-    /** Emits the end of wagmi's connection to wagmi. */
-    function endConnection() {
-      config.emitter.emit('disconnect')
     }
 
     /** Emits the end of the session to the providers' listeners. */
@@ -1767,7 +1834,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
      * instance of another context's change, such as another process's sign-in or sign-out on a
      * shared store, so it reads the store again, unless the call came during the instance's first
      * load, whose read is current. A page's other tabs send that message, so a page reads nothing
-     * more.
+     * more. Nor does a `local` store with `connect`, such as `Store.memory`: no other process holds
+     * its values, and every other instance on it posts each saved change through `connect`.
      */
     async function saved(
       options: SavedOptions = {},
@@ -1784,6 +1852,8 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       const session = await restored(options)
       if (typeof document !== 'undefined') return session
       if (loading || options.created) return session
+      const store = DefaultStore.get(context!.config.store)
+      if (store?.local && store.connect) return session
       // A held session can be stale: another context can end it, or save one that replaces it.
       // A failed read keeps the held session, or leaves none. No commit follows the adoption, so the
       // reload runs the plugins' hooks.
@@ -1931,6 +2001,93 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       return joinRead(latest)
     }
 
+    /** The longest wait of an account read for another read of the same token, in milliseconds. */
+    const readWait = 10_000
+
+    /**
+     * Runs `fn`, the read of the Tempo Account with `accessToken`, after each earlier read with the
+     * token settles, also of other instances on the store: across a browser's tabs through Web
+     * Locks, else through the lock of a `local` store, such as `Store.memory`. A store that
+     * processes share, such as `Store.redis`, holds no such lock, so each instance reads on its own,
+     * and the lock adds no round trip. A read of another token runs beside it. `fn` receives whether
+     * another read can have saved the account first: with Web Locks, only after a wait for one. A
+     * wait longer than `readWait`, such as behind a stalled response, reads on its own.
+     */
+    function readOnce<value>(
+      accessToken: string,
+      fn: (waited: boolean) => Promise<value>,
+    ): Promise<value> {
+      const key = `${context!.session.name}:account:${Hash.sha256(Hex.fromString(accessToken))}`
+      const locks = (
+        globalThis.navigator as { locks?: LockManager } | undefined
+      )?.locks
+      // A wait that ends, such as behind a stalled response, reads on its own, as without the lock.
+      let started = false
+      const waited = <result>(wait: Promise<result>) =>
+        wait.catch((error: unknown) => {
+          if (started) throw error
+          return fn(false)
+        })
+      const run = (waited: boolean) => {
+        started = true
+        return fn(waited)
+      }
+      // React Native has no `AbortSignal.timeout`, so a timer aborts the wait, and the timer stops
+      // once the wait settles, so it never keeps a process alive.
+      const bounded = <result>(
+        wait: (signal: AbortSignal) => Promise<result>,
+      ) => {
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), readWait)
+        return waited(wait(controller.signal)).finally(() =>
+          clearTimeout(timer),
+        )
+      }
+      // A lone read takes the free lock at once, and reads nothing more from the store.
+      if (locks)
+        return locks.request(key, { ifAvailable: true }, (lock) =>
+          lock
+            ? run(false)
+            : bounded((signal) =>
+                locks.request(key, { signal }, () => run(true)),
+              ),
+        )
+      const store = DefaultStore.get(context!.config.store)
+      if (store?.local && store.lock)
+        return bounded((signal) =>
+          store.lock!(key, () => run(true), { signal }),
+        )
+      return fn(false)
+    }
+
+    /**
+     * Returns the Tempo Account that the store holds beside `accessToken` on `chainId`, such as the
+     * one that another instance's read saved, or `undefined`. The store is read only when
+     * `readOnce` says that another read can have saved it.
+     */
+    async function sharedAccount(
+      accessToken: string,
+      chainId: number,
+      waited: boolean,
+    ) {
+      if (!waited) return undefined
+      const store = DefaultStore.get(context!.config.store)
+      const [saved, selected] = await Promise.all([
+        context!.session.stored().catch(() => undefined),
+        // The stored selection as saved: `chain.stored` reads a selection outside the instance's
+        // chains as the configured chain, of which another instance's read saved no account.
+        Promise.resolve(store?.getItem(`${context!.session.name}:chain`)).catch(
+          () => null,
+        ),
+      ])
+      if (!saved || saved.accessToken !== accessToken) return undefined
+      // An account saves beside the session only on the stored selection, else on the configured
+      // chain, which the session's key names, so every instance on the key shares it.
+      const chain = selected ?? context!.chain.configured
+      if (chain !== chainId) return undefined
+      return saved.account
+    }
+
     /** Reads the account of `held`, a session without an address, as {@link withAccount} returns it. */
     async function readAccount(held: Session.Any): Promise<Session.Any> {
       // Tempo ID returns the Tempo Account only for a first-party app's access token, and the page of
@@ -1974,63 +2131,96 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (!accessToken) throw new Accounts.SupersededError()
       // The account belongs to the chain of the read, which a switch can leave during it.
       const chainId = getInstance().chain.get()
-      // The window of a recovery's record counts to the start of the read, so a slow refusal never
-      // opens a second refresh.
-      const sentAt = Date.now()
-      const read = await getInstance()
-        .account.get({ accessToken, chainId })
-        .then(
-          (account) => ({ account }),
-          (error: unknown) =>
-            recover(held, { error, sentAt }).then((next) => ({ next })),
-        )
-      if ('next' in read) return read.next
-      const { account } = read
-      if (!account) return held
-      // The account commits under the lock that a refresh takes, onto the session that the
-      // instance holds then, so it never overtakes a refresh's tokens. Another sign-in's session
-      // reads its own account, outside the lock, since a refresh takes the lock.
-      const result = await context!.session.exclusive<Settled>(async () => {
-        // A sign-out in this instance while the read waited ends it, and the reload never takes in
-        // another context's session over that sign-out.
-        if (!context!.session.get()) throw new Accounts.SupersededError()
-        // The stored session can hold another context's later tokens, so the account applies to
-        // those, never to this instance's earlier copy. The read of the stored chain runs beside it.
-        const [, stored] = await Promise.all([
-          context!.session.reload(),
-          context!.chain.stored().catch(() => undefined),
-        ])
-        // A sign-out can end the session after the reload, while the stored chain reads, so the
-        // checks read the session that the instance holds now, with no await before the change.
-        const latest = context!.session.get()
-        if (!latest) throw new Accounts.SupersededError()
-        if (addressOf(latest) || !Session.tempoId(latest))
-          return { session: latest }
-        // A switch during the read reads the account on its own chain.
-        if (getInstance().chain.get() !== chainId) return { session: latest }
-        if (
-          Session.subject(latest) !== Session.subject(held) ||
-          latest.accessKey?.keyAuthorization.keyId !==
-            held.accessKey?.keyAuthorization.keyId
-        )
-          return { other: latest }
-        const next = Session.from({ ...latest, account })
-        // Another context, such as a tab, can select another chain in the store, which a later load
-        // selects, so the account saves only beside a stored selection of the read's chain, as
-        // `account.get` saves it. Otherwise only the instance holds the account, and no later write of
-        // the session saves it, such as a refresh's.
-        const local = stored !== chainId
-        await context!.session
-          .change({
-            localAccount: local,
-            locked: true,
-            stored: local,
-            update: true,
-          })
-          .commit(next)
-        return { session: next }
+      // Instances that share the store, such as the tabs that a browser restores at once, read the
+      // account of one access token one at a time, so a later one takes the account that the first
+      // one saved beside the token, and sends no request.
+      const result = await readOnce(accessToken, async (waited) => {
+        const shared = await sharedAccount(accessToken, chainId, waited)
+        // The window of a recovery's record counts to the start of the read, so a slow refusal
+        // never opens a second refresh.
+        const sentAt = Date.now()
+        const read = shared
+          ? { account: shared }
+          : await getInstance()
+              .account.get({ accessToken, chainId })
+              .then(
+                (account) => ({ account }),
+                (error: unknown) => ({ error, sentAt }),
+              )
+        if ('error' in read) return read
+        const { account } = read
+        if (!account) return { none: true as const }
+        return await commitAccount(account, { shared: !!shared })
       })
+      // A refused read releases the share before its refresh, whose session reads its own account.
+      if ('error' in result)
+        return recover(held, { error: result.error, sentAt: result.sentAt })
+      if ('none' in result) return held
       return 'other' in result ? withAccount(result.other) : result.session
+
+      /**
+       * Commits `account` under the lock that a refresh takes, onto the session that the instance
+       * holds then, so it never overtakes a refresh's tokens. Another sign-in's session reads its own
+       * account, outside the lock, since a refresh takes the lock.
+       */
+      function commitAccount(
+        account: NonNullable<Session.Any['account']>,
+        options: { shared: boolean },
+      ) {
+        return context!.session.exclusive<Settled>(async (hold) => {
+          // A sign-out in this instance while the read waited ends it, and the reload never takes in
+          // another context's session over that sign-out.
+          if (!context!.session.get()) throw new Accounts.SupersededError()
+          // The stored session can hold another context's later tokens, so the account applies to
+          // those, never to this instance's earlier copy. The reads of the stored chain, and of the
+          // stored session that holds a shared account, run beside it.
+          const [, stored, saved] = await Promise.all([
+            context!.session.reload(),
+            context!.chain.stored().catch(() => undefined),
+            options.shared
+              ? context!.session.stored().catch(() => undefined)
+              : undefined,
+          ])
+          // A sign-out can end the session after the reload, while the stored chain reads, so the
+          // checks read the session that the instance holds now, with no await before the change.
+          const latest = context!.session.get()
+          if (!latest) throw new Accounts.SupersededError()
+          if (addressOf(latest) || !Session.tempoId(latest))
+            return { session: latest }
+          // A switch during the read reads the account on its own chain.
+          if (getInstance().chain.get() !== chainId) return { session: latest }
+          if (
+            Session.subject(latest) !== Session.subject(held) ||
+            latest.accessKey?.keyAuthorization.keyId !==
+              held.accessKey?.keyAuthorization.keyId
+          )
+            return { other: latest }
+          const next = Session.from({ ...latest, account })
+          // Another context, such as a tab, can select another chain in the store, which a later load
+          // selects, so the account saves only beside a stored selection of the read's chain, as
+          // `account.get` saves it. Otherwise only the instance holds the account, and no later write of
+          // the session saves it, such as a refresh's.
+          const local = stored !== chainId
+          // Another instance's refresh can save new tokens without the account after the shared
+          // read, so the store holds the account only if its record under the lock still has it.
+          const kept =
+            saved?.accessToken === latest.accessToken &&
+            saved.account?.address === account.address
+          await context!.session
+            // The hold defers the `onSignIn` hooks until the lock releases, so a hook that takes it
+            // never waits for itself.
+            .change({
+              hold,
+              localAccount: local,
+              locked: true,
+              // The store holds an account that another instance saved beside the token.
+              stored: local || kept,
+              update: true,
+            })
+            .commit(next)
+          return { session: next }
+        })
+      }
     }
 
     return {
@@ -2114,12 +2304,16 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           if (held && stale) disconnects.send({ type: 'connection.start' })
           throw error
         }
+        if (!context!.session.get()) {
+          const ended = disconnects.getSnapshot().matches('settled')
+          disconnects.send({ type: 'signOut.end' })
+          if (!ended) emitDisconnect(config.emitter)
+          return
+        }
+        // A sign-in that commits during the sign-out holds a new session, which stays connected.
         const stale = machines.stale(disconnects.getSnapshot())
         disconnects.send({ type: 'signOut.finish' })
-        // A sign-in that commits during the sign-out holds a new session, which stays connected.
-        if (context!.session.get()) {
-          if (stale) disconnects.send({ type: 'connection.start' })
-        } else endConnection()
+        if (stale) disconnects.send({ type: 'connection.start' })
       },
       getAccounts,
       getChainId,
@@ -2375,6 +2569,7 @@ export namespace machines {
    * | `idle`       | Holds no connection of this connector                         |                       |
    * | `connected`  | Follows the instance's session                                |                       |
    * | `clearing`   | Holds no connection while `disconnect` signs out              | `signingOut`          |
+   * | `settled`    | Ended by a successful call while another sign-out is pending  | `signingOut`          |
    * | `signingOut` | Holds the account of the session that the sign-out ended      | `signingOut`, `stale` |
    * | `held`       | Holds the account of the session that a failed sign-out ended | `stale`               |
    * | `expired`    | Ended at the expiry of the session's access keys              | `resumable`           |
@@ -2382,8 +2577,6 @@ export namespace machines {
    */
   export const disconnect = setup({
     actions: {
-      /** Ends wagmi's connection and the providers' sessions. The connector provides it. */
-      end: () => {},
       /** Counts a sign-out that settled. */
       finish: assign((args) => ({ runs: args.context.runs - 1 })),
       /** Counts a sign-out that started. */
@@ -2413,6 +2606,14 @@ export namespace machines {
       clearing: {
         on: {
           'connection.start': { target: 'signingOut' },
+          'signOut.end': [
+            {
+              actions: 'finish',
+              guard: 'last',
+              target: 'idle',
+            },
+            { actions: 'finish', target: 'settled' },
+          ],
           'signOut.fail': [
             { actions: 'finish', guard: 'last', target: 'idle' },
             { actions: 'finish' },
@@ -2433,7 +2634,6 @@ export namespace machines {
         },
       },
       expired: {
-        entry: 'end',
         on: {
           'connection.start': { target: 'connected' },
           'session.change': { guard: 'addressed', target: 'idle' },
@@ -2467,8 +2667,35 @@ export namespace machines {
         },
         tags: ['resumable'],
       },
+      settled: {
+        on: {
+          'connection.start': { target: 'signingOut' },
+          'signOut.end': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.fail': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.finish': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.start': { actions: 'start' },
+        },
+        tags: ['signingOut'],
+      },
       signingOut: {
         on: {
+          'signOut.end': [
+            {
+              actions: 'finish',
+              guard: 'last',
+              target: 'idle',
+            },
+            { actions: 'finish', target: 'settled' },
+          ],
           'signOut.fail': [
             { actions: 'finish', guard: 'last', target: 'held' },
             { actions: 'finish' },
@@ -2517,6 +2744,10 @@ export namespace machines {
       | {
           /** The session's access keys expired while wagmi held its connection here. */
           type: 'session.expire'
+        }
+      | {
+          /** A sign-out succeeded and no session remains. */
+          type: 'signOut.end'
         }
       | {
           /** The sign-out of a `disconnect` call rejected, and the instance holds no session. */

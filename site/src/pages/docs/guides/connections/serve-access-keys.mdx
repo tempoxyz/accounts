@@ -7,12 +7,7 @@ import { SourceLink } from '../../../../components/SourceLink.tsx'
 
 ## Overview
 
-An [access key endpoint](https://github.com/tempoxyz/id/blob/main/docs/api-access-keys.md#access-key-endpoint) is an API route that returns a new [access key](/docs/guides/access-keys)'s public key. Tempo ID calls it during the approval, so the Tempo Account's owner signs the access key there. A passkey signs only with the user present, so a Tempo Account that only a passkey owns connects only this way.
-
-| Policy                      | Access key                             | Tempo Account that only a passkey owns |
-| --------------------------- | -------------------------------------- | -------------------------------------- |
-| With an access key endpoint | Tempo ID requests it at the approval   | Connects                               |
-| Without one                 | The API creates it at its next request | Refused with `webauthn_required`       |
+An [access key endpoint](https://github.com/tempoxyz/id/blob/main/docs/api-access-keys.md#access-key-endpoint) is an API route that returns a new [access key](/docs/guides/access-keys)'s public key. Tempo ID calls it during the approval, so the Tempo Account's passkey signs the access key there. A passkey signs only with the user present, so every access key policy names an access key endpoint.
 
 The demo runs the [Pay for users](/docs/guides/connections/pay-for-users) demo beside a log of this site's access key endpoint, which shows each request of Tempo ID and marks the access key that signs the payment.
 
@@ -118,12 +113,6 @@ export default app
     icon="payment-flow"
     title="Pay for users"
     to="/docs/guides/connections/pay-for-users"
-  />
-  <PageCard
-    description="Revoke the access keys of a connection, and handle a refused connection."
-    icon="shield-check"
-    title="Revoke connections"
-    to="/docs/guides/connections/revoke-connections"
   />
   <PageCard
     description="Name what an access key may spend, and request it at sign-in or later."

@@ -55,7 +55,9 @@ export type Plugin<
           | undefined
         /**
          * Runs after `signOut`, in the order of `plugins`. In a browser, it also runs after another
-         * tab's sign-out empties this instance's session.
+         * tab's sign-out empties this instance's session. Another instance's sign-out on the same
+         * store in the same process also runs it where a `device.signIn` is in progress, also where
+         * this instance holds no session.
          */
         afterSignOut?: ((context: Context) => Promise<void> | void) | undefined
         /**
@@ -278,6 +280,8 @@ export type Context = {
      */
     load: (options?: {
       locked?: boolean | undefined
+      /** Runs only when this load starts the initial store read. */
+      onRead?: (() => void) | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * The key of the saved session in the instance's `store`. It names the deployment, the app, the
@@ -324,8 +328,12 @@ export type Context = {
      * for a caller that commits no session after it. Defaults to `false`.
      */
     reload: (options?: {
-      /** Whether an adoption runs the plugins' `afterSignIn` hooks. Defaults to `false`. */
-      hooks?: boolean | undefined
+      /**
+       * Whether an adoption runs the plugins' `afterSignIn` hooks, or a function that decides it from the
+       * adopted session, for a caller that commits a session after some adoptions only. Defaults
+       * to `false`.
+       */
+      hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       /**
        * The store's refresh token rotations, as `rotations` reads them beside the reload. If they
        * show the adopted session as the successor of the dropped refresh token, the adoption
@@ -339,6 +347,13 @@ export type Context = {
      * does not hold it, so a later instance on the same store holds none.
      */
     renewing: () => Session.Any | undefined
+    /**
+     * Reads the session that the store holds, without setting it. Unlike `reload`, it returns a copy
+     * of the instance's tokens too, such as one that another instance on the store saved with the
+     * Tempo Account that its read returned. Resolves `undefined` without a stored session, and for
+     * a record that the library cannot decode. Rejects only when the store's read fails.
+     */
+    stored: () => Promise<Session.Any | undefined>
     /**
      * Reads the store's refresh token rotations, which a change with `sent` takes as its
      * `rotations`, so the read runs beside the read of the token. Resolves `undefined` when the

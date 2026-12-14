@@ -2,7 +2,7 @@
  * Builds the requests that the actions send, in Tempo ID's wire format.
  * @module
  */
-import { AbiFunction, Address, Base64, Bytes, Hash, Hex } from 'ox'
+import { AbiFunction, Address, Base64, Bytes, Hash, Hex, Solidity } from 'ox'
 import { zeroAddress } from 'viem'
 import type { Account } from 'viem/tempo'
 import {
@@ -70,6 +70,11 @@ export async function authorizeUrl(
     ...(options.challenge !== undefined ? { challenge: true as const } : {}),
     clientId: auth.clientId,
     issuer: new URL(auth.url).origin,
+    // A posted result has no instance at completion. Keep the expected token claim
+    // separate from the transport origin that owns persisted redirects.
+    ...(auth.issuer && options.responseMode === 'web_message'
+      ? { tokenIssuer: Api.issuer(auth) }
+      : {}),
     // The lifetime counts from the request, so the user's time on Tempo ID's pages leaves it whole.
     // Only the app's own access key renews, so only it keeps one.
     ...(resolved && authorization?.expiry
@@ -80,6 +85,7 @@ export async function authorizeUrl(
           },
         }
       : {}),
+    ...(options.organization ? { organization: options.organization } : {}),
     redirectUri,
     ...(options.responseMode ? { responseMode: options.responseMode } : {}),
     silent: options.prompt === 'none',
@@ -120,6 +126,7 @@ export async function authorizeUrl(
         }
       : {}),
     ...(options.loginHint ? { login_hint: options.loginHint } : {}),
+    ...(options.organization ? { organization: options.organization } : {}),
     ...(options.prompt ? { prompt: options.prompt } : {}),
     redirect_uri: redirectUri,
     ...(options.responseMode ? { response_mode: options.responseMode } : {}),
@@ -179,6 +186,11 @@ export declare namespace authorizeUrl {
     guest?: boolean | undefined
     /** The address that the sign-in page's email field holds, as OpenID Connect's `login_hint`. */
     loginHint?: string | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
+     * scope. Absent, the request names no organization.
+     */
+    organization?: string | undefined
     /** Whether the request goes to `/oauth2/par` first. Defaults to {@link pushes}. */
     par?: boolean | undefined
     /**
@@ -249,9 +261,14 @@ export function request(
      * Tempo ID's page shows the message, from any app, with or without an access key.
      */
     challenge?: string | undefined
+    /**
+     * The organization ID, `org_` and 24 base62 characters, whose member signs in. Needs the `openid`
+     * scope. Absent, the request names no organization.
+     */
+    organization?: string | undefined
   },
 ) {
-  const { accessKey, challenge } = options
+  const { accessKey, challenge, organization } = options
   return {
     // A challenge without an access key names the instance's chain, whose view of the account signs
     // it, and any account that signs it in place of the selected one.
@@ -271,6 +288,7 @@ export function request(
           }),
         }
       : {}),
+    ...(organization ? { organization } : {}),
     redirect_uri:
       auth.redirectUri ?? `${globalThis.location?.origin ?? auth.url}/`,
     scope: auth.scope,
@@ -287,16 +305,32 @@ export function request(
  * passed as Unix seconds, as Tempo ID refuses them, or would read as thousands of years away. It also
  * throws `invalid_expiry` for a duration that ends after the year 33658, such as `'99999999w'`. An
  * expiry of 0 never expires. Throws `empty_limits` for empty limits, `empty_scopes` for empty scopes,
- * `invalid_field` for a negative limit, `invalid_period` for a period, as a number or a duration,
+ * `invalid_field` for a limit outside the uint256 range, `invalid_period` for a period, as a number or a duration,
  * that is not a whole number of seconds from 0 to `Number.MAX_SAFE_INTEGER`, `duplicate_limit` for
- * two limits on one token, `duplicate_scope` for two scopes of one call on a target, and
+ * two limits on one token, `duplicate_scope` for two scopes of one call on a target,
  * `invalid_recipients` for the zero address or a repeated address in `spenders` or a scope's
- * `recipients`. A dialog calls it before its popup opens, so a refused request opens no window.
+ * `recipients`, and `scope_without_limit` for a scope on a listed token that the limits leave out. A dialog calls it before its popup opens, so a refused request opens no window.
  */
 export function permissions(
   auth: Pick<Config, 'chainId'>,
   options: permissions.Options,
 ) {
+  // The duration parser accepts only unsigned digits. Report negative durations at their own fields.
+  const { expiry } = options.accessKey
+  if (typeof expiry === 'string' && /^-\d+[dhmsw]$/.test(expiry))
+    throw new RequestError({
+      code: 'invalid_request',
+      field: 'accessKey.expiry',
+      message:
+        'Invalid `expiry`: a negative duration has already passed. Use a future Unix time in seconds, or a positive duration.',
+      reason: 'expiry_passed',
+      status: 0,
+    })
+
+  for (const [index, entry] of (options.accessKey.limits ?? []).entries())
+    if (typeof entry.period === 'string' && /^-\d+[dhmsw]$/.test(entry.period))
+      throw invalidPeriod({ entry, index })
+
   // `Permissions.resolve` fills absent scopes from the limits.
   const resolved = Permissions.resolve(options.accessKey, {
     chainId: auth.chainId,
@@ -362,20 +396,24 @@ export function permissions(
       reason: 'empty_scopes',
       status: 0,
     })
-  // A negative limit has no hex quantity, so it is refused before any request, as Tempo ID refuses
-  // a limit that is not one.
+  // Tempo ID accepts a hex quantity of at most 64 digits for each limit.
   const { limits = [] } = resolved
-  const negative = limits
-    .map((entry, index) => ({ entry, index }))
-    .find((item) => item.entry.limit < 0n)
-  if (negative)
+  const invalid = limits.findIndex(
+    (entry) => entry.limit < 0n || entry.limit > Solidity.maxUint256,
+  )
+  if (invalid !== -1) {
+    const { limit, token } = limits[invalid]!
     throw new RequestError({
       code: 'invalid_request',
-      field: `accessKey.limits.${negative.index}.limit`,
-      message: `Invalid limit on ${negative.entry.token}: the limit is negative. Use a limit of 0 or more.`,
+      field: `accessKey.limits.${invalid}.limit`,
+      message:
+        limit < 0n
+          ? `Invalid limit on ${token}: the limit is negative. Use a limit of 0 or more.`
+          : `Invalid limit on ${token}: the limit exceeds 256 bits. Use at most 2^256 - 1 base units.`,
       reason: 'invalid_field',
       status: 0,
     })
+  }
   // Tempo ID refuses a period that is fractional or negative, so it is refused before any request.
   // The check reads a requested number, since `Permissions.resolve` drops a period of `NaN`, which
   // would sign a one-time total in place of a resetting limit. It reads the resolved seconds of a
@@ -391,14 +429,7 @@ export function permissions(
           : (limits[index]?.period ?? 0),
     }))
     .find((item) => !Number.isSafeInteger(item.seconds) || item.seconds < 0)
-  if (period)
-    throw new RequestError({
-      code: 'invalid_request',
-      field: `accessKey.limits.${period.index}.period`,
-      message: `Invalid \`period\` on ${period.entry.token}: ${period.entry.period} is not a whole number of seconds from 0 to ${Number.MAX_SAFE_INTEGER}. Use a whole number of seconds, a duration, such as \`'1d'\`, or 0 for a one-time limit.`,
-      reason: 'invalid_period',
-      status: 0,
-    })
+  if (period) throw invalidPeriod(period)
   // Two limits on one token, such as by its symbol and by its address, are refused before any
   // request, as Tempo ID refuses them, since TIP-1011 limits each token once.
   const duplicate = limits
@@ -448,6 +479,30 @@ export function permissions(
       field: `accessKey.scopes.${repeated.index}.selector`,
       message: `Duplicate scope for ${repeated.scope.selector ?? 'any call'} on ${repeated.scope.address}. Name each call on a target once.`,
       reason: 'duplicate_scope',
+      status: 0,
+    })
+  // Tempo ID refuses a scope on a token that it lists when the limits leave the token out, since
+  // the call moves that token. A page's sign-in shows the refusal only in a popup after a click, and
+  // its callback holds no `reason`, so it is refused before any request.
+  const isListed = resolved.limits
+    ? Permissions.listed({ chainId: resolved.chainId })
+    : undefined
+  const unlimited = isListed
+    ? scopes.findIndex(
+        (scope) =>
+          Address.validate(scope.address, { strict: false }) &&
+          !resolved.limits!.some((limit) =>
+            Address.isEqual(limit.token, scope.address),
+          ) &&
+          isListed(scope.address),
+      )
+    : -1
+  if (unlimited !== -1)
+    throw new RequestError({
+      code: 'invalid_authorization_details',
+      field: `accessKey.scopes.${unlimited}.address`,
+      message: `Scope on ${scopes[unlimited]!.address} has no limit. Add a limit for it, or remove the scope.`,
+      reason: 'scope_without_limit',
       status: 0,
     })
   // Tempo ID refuses the zero address or a repeated address among the recipients of a scope, which
@@ -686,5 +741,24 @@ function selector(value: string) {
     return AbiFunction.getSelector(value)
   } catch {
     return value
+  }
+}
+
+/** The refusal for a limit whose period lies outside the range of whole seconds. */
+function invalidPeriod(options: invalidPeriod.Options) {
+  const { entry, index } = options
+  return new RequestError({
+    code: 'invalid_request',
+    field: `accessKey.limits.${index}.period`,
+    message: `Invalid \`period\` on ${entry.token}: ${entry.period} is not a whole number of seconds from 0 to ${Number.MAX_SAFE_INTEGER}. Use a whole number of seconds, a duration, such as \`'1d'\`, or 0 for a one-time limit.`,
+    reason: 'invalid_period',
+    status: 0,
+  })
+}
+
+declare namespace invalidPeriod {
+  type Options = {
+    entry: Permissions.Limit
+    index: number
   }
 }

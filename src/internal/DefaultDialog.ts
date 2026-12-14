@@ -3,7 +3,7 @@
  * chunk, so an app that names its sign-in plugins bundles none of the dialog's code.
  * @module
  */
-import { Address } from 'ox'
+import { Address, Solidity, Value } from 'ox'
 import {
   assertEvent,
   assign,
@@ -538,6 +538,8 @@ export function plugin(): Dialog {
           const canReserve =
             browser &&
             hasTarget(context.config, context.session.get(), parameters) &&
+            (parameters.limits !== undefined ||
+              parameters.scopes !== undefined) &&
             validLimits(parameters.limits)
           const reserved = canReserve
             ? PopupWindow.reserve(context.config, {
@@ -801,6 +803,21 @@ function needsFullValidation(accessKey: Permissions) {
     )
   )
     return true
+  // `Request.permissions` refuses a scope on a listed token that the limits leave out, and only the
+  // loaded chunk holds the token list.
+  const limits = accessKey.limits
+  if (
+    limits &&
+    Array.isArray(accessKey.scopes) &&
+    accessKey.scopes.some(
+      (scope) =>
+        Address.validate(scope.address, { strict: false }) &&
+        !limits.some(
+          (entry) => entry.token.toLowerCase() === scope.address.toLowerCase(),
+        ),
+    )
+  )
+    return true
   return false
 }
 
@@ -909,9 +926,11 @@ function validPermissions(accessKey: Permissions) {
     const seen = new Set<string>()
     for (const entry of accessKey.limits) {
       if (typeof entry.limit === 'bigint') {
-        if (entry.limit < 0n) return false
+        if (entry.limit < 0n || entry.limit > Solidity.maxUint256) return false
       } else if (typeof entry.limit === 'string') {
         if (!/^(\d+\.?\d*|\.\d+)$/.test(entry.limit)) return false
+        // TIP-20 tokens use six decimals, so check the same base units as the loaded plugin.
+        if (Value.from(entry.limit, 6) > Solidity.maxUint256) return false
       } else {
         return false
       }

@@ -17,10 +17,12 @@ import type * as Accounts from '../Accounts.js'
 import { RequestError } from '../Accounts.js'
 import type * as AccessKey from './AccessKey.js'
 import type { Authorization } from './Authorization.js'
+import * as Claim from './Claim.js'
 import * as Dpop from './Dpop.js'
 import type * as TempoAccount from './TempoAccount.js'
 import type { Tokens } from './Tokens.js'
 import type { User } from './User.js'
+import * as User_ from './User.js'
 
 /**
  * Returns the account's signature of the request's challenge from Tempo ID's response, as
@@ -157,6 +159,8 @@ export function redirectRefused(error: unknown): boolean {
 
 /** An OAuth error response, with Tempo ID's extension members. */
 export type ErrorBody = {
+  /** The pending claim of `claim_pending`, or the fresh one of `claim_expired`. */
+  claim?: Claim.PendingResponse | undefined
   /** The OAuth error code, which `reason` determines. */
   error: string
   /** The fault and its fix. Its wording may change. */
@@ -176,6 +180,8 @@ export type ErrorBody = {
 /** Returns a {@link RequestError} for an OAuth error response, or a refusal without a body. */
 export function error(body: Partial<ErrorBody>, options: { status: number }) {
   return new RequestError({
+    // A malformed claim, such as one without an ID, is dropped, so no submission follows it.
+    claim: Claim.fromResponse(body.claim),
     code: body.error ?? 'server_error',
     field: body.field,
     message:
@@ -258,7 +264,7 @@ export async function clientAuthentication(
   if (auth.clientAssertion)
     return {
       client_assertion: await auth.clientAssertion({
-        audience: auth.url.replace(/\/+$/, ''),
+        audience: auth.issuer ? issuer(auth) : auth.url.replace(/\/+$/, ''),
         clientId: auth.clientId,
       }),
       client_assertion_type: clientAssertionType,
@@ -420,31 +426,39 @@ export async function tokenHeaders(
  */
 function challengeError(response: Response, expected: string) {
   const header = response.headers.get('www-authenticate') ?? ''
-  const delimiters = /[,"\\]/g
+  const delimiters = /[",]/g
+  const quotedDelimiters = /["\\]/g
   let found = false
-  let quoted = false
   let start = 0
-  for (;;) {
-    const delimiter = delimiters.exec(header)
-    const char = delimiter?.[0]
-    if (char === '"') quoted = !quoted
-    if (quoted && char === '\\') delimiters.lastIndex++
-    if (delimiter && (quoted || char !== ',')) continue
-    if (quoted) break
-    const index = delimiter?.index ?? header.length
+  while (start < header.length) {
+    const index = delimiters.test(header)
+      ? delimiters.lastIndex - 1
+      : header.length
+    if (header[index] === '"') {
+      // Skip quoted pairs and commas until the closing quote.
+      quotedDelimiters.lastIndex = index + 1
+      while (quotedDelimiters.test(header)) {
+        if (header[quotedDelimiters.lastIndex - 1] === '"') break
+        quotedDelimiters.lastIndex++
+      }
+      if (!quotedDelimiters.lastIndex) break
+      delimiters.lastIndex = quotedDelimiters.lastIndex
+      continue
+    }
     const part = header.slice(start, index).trim()
     start = index + 1
     // A challenge's first parameter follows its scheme. Later parameters stand alone.
-    const match =
-      /^(?:[!#$%&'*+.^_\x60|~\w-]+[ \t]+)?error[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/i.exec(
-        part,
-      )
+    const prefix =
+      /^(?:[!#$%&'*+.^_\x60|~\w-]+[ \t]+)?error[ \t]*=[ \t]*/i.exec(part)
+    if (!prefix) continue
+    const match = /^(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/.exec(
+      part.slice(prefix[0].length),
+    )
     if (match) {
       found = true
       const value = match[2] ?? match[1]!.replace(/\\(.)/g, '$1')
       if (value.toLowerCase() === expected) return true
     }
-    if (!delimiter) break
   }
   return found ? false : undefined
 }
@@ -571,7 +585,7 @@ export async function tokenFetch(
       (!changes && !resendable(body))
     )
       return final(response, { integrity, redirected: redirects > 0 })
-    await response.body?.cancel()
+    void response.body?.cancel().catch(() => undefined)
     // The message never names the URL: its userinfo, query, or fragment can hold a token.
     const next = (() => {
       try {
@@ -1119,7 +1133,7 @@ async function readBody(response: Response): Promise<unknown> {
  * once.
  */
 export function resendable(body: RequestInit['body']) {
-  return (
+  if (
     body === undefined ||
     body === null ||
     typeof body === 'string' ||
@@ -1129,6 +1143,16 @@ export function resendable(body: RequestInit['body']) {
     body instanceof FormData ||
     body instanceof URLSearchParams
   )
+    return true
+
+  // An iframe has its own ArrayBuffer constructor. The getter checks the buffer itself, unlike
+  // a string tag, which a stream can also supply.
+  try {
+    Reflect.get(ArrayBuffer.prototype, 'byteLength', body)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -1389,7 +1413,7 @@ export type TempoAccountResponse = {
   config: {
     /** The chain where the configuration applies. Absent where the account is not configurable. */
     chainId?: number | undefined
-    /** The owners in the API's order, each with its address and owner type, such as `privy`. */
+    /** The owners in the API's order, each with its address and owner type, such as `webAuthn`. */
     owners: readonly [Owner, ...Owner[]]
     /** The 32-byte salt, hex. */
     salt: `0x${string}`
@@ -1429,12 +1453,33 @@ export type TokenResponse = {
 }
 
 /**
+ * Pins the client and issuer through issuance, validation and revocation. Keep the
+ * instance's live chain getter, configured chain symbol and redaction hooks.
+ */
+export function grantConfig(instance: Accounts.Config): Accounts.Config {
+  return Object.defineProperties(
+    {},
+    {
+      ...Object.getOwnPropertyDescriptors(instance),
+      clientId: { enumerable: true, value: instance.clientId },
+      issuer: { enumerable: true, value: instance.issuer },
+      url: { enumerable: true, value: instance.url },
+    },
+  ) as Accounts.Config
+}
+
+/** Returns the public issuer origin, which can differ from the instance's transport URL. */
+export function issuer(auth: Pick<Accounts.Config, 'issuer' | 'url'>) {
+  return new URL(auth.issuer ?? auth.url).origin
+}
+
+/**
  * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
- * `exp` passed more than `expirySkew` ago, or whose `aud` names an app other than
+ * issuer, audience or expiry does not match the sign-in, or whose `aud` names an app other than
  * `options.clientId` throws `server_error` with status 200, since the response arrived.
  */
 export function user(tokens: Tokens, options: user.Options = {}): User {
-  const { clientId } = options
+  const { clientId, issuer } = options
   // The parser's error quotes the claims, which are part of the token, so the refusal quotes none
   // of them and has no `cause`.
   const claims = (() => {
@@ -1458,10 +1503,27 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
     if (
       typeof parsed !== 'object' ||
       parsed === null ||
-      typeof (parsed as { sub?: unknown }).sub !== 'string'
+      typeof (parsed as { sub?: unknown }).sub !== 'string' ||
+      (issuer !== undefined &&
+        (!('exp' in parsed) ||
+          typeof parsed.exp !== 'number' ||
+          !Number.isFinite(parsed.exp) ||
+          !('aud' in parsed) ||
+          !clientId))
     )
       throw refusal()
-    return parsed as {
+    if (issuer !== undefined) {
+      if (!('iss' in parsed) || typeof parsed.iss !== 'string') throw refusal()
+      if (parsed.iss !== issuer)
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'Invalid ID token: the issuer differs from the expected origin. Check the `issuer` and `url` settings.',
+          status: 200,
+        })
+    }
+
+    return parsed as Record<string, unknown> & {
       aud?: unknown
       email: string
       exp?: unknown
@@ -1470,12 +1532,12 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
   })()
 
   // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
-  // expired, names no user of this sign-in. A device clock that runs fast keeps a fresh token
-  // for `expirySkew`, as in `expired`.
+  // expired, names no user of this sign-in. Only a local read outside sign-in allows clock skew.
   if (
     claims.exp !== undefined &&
     (typeof claims.exp !== 'number' ||
-      claims.exp * 1_000 + expirySkew <= Date.now())
+      claims.exp * 1_000 + (issuer === undefined ? expirySkew : 0) <=
+        Date.now())
   )
     throw new RequestError({
       code: 'server_error',
@@ -1496,7 +1558,33 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
       status: 200,
     })
 
-  return { email: claims.email, id: claims.sub }
+  const organization = User_.organization(claims)
+  return {
+    email: claims.email,
+    id: claims.sub,
+    ...(organization ? { organization } : {}),
+  }
+}
+
+/**
+ * Returns `current` with the role in its organization that the ID token of a refresh's `tokens`
+ * names, which can have changed since the sign-in. Returns `current` for tokens without an ID
+ * token, or whose ID token names another user or organization, or does not parse.
+ */
+export function refreshed(current: User, tokens: Tokens): User {
+  if (!current.organization || !tokens.idToken) return current
+  const next = (() => {
+    try {
+      return user(tokens)
+    } catch {
+      return undefined
+    }
+  })()
+  if (next?.id !== current.id) return current
+  const organization = next.organization
+  if (organization?.id !== current.organization.id) return current
+  if (organization.role === current.organization.role) return current
+  return { ...current, organization }
 }
 
 export declare namespace user {
@@ -1506,6 +1594,8 @@ export declare namespace user {
      * Absent, `user` reads an ID token of any `aud`.
      */
     clientId?: string | undefined
+    /** Expected origin at sign-in. Requires an unexpired token for this issuer and app. */
+    issuer?: string | undefined
   }
 }
 
@@ -1617,13 +1707,13 @@ export declare namespace signedIn {
  */
 export function withoutAccessKey(
   body: Omit<Headless, 'type'>,
-  options: challengeSignature.Options & tokens.Options = {},
+  options: challengeSignature.Options & tokens.Options & user.Options = {},
 ): WithoutAccessKey {
   const tokens_ = headlessTokens(body.tokens, { sentAt: options.sentAt })
   return {
     ...tokens_,
     ...challengeSignature(body, options),
-    user: user(tokens_),
+    user: user(tokens_, options),
   }
 }
 
@@ -1665,7 +1755,7 @@ type Owner = {
   credential?: TempoAccount.TempoAccount.Key.Credential | undefined
   /** The address of the owner key. */
   owner: `0x${string}`
-  /** The owner type, such as `privy` or `webAuthn`. */
+  /** The owner type, such as `webAuthn`. */
   type: string
   /** The owner's signing weight. */
   weight: number

@@ -25,8 +25,9 @@ const key = 'tempo-id:dpop'
  * browser, `store` defaults to IndexedDB, the instance's default store, which keeps the
  * non-extractable private key as it is. Outside a browser without `store`, each call creates a new
  * DPoP key, which lasts as long as the process. `Accounts.create` throws for such a DPoP key beside
- * a store that keeps the session across runs, such as `Store.file` or the default file of a `cli:`
- * client ID, since the next run could not refresh the session. Pass that store to the plugin.
+ * a store that keeps the session across runs, such as `Store.file`, the default file of a `cli:`
+ * client ID, or the secure store of the `expo` preset, since the next run could not refresh the
+ * session. Pass that store to the plugin, such as `secureStore()` from `accounts/expo`.
  *
  * An entry that holds no DPoP key, such as one that a store serialized, is replaced by a new DPoP
  * key, and a session that the old one bound cannot refresh. Outside a browser, a store with
@@ -53,6 +54,9 @@ const key = 'tempo-id:dpop'
  *
  * @throws {TypeError} In a runtime without `crypto.subtle`, such as React Native, before any read or
  *   write of `store`. Create the instance without the plugin there, so Tempo ID issues Bearer tokens.
+ * @throws {TypeError} For a `private` `store` in a runtime without a global `CryptoKey`, such as under
+ *   a WebCrypto polyfill that defines none, before any read or write of `store`. The plugin restores
+ *   no stored DPoP key there.
  *
  * @example
  * ```ts
@@ -66,6 +70,13 @@ const key = 'tempo-id:dpop'
 export async function dpop(options: dpop.Options = {}) {
   Dpop.supported()
   const store = DefaultStore.get(options.store)
+  // A stored DPoP key passes only as an instance of `CryptoKey`. Without the global, a `private`
+  // store could write the key as `{}`, and each launch would bind a new key that no restored session
+  // refreshes. Another store, or none, keeps no DPoP key, so its DPoP key lasts as long as the process.
+  if (store?.private && typeof CryptoKey === 'undefined')
+    throw new TypeError(
+      'Invalid DPoP key: the runtime has no global `CryptoKey`, which identifies a stored DPoP key. Install a WebCrypto polyfill that defines it, or create the instance without `dpop`.',
+    )
   const locks = (globalThis.navigator as { locks?: LockManager } | undefined)
     ?.locks
 
@@ -126,7 +137,8 @@ export declare namespace dpop {
   type Options = {
     /**
      * Where the DPoP key stays across loads, under `tempo-id:dpop`. Pass the instance's `store` to
-     * keep the DPoP key beside the session, such as `Store.file()` for a CLI. Defaults to IndexedDB in
+     * keep the DPoP key beside the session, such as `Store.file()` for a CLI, or `secureStore()` from
+     * `accounts/expo` for an Expo app. Defaults to IndexedDB in
      * a browser. Outside a browser, absent or a store that is not `private`, such as
      * `Store.memory()`, the DPoP key lasts as long as the process, which `Accounts.create` refuses
      * beside a store that keeps the session across runs, such as the default file of a `cli:` client ID.

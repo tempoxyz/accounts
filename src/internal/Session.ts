@@ -4,7 +4,7 @@
  * order of its writes.
  * @module
  */
-import { Bytes, Hash } from 'ox'
+import { Address, Bytes, Hash } from 'ox'
 import {
   type Actor as XStateActor,
   assertEvent,
@@ -78,12 +78,20 @@ export type ChangeOptions = {
    */
   sent?: string | undefined
   /**
+   * Whether the change is a sign-in that stays in progress until it commits or fails, such as the
+   * polls of a device grant. Another context's sign-out that overtakes it runs the sign-out hooks
+   * also where the instance holds no session, so a plugin ends the sign-in. Defaults to `false`.
+   */
+  signIn?: boolean | undefined
+  /**
    * Whether the store holds the session that an update commits, such as tokens that a refresh read
    * from the store. The commit of an update then writes nothing, and posts no message. A change
    * without `update`, such as a sign-in, always writes. After a failed write, the commit writes too.
    * Defaults to `false`.
    */
   stored?: boolean | undefined
+  /** Native passkey sign-in sets no browser session. Defaults to web. */
+  transport?: 'native' | 'web' | undefined
   /**
    * Whether the change updates the current session's tokens, such as a refresh, which any other
    * change overtakes, so an update never writes an earlier user's tokens.
@@ -256,6 +264,11 @@ export type Change = {
   /** Returns whether a change that overtakes this one completed, without a side effect. */
   overtaken: () => boolean
   /**
+   * Ends the registration of a change with `signIn`, such as at an abort of the app's `signal`, so a
+   * later sign-out of another context runs no hooks for it. A commit and a failure end it too.
+   */
+  release: () => void
+  /**
    * Returns whether a refusal marked `signedIn` in this instance emptied the session since the change
    * started, without a side effect.
    */
@@ -408,8 +421,16 @@ export function create(options: create.Options): create.ReturnType {
       await hooks?.()
     })().catch(() => undefined)
   }
-  if (channel)
-    channel.onmessage = (event: MessageEvent<Message>) => receive(event.data)
+  // The instance keeps its listener alive through the connection. The browser keeps the channel
+  // alive while it has a listener, so the channel must not hold the connection back.
+  const connection = channel && { channel, receive }
+  if (connection) {
+    if (typeof WeakRef === 'function')
+      listen(connection.channel, { ref: new WeakRef(connection) })
+    else
+      connection.channel.onmessage = (event: MessageEvent<Message>) =>
+        receive(event.data)
+  }
   // Without a page's channel, other instances in the process on the same store hear each saved
   // change directly, so one instance's sign-out empties the others' sessions at once, as across tabs.
   // The store holds `receive` weakly, and the `post` that it returns holds `receive` while the
@@ -420,7 +441,7 @@ export function create(options: create.Options): create.ReturnType {
       : undefined
   /** Posts `message` to the instance's other tabs, and to the other instances on the store. */
   const broadcast = (message: Message) => {
-    channel?.postMessage(message)
+    connection?.channel.postMessage(message)
     post?.(message)
   }
   const actor = enabled
@@ -632,11 +653,18 @@ export function create(options: create.Options): create.ReturnType {
   // next `preload` reads again in its place.
   let unclaimed: Promise<Session.Any | undefined> | undefined
   // The run of the latest sign-out, which a call that joins it returns, and the next one follows.
-  // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise.
-  let latest: Promise<void> | undefined
+  // The machine's `signingOut` decides whether a sign-out runs. This holds only its promise, which
+  // resolves with the sign-in page of its logout.
+  let latest: Promise<string | undefined> | undefined
+  // The page that the latest sign-out's sign-in page returns to.
+  let latestReturnTo: string | undefined
   // The signed-out mark of an instance without a session, which runs no machine and holds no store.
   // An instance with a session holds the mark in the machine's `marked`.
   let markedLocal = false
+  // The sign-ins in progress, by the check of whether a sign-out overtook each. Another context's
+  // sign-out that overtakes one runs the hooks also where the instance holds no session, so a plugin
+  // ends its sign-in, such as the polls of a device grant.
+  const signIns = new Set<() => boolean>()
 
   /** Returns whether this instance holds the signed-out mark, in its machine or without one. */
   function holdsMark() {
@@ -663,15 +691,17 @@ export function create(options: create.Options): create.ReturnType {
   function startHydrate(
     actor: machines.session.Actor,
     writes: ReturnType<typeof queue>,
+    onRead?: () => void,
   ): Promise<Session.Any | undefined> {
     if (hydrating === 'read') return Promise.resolve(undefined)
+    if (hydrating) return hydrating
     // After a change, such as a sign-in, `hydrate` keeps the instance's newer session, so a read
     // that starts then sets nothing, and none runs.
-    if (!hydrating && actor.getSnapshot().context.version > 0) {
+    if (actor.getSnapshot().context.version > 0) {
       hydrating = 'read'
       return Promise.resolve(undefined)
     }
-    hydrating ??= (async () => {
+    hydrating = (async () => {
       // The stored chain selection loads beside the session, so the session selects the access
       // key of the instance's chain. After a failed read of the selection, the chain can still
       // change, so the session stays as the store holds it.
@@ -709,6 +739,7 @@ export function create(options: create.Options): create.ReturnType {
       hydrating = 'read'
       return stored?.session
     })()
+    onRead?.()
     return hydrating
   }
 
@@ -719,13 +750,13 @@ export function create(options: create.Options): create.ReturnType {
    * the stored session when the call awaited the read, which then holds the store's latest copy, or
    * `undefined` otherwise.
    */
-  async function hydrate(): Promise<
-    { stored: Session.Any | undefined } | undefined
-  > {
+  async function hydrate(
+    onRead?: () => void,
+  ): Promise<{ stored: Session.Any | undefined } | undefined> {
     if (!actor) return undefined
     if (!writes) return undefined
     if (hydrating === 'read') return undefined
-    const attempt = startHydrate(actor, writes)
+    const attempt = startHydrate(actor, writes, onRead)
     return await attempt.then(
       (stored) => ({ stored }),
       (error: unknown) => {
@@ -910,7 +941,7 @@ export function create(options: create.Options): create.ReturnType {
    */
   async function reload(
     options: {
-      hooks?: boolean | undefined
+      hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       rotations?: Promise<readonly Rotation[] | undefined> | undefined
     } = {},
   ) {
@@ -985,8 +1016,12 @@ export function create(options: create.Options): create.ReturnType {
     // A session whose access key expired is no sign-in, as `adopt` decides, so the lapsed session
     // that it replaces still counts as the same user's.
     const revived = hidden && !!session && !Session.expired(session)
+    const hooks =
+      typeof options.hooks === 'function'
+        ? !!session && options.hooks(session)
+        : options.hooks
     if (
-      options.hooks &&
+      hooks &&
       machines.signsIn({ current: revived ? undefined : current, session })
     )
       void runSignIn(session!).catch(() => undefined)
@@ -1088,6 +1123,10 @@ export function create(options: create.Options): create.ReturnType {
       })
     ) {
       const { session: shown } = machines.status(actor.getSnapshot())
+      let signingIn = false
+      for (const overtaken of signIns)
+        if (overtaken()) signIns.delete(overtaken)
+        else signingIn = true
       // A logout that ended the Tempo ID session leaves no mark, as a sign-out with `everywhere` does.
       // One without an answer can leave the Tempo ID session, so it marks the instance as a sign-out
       // without `everywhere` does.
@@ -1100,7 +1139,13 @@ export function create(options: create.Options): create.ReturnType {
       // A local store still holds the session that the logout revoked, so the write empties it, and
       // no later read of the store sets it again.
       if (read?.stored) actor.send({ type: 'save' })
-      return current || shown ? async () => onSignOut?.() : undefined
+      return machines.signOutHooks({
+        current: !!current,
+        shown: !!shown,
+        signingIn,
+      })
+        ? async () => onSignOut?.()
+        : undefined
     }
     if (options.logout || !read) return undefined
     const { stored } = read
@@ -2187,7 +2232,7 @@ export function create(options: create.Options): create.ReturnType {
     if (!actor) return undefined
     // A failed read rejects, so the status stays `pending`. A device's secure store fails while
     // the device is locked, and a returning user never shows as signed out.
-    await hydrate()
+    await hydrate(options.onRead)
     const session = context().session
     // Another context can save the user's newer session after `load` emptied an expired one here,
     // and that session can expire too. It then replaces the session that the next authorization renews.
@@ -2308,6 +2353,7 @@ export function create(options: create.Options): create.ReturnType {
           fail: (error) => Promise.reject(error),
           overtaken: () => false,
           refused: () => false,
+          release() {},
           prepare: () => Promise.resolve(undefined),
           async unsent() {},
           withdraw: () => Promise.resolve(),
@@ -2428,6 +2474,12 @@ export function create(options: create.Options): create.ReturnType {
               .catch(() => undefined)
           return new SupersededError()
         }
+        // A native sign-in can leave an issued token but never a browser session.
+        // Revoking a late token must not sign out another user in the browser.
+        if (options.transport === 'native') {
+          if (session) await signOut(session, { logout: false })
+          return new SupersededError()
+        }
         // A refresh that a sign-in overtook rotated the token of the session that the sign-in
         // replaced. The refresh revokes its own new token, and marks both tokens revoked under the
         // lock, so the sign-in's revocation of the rotated token, which counts as a reuse, never runs.
@@ -2528,11 +2580,16 @@ export function create(options: create.Options): create.ReturnType {
         }
         return new SupersededError()
       }
+      if (options.signIn) signIns.add(overtaken)
       return {
         async check() {
           if (overtaken()) throw await superseded()
         },
+        release() {
+          signIns.delete(overtaken)
+        },
         async commit(session, failure) {
+          signIns.delete(overtaken)
           if (overtaken()) {
             if (session) throw await superseded(session)
             // A refusal after an unanswered attempt leaves the rotation of the sent token unknown, so
@@ -2841,6 +2898,7 @@ export function create(options: create.Options): create.ReturnType {
           if (kept && unread) onMoved?.(kept)
         },
         fail: async (error, failure = {}) => {
+          signIns.delete(overtaken)
           if (overtaken()) throw await superseded(undefined, error, failure)
           // A refusal empties only the session that this change started from, not a newer sign-in's.
           if (
@@ -3201,6 +3259,17 @@ export function create(options: create.Options): create.ReturnType {
     refreshBlocked: () =>
       actor ? machines.refreshBlocked(actor.getSnapshot()) : false,
     reload,
+    async stored() {
+      if (!writes) return undefined
+      // A record that the library cannot decode holds no session, as hydration reads it. Only a
+      // failed read of the store rejects.
+      const value = await writes.storage.read(name).catch((error: unknown) => {
+        if (error instanceof StoreValue.InvalidValueError) return undefined
+        throw error
+      })
+      const decoded = await writes.storage.decode(value).catch(() => undefined)
+      return decoded?.session
+    },
     renewing: () => actor?.getSnapshot().context.renewing,
     rotations: (options = {}) =>
       options.latest ? rotations.latest() : rotations.read(),
@@ -3250,10 +3319,15 @@ export function create(options: create.Options): create.ReturnType {
       const everywhere = options.everywhere === true
       if (actor?.getSnapshot().can({ everywhere, type: 'signOut.join' })) {
         actor.send({ everywhere, type: 'signOut.join' })
-        // A sign-out runs, so `latest` holds its run, as `signOut.start` and `signOut.finish` show.
-        return latest!
+        // A call during `signOut.start`, such as from a listener, finds no run yet, so it gets no page.
+        if (!latest) return Promise.resolve(undefined)
+        // The sign-in page returns to the run's own `returnTo`, so a call with another one gets no page.
+        if (options.returnTo === latestReturnTo) return latest
+        return latest.then(() => undefined)
       }
       const previous = latest
+      latest = undefined
+      latestReturnTo = undefined
       // The mark applies at once, so no `reauthorize` signs the user in while the sign-out runs.
       if (actor) actor.send({ everywhere, type: 'signOut.start' })
       else markedLocal = !everywhere
@@ -3264,13 +3338,18 @@ export function create(options: create.Options): create.ReturnType {
       // `Bytes.random` needs.
       const logout = everywhere ? Bytes.toHex(Bytes.random(16)) : undefined
       const marked = logout ? markLogout(logout) : mark(true)
-      const run: Promise<void> = (async () => {
+      const run: Promise<string | undefined> = (async () => {
         await previous?.catch(() => undefined)
+        // The run resolves with the sign-in page, so a call that joins it, such as a second click
+        // of a sign-out button, leaves for the same page.
+        let signInUrl: string | undefined
         await Promise.all([
           end({
             everywhere,
             logout,
-            onSignInUrl: options.onSignInUrl,
+            onSignInUrl: (url) => {
+              signInUrl = url
+            },
             returnTo: options.returnTo,
             revoked: options.revoked,
           }),
@@ -3291,12 +3370,14 @@ export function create(options: create.Options): create.ReturnType {
         // so its mark stays until the next sign-in, since no context knows whether the logout ended
         // the Tempo ID session.
         if (logout && !holdsMark()) await unmark(logout)
+        return signInUrl
       })().finally(() => {
         // Each run follows the one before it, so the runs finish in the order that they started.
         actor?.send({ everywhere, type: 'signOut.finish' })
         if (latest === run) latest = undefined
       })
       latest = run
+      latestReturnTo = options.returnTo
       return run
     },
     status: { get: getStatus, subscribe: subscribeStatus },
@@ -4027,6 +4108,8 @@ export declare namespace create {
        */
       expired?: 'empty' | 'keep' | 'show' | undefined
       locked?: boolean | undefined
+      /** Runs only when this load starts the initial store read. */
+      onRead?: (() => void) | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * Runs `fn` while no other run of the same session's `exclusive` does, also in another tab of a
@@ -4060,14 +4143,25 @@ export declare namespace create {
      */
     refreshBlocked: () => boolean
     /**
+     * Reads the session that the store holds, without setting it. Unlike `reload`, it returns a copy
+     * of the instance's tokens too, such as one that another instance on the store saved with the
+     * Tempo Account that its read returned. Resolves `undefined` without a stored session, and for
+     * a record that the library cannot decode. Rejects only when the store's read fails.
+     */
+    stored: () => Promise<Session.Any | undefined>
+    /**
      * Reads the stored session again, and returns the session. Sets the stored session when it is
      * the same user's with other tokens, such as after another tab's refresh. With `hooks`, an
      * adoption in place of no session, or another user's, runs the plugins' `afterSignIn` hooks,
      * for a caller that commits no session after it. Defaults to `false`.
      */
     reload: (options?: {
-      /** Whether an adoption runs the plugins' `afterSignIn` hooks. Defaults to `false`. */
-      hooks?: boolean | undefined
+      /**
+       * Whether an adoption runs the plugins' `afterSignIn` hooks, or a function that decides it from the
+       * adopted session, for a caller that commits a session after some adoptions only. Defaults
+       * to `false`.
+       */
+      hooks?: boolean | ((session: Session.Any) => boolean) | undefined
       /**
        * The store's refresh token rotations, as `rotations` reads them beside the reload. If they
        * show the adopted session as the successor of the dropped refresh token, the adoption
@@ -4108,12 +4202,14 @@ export declare namespace create {
      * sign-out, the call reads the store, and sets a stored session of another context.
      */
     signedOut: () => Promise<boolean>
-    /** Empties the session, and revokes its refresh token. */
+    /**
+     * Empties the session, and revokes its refresh token. Resolves with the sign-in page that the
+     * logout started for `returnTo`, also for a call that joins a sign-out in progress, or
+     * `undefined` without one.
+     */
     signOut: (options?: {
       /** Whether the user's Tempo ID session ends too, for every app. Defaults to `false`. */
       everywhere?: boolean | undefined
-      /** Receives the sign-in page that the logout started, with `returnTo`. */
-      onSignInUrl?: ((url: string) => void) | undefined
       /** The page that the next sign-in returns to, whose session handoff the logout starts. */
       returnTo?: string | undefined
       /**
@@ -4121,7 +4217,7 @@ export declare namespace create {
        * no revocation of it. Absent, the sign-out revokes the session's refresh token.
        */
       revoked?: string | undefined
-    }) => Promise<void>
+    }) => Promise<string | undefined>
     /** The status of the session, with the session to show. */
     status: Status
     /** Calls `listener` with each new session and the one before it. Returns the unsubscribe. */
@@ -4372,6 +4468,33 @@ async function fromSaved(
     ...(accessKeys ? { accessKeys } : {}),
     ...(deserialized ? { account: deserialized } : {}),
   } as Session.Any)
+}
+
+/**
+ * Listens outside the instance's scope, so the callback holds only a weak reference to it.
+ * A message can arrive after collection but before the finalizer runs.
+ */
+function listen(channel: BroadcastChannel, options: listen.Options) {
+  const { ref } = options
+  const registry =
+    typeof FinalizationRegistry === 'function'
+      ? new FinalizationRegistry<BroadcastChannel>((channel) => channel.close())
+      : undefined
+  // The caller just made the weak reference, so its target lives through this job.
+  registry?.register(ref.deref()!, channel, channel)
+  channel.onmessage = (event: MessageEvent<Message>) => {
+    const connection = ref.deref()
+    if (connection) return connection.receive(event.data)
+    registry?.unregister(channel)
+    channel.close()
+  }
+}
+
+declare namespace listen {
+  type Options = {
+    /** The connection that the instance keeps alive while it can receive messages. */
+    ref: WeakRef<{ receive: (data: unknown) => void }>
+  }
 }
 
 /**
@@ -6317,6 +6440,79 @@ export namespace machines {
   }
 
   /**
+   * Returns whether `latest`, the stored session that an authorization reads before its commit,
+   * supersedes the authorization's `session`. A sign-in of another user does. So does a sign-in
+   * that names its organization, which completed during a renewal of `renewed` that kept the
+   * expired session's organization, so the switch stays. A refresh of the held session, or a call
+   * that renews no session, never counts as such a switch.
+   */
+  export function supersedes(
+    options: machines.supersedes.Options,
+  ): machines.supersedes.ReturnType {
+    const { held, implicit, latest, renewed, session } = options
+    if (!latest || latest === held) return false
+    if (Session.subject(latest) !== Session.subject(session)) return true
+    if (!renewed || !implicit) return false
+    if (latest.accessToken === renewed.accessToken) return false
+    return latest.user?.organization?.id !== session.user?.organization?.id
+  }
+
+  export declare namespace supersedes {
+    type Options = {
+      /** The session that the instance held when the authorization started. */
+      held: Session.Any | undefined
+      /** Whether the authorization names no `organization`, so a renewal keeps the organization. */
+      implicit: boolean
+      /** The stored session, read again before the commit. */
+      latest: Session.Any | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+      /** The authorization's session. */
+      session: Session.Any
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns the organization that an authorization names. A call's `organization` comes first, and
+   * `null` names none. Without it, a renewal of the expired session `renewed` keeps that session's
+   * organization, unless the call names another account. Any other call names none.
+   */
+  export function organization(
+    options: machines.organization.Options,
+  ): machines.organization.ReturnType {
+    const { account, organization, renewed } = options
+    if (organization !== undefined) return organization ?? undefined
+    if (!renewed) return undefined
+    // Only a renewal of the expired session's account keeps its organization, whatever the
+    // instance's `accessKey`, which decides only whether the renewal derives an access key.
+    const kept =
+      account === undefined ||
+      [
+        renewed.accessKey?.account,
+        renewed.account?.address,
+        renewed.address,
+      ].some(
+        (address) => address !== undefined && Address.isEqual(account, address),
+      )
+    return kept ? renewed.user?.organization?.id : undefined
+  }
+
+  export declare namespace organization {
+    type Options = {
+      /** The account that the call names. Absent for any account. */
+      account: `0x${string}` | undefined
+      /** The call's `organization`. `null` names none, and absent defers to the renewal. */
+      organization: string | null | undefined
+      /** The expired session that the authorization renews. Absent for no renewal. */
+      renewed: Session.Any | undefined
+    }
+
+    type ReturnType = string | undefined
+  }
+
+  /**
    * Returns the session of another context that a sign-in's save replaces in the store, such as a
    * second run of a CLI's login, which the sign-in then revokes. Returns `undefined` for no stored
    * session, for the session that the instance holds, and for an earlier copy of it, which
@@ -7112,6 +7308,31 @@ export namespace machines {
       current: Session.Any | undefined
       /** The instance's session after the adoption. */
       session: Session.Any | undefined
+    }
+
+    type ReturnType = boolean
+  }
+
+  /**
+   * Returns whether another context's sign-out runs the sign-out hooks of the instance: the instance
+   * held a session, showed one, or has a sign-in in progress that the sign-out did not overtake
+   * before, such as the polls of a device grant, which the hooks end.
+   */
+  export function signOutHooks(
+    options: machines.signOutHooks.Options,
+  ): machines.signOutHooks.ReturnType {
+    const { current, shown, signingIn } = options
+    return current || shown || signingIn
+  }
+
+  export declare namespace signOutHooks {
+    type Options = {
+      /** Whether the instance held a session before the sign-out. */
+      current: boolean
+      /** Whether the status of the instance showed a session before the sign-out. */
+      shown: boolean
+      /** Whether a sign-in with `signIn` is in progress, which no earlier sign-out overtook. */
+      signingIn: boolean
     }
 
     type ReturnType = boolean

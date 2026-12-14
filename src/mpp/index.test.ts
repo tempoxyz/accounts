@@ -36,6 +36,7 @@ import * as Guest from '../actions/guest.js'
 import * as AccessKey from '../internal/AccessKey.js'
 import * as DefaultAccounts from '../internal/DefaultAccounts.js'
 import * as Dpop from '../internal/Dpop.js'
+import * as Payer from '../internal/mpp/Payer.js'
 import * as Plugin from '../Plugin.js'
 import { backend } from '../plugins/backend.js'
 import { device } from '../plugins/device.js'
@@ -339,6 +340,8 @@ describe('mpp', () => {
     { headers: 'inherited', payer: 'stored' },
     { headers: 'non-enumerable', payer: 'fixed' },
     { headers: 'non-enumerable', payer: 'stored' },
+    { headers: 'proxied', payer: 'fixed' },
+    { headers: 'proxied', payer: 'stored' },
   ] as const)(
     'sends no charge credential for a charge opt-out in $headers headers of a payer of a $payer session',
     async ({ headers, payer }) => {
@@ -354,10 +357,18 @@ describe('mpp', () => {
           ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
           : accounts.fetch
       const optOut = { 'Accept-Payment': 'tempo/charge;q=0' }
+      // A proxy can answer a read of `headers` that its own keys do not list.
       const init: RequestInit =
         headers === 'inherited'
           ? Object.create({ headers: optOut })
-          : Object.defineProperty({}, 'headers', { value: optOut })
+          : headers === 'non-enumerable'
+            ? Object.defineProperty({}, 'headers', { value: optOut })
+            : new Proxy(
+                {},
+                {
+                  get: (_, key) => (key === 'headers' ? optOut : undefined),
+                },
+              )
 
       const error = await fetch('http://mpp.test/proof', init).catch(
         (error: Error) => error.message,
@@ -374,6 +385,537 @@ describe('mpp', () => {
       `)
     },
   )
+
+  test.each(['fixed', 'stored'] as const)(
+    'sends the inherited members of `init` of a payer of a %s session',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      // A runtime's `fetch` reads its own options of `init`, such as undici's `dispatcher`.
+      const dispatchers: unknown[] = []
+      const accounts = instance({
+        fetch: ((input, init) => {
+          dispatchers.push(
+            (init as { dispatcher?: unknown } | undefined)?.dispatcher,
+          )
+          return endpoint.fetch(input, init)
+        }) as typeof globalThis.fetch,
+        store,
+      })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      const init: RequestInit = Object.create({
+        body: 'hello',
+        dispatcher: 'dispatcher',
+        method: 'POST',
+      })
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect({
+        dispatchers,
+        requests: await Promise.all(
+          endpoint.requests.map(async (request) => ({
+            body: await request.text(),
+            method: request.method,
+          })),
+        ),
+      }).toMatchInlineSnapshot(`
+        {
+          "dispatchers": [
+            "dispatcher",
+            "dispatcher",
+            "dispatcher",
+            "dispatcher",
+          ],
+          "requests": [
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+            {
+              "body": "hello",
+              "method": "POST",
+            },
+          ],
+        }
+      `)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
+    'reads each member of `init` once for a payer of a %s session',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      const methods = ['POST', 'PUT']
+      const init: RequestInit = {
+        body: 'hello',
+        get method() {
+          return methods.shift() ?? 'PATCH'
+        },
+      }
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect(endpoint.requests.map((request) => request.method))
+        .toMatchInlineSnapshot(`
+        [
+          "POST",
+          "POST",
+          "POST",
+          "POST",
+        ]
+      `)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
+    'reads the body of `init` once for a payer of a %s session, also to decide whether it can send again',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      let reads = 0
+      const init: RequestInit = {
+        get body() {
+          reads++
+          return 'hello'
+        },
+        method: 'POST',
+      }
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect(reads).toMatchInlineSnapshot(`1`)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
+    'keeps an own member of `init` that is `undefined` for a payer of a %s session, so no member of `Object.prototype` replaces it',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      // The dispatchers of the requests that reach the endpoint.
+      const dispatchers: unknown[] = []
+      const accounts = instance({
+        fetch: (input, init) => {
+          dispatchers.push(
+            Object.getOwnPropertyDescriptor(init ?? {}, 'dispatcher')?.value,
+          )
+          return endpoint.fetch(input, init)
+        },
+        store,
+      })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      // A dispatcher that a dependency adds to `Object.prototype`.
+      Object.defineProperty(Object.prototype, 'dispatcher', {
+        configurable: true,
+        get: () => 'ambient',
+      })
+      try {
+        await fetch('http://mpp.test/proof', {
+          dispatcher: undefined,
+          method: 'PUT',
+        } as RequestInit)
+      } finally {
+        delete (Object.prototype as { dispatcher?: unknown }).dispatcher
+      }
+
+      expect(dispatchers).toMatchInlineSnapshot(`
+        [
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ]
+      `)
+    },
+  )
+
+  test.each(['fixed', 'stored'] as const)(
+    'reads a member of `init` that answers `undefined` once for a payer of a %s session',
+    async (payer) => {
+      const store = Store.memory()
+      await store.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const endpoint = server()
+      const accounts = instance({ fetch: endpoint.fetch, store })
+      const fetch =
+        payer === 'fixed'
+          ? accounts.mpp({ session: session({ expiry: 3600 }) }).fetch
+          : accounts.fetch
+      let reads = 0
+      // The own getter shadows the `method` of the prototype.
+      const init: RequestInit = Object.defineProperty(
+        Object.create({ method: 'PUT' }),
+        'method',
+        { enumerable: true, get: () => (reads++ === 0 ? undefined : 'DELETE') },
+      )
+
+      await fetch('http://mpp.test/proof', init)
+
+      expect(endpoint.requests.map((request) => request.method))
+        .toMatchInlineSnapshot(`
+          [
+            "GET",
+            "GET",
+            "GET",
+            "GET",
+          ]
+        `)
+    },
+  )
+
+  test('sends a request of an `init` with a getter that throws', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    // A `Request` subclass of a framework can add a getter that throws outside its request.
+    class Init {
+      body = 'hello'
+      method = 'POST'
+      get page(): never {
+        throw new Error('page is read outside of a route')
+      }
+    }
+
+    await fetch('http://mpp.test/proof', new Init() as RequestInit)
+
+    expect(
+      await Promise.all(
+        endpoint.requests.map(async (request) => [
+          request.method,
+          await request.text(),
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+      ]
+    `)
+  })
+
+  test('copies an own getter of `init` for an option of the runtime', async () => {
+    const endpoint = server()
+    const dispatchers: unknown[] = []
+    const fetch = instance({
+      fetch: ((input, init) => {
+        dispatchers.push(
+          (init as { dispatcher?: unknown } | undefined)?.dispatcher,
+        )
+        return endpoint.fetch(input, init)
+      }) as typeof globalThis.fetch,
+    }).mpp({ session: session({ expiry: 3600 }) }).fetch
+    const init = {
+      get dispatcher() {
+        return 'dispatcher'
+      },
+    }
+
+    await fetch('http://mpp.test/proof', init as RequestInit)
+
+    expect(dispatchers).toMatchInlineSnapshot(`
+      [
+        "dispatcher",
+        "dispatcher",
+        "dispatcher",
+        "dispatcher",
+      ]
+    `)
+  })
+
+  test('copies an inherited member of `init` as its proxy answers it', async () => {
+    const endpoint = server()
+    const dispatchers: unknown[] = []
+    const fetch = instance({
+      fetch: ((input, init) => {
+        dispatchers.push(
+          (init as { dispatcher?: unknown } | undefined)?.dispatcher,
+        )
+        return endpoint.fetch(input, init)
+      }) as typeof globalThis.fetch,
+    }).mpp({ session: session({ expiry: 3600 }) }).fetch
+    const init = new Proxy<RequestInit>(
+      Object.create({ dispatcher: 'dispatcher' }),
+      {
+        get(target, key, receiver) {
+          return key === 'dispatcher'
+            ? 'proxied'
+            : Reflect.get(target, key, receiver)
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(dispatchers).toMatchInlineSnapshot(`
+      [
+        "proxied",
+        "proxied",
+        "proxied",
+        "proxied",
+      ]
+    `)
+  })
+
+  test('sends a request of an `init` whose proxy throws on an inherited member', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = new Proxy<RequestInit>(
+      Object.assign(Object.create({ metadata: 'metadata' }), {
+        body: 'hello',
+        method: 'POST',
+      }),
+      {
+        get(target, key, receiver) {
+          if (key === 'metadata')
+            throw new Error('metadata is read outside of a route')
+          return Reflect.get(target, key, receiver)
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(
+      await Promise.all(
+        endpoint.requests.map(async (request) => [
+          request.method,
+          await request.text(),
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+      ]
+    `)
+  })
+
+  test('rejects a request of an `init` whose `dispatcher` throws', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = Object.create({
+      get dispatcher(): never {
+        throw new Error('dispatcher is refused')
+      },
+    }) as RequestInit
+
+    await expect(
+      fetch('http://mpp.test/proof', init),
+    ).rejects.toThrowErrorMatchingInlineSnapshot(
+      `[Error: dispatcher is refused]`,
+    )
+    expect(endpoint.requests.length).toMatchInlineSnapshot(`0`)
+  })
+
+  test('reads the members of `init` in the order of `Request`', async () => {
+    const endpoint = server()
+    const reads: string[] = []
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = new Proxy<RequestInit>(
+      {},
+      {
+        get(target, key, receiver) {
+          if (typeof key === 'string') reads.push(key)
+          return Reflect.get(target, key, receiver)
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect([...new Set(reads)].slice(0, 16)).toMatchInlineSnapshot(`
+      [
+        "body",
+        "cache",
+        "credentials",
+        "dispatcher",
+        "duplex",
+        "headers",
+        "integrity",
+        "keepalive",
+        "method",
+        "mode",
+        "priority",
+        "redirect",
+        "referrer",
+        "referrerPolicy",
+        "signal",
+        "window",
+      ]
+    `)
+  })
+
+  test('sends a request of an `init` that refuses to give its prototype', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init = new Proxy<RequestInit>(
+      { body: 'hello', method: 'POST' },
+      {
+        getPrototypeOf() {
+          throw new Error('prototype is refused')
+        },
+      },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(
+      await Promise.all(
+        endpoint.requests.map(async (request) => [
+          request.method,
+          await request.text(),
+        ]),
+      ),
+    ).toMatchInlineSnapshot(`
+      [
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+        [
+          "POST",
+          "hello",
+        ],
+      ]
+    `)
+  })
+
+  test('copies an own `__proto__` of `init` as a member', async () => {
+    const endpoint = server()
+    const members: unknown[] = []
+    const fetch = instance({
+      fetch: ((input, init) => {
+        members.push(
+          init && Object.getOwnPropertyDescriptor(init, '__proto__')?.value,
+        )
+        return endpoint.fetch(input, init)
+      }) as typeof globalThis.fetch,
+    }).mpp({ session: session({ expiry: 3600 }) }).fetch
+    const init: RequestInit = JSON.parse('{ "__proto__": "proto" }')
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(members).toMatchInlineSnapshot(`
+      [
+        "proto",
+        "proto",
+        "proto",
+        "proto",
+      ]
+    `)
+  })
+
+  test('sends a request of an `init` whose prototype is itself', async () => {
+    const endpoint = server()
+    const fetch = instance({ fetch: endpoint.fetch }).mpp({
+      session: session({ expiry: 3600 }),
+    }).fetch
+    const init: RequestInit = new Proxy(
+      { method: 'POST' },
+      { getPrototypeOf: () => init },
+    )
+
+    await fetch('http://mpp.test/proof', init)
+
+    expect(endpoint.requests.map((request) => request.method))
+      .toMatchInlineSnapshot(`
+      [
+        "POST",
+        "POST",
+        "POST",
+        "POST",
+      ]
+    `)
+  })
 
   test('preserves the receiver of inherited SSE signal getters', async () => {
     class Options {
@@ -459,7 +1001,7 @@ describe('mpp', () => {
     )
   })
 
-  test("reads the registration mark of a fixed session's access key from the store of `backend({ store })` without the `viem` plugin", async () => {
+  test("reads only the fixed session's active registration mark from the store of `backend({ store })` without the `viem` plugin", async () => {
     const memory = Store.memory()
     const reads: string[] = []
     const store = Store.from({
@@ -476,16 +1018,17 @@ describe('mpp', () => {
       url: 'http://127.0.0.1:9',
     })
 
-    // Nothing listens at the URL, so a request that the payer sends rejects with a network error.
-    await accounts
-      .mpp({ session: session({ expiry: 3600 }) })
-      .fetch('http://127.0.0.1:9/fortune')
-      .catch(() => undefined)
+    const owner = Secp256k1.randomPrivateKey()
+    const fixed = Session.from({
+      ...session({ expiry: 3600, owner }),
+      accessKeys: [session({ chainId: 4217, expiry: 3600, owner }).accessKey!],
+    })
 
-    expect(reads.map((key) => key.split(':').slice(0, 2).join(':')))
-      .toMatchInlineSnapshot(`
+    await accounts.mpp({ session: fixed }).fetch('data:text/plain,fortune')
+
+    expect(reads.map((key) => key.split(',')[0])).toMatchInlineSnapshot(`
       [
-        "tempo-id:registered",
+        "tempo-id:registered:[42431",
       ]
     `)
   })
@@ -558,6 +1101,82 @@ describe('mpp', () => {
     )
 
     expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
+  })
+
+  test.each(['default', 'explicit'] as const)(
+    'adopts a session saved before a %s payer joins an earlier hydration',
+    async (plugin) => {
+      const memory = Store.memory()
+      const started = Promise.withResolvers<void>()
+      const gate = Promise.withResolvers<void>()
+      const store = Store.from({
+        getItem: async (key) => {
+          const snapshot = await memory.getItem(key)
+          if (key === name) {
+            started.resolve()
+            await gate.promise
+          }
+          return snapshot
+        },
+        removeItem: (key) => memory.removeItem(key),
+        setItem: (key, value, options) => memory.setItem(key, value, options),
+      })
+      const accounts =
+        plugin === 'explicit'
+          ? instance({ store })
+          : DefaultAccounts.create({
+              chain: 42431,
+              clientId: 'https://app.example.com',
+              store,
+              url: 'http://127.0.0.1:9',
+            })
+
+      const first = accounts
+        .fetch('data:text/plain,first')
+        .catch((error: Error) => error.name)
+      await started.promise
+      await memory.setItem(name, {
+        state: { session: session({ expiry: 3600 }) },
+        version: 0,
+      })
+      const second = accounts.fetch('data:text/plain,second')
+      gate.resolve()
+
+      expect(await first).toMatchInlineSnapshot(`"Accounts.SignedOutError"`)
+      expect(await (await second).text()).toMatchInlineSnapshot(`"second"`)
+    },
+  )
+
+  test('reads the session only at load and under the lock when the first payment finds an expired access key', async () => {
+    const memory = Store.memory()
+    const reads: string[] = []
+    const store = Store.from({
+      getItem: (key) => {
+        if (key === name) reads.push(key)
+        return memory.getItem(key)
+      },
+      removeItem: (key) => memory.removeItem(key),
+      setItem: (key, value, options) => memory.setItem(key, value, options),
+    })
+    await store.setItem(name, {
+      state: { session: session({ expiry: -60 }) },
+      version: 0,
+    })
+    const accounts = DefaultAccounts.create({
+      chain: 42431,
+      clientId: 'https://app.example.com',
+      store,
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts
+      .fetch('http://127.0.0.1:9/content')
+      .catch((error: unknown) => error)
+
+    expect(error).toMatchInlineSnapshot(
+      `[Accounts.SignedOutError: The client's account is signed out. Sign in before sending.]`,
+    )
+    expect(reads.length).toMatchInlineSnapshot(`2`)
   })
 
   test('reads the stored session once before the first request of a session manager of a new instance', async () => {
@@ -969,6 +1588,24 @@ describe('mpp', () => {
     expect(error).toMatchInlineSnapshot(`[TypeError: fetch failed]`)
   })
 
+  test('requires the original active Tempo Account and chain when a payment retries', () => {
+    const owner = Secp256k1.randomPrivateKey()
+    const started = session({ expiry: 3600, owner })
+    const parked = [started.accessKey!]
+    const switched = Session.from({
+      ...session({ chainId: 4217, expiry: 3600 }),
+      accessKeys: parked,
+    })
+    const otherChain = session({ chainId: 4217, expiry: 3600, owner })
+    const otherAccount = session({ expiry: 3600 })
+    const renewed = session({ expiry: 3600, owner })
+
+    expect(Payer.active(switched, started)).toBe(false)
+    expect(Payer.active(otherChain, started)).toBe(false)
+    expect(Payer.active(otherAccount, started)).toBe(false)
+    expect(Payer.active(renewed, started)).toBe(true)
+  })
+
   test('keeps a session manager paying with its access key once a chain switch moves the access key to `accessKeys`', async () => {
     const store = Store.memory()
     const accounts = instance({ store })
@@ -1141,6 +1778,49 @@ describe('mpp', () => {
           false,
         ],
         "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test('pays a charge with the session that another instance on the store signs in after a payment found no session', async () => {
+    // Processes share the store, as they share `Store.redis`, without messages between them.
+    const store = Store.memory()
+    const endpoint = server()
+    const accounts = instance({
+      fetch: endpoint.fetch,
+      store: Store.from({
+        getItem: (key) => store.getItem(key),
+        removeItem: (key) => store.removeItem(key),
+        setItem: (key, value, options) => store.setItem(key, value, options),
+      }),
+    })
+    // The first payment loads the store, which holds no session yet.
+    const refused = await accounts
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    // Another process signs in, which writes its session to the store.
+    await store.setItem(name, {
+      state: { session: session({ expiry: 3600 }) },
+      version: 0,
+    })
+    // The endpoint reaches no chain, so it refuses each credential. A credential shows the payment.
+    const error = await accounts
+      .fetch('http://mpp.test/proof')
+      .catch((error: unknown) => error)
+
+    expect({
+      credentials: endpoint.credentials.slice(0, 2),
+      error: error instanceof Accounts.SignedOutError,
+      refused,
+    }).toMatchInlineSnapshot(`
+      {
+        "credentials": [
+          false,
+          true,
+        ],
+        "error": false,
+        "refused": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
       }
     `)
   })
@@ -3297,6 +3977,457 @@ describe('mpp', () => {
           200,
           200,
         ],
+      }
+    `)
+  })
+
+  test('signs once per request after the API supplies a DPoP nonce', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    let reads = 0
+    const accounts = instance({
+      dpop: {
+        ...dpop,
+        get privateKey() {
+          reads++
+          return dpop.privateKey
+        },
+      },
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+    const payer = accounts.mpp()
+    await payer.fetch('https://api.example.com/notes')
+
+    const before = reads
+    const response = await payer.fetch('https://api.example.com/notes')
+
+    expect({
+      privateKeyReads: reads - before,
+      requests: api.requests.length,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "privateKeyReads": 1,
+        "requests": 3,
+        "status": 200,
+      }
+    `)
+  })
+
+  test('refreshes the access token and sends the current nonce from `fetch` to an origin of `identity.scope` that refuses the DPoP nonce and the access token in either order, as `session.fetch` does', async () => {
+    const dpop = await Dpop.create()
+    // Runs a request against Tempo ID's token endpoint and an API that refuses the first access
+    // token and each proof without the nonce `nonce-1`, with the check of the nonce first or not.
+    async function run(nonceFirst: boolean) {
+      const requests: string[] = []
+      let origin = ''
+      // The token of each version binds the instance's DPoP key, and names Tempo ID's origin.
+      const token = (version: number) =>
+        [
+          { alg: 'RS256', typ: 'at+jwt' },
+          {
+            aud: [origin],
+            cnf: { jkt: Dpop.thumbprint(dpop) },
+            exp: Math.floor(Date.now() / 1000) + 3600,
+            iss: origin,
+            sub: 'user_1',
+            version,
+          },
+        ]
+          .map((part) =>
+            Base64.fromString(JSON.stringify(part), { pad: false, url: true }),
+          )
+          .concat('signature')
+          .join('.')
+      const server = Http.createServer((request, response) => {
+        const { pathname } = new URL(request.url ?? '/', 'http://localhost')
+        if (pathname === '/oauth2/token') {
+          requests.push('POST /oauth2/token')
+          response.setHeader('content-type', 'application/json')
+          return response.end(
+            JSON.stringify({
+              access_token: token(2),
+              expires_in: 3600,
+              refresh_token: 'refresh-token-2',
+              token_type: 'DPoP',
+            }),
+          )
+        }
+        const read = (value: string | undefined) =>
+          JSON.parse(Base64.toString(value?.split('.')[1] ?? '')) as {
+            nonce?: string | undefined
+            version?: number | undefined
+          }
+        const { nonce } = read(request.headers.dpop as string | undefined)
+        const { version } = read(request.headers.authorization?.split(' ')[1])
+        requests.push(
+          `${request.method} ${pathname} token ${version} nonce ${nonce}`,
+        )
+        const refuse = (error: string) => {
+          response.writeHead(401, {
+            'dpop-nonce': 'nonce-1',
+            'www-authenticate': `DPoP error="${error}"`,
+          })
+          response.end()
+          return true
+        }
+        const checks = [
+          () => nonce !== 'nonce-1' && refuse('use_dpop_nonce'),
+          () => version === 1 && refuse('invalid_token'),
+        ]
+        if (!nonceFirst) checks.reverse()
+        if (checks.some((check) => check())) return
+        response.end('notes')
+      })
+      await new Promise<void>((resolve) =>
+        server.listen(0, '127.0.0.1', resolve),
+      )
+      origin = `http://127.0.0.1:${(server.address() as Net.AddressInfo).port}`
+      onTestFinished(
+        () => new Promise<void>((resolve) => server.close(() => resolve())),
+      )
+      const store = Store.memory()
+      await store.setItem(
+        `tempo-id:session:["${origin}","https://app.example.com",1337]`,
+        {
+          state: {
+            session: {
+              ...session({ chainId: 1337, expiry: 3600 }),
+              accessToken: token(1),
+              refreshToken: 'refresh-token-1',
+            },
+          },
+          version: 0,
+        },
+      )
+      const accounts = Accounts.create({
+        chain: 1337,
+        clientId: 'https://app.example.com',
+        dpop,
+        plugins: [
+          viem({ transport: http('http://127.0.0.1:9') }),
+          mpp({ identity: { scope: [origin] } }),
+        ],
+        store,
+        url: origin,
+      })
+      const response = await accounts.mpp().fetch(`${origin}/notes`)
+      return { requests, status: response.status }
+    }
+
+    const [nonceFirst, tokenFirst] = await Promise.all([run(true), run(false)])
+
+    expect({ nonceFirst, tokenFirst }).toMatchInlineSnapshot(`
+      {
+        "nonceFirst": {
+          "requests": [
+            "GET /notes token 1 nonce undefined",
+            "GET /notes token 1 nonce nonce-1",
+            "POST /oauth2/token",
+            "GET /notes token 2 nonce nonce-1",
+          ],
+          "status": 200,
+        },
+        "tokenFirst": {
+          "requests": [
+            "GET /notes token 1 nonce undefined",
+            "POST /oauth2/token",
+            "GET /notes token 2 nonce undefined",
+            "GET /notes token 2 nonce nonce-1",
+          ],
+          "status": 200,
+        },
+      }
+    `)
+  })
+
+  test('throws Accounts.SignedOutError from `fetch` at a `use_dpop_nonce` refusal of an origin of `identity.scope` once the session signed out during the request, and sends no access token again', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const accounts: ReturnType<typeof instance> = instance({
+      dpop,
+      fetch: async (input, init) => {
+        if (api.requests.length === 0) await accounts.signOut()
+        return api.fetch(input, init)
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes')
+      .catch((error: unknown) => error)
+
+    expect({ error, requests: api.requests.length }).toMatchInlineSnapshot(`
+      {
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+        "requests": 1,
+      }
+    `)
+  })
+
+  test('keeps the header edits of the `fetch` transport on the request it sends again at a `use_dpop_nonce` refusal of an origin of `identity.scope`', async () => {
+    const { dpop, store } = await dpopSession()
+    const stored = (await store.getItem(name)) as {
+      state: { session: Record<string, unknown> }
+      version: number
+    }
+    await store.setItem(name, {
+      ...stored,
+      state: { session: { ...stored.state.session, idToken: 'id-token' } },
+    })
+    const api = nonceApi()
+    const idTokens: (string | null)[] = []
+    const accounts = instance({
+      dpop,
+      // The app's transport sends no ID token, as it edits the request it receives.
+      fetch: (input, init) => {
+        if (input instanceof Request) input.headers.delete('tempo-id-token')
+        idTokens.push(new Request(input, init).headers.get('tempo-id-token'))
+        return api.fetch(input, init)
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const response = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({
+      idTokens,
+      nonces: api.requests.map((request) => request.nonce),
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "idTokens": [
+          null,
+          null,
+        ],
+        "nonces": [
+          undefined,
+          "nonce-1",
+        ],
+        "status": 200,
+      }
+    `)
+  })
+
+  test('sends a POST with an empty body to an origin of `identity.scope` with the `Request` of React Native, whose clone reads the body of an empty one', async () => {
+    // The child process runs with the `Headers` and `Request` of whatwg-fetch, as React Native does.
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      platform: 'node',
+      stdin: {
+        contents: [
+          "import { Address, Secp256k1 } from 'ox'",
+          "import { KeyAuthorization } from 'ox/tempo'",
+          "import { http } from 'viem'",
+          "import * as Polyfill from 'whatwg-fetch'",
+          "import * as Accounts from '../Accounts.ts'",
+          "import * as Dpop from '../internal/Dpop.ts'",
+          "import { viem } from '../plugins/viem.ts'",
+          "import * as Session from '../Session.ts'",
+          "import * as Store from '../Store.ts'",
+          "import { mpp } from './index.ts'",
+          'globalThis.Headers = Polyfill.Headers',
+          'globalThis.Request = Polyfill.Request',
+          'const dpop = await Dpop.create()',
+          "const encode = (part) => Buffer.from(JSON.stringify(part)).toString('base64url')",
+          "const accessToken = [encode({ alg: 'RS256', typ: 'at+jwt' }), encode({ cnf: { jkt: Dpop.thumbprint(dpop) }, exp: Math.floor(Date.now() / 1000) + 3600, sub: 'user_1' }), 'signature'].join('.')",
+          'const owner = Secp256k1.randomPrivateKey()',
+          'const privateKey = Secp256k1.randomPrivateKey()',
+          "const authorization = KeyAuthorization.from({ address: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey })), chainId: 42431n, expiry: Math.floor(Date.now() / 1000) + 3600, type: 'secp256k1' })",
+          'const store = Store.memory()',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]\', {',
+          "  state: { session: Session.from({ accessKey: { account: Address.fromPublicKey(Secp256k1.getPublicKey({ privateKey: owner })), chainId: 42431, keyAuthorization: KeyAuthorization.toRpc(KeyAuthorization.from(authorization, { signature: Secp256k1.sign({ payload: KeyAuthorization.getSignPayload(authorization), privateKey: owner }) })), privateKey }, accessToken, expiresAt: Date.now() + 3600000, user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const requests = []',
+          'const accounts = Accounts.create({',
+          '  chain: 42431,',
+          "  clientId: 'https://app.example.com',",
+          '  dpop,',
+          '  plugins: [',
+          "    viem({ transport: http('http://127.0.0.1:9') }),",
+          '    mpp({',
+          "      // React Native's fetch reads the request again, as whatwg-fetch does, and refuses a read one.",
+          '      fetch: (input, init) => {',
+          '        const request = new Polyfill.Request(input, init)',
+          "        requests.push(request.method + ' ' + request.headers.get('authorization')?.split(' ')[0])",
+          '        return Promise.resolve(Response.json({ ok: true }))',
+          '      },',
+          "      identity: { scope: ['https://api.example.com'] },",
+          '    }),',
+          '  ],',
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          "const response = await accounts.mpp().fetch('https://api.example.com/notes', { body: '', method: 'POST' }).then((response) => response.status, (error) => String(error))",
+          'process.stdout.write(JSON.stringify({ requests, response }))',
+          'process.exit(0)',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: false,
+    })
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      ['--input-type=module'],
+      { encoding: 'utf8', input: output.outputFiles[0]!.text },
+    )
+    if (result.status !== 0) throw new Error(result.stderr)
+
+    expect(JSON.parse(result.stdout)).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          "POST DPoP",
+        ],
+        "response": 200,
+      }
+    `)
+  })
+
+  test('cancels the body of a `use_dpop_nonce` refusal of an origin of `identity.scope` when the session signed out during the request', async () => {
+    const { dpop, store } = await dpopSession()
+    let cancelled = false
+    const accounts: ReturnType<typeof instance> = instance({
+      dpop,
+      fetch: async () => {
+        await accounts.signOut()
+        const body = new ReadableStream({
+          cancel() {
+            cancelled = true
+          },
+        })
+        return new Response(body, {
+          headers: {
+            'dpop-nonce': 'nonce-1',
+            'www-authenticate': 'DPoP error="use_dpop_nonce"',
+          },
+          status: 401,
+        })
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const error = await accounts
+      .mpp()
+      .fetch('https://api.example.com/notes')
+      .catch((error: unknown) => error)
+
+    expect({ cancelled, error }).toMatchInlineSnapshot(`
+      {
+        "cancelled": true,
+        "error": [Accounts.SignedOutError: The client's account is signed out. Sign in before sending.],
+      }
+    `)
+  })
+
+  test('sends a request with an x402 payment header to an origin of `identity.scope` once, at a `use_dpop_nonce` refusal, as mppx sends a paid request', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const accounts = instance({
+      dpop,
+      fetch: api.fetch,
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const responses = await Promise.all(
+      ['PAYMENT-SIGNATURE', 'X-PAYMENT'].map((header) =>
+        accounts.mpp().fetch('https://api.example.com/notes', {
+          headers: { [header]: 'credential' },
+        }),
+      ),
+    )
+
+    expect({
+      requests: api.requests.length,
+      statuses: responses.map((response) => response.status),
+    }).toMatchInlineSnapshot(`
+      {
+        "requests": 2,
+        "statuses": [
+          401,
+          401,
+        ],
+      }
+    `)
+  })
+
+  test('sends a request to an origin of `identity.scope` that refuses each nonce with `use_dpop_nonce` twice from `fetch`, as mppx sends it without the wrapper', async () => {
+    const { dpop, store } = await dpopSession()
+    const requests: (string | undefined)[] = []
+    const accounts = instance({
+      dpop,
+      fetch: (input, init) => {
+        const proof = new Request(input, init).headers.get('dpop') ?? ''
+        const { nonce } = JSON.parse(
+          Base64.toString(proof.split('.')[1] ?? ''),
+        ) as { nonce?: string | undefined }
+        requests.push(nonce)
+        return Promise.resolve(
+          Response.json(
+            { error: 'use_dpop_nonce' },
+            {
+              headers: {
+                'dpop-nonce': `nonce-${requests.length}`,
+                'www-authenticate': 'DPoP error="use_dpop_nonce"',
+              },
+              status: 401,
+            },
+          ),
+        )
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const response = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({ requests, status: response.status }).toMatchInlineSnapshot(`
+      {
+        "requests": [
+          undefined,
+          "nonce-1",
+        ],
+        "status": 401,
+      }
+    `)
+  })
+
+  test('returns the response of the resend at a `use_dpop_nonce` refusal of an origin of `identity.scope` while the fetch of the app holds a copy of the refusal unread', async () => {
+    const { dpop, store } = await dpopSession()
+    const api = nonceApi()
+    const copies: Response[] = []
+    const accounts = instance({
+      dpop,
+      fetch: async (input, init) => {
+        const response = await api.fetch(input, init)
+        copies.push(response.clone())
+        return response
+      },
+      identity: { scope: ['https://api.example.com'] },
+      store,
+    })
+
+    const response = await accounts.mpp().fetch('https://api.example.com/notes')
+
+    expect({
+      body: await response.text(),
+      requests: api.requests.length,
+      status: response.status,
+    }).toMatchInlineSnapshot(`
+      {
+        "body": "free",
+        "requests": 2,
+        "status": 200,
       }
     `)
   })

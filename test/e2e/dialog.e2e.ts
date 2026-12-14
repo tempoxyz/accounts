@@ -4,6 +4,7 @@
  * sign-in requests, which the node registers at its first transfer.
  * @module
  */
+import * as TestPlaywright from 'accounts/test/playwright'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
 import * as Chain from '../Chain.js'
@@ -250,7 +251,11 @@ test.describe('dialog', () => {
 
     await test.step('signs in in the frame, and holds the verification of the code', async () => {
       await Playwright.start(page, { name: 'Sign in' })
-      await Playwright.signIn(await Playwright.dialog(page), { code, email })
+      // The test holds the verification's response, which `Playwright.signIn` awaits.
+      await TestPlaywright.signIn(await Playwright.dialog(page), {
+        code,
+        email,
+      })
       await verifying
       await capture('verifying')
     })
@@ -297,7 +302,8 @@ test.describe('dialog', () => {
   }) => {
     await page.goto(url)
     // The frame posts the token response of the code that Tempo ID redeemed, with the request's
-    // `state`. Another `state` reads as a forged result, which the page refuses.
+    // `state`. Another `state` reads as a forged result, which the page refuses. A new user's
+    // passkey account posts the response of its creation.
     await page.route(`${TempoId.url}/v1/auth/code/verify`, async (route) => {
       const response = await route.fetch()
       const body = (await response.json()) as {
@@ -306,6 +312,17 @@ test.describe('dialog', () => {
       if (body.result?.web_message) body.result.web_message.state = 'forged'
       await route.fulfill({ json: body, response })
     })
+    await page.route(
+      `${TempoId.url}/v1/account/passkey/verify`,
+      async (route) => {
+        const response = await route.fetch()
+        const body = (await response.json()) as {
+          web_message?: { state?: string }
+        }
+        if (body.web_message) body.web_message.state = 'forged'
+        await route.fulfill({ json: body, response })
+      },
+    )
     let release = () => {}
     const held = new Promise<void>((resolve) => {
       release = resolve

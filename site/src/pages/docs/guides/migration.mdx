@@ -750,12 +750,12 @@ export const accounts = Accounts.create({
 
 :::
 
-| Version 0                       | Version 1                                                                                                                                                                                                        |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `wallet_authorizeAccessKey`     | <SourceLink name="signIn" path="src/plugins/dialog.ts">`accounts.dialog.signIn({ accessKey })`</SourceLink>                                                                                                      |
-| `wallet_updateAccessKey`        | <SourceLink name="updateAccessKey" path="src/plugins/dialog.ts">`accounts.dialog.updateAccessKey({ limits })`</SourceLink>                                                                                       |
-| `wallet_revokeAccessKey`        | <SourceLink name="dialog" path="src/plugins/dialog.ts">`accounts.dialog.revokeAccessKey()`</SourceLink>, or <SourceLink name="accessKey" path="src/plugins/viem.ts">`accounts.accessKey.revokeSync`</SourceLink> |
-| `provider.getAccessKeyStatus()` | <SourceLink name="Session.accessKey" path="src/Session.ts">`session.accessKey`</SourceLink>, and <SourceLink name="expired" path="src/Session.ts">`Session.expired(session)`</SourceLink>                        |
+| Version 0                       | Version 1                                                                                                                                                                                 |
+| ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `wallet_authorizeAccessKey`     | <SourceLink name="signIn" path="src/plugins/dialog.ts">`accounts.dialog.signIn({ accessKey })`</SourceLink>                                                                               |
+| `wallet_updateAccessKey`        | <SourceLink name="updateAccessKey" path="src/plugins/dialog.ts">`accounts.dialog.updateAccessKey({ limits })`</SourceLink>                                                                |
+| `wallet_revokeAccessKey`        | <SourceLink name="dialog" path="src/plugins/dialog.ts">`accounts.dialog.revokeAccessKey()`</SourceLink>                                                                                   |
+| `provider.getAccessKeyStatus()` | <SourceLink name="Session.accessKey" path="src/Session.ts">`session.accessKey`</SourceLink>, and <SourceLink name="expired" path="src/Session.ts">`Session.expired(session)`</SourceLink> |
 
 The session replaces the access key's status. <SourceLink name="session.get" path="src/Accounts.ts">`accounts.session.get()`</SourceLink> empties a saved session whose access key expired.
 

@@ -58,7 +58,7 @@ export type Store = {
    * another process took the lock over, so the holder writes nothing after it. The lock then runs
    * `fn` again under a new hold. An aborted `options.signal` ends the wait for the lock, which then
    * rejects with the signal's reason and runs no `fn`, so a waiter that gave up polls no store and
-   * keeps no process alive. `Store.file`, `Store.postgres`, and `Store.redis` end their waits at it.
+   * keeps no process alive. `Store.file`, `Store.memory`, `Store.postgres`, and `Store.redis` end their waits at it.
    */
   lock?:
     | (<result>(

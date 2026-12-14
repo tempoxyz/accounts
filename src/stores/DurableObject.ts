@@ -114,31 +114,31 @@ export function create(storage: create.Storage): create.ReturnType {
       )
     },
     // Of overlapping calls of a key, the `delete` of a call without an expiry never removes the
-    // expiry that a later call wrote.
+    // expiry that a later call wrote. Each write runs in the lock of the alarm, so an alarm that
+    // listed the key's earlier expiry deletes no value that a write sets while it runs.
     async setItem(key, value, options = {}) {
       const { expiresAt } = options
       const entry = { expiresAt, value } satisfies Expiry.Entry<unknown>
 
-      await writes(key, async () => {
-        if (expiresAt === undefined) {
-          // The delete waits for the value. If the storage refuses the value, the earlier value
-          // keeps its expiry, so the alarm still deletes it.
-          await storage.put(`${valuePrefix}${key}`, entry)
-          await storage.delete([`${expiryPrefix}${key}`])
-          return
-        }
+      await writes(key, () =>
+        alarms('alarm', async () => {
+          if (expiresAt === undefined) {
+            // The delete waits for the value. If the storage refuses the value, the earlier value
+            // keeps its expiry, so the alarm still deletes it.
+            await storage.put(`${valuePrefix}${key}`, entry)
+            await storage.delete([`${expiryPrefix}${key}`])
+            return
+          }
 
-        // One `put` writes the value and its expiry, so the storage commits both or neither. The
-        // alarm read runs beside the `put`, and the alarm is set only once the `put` succeeds.
-        const put = storage.put({
-          [`${expiryPrefix}${key}`]: expiresAt,
-          [`${valuePrefix}${key}`]: entry,
-        })
-        // The lock below awaits `put`, so its rejection reaches the caller.
-        put.catch(() => {})
-        await alarms('alarm', async () => {
-          // The lock of the key waits for `put` to settle, also when the read of the alarm fails or
-          // throws.
+          // One `put` writes the value and its expiry, so the storage commits both or neither. The
+          // alarm read runs beside the `put`, and the alarm is set only once the `put` succeeds.
+          const put = storage.put({
+            [`${expiryPrefix}${key}`]: expiresAt,
+            [`${valuePrefix}${key}`]: entry,
+          })
+          // The `await` below takes `put`, so its rejection reaches the caller.
+          put.catch(() => {})
+          // The locks wait for `put` to settle, also when the read of the alarm fails or throws.
           const read = (async () => storage.getAlarm())()
           read.catch(() => {})
           await put
@@ -146,8 +146,8 @@ export function create(storage: create.Storage): create.ReturnType {
           // An earlier alarm stays, since it sets the next alarm when it runs.
           if (alarm === null || expiresAt < alarm)
             await storage.setAlarm(expiresAt)
-        })
-      })
+        }),
+      )
     },
     // The object is the only writer of its storage, and `writes` runs the calls of a key one at a
     // time, so of concurrent calls, also of several requests, only one reads the value.

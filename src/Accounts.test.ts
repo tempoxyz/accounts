@@ -14,6 +14,7 @@ import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import * as Os from 'node:os'
 import * as Path from 'node:path'
+import * as Url from 'node:url'
 import * as Util from 'node:util'
 import {
   afterEach,
@@ -2386,6 +2387,17 @@ describe('create', () => {
       { clientId: 'cli:acme-deploy', plugins: [plugin] },
       { clientId: 'cli:acme-deploy', plugins: [plugin], store: Store.file() },
       { clientId: 'cli:acme-deploy', plugins: [memoryPlugin] },
+      // A plugin's store, such as the `expo` preset's, keeps the session across runs too.
+      {
+        clientId: 'cli:acme-deploy',
+        plugins: [
+          Plugin.from({
+            config: () => ({ store: Store.file() }),
+            id: 'platform',
+          }),
+          plugin,
+        ],
+      },
     ].map((options) => {
       try {
         Accounts.create({
@@ -2414,19 +2426,6 @@ describe('create', () => {
       store: false,
       url: 'http://127.0.0.1:9',
     })
-    // A plugin's store, such as the `expo` preset's, is none that the app can pass to `dpop`.
-    const platform = Accounts.create({
-      chain: 42431,
-      clientId: 'cli:acme-deploy',
-      plugins: [
-        Plugin.from({
-          config: () => ({ store: Store.file() }),
-          id: 'platform',
-        }),
-        plugin,
-      ],
-      url: 'http://127.0.0.1:9',
-    })
 
     // With the file passed to the plugin, each run holds the DPoP key that bound the session.
     const runs = await Promise.all(
@@ -2444,7 +2443,6 @@ describe('create', () => {
       errors,
       memory: Boolean(memory.config.dpop),
       none: Boolean(none.config.dpop),
-      platform: Boolean(platform.config.dpop),
       same:
         Dpop.thumbprint(runs[0]!.config.dpop!) ===
         Dpop.thumbprint(runs[1]!.config.dpop!),
@@ -2454,10 +2452,10 @@ describe('create', () => {
           "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
           "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
           "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
+          "TypeError: Conflicting options: the \`dpop\` plugin holds a DPoP key that lasts as long as the process, but the instance keeps its session in a store across runs, such as the file of a \`cli:\` client ID, so the next run could not refresh the session. Pass the instance's store to the plugin, such as \`dpop({ store: Store.file() })\` for a \`cli:\` client ID.",
         ],
         "memory": true,
         "none": true,
-        "platform": true,
         "same": true,
       }
     `)
@@ -3434,49 +3432,62 @@ describe('pay', () => {
     expect(requests).toMatchInlineSnapshot(`[]`)
   })
 
-  test('rejects a memo over 32 bytes with `invalid_request`, before it reads the account', async () => {
-    const requests: string[] = []
-    const accounts = Accounts.create({
-      chain: 42431,
-      clientId: 'client_1',
-      fetch: (input, init) => {
-        requests.push(
-          `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
-        )
-        return globalThis.fetch(input, init)
-      },
-      store: Store.memory(),
-      url: 'http://127.0.0.1:9',
-    })
-
-    const error = await accounts
-      .pay({
-        account: '0x7a3f0000000000000000000000000000000000aa',
-        amount: '5',
-        memo: 'an order number that is longer than 32 bytes',
-        to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
-        token: 'ousd',
+  test.each([
+    '',
+    '0x',
+    'an order number that is longer than 32 bytes',
+    // An app without types can pass the order number itself.
+    123 as never,
+  ])(
+    'rejects the memo %j with `invalid_field` before it reads the account',
+    async (memo) => {
+      const requests: string[] = []
+      const accounts = Accounts.create({
+        chain: 42431,
+        clientId: 'client_1',
+        fetch: (input, init) => {
+          requests.push(
+            `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`,
+          )
+          return globalThis.fetch(input, init)
+        },
+        store: Store.memory(),
+        url: 'http://127.0.0.1:9',
       })
-      .then(
-        () => undefined,
-        (error: Accounts.RequestError) => error,
-      )
 
-    expect({
-      code: error?.code,
-      field: error?.field,
-      message: error?.message,
-      name: error?.name,
-    }).toMatchInlineSnapshot(`
-      {
-        "code": "invalid_request",
-        "field": "memo",
-        "message": "Invalid \`memo\`: it holds no byte, or more than 32 bytes. Pass text or hex of 1 to 32 bytes.",
-        "name": "Accounts.RequestError",
-      }
-    `)
-    expect(requests).toMatchInlineSnapshot(`[]`)
-  })
+      const error = await accounts
+        .pay({
+          account: '0x7a3f0000000000000000000000000000000000aa',
+          amount: '5',
+          memo,
+          to: '0x1f9090aaE28b8a3dCeaDf281B0F12828e676c326',
+          token: 'ousd',
+        })
+        .then(
+          () => undefined,
+          (error: Accounts.RequestError) => error,
+        )
+
+      expect({
+        code: error?.code,
+        field: error?.field,
+        message: error?.message,
+        name: error?.name,
+        reason: error?.reason,
+        status: error?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "code": "invalid_request",
+          "field": "memo",
+          "message": "Invalid \`memo\`: expected a string of 1 to 32 bytes. Pass text or hex, or omit the memo.",
+          "name": "Accounts.RequestError",
+          "reason": "invalid_field",
+          "status": 0,
+        }
+      `)
+      expect(requests).toMatchInlineSnapshot(`[]`)
+    },
+  )
 
   test('rejects a `to` that is no address with `invalid_field`, before it opens a page', async () => {
     const requests: string[] = []
@@ -4110,8 +4121,8 @@ describe('pay', () => {
           session: Session.from({
             account: {
               address: owner.address,
-              keys: [{ address: owner.address, type: 'secp256k1' }],
-              owner: 'secp256k1',
+              keys: [{ address: owner.address, type: 'webAuthn' }],
+              owner: 'webAuthn',
               owners: [],
               publicKey: '0x',
               realm: { id: 'default', name: 'Tempo' },
@@ -4748,7 +4759,6 @@ describe('RequestError', () => {
       'access_key_endpoint_failed',
       'access_key_pending',
       'access_key_taken',
-      'allowance_redeemed',
       'already_decided',
       'app_exists',
       'authorization_expired',
@@ -4756,6 +4766,9 @@ describe('RequestError', () => {
       'body_too_large',
       'challenge_not_permitted',
       'checkout_cancelled',
+      'claim_conflict',
+      'claim_expired',
+      'claim_pending',
       'config_conflict',
       'configurable_accounts_disabled',
       'connection_mismatch',
@@ -4777,6 +4790,7 @@ describe('RequestError', () => {
       'invalid_access_key_endpoint',
       'invalid_app',
       'invalid_chain',
+      'invalid_claim',
       'invalid_client',
       'invalid_client_attestation',
       'invalid_client_metadata',
@@ -4794,6 +4808,7 @@ describe('RequestError', () => {
       'invalid_resource',
       'invalid_scope',
       'invalid_session_grant',
+      'invalid_signature',
       'invalid_target',
       'invalid_token',
       'limit_exceeds_maximum',
@@ -4802,10 +4817,9 @@ describe('RequestError', () => {
       'malformed_body',
       'missing_key',
       'missing_permissions',
-      'not_configurable',
+      'organization_membership_required',
       'origin_required',
       'owner_exists',
-      'owner_unavailable',
       'passkey_limit',
       'passkey_link_expired',
       'passkey_not_permitted',
@@ -4860,6 +4874,112 @@ describe('RequestError', () => {
 })
 
 describe('session.fetch', () => {
+  // Read a copy as a diagnostics client would. The 401 body fails to decompress
+  // before the SDK discards it, but the challenge headers remain readable.
+  const readRefusal = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await fetch(input, init)
+    if (response.status === 401)
+      await expect(
+        response.clone().text(),
+      ).rejects.toThrowErrorMatchingInlineSnapshot(`[TypeError: terminated]`)
+    return response
+  }) as typeof globalThis.fetch
+
+  test('loads no chunk at the first call, so the request waits for no download', async () => {
+    // The program runs the package split into chunks, as an app's bundler splits it. A resolve hook
+    // records each chunk that the program loads, so the program prints the chunks of the first call.
+    // The real path, as Node reports the URL of each chunk, such as under `/private` on macOS.
+    const directory = Fs.realpathSync(
+      Fs.mkdtempSync(Path.join(Os.tmpdir(), 'accounts-')),
+    )
+    const output = await Esbuild.build({
+      bundle: true,
+      format: 'esm',
+      logLevel: 'silent',
+      metafile: true,
+      outdir: directory,
+      platform: 'node',
+      splitting: true,
+      stdin: {
+        contents: [
+          "import * as Accounts from './Accounts.ts'",
+          "import * as Session from './Session.ts'",
+          "import * as Store from './Store.ts'",
+          'const store = Store.memory()',
+          'await store.setItem(\'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",1337]\', {',
+          "  state: { session: Session.from({ accessToken: 'access-token', expiresAt: Date.now() + 3600000, refreshToken: 'refresh-token', user: { email: 'user@example.com', id: 'user_1' } }) },",
+          '  version: 0,',
+          '})',
+          'const accounts = Accounts.create({',
+          '  chain: 1337,',
+          "  clientId: 'https://app.example.com',",
+          '  fetch: async () => Response.json({ ok: true }),',
+          '  store,',
+          "  url: 'http://127.0.0.1:9',",
+          '})',
+          'await accounts.session.get()',
+          'const before = new Set(globalThis.chunks)',
+          "const response = await accounts.session.fetch({ url: 'https://api.example.com/notes' })",
+          'const loaded = [...new Set(globalThis.chunks)].filter((url) => !before.has(url))',
+          'console.log(JSON.stringify({ loaded, status: response.status }))',
+        ].join('\n'),
+        loader: 'ts',
+        resolveDir: import.meta.dirname,
+      },
+      write: true,
+    })
+    const hook = [
+      "import { registerHooks } from 'node:module'",
+      'globalThis.chunks = []',
+      'registerHooks({',
+      '  resolve(specifier, context, next) {',
+      '    const result = next(specifier, context)',
+      '    globalThis.chunks.push(result.url)',
+      '    return result',
+      '  },',
+      '})',
+    ].join('\n')
+
+    const result = ChildProcess.spawnSync(
+      process.execPath,
+      [
+        '--import',
+        `data:text/javascript,${encodeURIComponent(hook)}`,
+        Path.join(directory, 'stdin.js'),
+      ],
+      { encoding: 'utf8' },
+    )
+    const { loaded, status } = JSON.parse(result.stdout) as {
+      loaded: string[]
+      status: number
+    }
+    // The modules of each loaded chunk: the package's own, and the name of each dependency.
+    const modules = new Set<string>()
+    for (const url of loaded) {
+      // A file path, so a directory with a space, such as `%20` in the URL, still matches.
+      const path = Url.fileURLToPath(url)
+      const file = Path.relative(process.cwd(), path)
+      const chunk = output.metafile.outputs[file]
+      // A loaded chunk of the build without an entry would hide its modules, so it fails the test.
+      if (!chunk && path.startsWith(directory + Path.sep))
+        throw new Error(`No metafile entry for ${path}`)
+      for (const input of Object.keys(chunk?.inputs ?? {}))
+        modules.add(
+          /node_modules\/(?:\.pnpm\/[^/]+\/node_modules\/)?((?:@[^/]+\/)?[^/]+)\//.exec(
+            input,
+          )?.[1] ?? input,
+        )
+    }
+    Fs.rmSync(directory, { force: true, recursive: true })
+
+    expect({ modules: [...modules].sort(), status }).toMatchInlineSnapshot(`
+      {
+        "modules": [],
+        "status": 200,
+      }
+    `)
+  }, 20_000)
+
   test('refreshes once, and sends the request again with the new access token, when the API refuses the live access token', async () => {
     const store = Store.memory()
     const name =
@@ -5554,18 +5674,19 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('keeps the refusal of a newer token, when a call resumes from the cancel of its first body after another call refreshed', async () => {
+  test('keeps the refusal of a newer token when the first resend finishes later, without waiting for body cancellation', async () => {
     const store = Store.memory()
     const name =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",42431]'
     const requests: string[] = []
     let refreshes = 0
-    // The cancel of the first response body waits, so another call refreshes in between.
+    // Hold the first resend until another call refreshes. Its discarded body is still cancelling.
     let release = () => {}
     const released = new Promise<void>((resolve) => {
       release = resolve
     })
     let cancels = 0
+    let resends = 0
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'https://app.example.com',
@@ -5607,6 +5728,12 @@ describe('session.fetch', () => {
               { headers, status: 401 },
             ),
           )
+        if (requests.length === 3) {
+          resends++
+          return released.then(
+            () => new Response(null, { headers, status: 401 }),
+          )
+        }
         return Promise.resolve(
           new Response(JSON.stringify({ error: 'invalid_token' }), {
             headers,
@@ -5632,7 +5759,7 @@ describe('session.fetch', () => {
 
     const url = 'https://app.example.com/api'
     const pending = accounts.session.fetch({ url })
-    await expect.poll(() => cancels).toBe(1)
+    await expect.poll(() => [cancels, resends]).toEqual([1, 1])
     // Another call refreshes, and the API refuses the token of its refresh.
     const statuses = [(await accounts.session.fetch({ url })).status]
     await new Promise((resolve) => setTimeout(resolve))
@@ -5648,9 +5775,9 @@ describe('session.fetch', () => {
           "GET /api Bearer access-token",
           "POST /oauth2/token",
           "GET /api Bearer access-token-1",
+          "GET /api Bearer access-token-1",
           "POST /oauth2/token",
           "GET /api Bearer access-token-2",
-          "GET /api Bearer access-token-1",
           "GET /api Bearer access-token-2",
         ],
         "statuses": [
@@ -10445,7 +10572,7 @@ describe('session.fetch', () => {
     `)
   })
 
-  test('sends the DPoP nonce of the last refusal of the API in the proof of the next request, so the next request needs no second round trip', async () => {
+  test('retries with the DPoP nonce despite a corrupt refusal body and reuses it on the next request', async () => {
     const dpop = await Dpop.create()
     // A DPoP token names the thumbprint of its key in `cnf.jkt`.
     const jkt = Dpop.thumbprint(dpop)
@@ -10480,6 +10607,7 @@ describe('session.fetch', () => {
             return response.end('{"ok":true}')
           }
           response.writeHead(401, {
+            'content-encoding': 'gzip',
             'content-type': 'application/json',
             'dpop-nonce': 'nonce-1',
             'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -10500,6 +10628,7 @@ describe('session.fetch', () => {
       chain: 42431,
       clientId: 'https://app.example.com',
       dpop,
+      fetch: readRefusal,
       store,
       url: 'http://127.0.0.1:9',
     })
@@ -10689,6 +10818,7 @@ describe('session.fetch', () => {
       calls.push(auth === `Bearer ${firstToken}` ? 'first' : 'refreshed')
       if (auth === `Bearer ${firstToken}`) {
         response.writeHead(401, {
+          'content-encoding': 'gzip',
           'content-type': 'application/json',
           'www-authenticate': 'Bearer error="invalid_token"',
         })
@@ -10714,6 +10844,7 @@ describe('session.fetch', () => {
     const accounts = Accounts.create({
       chain: 42431,
       clientId: 'cli:mcp-example',
+      fetch: readRefusal,
       resource: 'https://mcp.example/mcp',
       store,
       url: origin,
@@ -15991,6 +16122,90 @@ describe('signOut', () => {
     `)
   })
 
+  test('resolves the sign-in page of the one logout for two calls of `everywhere` with `returnTo` at once, as two clicks of a sign-out button', async () => {
+    const requests: string[] = []
+    // Tempo ID answers the revocation, and the logout with the sign-in page of its handoff.
+    const server = Http.createServer((request, response) => {
+      const parsed = new URL(
+        request.url ?? '/',
+        `http://${request.headers.host}`,
+      )
+      requests.push(`${request.method} ${parsed.pathname}`)
+      response.setHeader('content-type', 'application/json')
+      if (parsed.pathname !== '/v1/auth/logout') return response.end('{}')
+      response.end(
+        JSON.stringify({
+          sign_in_url:
+            'https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F',
+          signed_out: true,
+        }),
+      )
+    })
+    await new Promise<void>((resolve) =>
+      server.listen(0, '127.0.0.1', () => resolve()),
+    )
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+    const store = Store.memory()
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'client_test',
+      store,
+      url,
+    })
+    await store.setItem(`tempo-id:session:["${url}","client_test",42431]`, {
+      state: {
+        session: Session.from({
+          accessToken: 'access-token',
+          expiresAt: Date.now() + 60 * 60 * 1000,
+          refreshToken: 'refresh-token',
+          user: { email: 'user@example.com', id: 'user_1' },
+        }),
+      },
+      version: 0,
+    })
+    await accounts.session.get()
+
+    try {
+      // Each click passes its result to `redirect.login`, so each one needs the sign-in page. A
+      // call with another `returnTo` gets no page, since the page returns to the first one's.
+      const results = await Promise.all([
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/',
+        }),
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/',
+        }),
+        accounts.signOut({
+          everywhere: true,
+          returnTo: 'https://wallet.example/settings',
+        }),
+      ])
+
+      expect({ requests, results }).toMatchInlineSnapshot(`
+        {
+          "requests": [
+            "POST /oauth2/revoke",
+            "POST /v1/auth/logout",
+          ],
+          "results": [
+            {
+              "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+            },
+            {
+              "signInUrl": "https://tempo.example/login?handoff=state&return_to=https%3A%2F%2Fwallet.example%2F",
+            },
+            {},
+          ],
+        }
+      `)
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('reads the revoked digests and the unanswered entry once, beside the session, and writes each once after the revocations', async () => {
     const memory = Store.memory()
     const calls: string[] = []
@@ -17663,7 +17878,7 @@ describe('switchChain', () => {
           account: {
             address,
             keys: [],
-            owner: 'secp256k1',
+            owner: 'webAuthn',
             realm: { id: 'default', name: 'Tempo' },
           },
           expiresAt,
@@ -17751,7 +17966,7 @@ describe('switchChain', () => {
             account: {
               address: owner.address,
               keys: [],
-              owner: 'secp256k1',
+              owner: 'webAuthn',
               realm: { id: 'default', name: 'Tempo' },
             },
             expiresAt: Date.now() + 60 * 60 * 1000,
@@ -18127,7 +18342,7 @@ describe('switchChain', () => {
                   config: {
                     chainId: 1337,
                     owners: [
-                      { owner: owner.address, type: 'privy', weight: 1 },
+                      { owner: owner.address, type: 'webAuthn', weight: 1 },
                     ],
                     salt: `0x${'00'.repeat(32)}`,
                     threshold: 1,

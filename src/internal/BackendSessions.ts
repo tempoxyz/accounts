@@ -83,36 +83,10 @@ export type Challenge = {
   statement?: string | undefined
 }
 
-/**
- * Creates the sessions of one backend. Concurrent `get` calls of one session share one refresh. The
- * instance holds the refreshes in progress, so one instance serves every request of a session: one
- * for a single process, or one per Durable Object on Cloudflare Workers. Several processes or
- * replicas that share `store` need session affinity, so each session reaches one process, since
- * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
- * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
- * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
- * lands only over the index it read, so no session drops out either. A refresh then writes its
- * tokens only over the session it read, so an `end` of another process keeps the session ended.
- * Without either, instances that share `store` can lose a `link` that runs at the same time as another write to the same index, so
- * `end` writes no index there, and the ended session's entry stays until a logout token drops it.
- *
- * @example
- * ```ts
- * const sessions = BackendSessions.create(accounts.config, { store })
- * ```
+/** Creates the in-flight operations of one store, client ID and transport origin.
+ * Issuer settings for that same owner coordinate refresh, callback and sign-out here.
  */
-export function create(
-  auth: Config,
-  options: create.Options,
-): create.ReturnType {
-  const { indexes = true, shared = false, store } = options
-  // The app and the Tempo ID deployment of this instance. Each Tempo ID session that it stores
-  // records both, and each SIWE session records the app, so another owner on the store reads none.
-  const owner: Owner = {
-    clientId: auth.clientId,
-    issuer: Verifier.issuerOf(auth),
-  }
-
+export function operations() {
   // The `complete` call in progress for each session ID, so a second callback redeems no code, and
   // `end` awaits it before it deletes the session.
   const completing = new Map<string, Promise<BackendSession>>()
@@ -156,6 +130,68 @@ export function create(
   // rewrites the index, so each waits for the one before it. The store's `lock` also orders the
   // writes of other instances on `store`.
   const indexing = new Map<string, Promise<unknown>>()
+
+  return {
+    completing,
+    ending,
+    endingIssuedAt,
+    endingSid,
+    indexing,
+    refreshes,
+    revoked,
+    saving,
+    spent,
+    taking,
+    unknown,
+    unrevoked,
+    unrevokedSids,
+  }
+}
+
+/**
+ * Creates the sessions of one backend. Concurrent `get` calls of one session share one refresh. The
+ * instances of a session must share `operations` when a Durable Object serves several issuer settings. Several processes or
+ * replicas that share `store` need session affinity, so each session reaches one process, since
+ * `end` orders itself only against the refreshes of its own instance. If `store` has `lock`, as
+ * `Store.file`, `Store.memory`, and `Store.redis` do, the instances on `store` refresh a session one
+ * at a time, so they send one refresh, and writes to the index of a `sid` wait for each other. If it has `update`, as `Store.postgres` does, each write
+ * lands only over the index it read, so no session drops out either. A refresh then writes its
+ * tokens only over the session it read, so an `end` of another process keeps the session ended.
+ * Without either, instances that share `store` can lose a `link` that runs at the same time as another write to the same index, so
+ * `end` writes no index there, and the ended session's entry stays until a logout token drops it.
+ *
+ * @example
+ * ```ts
+ * const sessions = BackendSessions.create(accounts.config, { store })
+ * ```
+ */
+export function create(
+  auth: Config,
+  options: create.Options,
+): create.ReturnType {
+  const { indexes = true, shared = false, store } = options
+  // The app and the Tempo ID deployment of this instance. Each Tempo ID session that it stores
+  // records both, and each SIWE session records the app, so another owner on the store reads none.
+  const owner: Owner = {
+    clientId: auth.clientId,
+    issuer: Verifier.issuerOf(auth),
+  }
+
+  const {
+    completing,
+    ending,
+    endingIssuedAt,
+    endingSid,
+    indexing,
+    refreshes,
+    revoked,
+    saving,
+    spent,
+    taking,
+    unknown,
+    unrevoked,
+    unrevokedSids,
+  } = options.operations ?? operations()
 
   /** Runs `fn` on the index of `sid` after the call before it, and returns its result. */
   function queue<result>(sid: string, fn: () => Promise<result>) {
@@ -464,11 +500,13 @@ export function create(
     const { idToken: _, ...rest } = tokens
     const { renewed: __, ...base } = stored
     // If the write fails, store still holds the rotated token, which `unknown` keeps unsent.
-    // A session of an earlier release records its owner from here on.
+    // A session of an earlier release records its owner from here on. The ID token names the user's
+    // role in the organization now, which only the user keeps.
     const next = await settle({
       ...base,
       ...rest,
       owner,
+      user: Api.refreshed(base.user, tokens),
       ...(refused === undefined ? {} : { renewed: true }),
     })
     unknown.delete(refreshToken)
@@ -618,19 +656,31 @@ export function create(
           // Durable Object. Its lock spans the processes that share it, so of callbacks that
           // arrive at once, only one passes. A store without a lock orders only this instance.
           const key = spentKey(options.pending.state)
+          // A write can commit before it rejects, so once it starts, a failure may have spent the
+          // state, and a retry could only find it spent.
+          let writing = false
           const record = async (check?: () => Promise<void>) => {
             if (await store.getItem(key)) throw new PendingNotFoundError()
             await check?.()
+            writing = true
             await store.setItem(key, 1, {
               expiresAt: now + pendingLifetime + fundingLifetime,
             })
           }
           // A refusal, such as `login_required`, holds no code to send again, so it writes nothing.
           if (parsed.searchParams.has('code'))
-            await (store.lock ? store.lock(key, record) : record())
+            await (store.lock ? store.lock(key, record) : record()).catch(
+              (error: unknown) => {
+                if (error instanceof PendingNotFoundError || writing)
+                  throw error
+                // The state stays unspent for a failed store call, so the callback can come again.
+                spent.delete(options.pending!.state)
+                throw unavailable(error)
+              },
+            )
           return redeem(options.pending)
         }
-        const pending = (await store.getItem(pendingKey(id))) as
+        const pending = (await spending(store.getItem(pendingKey(id)))) as
           | StoredPending
           | undefined
         if (
@@ -645,12 +695,14 @@ export function create(
         check(pending.pending)
         // Consume before any token exchange, including one whose outcome may be unknown. A store
         // with `takeItem` spends it in one step, so of processes that share the store, only one
-        // redeems the code.
-        const taken = (
-          store.takeItem
-            ? await store.takeItem(pendingKey(id))
-            : await store.removeItem(pendingKey(id)).then(() => pending)
-        ) as StoredPending | null | undefined
+        // redeems the code. A take can commit before it rejects, so its failure throws, as a
+        // retry could only find the redirect spent.
+        const taken = (await (store.takeItem
+          ? store.takeItem(pendingKey(id))
+          : store.removeItem(pendingKey(id)).then(() => pending))) as
+          | StoredPending
+          | null
+          | undefined
         // A custom store can resolve `null` for a key that another process took.
         if (!taken) throw new PendingNotFoundError()
         // A start under the same ID can replace the entry after the read, so the take spent the new
@@ -1038,6 +1090,7 @@ export function create(
         // No backend sign-in starts a guest session, so none offers one.
         guest: false,
         loginHint: options.loginHint,
+        organization: options.organization,
         par: options.par,
         prompt: options.prompt,
         redirectUri: options.redirectUri,
@@ -1060,6 +1113,9 @@ export function create(
   return sessions
 }
 
+/** The operations that coordinate one session owner. */
+type ReturnTypeOfOperations = ReturnType<typeof operations>
+
 export declare namespace create {
   type Options = {
     /**
@@ -1068,6 +1124,8 @@ export declare namespace create {
      * session object passes `false`, since each index lives in another object.
      */
     indexes?: boolean | undefined
+    /** Shared only by instances with the same store and session owner. */
+    operations?: ReturnTypeOfOperations | undefined
     /**
      * Whether other processes can share `store` and refresh a session at the same time. If so, a
      * refresh that Tempo ID refuses with `invalid_grant` goes once more after one second, which
@@ -1099,7 +1157,10 @@ export declare namespace create {
     /**
      * Redeems the callback of `start` for the session `id`, and stores its tokens and access key. Throws
      * {@link PendingNotFoundError} without a redirect in progress, and `Accounts.RequestError` for a
-     * forged `state` or a refused code.
+     * forged `state` or a refused code. A failed store read before the sign-in is spent throws
+     * `Accounts.RequestError` `temporarily_unavailable` with status 503, and the sign-in stays in
+     * progress. A failed write that spends it, which can commit before it rejects, or a later
+     * failure, such as of the session's write, rethrows the store's error.
      */
     complete: (options: complete.Options) => Promise<BackendSession>
     /**
@@ -1255,6 +1316,49 @@ export declare namespace unlink {
      */
     tag?: string | undefined
   }
+}
+
+/**
+ * Returns whether `error` is the refusal of `complete` for a failed store call before the sign-in
+ * is spent, which keeps the sign-in in progress.
+ *
+ * @example
+ * ```ts
+ * BackendSessions.unspent(error) // true for a store that failed before the sign-in was spent
+ * ```
+ */
+export function unspent(error: unknown): error is RequestError {
+  return (
+    error instanceof RequestError &&
+    error.code === 'temporarily_unavailable' &&
+    error.status === 503 &&
+    !error.signedIn
+  )
+}
+
+/**
+ * Returns `promise`, whose rejection, of a store call before a sign-in is spent, becomes the
+ * refusal that {@link unspent} reads.
+ */
+function spending<value>(promise: Promise<value>): Promise<value> {
+  return promise.catch((error: unknown) => {
+    throw unavailable(error)
+  })
+}
+
+/**
+ * Returns the refusal of a failed store call before a sign-in is spent: `temporarily_unavailable`
+ * with status 503. Tempo ID's refusals of a callback have status 0, and those of its code exchange
+ * sign in, so the status and `signedIn` set it apart.
+ */
+function unavailable(error: unknown) {
+  return new RequestError({
+    cause: error,
+    code: 'temporarily_unavailable',
+    message:
+      'Store unavailable: the store failed before the sign-in was spent. Retry the callback.',
+    status: 503,
+  })
 }
 
 export declare namespace complete {
@@ -1419,6 +1523,8 @@ export declare namespace start {
     id?: string | undefined
     /** The address that Tempo ID's sign-in page fills in its email field, as `login_hint`. */
     loginHint?: string | undefined
+    /** The organization ID whose member signs in. Needs the `openid` scope. Absent, none. */
+    organization?: string | undefined
     /** Whether the request goes to `/oauth2/par` first. Defaults to the instance's `par`. */
     par?: boolean | undefined
     /**
@@ -1584,7 +1690,10 @@ type StoredPending = {
    * earlier release, which waits `pendingLifetime`.
    */
   lifetime?: number | undefined
-  /** The state, the PKCE verifier, and any access key's material. */
+  /**
+   * The state, the PKCE verifier, any access key's material, and the organization that the callback
+   * checks.
+   */
   pending: Pending.Addressed | Pending.Pending | Pending.WithoutAccessKey
 }
 

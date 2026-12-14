@@ -7,6 +7,7 @@
 export * as AccessKey from './AccessKey.js'
 export * as Actions from '../actions/index.js'
 export * as Authorization from './Authorization.js'
+export * as Claim from './Claim.js'
 export * as ClientAssertion from './ClientAssertion.js'
 export * as Connections from './Connections.js'
 export * as Dpop from './Dpop.js'

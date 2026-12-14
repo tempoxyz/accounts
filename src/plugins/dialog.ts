@@ -249,7 +249,7 @@ export function create<const options extends dialog.Options = {}>(
       }
       /**
        * Drops the private key of the session's access key that an approval revoked, and keeps the
-       * access key as data, as `accessKey.revoke` of the `viem` plugin does. So the next transaction
+       * access key as data. So the next transaction
        * sends the node nothing that it refuses, and the store keeps no private key that signs
        * nothing. The access key keeps its `lifetime`, so no renewal requests a longer one. After its
        * expiry, the renewal refuses it with `missing_key`, since the session keeps no signer of it.
@@ -409,6 +409,7 @@ export function create<const options extends dialog.Options = {}>(
               ...(source?.guest ? { guest: true } : {}),
               loginHint: page.loginHint,
               mode: page.mode ?? (popup ? 'popup' : 'iframe'),
+              organization: page.organization,
               resource: page.resource,
               // Each ID token needs `openid` and `email`, so the call's scopes add to the instance's,
               // as the device grant's do.
@@ -530,7 +531,7 @@ export function create<const options extends dialog.Options = {}>(
          * `accessKey`, `account`, and `chainId` for another of the app's access keys, such as one
          * that the app's server holds. Call it in a click handler, since a popup opens only within
          * the gesture. If the session holds the revoked access key, the call drops its private key
-         * and keeps it as data, as `accessKey.revoke` of the `viem` plugin does. On a page, a later
+         * and keeps it as data. On a page, a later
          * transfer then opens Tempo ID's payment page, and sends the node no transaction first.
          *
          * It runs `Actions.account.revokeAccessKey` with `mode: 'iframe'` or `mode: 'popup'`. A
@@ -713,12 +714,15 @@ export function create<const options extends dialog.Options = {}>(
          *     for an `accessKey.limits` `period` that is fractional, negative, or above
          *     `Number.MAX_SAFE_INTEGER` seconds,
          *     [`invalid_field`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_field)
-         *     for a negative `accessKey.limits` entry, or for a `funding` amount, currency, or token
+         *     for an `accessKey.limits` entry outside the uint256 range, or for a `funding` amount, currency, or token
          *     that Tempo ID refuses, with the `field`, such as `funding.amount`,
          *     [`duplicate_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_limit)
          *     for two `accessKey.limits` on one token, such as by its symbol and by its address,
          *     [`duplicate_scope`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#duplicate_scope)
          *     for two `accessKey.scopes` of one call on a target,
+         *     [`scope_without_limit`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#scope_without_limit)
+         *     for an `accessKey.scopes` entry on a token that Tempo ID lists, such as pathUSD, when
+         *     `accessKey.limits` leaves the token out,
          *     [`invalid_recipients`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#invalid_recipients)
          *     for the zero address or a repeated address in `spenders` or a scope's `recipients`, or
          *     [`empty_limits`](https://github.com/tempoxyz/id/blob/main/docs/errors.md#empty_limits)
@@ -760,7 +764,8 @@ export function create<const options extends dialog.Options = {}>(
          *     no response, such as offline. The callback's error has `signedIn`, since the user
          *     signed in on Tempo ID before it.
          * @throws {DOMException} With the name `AbortError`, when the user closes the dialog or the
-         *   popup, or when the next sign-in of the instance replaces a pending one. If the call ends
+         *   popup, or when the next sign-in of the instance replaces a pending one. A close of the
+         *   blank popup aborts the challenge even while the app prepares it. If the call ends
          *   while the page redeems the code, it revokes the refresh token that the redemption returns.
          *   If the frame posts tokens after a close of the dialog or an abort of `signal` while Tempo
          *   ID redeemed the code, it revokes their refresh token. A frame that a later sign-in
@@ -855,7 +860,8 @@ export function create<const options extends dialog.Options = {}>(
          * session's access key. The page shows the change, and the account's owner signs on it, a
          * passkey included, so any app changes its own access key without `tempo-id:sign`. It takes
          * the parameters of `revokeAccessKey`, with `limits` and `scopes` as `viem.accessKey` names
-         * them, and throws the errors of `revokeAccessKey`.
+         * them, and throws the errors of `revokeAccessKey`. Without either option, it throws
+         * `Accounts.RequestError` with `invalid_field` before the dialog opens.
          *
          * @example
          * ```ts
@@ -888,7 +894,9 @@ export function create<const options extends dialog.Options = {}>(
             const redirectUri =
               parameters.redirectUri ?? backendRedirectUri(config)
             const limits = parameters.limits ?? []
-            const validLimits =
+            const validChange =
+              (parameters.limits !== undefined ||
+                parameters.scopes !== undefined) &&
               limits.every((entry) => entry.limit >= 0n) &&
               limits.every(
                 (entry, index) =>
@@ -900,7 +908,7 @@ export function create<const options extends dialog.Options = {}>(
                         entry.token.toLowerCase(),
                     ),
               )
-            if (validLimits)
+            if (validChange)
               reserved ??= PopupWindow.reserve(config, {
                 mode,
                 redirectUri,
@@ -1350,6 +1358,16 @@ export declare namespace dialog {
        * `http:` keeps the frame only for a Tempo ID on `http:`, such as a local one.
        */
       mode?: 'iframe' | 'popup' | undefined
+      /**
+       * The organization ID, `org_` and 24 base62 characters, whose member signs in. The ID token and
+       * the access token then name it as `org_id`, with the user's role as `org_role`. Needs the
+       * `openid` scope. A user who is not a member fails with `access_denied` and no `reason`.
+       *
+       * Tokens that name no membership of it, such as from an earlier Tempo ID, fail with the reason
+       * `organization_membership_required`.
+       * Absent, the request names no organization.
+       */
+      organization?: string | undefined
       /**
        * The [registered resources](https://github.com/tempoxyz/id/blob/main/docs/resources.md)
        * (RFC 8707) that the tokens are for, such as `https://mercator.sh/mcp`. Each access token

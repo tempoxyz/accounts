@@ -16,7 +16,6 @@ import * as App from '../App.js'
 
 /** The registered resource of each API, by the name of its routes. */
 const resources = {
-  deferred: import.meta.env.VITE_RESOURCE_DEFERRED as string,
   prepared: import.meta.env.VITE_RESOURCE_PREPARED as string,
 } as const
 
@@ -67,15 +66,12 @@ export function start() {
 
   App.mount({
     actions: {
-      // The API redeems the connection's allowance, or claims its prepared access key.
+      // The API claims the access key that it prepared for the connection.
       Connect: () => api('/connection'),
       // The app's own connection to the user, which Tempo ID returns for a token of its own.
       Connection: () => accounts.connection.get(),
       Disconnect: () => accounts.connection.disconnect(),
       'Replay the access key request': () => post('/replay'),
-      'Revoke the access key': (fields) =>
-        post('/revoke-access-key', { accessKey: fields['Access key'] ?? '' }),
-      'Revoke the connection': () => post('/revoke'),
       Session: async () => {
         const session = await accounts.session.get()
         if (!session) return null
@@ -86,12 +82,10 @@ export function start() {
         sessionStorage.removeItem(storageKey)
         return accounts.redirect.signIn()
       },
-      'Sign in for the deferred API': () => signIn('deferred'),
       'Sign in for the prepared API': () => signIn('prepared'),
       // The API reads the connection that it holds, and redeems nothing.
       Stored: () => api('/stored'),
     },
-    fields: ['Access key'],
     send: (transfer) => post('/send', transfer),
     useStatus() {
       const { session, status } = accounts.useSession()
