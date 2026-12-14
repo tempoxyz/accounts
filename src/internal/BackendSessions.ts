@@ -344,6 +344,49 @@ export function create(
   }
 
   /**
+   * Pins an untagged Bearer credential before a read leaves. Only an atomic store can attach the
+   * marker to the entry that supplies the headers. A sign-in replaces its owner record.
+   */
+  async function readGrant(session: StoredTempoId, options: headers.Options) {
+    if (
+      !store.update ||
+      (options.method !== 'GET' && options.method !== 'HEAD') ||
+      session.owner?.clientId !== owner.clientId ||
+      session.owner.issuer !== owner.issuer
+    )
+      return undefined
+    if (!binding(`Bearer ${session.accessToken}`, false)) return undefined
+    if (session.owner.readTag) return session.owner.readTag
+    if (options.refused || !session.refreshToken) return undefined
+
+    const tag = crypto.randomUUID()
+    try {
+      return await store.update(sessionKey(options.id), (value) => {
+        const current = parse(options.id, value)
+        if (
+          !current ||
+          current.method === 'siwe' ||
+          current.tag ||
+          current.owner?.clientId !== owner.clientId ||
+          current.owner.issuer !== owner.issuer ||
+          current.accessToken !== session.accessToken ||
+          current.refreshToken !== session.refreshToken
+        )
+          throw new Error('The session changed before the read.')
+        const readTag = current.owner.readTag ?? tag
+        return {
+          ...lifetime(current),
+          result: readTag,
+          value: { ...current, owner: { ...current.owner, readTag } },
+        }
+      })
+    } catch {
+      // The original token can still serve the request, but no replacement may follow.
+      return undefined
+    }
+  }
+
+  /**
    * Refreshes the session under the store's `lock`, so instances on the store, such as processes on
    * one `Store.file`, send one refresh: the later reads the tokens of the first, and sends none. If
    * the lock rejects before the refresh, such as a folder that refuses the lock file, the refresh
@@ -510,9 +553,11 @@ export function create(
     }
 
     const tag = stored.tag
+    const readTag = stored.owner?.readTag
     const stillCurrent = (current: Stored | undefined) =>
       current?.method !== 'siwe' &&
       current?.tag === tag &&
+      (!readTag || current?.owner?.readTag === readTag) &&
       refreshTokenOf(current) === refreshToken
 
     /**
@@ -572,7 +617,8 @@ export function create(
     const next = await settle({
       ...base,
       ...rest,
-      owner,
+      // A refresh that began before a read acquired its marker cannot attest to that read.
+      owner: readTag && store.update ? { ...owner, readTag } : owner,
       user: Api.refreshed(base.user, tokens),
       ...(refused === undefined ? {} : { renewed: true }),
     })
@@ -1031,7 +1077,10 @@ export function create(
       if (!session || session.method === 'siwe') return undefined
       // Every API refuses a token that another DPoP key binds, so the request goes unsent.
       Api.checkBound(auth, { accessToken: session.accessToken })
-      if (session.tag) onGrant?.(session.tag)
+      if (onGrant) {
+        const tag = session.tag ?? (await readGrant(session, options))
+        if (tag) onGrant(tag)
+      }
       return Api.tokenHeaders(auth, {
         accessToken: session.accessToken,
         method: options.method,
@@ -1271,7 +1320,7 @@ export declare namespace create {
      * Returns the headers that send the session's access token to `url` with `method`, after a
      * refresh if necessary: a `DPoP` proof with the key that bound the token, or a Bearer token.
      * Returns `undefined` without a session, and for a SIWE session, which holds no access token.
-     * Reports the sign-in tag from the same read to `onGrant`, when the stored session has one.
+     * Reports the grant marker from the same read to `onGrant` when the adapter can pin it.
      */
     headers: (
       options: headers.Options,
@@ -1527,9 +1576,9 @@ export declare namespace get {
 }
 
 export declare namespace headers {
-  /** One read of the adapter, with the sign-in tag separate from the HTTP headers. */
+  /** One read of the adapter, with the grant marker separate from the HTTP headers. */
   type Credential = {
-    /** The sign-in tag, when the adapter reports one. */
+    /** The sign-in tag or read marker, when the adapter reports one. */
     grant: string | undefined
     /** The headers to send with the request. */
     headers: Record<string, string>
@@ -1682,6 +1731,8 @@ type Owner = {
    * it.
    */
   issuer: string
+  /** Identifies the credential that an untagged Bearer read pinned. Only a refresh keeps it. */
+  readTag?: string | undefined
 }
 
 /**
@@ -1918,7 +1969,7 @@ function claims(token: string | undefined) {
 
 /**
  * Returns whether the redirected request can use the next read of its credential.
- * A changed token needs the original sign-in tag and matching claims. An earlier adapter
+ * A changed token needs the original grant marker and matching claims. An earlier adapter
  * reports no tag, so only the original token can follow.
  */
 export function sameCredential(
@@ -1938,47 +1989,48 @@ export function sameCredential(
   if (authorization === candidate) return true
   if (!first.grant) return false
 
-  const binding = (authorization: string) => {
-    const scheme = proof ? /^DPoP ([^ ]+)$/i : /^Bearer ([^ ]+)$/i
-    const match = scheme.exec(authorization)
-    const value = claims(match?.[1])
-    if (!value) return undefined
-    const { aud, client_id, cnf, iss, org_id, org_role, scope, sid, sub } =
-      value
-    const jkt = (cnf as { jkt?: unknown } | null)?.jkt
-    if (proof ? typeof jkt !== 'string' || !jkt : cnf !== undefined)
-      return undefined
-    const audiences = Array.isArray(aud) ? aud : [aud]
-    if (
-      ![client_id, iss, sid, sub].every(
-        (part) => typeof part === 'string' && part.length > 0,
-      ) ||
-      (org_id !== undefined && (typeof org_id !== 'string' || !org_id)) ||
-      (org_role !== undefined &&
-        (!org_id || typeof org_role !== 'string' || !org_role)) ||
-      (scope !== undefined && typeof scope !== 'string') ||
-      !audiences.length ||
-      !audiences.every(
-        (part): part is string => typeof part === 'string' && part.length > 0,
-      )
+  const left = binding(authorization, proof)
+  return left !== undefined && left === binding(candidate, proof)
+}
+
+/** Returns the grant claims that both tokens must hold with the same values. */
+function binding(authorization: string, proof: boolean) {
+  const scheme = proof ? /^DPoP ([^ ]+)$/i : /^Bearer ([^ ]+)$/i
+  const match = scheme.exec(authorization)
+  const value = claims(match?.[1])
+  if (!value) return undefined
+  const { aud, client_id, cnf, iss, org_id, org_role, scope, sid, sub } = value
+  const jkt = (cnf as { jkt?: unknown } | null)?.jkt
+  if (proof ? typeof jkt !== 'string' || !jkt : cnf !== undefined)
+    return undefined
+  const audiences = Array.isArray(aud) ? aud : [aud]
+  if (
+    ![client_id, iss, sid, sub].every(
+      (part) => typeof part === 'string' && part.length > 0,
+    ) ||
+    (org_id !== undefined && (typeof org_id !== 'string' || !org_id)) ||
+    (org_role !== undefined &&
+      (!org_id || typeof org_role !== 'string' || !org_role)) ||
+    (scope !== undefined && typeof scope !== 'string') ||
+    !audiences.length ||
+    !audiences.every(
+      (part): part is string => typeof part === 'string' && part.length > 0,
     )
-      return undefined
-    return JSON.stringify([
-      client_id,
-      iss,
-      sid,
-      sub,
-      jkt,
-      org_id,
-      org_role,
-      scope === undefined
-        ? null
-        : [...new Set(scope.split(' ').filter(Boolean))].sort(),
-      [...new Set(audiences)].sort(),
-    ])
-  }
-  const left = binding(authorization)
-  return left !== undefined && left === binding(candidate)
+  )
+    return undefined
+  return JSON.stringify([
+    client_id,
+    iss,
+    sid,
+    sub,
+    jkt,
+    org_id,
+    org_role,
+    scope === undefined
+      ? null
+      : [...new Set(scope.split(' ').filter(Boolean))].sort(),
+    [...new Set(audiences)].sort(),
+  ])
 }
 
 /** Returns the refresh token of a stored session, or `undefined` for a SIWE session or none. */

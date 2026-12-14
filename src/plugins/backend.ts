@@ -372,7 +372,8 @@ export function backend(options: backend.Options) {
          *
          * After a redirect outside a page, only the hop that sent the token retries. A renewed
          * token may follow only within the original sign-in, with unchanged issuer, app, session, subject,
-         * audiences, organization, scopes and proof key. Without a sign-in tag, only the original token may follow.
+         * audiences, organization, scopes and proof key. For an untagged Bearer GET or HEAD, an atomic store
+         * can pin the credential before the first send. Without that evidence, only the original token may follow.
          * In a page, the browser hides the hops. Only a GET or HEAD that ends at the original origin can retry,
          * and it starts at the original URL.
          *
@@ -1246,8 +1247,8 @@ export declare namespace backend {
     get: (options: { id: string }) => Promise<Session.Cookie | undefined>
     /**
      * Returns the headers that send the session's access token for a request, or `undefined`
-     * without a Tempo ID session. If supported, report the sign-in tag of those headers to `onGrant`.
-     * A save or sign-in assigns a new tag. A refresh preserves it.
+     * without a Tempo ID session. If supported, report the grant marker of those headers to `onGrant`.
+     * A new sign-in or save must not reuse the marker. A refresh may preserve it.
      */
     headers: (
       options: BackendSessions.headers.Options,

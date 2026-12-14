@@ -2096,7 +2096,141 @@ describe('backend', () => {
     },
   )
 
-  test.for(['new sign-in', 'changed scope', 'opaque', 'untagged'] as const)(
+  test.for([
+    ['GET', 'renewal'],
+    ['HEAD', 'renewal'],
+    ['GET', 'new sign-in'],
+    ['GET', 'save during refresh'],
+    ['HEAD', 'scope change'],
+    ['GET', 'opaque'],
+    ['GET', 'no atomic update'],
+    ['GET', 'no recorded owner'],
+  ] as const)(
+    '%s pins an untagged Bearer session before the first hop: %s',
+    async ([method, kind]) => {
+      const claims = {
+        aud: 'resource',
+        client_id: 'app',
+        iss: 'issuer',
+        org_id: 'organization',
+        scope: 'notes',
+        sid: 'session',
+        sub: 'user',
+      }
+      const original =
+        kind === 'opaque' ? 'original' : new UnsecuredJWT(claims).encode()
+      const renewed =
+        kind === 'opaque'
+          ? 'next'
+          : new UnsecuredJWT({
+              ...claims,
+              jti: 'next',
+              scope: kind === 'scope change' ? 'files' : claims.scope,
+            }).encode()
+      const id = 'session'
+      const saved = {
+        ...session({ expiry: 3600, refreshToken: 'refresh' }),
+        accessToken: original,
+      }
+      const requests: string[] = []
+      const api = await listen((request, response) => {
+        const handle = async () => {
+          if (request.url === '/oauth2/token') {
+            requests.push('refresh')
+            if (kind === 'save during refresh')
+              await replica.backend.save({ id, session: saved })
+            return response
+              .writeHead(200, { 'content-type': 'application/json' })
+              .end(
+                JSON.stringify({
+                  access_token: renewed,
+                  expires_in: 3600,
+                  refresh_token: 'next',
+                  token_type: 'Bearer',
+                }),
+              )
+          }
+          const token = new Map([
+            [`Bearer ${original}`, 'original'],
+            [`Bearer ${renewed}`, 'next'],
+          ]).get(request.headers.authorization ?? '')
+          if (!token) return response.writeHead(403).end()
+          requests.push(
+            `${request.method === method ? 'read' : request.method} ${request.url} ${token}`,
+          )
+          if (request.url === '/notes')
+            return response.writeHead(308, { location: '/notes/' }).end()
+          if (token !== 'original') return response.end('ok')
+          if (kind === 'new sign-in')
+            await replica.backend.save({
+              id,
+              session: { ...saved, accessToken: renewed },
+            })
+          return response
+            .writeHead(401, {
+              'www-authenticate': 'Bearer error="invalid_token"',
+            })
+            .end('refused')
+        }
+        handle().catch(() => response.writeHead(500).end())
+      })
+      const memory = Store.memory()
+      const store =
+        kind === 'no atomic update' ? { ...memory, update: undefined } : memory
+      const config = {
+        clientId: 'app',
+        plugins: [backend({ store })],
+        url: api,
+      }
+      const accounts = Accounts.create(config)
+      const replica = Accounts.create(config)
+      await accounts.backend.save({ id, session: saved })
+      if (kind === 'no recorded owner')
+        await memory.update!(`tempo-id:session:${id}`, (value) => {
+          const { owner: _, ...entry } = value as Record<string, unknown>
+          return { result: undefined, value: entry }
+        })
+
+      const response = await accounts.backend.fetch({
+        id,
+        init: { method },
+        url: `${api}/notes`,
+      })
+
+      expect(requests.slice(0, 2)).toMatchInlineSnapshot(`
+        [
+          "read /notes original",
+          "read /notes/ original",
+        ]
+      `)
+      if (kind === 'renewal') {
+        expect(response?.status).toMatchInlineSnapshot(`200`)
+        expect(requests.slice(2)).toMatchInlineSnapshot(`
+          [
+            "refresh",
+            "read /notes/ next",
+          ]
+        `)
+      } else {
+        expect(response?.status).toMatchInlineSnapshot(`401`)
+        if (kind === 'new sign-in')
+          expect(requests.slice(2)).toMatchInlineSnapshot(`[]`)
+        else
+          expect(requests.slice(2)).toMatchInlineSnapshot(`
+            [
+              "refresh",
+            ]
+          `)
+      }
+    },
+  )
+
+  test.for([
+    'new sign-in',
+    'changed scope',
+    'opaque',
+    'untagged after a read',
+  ] as const)(
     'returns the refused Bearer write when the target cannot confirm its grant: %s',
     async (kind) => {
       const claims = {
@@ -2121,7 +2255,7 @@ describe('backend', () => {
             }).encode()
       const saved = {
         ...session({ expiry: 3600, refreshToken: 'refresh' }),
-        ...(kind === 'untagged'
+        ...(kind === 'untagged after a read'
           ? {}
           : { idToken: new UnsecuredJWT({ sid: claims.sid }).encode() }),
       }
@@ -2129,6 +2263,7 @@ describe('backend', () => {
       const id = 'session'
       const api = await listen((request, response) => {
         const handle = async () => {
+          if (request.url === '/prime') return response.end()
           if (request.url === '/oauth2/token')
             return response
               .writeHead(200, { 'content-type': 'application/json' })
@@ -2174,6 +2309,9 @@ describe('backend', () => {
         id,
         session: { ...saved, accessToken: original },
       })
+
+      if (kind === 'untagged after a read')
+        await accounts.backend.fetch({ id, url: `${api}/prime` })
 
       const response = await accounts.backend.fetch({
         id,
