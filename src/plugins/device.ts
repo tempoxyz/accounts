@@ -379,6 +379,7 @@ export function device(options: device.Options = {}) {
          *
          * If the instance signs out first, the sign-in sends no further poll. A poll in flight
          * finishes, and the sign-out revokes the tokens of an approval that it carries.
+         *
          * If `signal` aborts, such as at a timeout or a Ctrl+C, the sign-in sends no
          * further poll, changes no session, and rejects with the signal's reason. A poll in flight
          * finishes, and an approval that it carries signs in.
@@ -430,8 +431,8 @@ export function device(options: device.Options = {}) {
          * @throws {Accounts.RequestError} With `server_error` and status 200, after the approval, when
          *   the token response holds a key authorization that does not parse, such as of a newer
          *   signature type. The error quotes none of it. Update the package, then sign in again.
-         * @throws {Accounts.RequestError} With `expired_token`, when the call polled until
-         *   `expiresIn` passed. A poll without a response by then ends at the expiry. If the last
+         * @throws {Accounts.RequestError} With `expired_token`, when the code expires, even during `onCode` before the
+         *   first poll. A poll without a response by then ends at the expiry. If the last
          *   poll failed with a network error, a rate limit, or a server error, `cause` holds that
          *   error. Request a new code.
          * @throws {Accounts.SupersededError} When another sign-in or a sign-out completed while this

@@ -346,6 +346,23 @@ test.describe('cli', () => {
       })
     })
 
+    test('sends no poll when the device code expires during onCode', async ({
+      cli,
+      terminal,
+    }) => {
+      await test.step('advances the CLI clock before the first poll', async () => {
+        const login = cli.start({ args: ['login', '--expire-code', '--polls'] })
+        await prompted(login)
+        const result = await login.result
+        expect(result.outcome).toMatchObject({
+          state: 'rejected',
+          value: { code: 'expired_token', name: 'Accounts.RequestError' },
+        })
+        expect(polls(login)).toBe(0)
+        await terminal('expired without a poll')
+      })
+    })
+
     test('stops the polls of a sign-in that a sign-out ends', async ({
       cli,
       terminal,

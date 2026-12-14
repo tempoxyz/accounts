@@ -31,6 +31,7 @@
  * | `--abort`           | Aborts the sign-in at the first line of the input, before the sign-out       |
  * | `--challenge`       | A message that the sign-in signs                                             |
  * | `--device`          | The name of the sign-in's access key. Defaults to the hostname               |
+ * | `--expire-code`     | Advances the program clock by the code lifetime during `onCode`               |
  * | `--expiry`          | The expiry of each access key, such as `15s`. Defaults to `1d`               |
  * | `--funding`         | The amount that the sign-in needs in the account, as JSON                    |
  * | `--hooks`           | Prints a line at each `afterSignOut` of an instance of the program           |
@@ -59,6 +60,7 @@ import { Receipt } from 'mppx'
 import * as Fs from 'node:fs/promises'
 import * as Path from 'node:path'
 import * as Readline from 'node:readline'
+import { mock } from 'node:test'
 import { parseArgs } from 'node:util'
 import { createClient, http, parseUnits } from 'viem'
 import { generatePrivateKey } from 'viem/accounts'
@@ -317,7 +319,17 @@ function create(flags: Flags, label = 'login') {
         }
       : {}),
     plugins: [
-      device({ device: flags['instance-device'], onCode: prompt }),
+      device({
+        device: flags['instance-device'],
+        onCode(code) {
+          prompt(code)
+          // Advance only this command's clock. Tempo ID issues the code and keeps its own clock.
+          if (flags['expire-code']) {
+            const now = Date.now
+            mock.method(Date, 'now', () => now() + code.expiresIn * 1000)
+          }
+        },
+      }),
       ...(flags.hooks
         ? [
             Plugin.from({
@@ -414,6 +426,7 @@ function parse() {
       abort: { type: 'boolean' },
       challenge: { type: 'string' },
       device: { type: 'string' },
+      'expire-code': { type: 'boolean' },
       expiry: { default: '1d', type: 'string' },
       funding: { type: 'string' },
       hooks: { type: 'boolean' },

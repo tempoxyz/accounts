@@ -513,7 +513,7 @@ export declare namespace authorize {
      * token, since its poll returns the approved key authorization.
      */
     deviceCode: string
-    /** Seconds from receipt of the code until it expires, including the time before `wait`. */
+    /** Seconds from receipt of the code until it expires. */
     expiresIn: number
     /** Seconds to wait between polls, as Tempo ID sets them. A `slow_down` adds 5. */
     interval: number
@@ -524,9 +524,11 @@ export declare namespace authorize {
     /** Where the user approves the code, with the code filled in. */
     verificationUriComplete: string
     /**
-     * Resolves with the authorization once the user approves, and throws on a denial or expiry. A
-     * poll that fails with a network error, a rate limit, or a server error doubles the wait until a
-     * poll is answered, and the poll continues until the code expires. A poll without a response
+     * Resolves with the authorization once the user approves. A denial or expiry rejects the wait,
+     * even if the code expired before the wait began.
+     *
+     * A poll that fails with a network error, a rate limit, or a server error doubles the wait
+     * until a poll is answered. The poll continues until the code expires. A poll without a response
      * by the expiry ends then, and the wait throws `expired_token`. If `options.signal` aborts,
      * it sends no further poll. A poll in flight finishes, and an approval that it carries resolves.
      */
