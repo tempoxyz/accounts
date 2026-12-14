@@ -1038,7 +1038,12 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
     // next `disconnect` calls the connector again, whose sign-out then revokes the refresh token. The
     // next sign-out or sign-in of the instance itself ends that connection too.
     const disconnects = createActor(
-      machines.disconnect.provide({ actions: { end: () => onDisconnect() } }),
+      machines.disconnect.provide({
+        actions: {
+          disconnect: () => endConnection(),
+          end: () => onDisconnect(),
+        },
+      }),
     ).start()
     // The `connect` calls with `chainId` that switched the chain, so a failed one selects the
     // earlier chain again.
@@ -2239,13 +2244,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
           if (held && stale) disconnects.send({ type: 'connection.start' })
           throw error
         }
+        if (!context!.session.get()) {
+          disconnects.send({ type: 'signOut.end' })
+          return
+        }
+        // A sign-in that commits during the sign-out holds a new session, which stays connected.
         const stale = machines.stale(disconnects.getSnapshot())
         disconnects.send({ type: 'signOut.finish' })
-        // A sign-in that commits during the sign-out holds a new session, which stays connected.
-        if (context!.session.get()) {
-          if (stale) disconnects.send({ type: 'connection.start' })
-        } else if (!machines.signingOut(disconnects.getSnapshot()))
-          endConnection()
+        if (stale) disconnects.send({ type: 'connection.start' })
       },
       getAccounts,
       getChainId,
@@ -2501,6 +2507,7 @@ export namespace machines {
    * | `idle`       | Holds no connection of this connector                         |                       |
    * | `connected`  | Follows the instance's session                                |                       |
    * | `clearing`   | Holds no connection while `disconnect` signs out              | `signingOut`          |
+   * | `settled`    | Ended by a successful call while another sign-out is pending  | `signingOut`          |
    * | `signingOut` | Holds the account of the session that the sign-out ended      | `signingOut`, `stale` |
    * | `held`       | Holds the account of the session that a failed sign-out ended | `stale`               |
    * | `expired`    | Ended at the expiry of the session's access keys              | `resumable`           |
@@ -2508,6 +2515,8 @@ export namespace machines {
    */
   export const disconnect = setup({
     actions: {
+      /** Emits the end of wagmi's connection without notifying providers again. */
+      disconnect: () => {},
       /** Ends wagmi's connection and the providers' sessions. The connector provides it. */
       end: () => {},
       /** Counts a sign-out that settled. */
@@ -2539,6 +2548,14 @@ export namespace machines {
       clearing: {
         on: {
           'connection.start': { target: 'signingOut' },
+          'signOut.end': [
+            {
+              actions: ['finish', 'disconnect'],
+              guard: 'last',
+              target: 'idle',
+            },
+            { actions: ['finish', 'disconnect'], target: 'settled' },
+          ],
           'signOut.fail': [
             { actions: 'finish', guard: 'last', target: 'idle' },
             { actions: 'finish' },
@@ -2593,8 +2610,35 @@ export namespace machines {
         },
         tags: ['resumable'],
       },
+      settled: {
+        on: {
+          'connection.start': { target: 'signingOut' },
+          'signOut.end': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.fail': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.finish': [
+            { actions: 'finish', guard: 'last', target: 'idle' },
+            { actions: 'finish' },
+          ],
+          'signOut.start': { actions: 'start' },
+        },
+        tags: ['signingOut'],
+      },
       signingOut: {
         on: {
+          'signOut.end': [
+            {
+              actions: ['finish', 'disconnect'],
+              guard: 'last',
+              target: 'idle',
+            },
+            { actions: ['finish', 'disconnect'], target: 'settled' },
+          ],
           'signOut.fail': [
             { actions: 'finish', guard: 'last', target: 'held' },
             { actions: 'finish' },
@@ -2643,6 +2687,10 @@ export namespace machines {
       | {
           /** The session's access keys expired while wagmi held its connection here. */
           type: 'session.expire'
+        }
+      | {
+          /** A sign-out succeeded and no session remains. */
+          type: 'signOut.end'
         }
       | {
           /** The sign-out of a `disconnect` call rejected, and the instance holds no session. */

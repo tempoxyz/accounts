@@ -1443,6 +1443,47 @@ describe('tempoId', () => {
     expect(getConnection(config).connector?.id).toMatchInlineSnapshot(`"mock"`)
   })
 
+  test('ends the connection when a later overlapping sign-out hook rejects', async () => {
+    const last = Promise.withResolvers<void>()
+    let calls = 0
+    const config = createConfig({
+      chains,
+      connectors: [
+        tempoId({
+          clientId: 'https://app.example.com',
+          plugins: [
+            Plugin.from({
+              hooks: {
+                beforeSignOut: () => (++calls === 2 ? last.promise : undefined),
+              },
+              id: 'hold',
+            }),
+          ],
+          store: await sessionStore(),
+          url: 'http://127.0.0.1:9',
+        }),
+      ],
+      transports,
+    })
+    await reconnect(config)
+    const connector = config.connectors[0]!
+    const events: string[] = []
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+
+    const first = connector.disconnect()
+    const second = connector.disconnect().catch((error: Error) => error.message)
+    await first
+    last.reject(new Error('Hook failed.'))
+
+    expect(await second).toMatchInlineSnapshot(`"Hook failed."`)
+    expect(events).toMatchInlineSnapshot(`
+      [
+        "disconnect",
+      ]
+    `)
+    expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
+  })
+
   test('emits one disconnect when two calls end the restored connection', async () => {
     const tab = tabs()
     const first = tab()
@@ -4796,6 +4837,7 @@ describe('machines.disconnect', () => {
         "held",
         "idle",
         "lapsed",
+        "settled",
         "signingOut",
       ]
     `)
@@ -4837,6 +4879,8 @@ describe('machines.disconnect', () => {
       machines.expired(snapshot) ? [{ type: 'session.clear' }] : [],
     'session.end': () => [{ type: 'session.end' }],
     'session.expire': () => [{ type: 'session.expire' }],
+    'signOut.end': (snapshot) =>
+      snapshot.context.runs > 0 ? [{ type: 'signOut.end' }] : [],
     'signOut.fail': (snapshot) =>
       snapshot.context.runs > 0 ? [{ type: 'signOut.fail' }] : [],
     'signOut.finish': (snapshot) =>
@@ -4853,12 +4897,13 @@ describe('machines.disconnect', () => {
       ...events['session.clear'](snapshot),
       ...events['session.end'](snapshot),
       ...events['session.expire'](snapshot),
+      ...events['signOut.end'](snapshot),
       ...events['signOut.fail'](snapshot),
       ...events['signOut.finish'](snapshot),
       ...events['signOut.start'](snapshot),
     ],
     serializeState: (snapshot: machines.disconnect.Snapshot) =>
-      JSON.stringify(snapshot.value),
+      JSON.stringify([snapshot.value, snapshot.context.runs]),
   }
 })
 
