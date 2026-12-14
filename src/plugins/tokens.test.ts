@@ -67,6 +67,18 @@ describe('tokens', () => {
     )
   })
 
+  test('verifyAccessToken accepts multiple spaces after the Bearer scheme', async () => {
+    const keys = await issuer()
+    const accounts = instance(keys)
+    const token = await keys.sign()
+
+    const verified = await accounts.tokens.verifyAccessToken(
+      request({ authorization: `Bearer  ${token}` }),
+    )
+
+    expect(verified?.userId).toMatchInlineSnapshot(`"user_1"`)
+  })
+
   test('verifyAccessToken returns `undefined` for a request without a valid access token of the app in a Bearer or DPoP header', async () => {
     const keys = await issuer()
     const accounts = instance(keys)
