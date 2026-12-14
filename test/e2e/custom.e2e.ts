@@ -550,8 +550,13 @@ test.describe('custom', () => {
       })
     })
 
-    for (const switched of [false, true]) {
-      test(`closes the access key prompt after the session user ${switched ? 'changes' : 'stays the same'}`, async ({
+    for (const [authorization, switched] of [
+      ['inline', false],
+      ['inline', true],
+      ['separate', false],
+      ['separate', true],
+    ] as const) {
+      test(`closes the access key prompt of the ${authorization} authorization after the session user ${switched ? 'changes' : 'stays the same'}`, async ({
         authenticator,
         capture,
         code,
@@ -563,10 +568,14 @@ test.describe('custom', () => {
         await expect(page.locator('#status')).toHaveText('signedIn')
         const original = await Playwright.run(page, { name: 'Session' })
 
-        // An app-supplied witness asks Tempo ID for a separate access key assertion.
         await page.route(`${TempoId.url}/v1/auth/passkey/options`, (route) => {
           const body = route.request().postDataJSON()
-          body.continue.authorize.key_authorization.witness = `0x${'11'.repeat(32)}`
+          const { authorize } = body.continue
+          // An app-only sign-in returns signed_in, so the SDK posts its authorization separately.
+          // For the inline route, a witness asks Tempo ID for a second assertion instead.
+          if (authorization === 'separate')
+            body.continue = { client_id: authorize.client_id, type: 'app' }
+          else authorize.key_authorization.witness = `0x${'11'.repeat(32)}`
           return route.continue({ postData: JSON.stringify(body) })
         })
         await page.route(
