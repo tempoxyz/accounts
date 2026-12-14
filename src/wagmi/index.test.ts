@@ -1435,6 +1435,40 @@ describe('tempoId', () => {
     expect(getConnection(config).status).toMatchInlineSnapshot(`"disconnected"`)
   })
 
+  test('rejects a disconnect listener error and clears the connection on retry', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    const error = new Error('Disconnect listener failed.')
+    connector.emitter.once('disconnect', () => {
+      throw error
+    })
+    await connect(config, { connector, signIn } as never)
+
+    await expect(connector.disconnect()).rejects.toBe(error)
+    expect(config.state.connections.has(connector.uid)).toBe(true)
+
+    await connector.disconnect()
+    expect(config.state.connections.has(connector.uid)).toBe(false)
+  })
+
+  test('keeps a completed disconnect when a later observer throws', async () => {
+    const config = tabs()()
+    const connector = config.connectors[0]!
+    await connect(config, { connector, signIn } as never)
+    const events: string[] = []
+    const error = new Error('Disconnect listener failed.')
+    connector.emitter.on('disconnect', () => events.push('disconnect'))
+    connector.emitter.once('disconnect', () => {
+      throw error
+    })
+
+    await expect(connector.disconnect()).rejects.toBe(error)
+    expect(config.state.connections.has(connector.uid)).toBe(false)
+    await connector.disconnect()
+
+    expect(events).toEqual(['disconnect'])
+  })
+
   test('clears a replacement published after its previous connection ended', async () => {
     const config = tabs()()
     const connector = config.connectors[0]!
@@ -1476,6 +1510,8 @@ describe('tempoId', () => {
   test('emits no second disconnect for a connection started by an instance event', async () => {
     const config = tabs()()
     const connector = config.connectors[0]!
+    connector.emitter.on('connect', () => {})
+    connector.emitter.on('change', () => {})
     const instance = await connector.getInstance()
     await instance.dialog.signIn()
     await expect.poll(() => getConnection(config).status).toBe('connected')
@@ -1504,14 +1540,16 @@ describe('tempoId', () => {
       ],
       transports,
     })
-    await reconnect(config)
     const connector = config.connectors[0]!
-    const instance = await connector.getInstance()
     const events: string[] = []
+    connector.emitter.on('connect', () => {})
+    connector.emitter.on('change', () => {})
     connector.emitter.on('disconnect', () => events.push('disconnect'))
+    await reconnect(config)
+    const instance = await connector.getInstance()
 
-    // Reconnect detached wagmi's connect handler. Repeating setup keeps its original identity.
-    expect(connector.emitter.listenerCount('connect')).toBe(0)
+    // Only the app's connect handler remains, even when setup runs again.
+    expect(connector.emitter.listenerCount('connect')).toBe(1)
     await connector.setup?.()
     await instance.signOut()
     const status = getConnection(config).status
@@ -4728,6 +4766,25 @@ describe('machines.connect', () => {
 })
 
 describe('machines.disconnect', () => {
+  test.each([
+    { following: false, waiting: true, expected: false },
+    { following: false, waiting: false, expected: true },
+    { following: true, waiting: true, expected: true },
+  ])(
+    'checks cleanup after removal with following=$following and waiting=$waiting',
+    (entry) => {
+      const [initial] = initialTransition(machines.disconnect)
+      const removed = step(initial, {
+        after: { following: false, waiting: true },
+        before: { following: true, waiting: false },
+        type: 'listeners.disconnected',
+      })
+
+      expect(machines.needsCleanup(initial, entry)).toBe(true)
+      expect(machines.needsCleanup(removed, entry)).toBe(entry.expected)
+    },
+  )
+
   test('signs out until the last of two overlapping sign-outs settles', () => {
     const [initial] = initialTransition(machines.disconnect)
 
@@ -4943,12 +5000,10 @@ describe('machines.disconnect', () => {
       snapshot: machines.disconnect.Snapshot,
     ) => readonly machines.disconnect.Event[]
   } = {
-    'connection.cleanup': () => [
-      { following: false, waiting: true, type: 'connection.cleanup' },
-    ],
     'connection.start': () => [{ type: 'connection.start' }],
     'listeners.connected': () => [
       {
+        candidates: new WeakSet([listener]),
         change: listener,
         changes: 0,
         connect: [listener],
@@ -4982,7 +5037,6 @@ describe('machines.disconnect', () => {
   /** The traversal of the machine's graph, keyed by the state. */
   const traversal = {
     events: (snapshot: machines.disconnect.Snapshot) => [
-      ...events['connection.cleanup'](snapshot),
       ...events['connection.start'](snapshot),
       ...events['listeners.connected'](snapshot),
       ...events['listeners.disconnected'](snapshot),
