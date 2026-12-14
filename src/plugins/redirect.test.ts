@@ -1212,6 +1212,40 @@ describe('redirect', () => {
       `)
   })
 
+  test('joins silent sign-ins without reading the default access key, also after sign-out', async () => {
+    let opens = 0
+    let reads = 0
+    const accounts = Accounts.create({
+      accessKey: () => ({
+        expiry: '1d',
+        limits: [{ limit: `${++reads}`, token: 'ousd' }],
+      }),
+      chain: 42431,
+      clientId: 'example-web',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'https://app.example/callback',
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    await Promise.all([
+      accounts.redirect.signIn({ prompt: 'none' }),
+      accounts.redirect.signIn({ prompt: 'none' }),
+    ])
+    await accounts.signOut()
+    await accounts.redirect.signIn({ prompt: 'none' })
+
+    expect(opens).toMatchInlineSnapshot(`1`)
+    expect(reads).toMatchInlineSnapshot(`0`)
+  })
+
   test('prompt none: opens with prompt=none and no access key, returns no session at login_required, and opens nothing after a sign-out', async () => {
     const urls: URL[] = []
     const accounts = Accounts.create({
