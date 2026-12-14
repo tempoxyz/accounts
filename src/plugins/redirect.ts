@@ -436,7 +436,8 @@ export function redirect(options: redirect.Options = {}) {
           // the request reports the error.
           const defaults = {
             accessKey: (() => {
-              if (copy.accessKey !== undefined) return undefined
+              if (copy.prompt === 'none' || copy.accessKey !== undefined)
+                return undefined
               try {
                 return context.accessKey()
               } catch {
@@ -1247,7 +1248,7 @@ export declare namespace redirect {
       /**
        * `none` signs in only a browser that holds a Tempo ID session, and shows no Tempo ID page, as
        * OpenID Connect's `prompt=none`. Without a Tempo ID session, the callback restores no session,
-       * and no error. It requests no access key, and takes no `accessKey`, `challenge`, or
+       * and no error. It skips the default access key and takes no `accessKey`, `challenge`, or
        * `funding`. A tab tries at most once an hour, so a page that calls it at each load never
        * loops. After a failed pushed request, it waits a minute.
        *

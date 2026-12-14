@@ -394,7 +394,7 @@ const session = await accounts.session.get()
 if (!session) await accounts.redirect.signIn({ prompt: 'none' })
 ```
 
-A silent sign-in requests no access key, and takes no `accessKey`, `challenge`, or `funding`. With `open`, a sign-out before it returns `undefined` without a request, since the system browser keeps its Tempo ID session.
+A silent sign-in requests no access key. It skips the app's default access key and takes no `accessKey`, `challenge`, or `funding`. With `open`, a sign-out before it returns `undefined` without a request, since the system browser keeps its Tempo ID session.
 
 ### Return to another page
 
