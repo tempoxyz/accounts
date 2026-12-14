@@ -363,6 +363,24 @@ test.describe('cli', () => {
       })
     })
 
+    test('preserves an earlier abort when a wait starts after the code expires', async ({
+      cli,
+      terminal,
+    }) => {
+      await test.step('waits with an already-aborted signal', async () => {
+        const wait = cli.start({ args: ['wait-aborted', '--polls'] })
+        await prompted(wait)
+        const result = await wait.result
+
+        expect(result.outcome).toMatchObject({
+          state: 'rejected',
+          value: { message: 'The app cancelled the wait.', name: 'Error' },
+        })
+        expect(polls(wait)).toBe(0)
+        await terminal('cancelled without a poll')
+      })
+    })
+
     test('stops the polls of a sign-in that a sign-out ends', async ({
       cli,
       terminal,

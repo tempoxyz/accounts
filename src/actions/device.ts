@@ -21,6 +21,7 @@ import * as AccessKeyMeta from '../internal/AccessKeyMeta.js'
 import * as Api from '../internal/Api.js'
 import * as ApiAccount from '../internal/ApiAccount.js'
 import * as Claim from '../internal/Claim.js'
+import * as DeviceCode from '../internal/DeviceCode.js'
 import * as AccountActions from './account.js'
 import {
   fundingParameters,
@@ -158,7 +159,7 @@ export async function authorize<
   const code = await Api.json<{
     device_code: string
     expires_in: number
-    interval: number
+    interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
@@ -187,6 +188,9 @@ export async function authorize<
 
   // Each wait shares the expiry, including the time that the app spends in `onCode`.
   const deadline = Date.now() + code.expires_in * 1000
+  // RFC 8628 §3.2 makes `interval` optional, so a response without it waits 5 seconds
+  // between polls, and never polls without a wait.
+  const interval_code = DeviceCode.interval(code.interval)
   // Whether the grant carries a challenge, whose signature the approval must hold.
   const challenged = options.challenge !== undefined
   // The claim's submission and handover, which each wait of the grant shares.
@@ -202,9 +206,14 @@ export async function authorize<
     // React Native's `AbortSignal` has neither `reason` nor `throwIfAborted`, and Hermes has no
     // `DOMException`.
     const aborted = () =>
-      signal?.reason ??
-      Object.assign(new Error('The wait was aborted.'), { name: 'AbortError' })
-    let interval = code.interval
+      signal?.reason !== undefined
+        ? signal.reason
+        : Object.assign(new Error('The wait was aborted.'), {
+            name: 'AbortError',
+          })
+    if (signal?.aborted) throw aborted()
+
+    let interval = interval_code
     // Doubles at each transient failure in a row, and returns to 1 once a poll is answered.
     let backoff = 1
     let failure: unknown
@@ -418,7 +427,7 @@ export async function authorize<
       }),
     deviceCode: code.device_code,
     expiresIn: code.expires_in,
-    interval: code.interval,
+    interval: interval_code,
     userCode: code.user_code,
     verificationUri: code.verification_uri,
     verificationUriComplete: code.verification_uri_complete,
@@ -515,7 +524,10 @@ export declare namespace authorize {
     deviceCode: string
     /** Seconds from receipt of the code until it expires. */
     expiresIn: number
-    /** Seconds to wait between polls, as Tempo ID sets them. A `slow_down` adds 5. */
+    /**
+     * Seconds to wait between polls, as Tempo ID sets them. Defaults to 5 for a response without a positive
+     * finite `interval`, as RFC 8628 sets the default. A `slow_down` adds 5.
+     */
     interval: number
     /** The code that the user confirms. */
     userCode: string
@@ -587,7 +599,7 @@ export async function fund(
         })
   const code = await Api.json<{
     expires_in: number
-    interval: number
+    interval?: number | undefined
     user_code: string
     verification_uri: string
     verification_uri_complete: string
@@ -615,7 +627,7 @@ export async function fund(
   })
   return {
     expiresIn: code.expires_in,
-    interval: code.interval,
+    interval: DeviceCode.interval(code.interval),
     userCode: code.user_code,
     verificationUri: code.verification_uri,
     verificationUriComplete: code.verification_uri_complete,
@@ -854,11 +866,20 @@ async function request<chainId extends number, hasAccessKey extends boolean>(
               body.key_authorization ?? claim?.keyAuthorization,
             tokens: Api.tokens(body),
           },
-          { ...resolved, challenged: options.challenged },
+          {
+            ...resolved,
+            challenged: options.challenged,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
+          },
         )
       : Api.withoutAccessKey(
           { ...body, tokens: Api.tokens(body) },
-          { challenged: options.challenged },
+          {
+            challenged: options.challenged,
+            clientId: auth.clientId,
+            issuer: Api.issuer(auth),
+          },
         )
   }
   const authorization = await (async () => {

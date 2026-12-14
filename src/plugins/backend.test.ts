@@ -1630,6 +1630,7 @@ describe('backend', () => {
               return response.end('{"ok":true}')
             }
             response.writeHead(401, {
+              'content-encoding': 'gzip',
               'content-type': 'application/json',
               'dpop-nonce': 'nonce-1',
               'www-authenticate': 'DPoP error="use_dpop_nonce"',
@@ -1672,6 +1673,16 @@ describe('backend', () => {
       const accounts = Accounts.create({
         clientId: 'https://app.example.com',
         dpop,
+        fetch: (async (input, init) => {
+          const response = await fetch(input, init)
+          if (response.status === 401)
+            await expect(
+              response.clone().text(),
+            ).rejects.toThrowErrorMatchingInlineSnapshot(
+              `[TypeError: terminated]`,
+            )
+          return response
+        }) as typeof globalThis.fetch,
         plugins: [
           backend(kind === 'a store' ? { store } : { sessions: adapter }),
         ],
@@ -2358,6 +2369,36 @@ describe('backend', () => {
       )
 
     expect(error).toMatchInlineSnapshot(`"Accounts.PendingNotFoundError"`)
+  })
+
+  test('complete names the lifetime of a sign-in with `funding` in Accounts.PendingNotFoundError after a denial', async () => {
+    const accounts = Accounts.create({
+      clientId: 'https://app.example.com',
+      plugins: [backend({ store: Store.memory() })],
+      url: 'http://127.0.0.1:9',
+    })
+    const { id, url } = await accounts.backend.start({
+      accessKey: false,
+      funding: { amount: '5' },
+      par: false,
+      redirectUri: 'https://app.example.com/callback',
+    })
+    const state = new URL(url).searchParams.get('state')
+    const callback = `https://app.example.com/callback?error=access_denied&state=${state}`
+
+    const denied = await accounts.backend.complete({ id, url: callback }).then(
+      () => undefined,
+      (error: Accounts.RequestError) => error.code,
+    )
+    const again = await accounts.backend.complete({ id, url: callback }).then(
+      () => undefined,
+      (error: Error) => error.message,
+    )
+
+    expect(denied).toMatchInlineSnapshot(`"access_denied"`)
+    expect(again).toMatchInlineSnapshot(
+      `"No sign-in in progress for this session ID, or it started more than 10 minutes ago, or 20 with a funding hint. Start the sign-in again."`,
+    )
   })
 
   test('complete redeems no callback of a redirect in progress under an ID that is no session ID', async () => {

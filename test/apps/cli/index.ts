@@ -24,6 +24,7 @@
  * | `proof`              | Prints the session's access token and key authorization, for a verifier    |
  * | `refresh`            | Refreshes the session's tokens                                             |
  * | `send <to> <amount>` | Sends OUSD with the session's access key                                   |
+ * | `wait-aborted`       | Waits on a grant with an already-aborted signal after its code expires      |
  * | `whoami`             | Prints the session                                                         |
  *
  * | Flag                | Effect                                                                       |
@@ -53,7 +54,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { Accounts, type Permissions, Plugin, type Session } from 'accounts'
-import { Funding } from 'accounts/internal'
+import { Actions as AccountActions, Funding } from 'accounts/internal'
 import { mpp } from 'accounts/mpp'
 import { device, viem } from 'accounts/plugins'
 import { Receipt } from 'mppx'
@@ -292,6 +293,23 @@ const commands = {
     })
     return { status: receipt.status, transactionHash: receipt.transactionHash }
   },
+  async 'wait-aborted'(context) {
+    const grant = await AccountActions.device.authorize(
+      context.accounts.config,
+      {
+        accessKey: {
+          ...permissions(context.flags),
+          account: Account.fromSecp256k1(generatePrivateKey()),
+        },
+      },
+    )
+    prompt(grant)
+    const controller = new AbortController()
+    controller.abort(new Error('The app cancelled the wait.'))
+    advance(grant.expiresIn)
+    await grant.wait({ signal: controller.signal })
+    return null
+  },
   async whoami(context) {
     return describe(await signedIn(context.accounts))
   },
@@ -324,10 +342,7 @@ function create(flags: Flags, label = 'login') {
         onCode(code) {
           prompt(code)
           // Advance only this command's clock. Tempo ID issues the code and keeps its own clock.
-          if (flags['expire-code']) {
-            const now = Date.now
-            mock.method(Date, 'now', () => now() + code.expiresIn * 1000)
-          }
+          if (flags['expire-code']) advance(code.expiresIn)
         },
       }),
       ...(flags.hooks
@@ -448,6 +463,12 @@ function permissions(flags: Flags): Permissions.Permissions {
     expiry: flags.expiry as Permissions.Duration,
     limits: [{ limit: flags.limit as `${number}`, token: 'ousd' }],
   }
+}
+
+/** Moves this command's clock forward without changing the lifetime on Tempo ID. */
+function advance(seconds: number) {
+  const now = Date.now
+  mock.method(Date, 'now', () => now() + seconds * 1000)
 }
 
 /** Prints the page that approves a grant's code, and the code. */
