@@ -124,17 +124,49 @@ function digest(token: string) {
 }
 
 /** Follows completed links by digest, including a predecessor whose successor value is locked. */
-export function lastRotation(entries: readonly Rotation[], from: string) {
+function rotationTail(entries: readonly Rotation[], from: string) {
+  let previous: Rotation | undefined
   let last: Rotation | undefined
   for (const _ of entries) {
     const entry = entries.find((entry) => entry.from === from)
     if (!entry) break
+    previous = last
     last = entry
     const next = entry.toDigest ?? (entry.to && digest(entry.to))
     if (!next || next === from) break
     from = next
   }
-  return last
+  return { last, previous }
+}
+
+/** Returns the last row in a rotation chain, even when it is an unanswered send. */
+export function lastRotation(entries: readonly Rotation[], from: string) {
+  return rotationTail(entries, from).last
+}
+
+/** Returns the opened successor to refresh, including one whose next send was interrupted. */
+export function rotationForRefresh(
+  entries: readonly Rotation[],
+  primary: string,
+) {
+  const from = digest(primary)
+  const { last, previous } = rotationTail(entries, from)
+  if (!last) return primary
+  // A pending record bounds the replay of the preceding authenticated successor. A
+  // bare revocation mark supplies no such permission, nor does a sealed or retired link.
+  if (!last.toDigest && previous) {
+    if (
+      (!last.id && last.sentAt === undefined) ||
+      !previous.to ||
+      previous.deferred ||
+      previous.toDigest !== last.from
+    )
+      throw lockedRotation
+    return previous.to
+  }
+  if (last.deferred || (last.toDigest && !last.to && last.toDigest !== from))
+    throw lockedRotation
+  return last.to ?? primary
 }
 
 /** One refresh token rotation that the store records. */
@@ -1711,23 +1743,43 @@ export function create(options: create.Options): create.ReturnType {
 
   // This queue has its own sealed entry, independent of a rotation journal that refuses a read.
   // An unverified predecessor never enters the unanswered queue: it might already be spent.
-  const unchecked = new Set<string>()
+  const unchecked = new Map<string, Rotation>()
 
-  async function deferCheck(token: string) {
-    const from = digest(token)
-    unchecked.add(token)
+  function checkKey(row: Rotation) {
+    return (row.deferred ? 'owner:' : 'token:') + row.from
+  }
+
+  function releaseOwners(
+    entries: readonly Rotation[],
+    owners: ReadonlySet<string>,
+  ) {
+    return entries.map((row) =>
+      row.deferred && owners.has(row.deferred)
+        ? { ...row, deferred: 'signedOut' }
+        : row,
+    )
+  }
+
+  async function queueCheck(row: Rotation) {
+    const key = checkKey(row)
+    unchecked.set(key, row)
     await store
       ?.update?.(`${name}:unchecked`, (value) => ({
         result: undefined,
         value: [
           ...(Array.isArray(value)
-            ? value.filter((row: Rotation) => row.from !== from)
+            ? value.filter((entry: Rotation) => checkKey(entry) !== key)
             : []),
-          { at: Date.now(), from, to: token },
+          row,
         ],
       }))
-      .then(() => unchecked.delete(token))
-      .catch(() => undefined)
+      .then(() => unchecked.delete(key))
+  }
+
+  async function deferCheck(token: string) {
+    await queueCheck({ at: Date.now(), from: digest(token), to: token }).catch(
+      () => undefined,
+    )
   }
 
   /** Retries a replaced session's revocation only while its replacement still owns the store. */
@@ -1745,14 +1797,14 @@ export function create(options: create.Options): create.ReturnType {
     if (
       !readAhead ||
       (!readAhead.some((row) => row.deferred && row.to) &&
-        !queue.some((row) => row.to) &&
+        !queue.some((row) => row.deferred || row.to) &&
         !unchecked.size)
     )
       return
     await exclusive(
       async () => {
         let unread = false
-        for (const token of unchecked) await deferCheck(token)
+        for (const row of unchecked.values()) await queueCheck(row)
         const [known, stored, digests, queued] = await Promise.all([
           rotations.read(),
           read({
@@ -1767,6 +1819,24 @@ export function create(options: create.Options): create.ReturnType {
         let entries = known
         const active = stored?.refreshToken && digest(stored.refreshToken)
         if (!active) {
+          const released = new Set(
+            queued
+              .filter((row) => row.deferred === 'signedOut')
+              .map((row) => row.from),
+          )
+          if (released.size) {
+            entries = releaseOwners(entries, released)
+            await store.setItem(`${name}:rotated`, entries)
+            await store.update?.(key, (value) => ({
+              result: undefined,
+              value: Array.isArray(value)
+                ? value.filter(
+                    (row: Rotation) =>
+                      !(row.deferred === 'signedOut' && released.has(row.from)),
+                  )
+                : value,
+            }))
+          }
           for (const { to: token } of queued) {
             if (!token) continue
             const from = digest(token)
@@ -1799,10 +1869,11 @@ export function create(options: create.Options): create.ReturnType {
             await store.update?.(key, (value) => ({
               result: undefined,
               value: Array.isArray(value)
-                ? value.filter((row: Rotation) => row.from !== from)
+                ? value.filter(
+                    (row: Rotation) => row.deferred || row.from !== from,
+                  )
                 : value,
             }))
-            unchecked.delete(token)
           }
         }
         const handled = new Set(digests)
@@ -3826,6 +3897,11 @@ export function create(options: create.Options): create.ReturnType {
         revoked.has(digests, ended)
           ? undefined
           : ended
+      const owner = ended?.refreshToken && digest(ended.refreshToken)
+      const terminal =
+        store?.protectedRotations && entries && owner
+          ? lastRotation(entries, owner)
+          : undefined
       if (revoking?.refreshToken && store?.protectedRotations) {
         // After a crash the saved primary may still name a spent predecessor. The journal is
         // authoritative even for a freshly launched instance that never saw the write fail.
@@ -3833,10 +3909,7 @@ export function create(options: create.Options): create.ReturnType {
           await deferCheck(revoking.refreshToken)
           revoking = undefined
         }
-        const last =
-          entries && revoking?.refreshToken
-            ? lastRotation(entries, digest(revoking.refreshToken))
-            : undefined
+        const last = terminal
         if (last && entries && revoking) {
           if (!last.toDigest || digests.includes(last.toDigest))
             revoking = undefined
@@ -3862,23 +3935,31 @@ export function create(options: create.Options): create.ReturnType {
       }
       // A replacement that just signed out no longer owns the store. Keep its queued work
       // recoverable on restart, even when the following remote logout refuses or never dispatches.
-      const owner = ended?.refreshToken && digest(ended.refreshToken)
+      const keptOwner = current?.refreshToken && digest(current.refreshToken)
+      const owners = new Set(
+        [owner, terminal?.toDigest].filter(
+          (id): id is string => !!id && id !== keptOwner,
+        ),
+      )
+      let housekeeping: { error: unknown } | undefined
       if (
+        store?.protectedRotations &&
         !erased &&
         !ending.kept &&
-        owner &&
-        entries?.some((row) => row.deferred === owner)
-      )
-        await store?.update?.(`${name}:rotated`, (value) => ({
-          result: undefined,
-          value: Array.isArray(value)
-            ? value.map((row: Rotation) =>
-                row.deferred === owner
-                  ? { ...row, deferred: 'signedOut' }
-                  : row,
-              )
-            : value,
-        }))
+        entries?.some((row) => row.deferred && owners.has(row.deferred))
+      ) {
+        // A journal refusal must not prevent revocation of a separately verified token.
+        // Keep the ownership transfer in the independent retry queue, by digest alone.
+        housekeeping = await settle(
+          store.update!(`${name}:rotated`, (value) => ({
+            result: undefined,
+            value: Array.isArray(value) ? releaseOwners(value, owners) : value,
+          })).catch(async () => {
+            for (const from of owners)
+              await queueCheck({ at: Date.now(), deferred: 'signedOut', from })
+          }),
+        )
+      }
       // The revocations of earlier sign-outs without an answer run beside this one.
       // A token that the revoked digests hold received its answer, though its entry stayed, such as
       // after a failed write, so it is sent no more.
@@ -4003,7 +4084,8 @@ export function create(options: create.Options): create.ReturnType {
           // restore that the sign-out overtook reads. Only after a logout that Tempo ID refused,
           // that restore revokes its own tokens.
           onLoggedOut: () => {
-            covered = true
+            // A native cookie logout does not identify the issuer of the stored credential.
+            covered = typeof document !== 'undefined'
             actor?.send({ type: 'logout.succeed' })
             ends(true)
           },
@@ -4035,8 +4117,6 @@ export function create(options: create.Options): create.ReturnType {
           keepalive,
         }),
       )
-      const terminal =
-        entries && owner ? lastRotation(entries, owner) : undefined
       if (covered && terminal?.toDigest && store?.protectedRotations)
         await store.update?.(`${name}:rotated`, (value) => ({
           result: undefined,
@@ -4147,6 +4227,7 @@ export function create(options: create.Options): create.ReturnType {
         marked.delete(token)
       if (erased) throw erased.error
       if (signedOut) throw signedOut.error
+      if (housekeeping) throw housekeeping.error
       // The revocation of an unsaved session's token, or of a retained one, is the only end of that
       // token, so one without an answer rejects, as the sign-out's own does. So is the revocation of
       // an earlier token when this sign-out sends no session revocation of its own, such as a retry

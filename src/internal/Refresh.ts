@@ -143,21 +143,16 @@ export async function refresh(
     }
     // A crash can leave the primary one or more completed rotations behind. The device
     // authenticates the opened successor against the journal digest; a sealed one stays unusable.
-    const last =
-      context.config.store?.protectedRotations && rotations
-        ? InternalSession.lastRotation(
-            rotations,
-            Hash.sha256(Bytes.fromString(primary), { as: 'Hex' }),
-          )
-        : undefined
     const refreshToken =
-      last?.toDigest && !last.deferred ? (last.to ?? primary) : primary
+      context.config.store?.protectedRotations && rotations
+        ? InternalSession.rotationForRefresh(rotations, primary)
+        : primary
     // Another context saved other tokens during the reads, so its rotation can have completed
     // after the read of the rotations. The refresh then reads them again, after the session, so the
     // record of the pending rotation never drops that rotation, and the replay window of another
     // refresh's sends of those tokens bounds this refresh's sends.
     const reread =
-      refreshToken === loaded?.refreshToken
+      primary === loaded?.refreshToken
         ? Promise.resolve(rotations)
         : context.session.rotations()
     const change = context.session.change({
@@ -263,11 +258,14 @@ export async function refresh(
     // started the window, so the retries here stay within it too. A store that only this device or
     // process holds reads one clock, and another host's clock can run behind this one.
     const shared = spansContexts || context.config.store?.local === true
-    let earlier = InternalSession.machines.replayStart({
-      entry: joined,
-      now: Date.now(),
-      shared,
-    })
+    let earlier =
+      refreshToken !== primary && joined?.sentAt !== undefined
+        ? joined.sentAt
+        : InternalSession.machines.replayStart({
+            entry: joined,
+            now: Date.now(),
+            shared,
+          })
     /**
      * Returns when the replay window of the sent token started, or `undefined` before any send. The
      * window of another refresh's sends also bounds this refresh's first send, which resends the token.

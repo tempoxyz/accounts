@@ -274,6 +274,48 @@ describe('expo', () => {
     `)
   }, 20_000)
 
+  test('recovers the interrupted send of an opened successor only within its original replay window', async () => {
+    const result = await run(`
+      import * as Accounts from './Accounts.ts'
+      import * as Session from './Session.ts'
+      import { Bytes, Hash } from 'ox'
+      import { expo } from './plugins/expo.ts'
+      const name = 'tempo-id:session:' + JSON.stringify(['https://id.example', 'client', 1337])
+      const digest = token => Hash.sha256(Bytes.fromString(token), {as:'Hex'})
+      const store = expo({redirectUri:'app:/return'})[0].config().store
+      const journal = name + ':rotated'
+      const requests = []
+      const create = () => Accounts.create({
+        chain:1337,clientId:'client',url:'https://id.example',plugins:[expo({redirectUri:'app:/return'})],
+        async fetch(input, init) {
+          requests.push(new URLSearchParams(init.body).get('refresh_token'))
+          return Response.json({access_token:'issued',expires_in:3600,refresh_token:'next',token_type:'Bearer'})
+        },
+      })
+      await store.setItem(name,{version:0,state:{session:Session.from({accessToken:'access',expiresAt:Date.now()+3600000,refreshToken:'spent',user:{id:'old'}})}})
+      const chain = [{at:Date.now(),from:digest('spent'),to:'middle'}, {at:Date.now(),from:digest('middle'),to:'current'}]
+      const attempt = async (pending, locked) => {
+        await store.setItem(journal, [...chain, {at:Date.now(),from:digest('current'),...pending}])
+        globalThis.locked = locked
+        const outcome = await create().session.refresh().then(s => s.refreshToken, () => 'blocked')
+        globalThis.locked = false
+        return outcome
+      }
+      const locked = await attempt({sentAt:Date.now()}, true)
+      const expired = await attempt({sentAt:Date.now()-60000}, false)
+      const marked = await attempt({}, false)
+      const recovered = await attempt({sentAt:Date.now()}, false)
+      console.log(JSON.stringify({expired,locked,marked,recovered,requests}))
+    `)
+    expect(result).toEqual({
+      expired: 'blocked',
+      locked: 'blocked',
+      marked: 'blocked',
+      recovered: 'next',
+      requests: ['current'],
+    })
+  }, 20_000)
+
   test('keeps a completed rotation when the first history read transiently fails before dispatch', async () => {
     const result = await run(`
       import * as Accounts from './Accounts.ts'
@@ -504,6 +546,8 @@ describe('expo', () => {
     'unread',
     'unread-rotated',
     'expired-unread',
+    'owner-write-refused',
+    'successor-owned',
     'logout-refused',
     'logout-confirmed',
   ] as const)(
@@ -549,6 +593,15 @@ describe('expo', () => {
           ...(mode.startsWith('logout') ? [{at:Date.now(),from:digest('previous'),to:'prior-terminal',deferred:digest('original')}] : []),
         ])
       }
+      if (mode === 'owner-write-refused' || mode === 'successor-owned') {
+        await store.setItem(journal,[
+          ...(mode === 'successor-owned' ? [{at:Date.now(),from:digest('original'),to:'terminal'}] : []),
+          {at:Date.now(),from:digest('previous'),to:'prior-terminal',deferred:digest(mode === 'successor-owned' ? 'terminal' : 'original')},
+          {at:Date.now(),from:digest('other'),to:'other-terminal',deferred:digest('other-owner')},
+        ])
+        if (mode === 'owner-write-refused')
+          globalThis.beforeWrite = key => {if(key.endsWith('rotated__journal')) throw new Error('journal write refused')}
+      }
       if (mode.startsWith('unread')) {
         await store.setItem(name+':unanswered',['unrelated'])
         globalThis.onRead = key => {if(key.endsWith('rotated__journal')) throw new Error('journal unavailable')}
@@ -557,6 +610,7 @@ describe('expo', () => {
       if(mode === 'expired-unread') { await context.session.load(); await context.session.exclusive(async()=>{}) }
       else await accounts.signOut({everywhere:mode.startsWith('logout')}).catch(() => {})
       const before = requests.slice()
+      globalThis.beforeWrite = undefined
       if(mode.startsWith('unread') || mode === 'expired-unread') {
         globalThis.locked=true
         const queue = await store.getItem(name + ':unchecked')
@@ -579,6 +633,13 @@ describe('expo', () => {
           ],
           after: [],
         })
+      else if (mode === 'owner-write-refused' || mode === 'successor-owned')
+        expect(result).toEqual({
+          before: [
+            [revoke, mode === 'successor-owned' ? 'terminal' : 'original'],
+          ],
+          after: [[revoke, 'prior-terminal']],
+        })
       else if (mode === 'expired-unread')
         expect(result).toEqual({ before: [], after: [[revoke, 'original']] })
       else if (mode.startsWith('unread'))
@@ -589,13 +650,10 @@ describe('expo', () => {
       else
         expect(result).toEqual({
           before: [['/v1/auth/logout', null]],
-          after:
-            mode === 'logout-refused'
-              ? [
-                  [revoke, 'terminal'],
-                  [revoke, 'prior-terminal'],
-                ]
-              : [[revoke, 'prior-terminal']],
+          after: [
+            [revoke, 'terminal'],
+            [revoke, 'prior-terminal'],
+          ],
         })
     },
     20_000,
