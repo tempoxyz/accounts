@@ -162,6 +162,44 @@ describe('passkey', () => {
     `)
   })
 
+  test('signIn cancels the options request and rejects with the abort reason', async () => {
+    const controller = new AbortController()
+    const reason = new Error('The page closed.')
+    const requests: Request[] = []
+    const accounts = Accounts.create({
+      chain: 1337,
+      clientId: 'https://app.example.com',
+      fetch: (input, init) => {
+        const request = new Request(input, init)
+        requests.push(request)
+        const response = fetch(request)
+        controller.abort(reason)
+        return response
+      },
+      plugins: [passkey()],
+      store: Store.memory(),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const error = await accounts.passkey
+      .signIn({ accessKey: false, signal: controller.signal })
+      .catch((error: unknown) => error)
+
+    expect({
+      aborted: requests.map((request) => request.signal.aborted),
+      reason: error === reason,
+      session: await accounts.session.get(),
+    }).toMatchInlineSnapshot(`
+      {
+        "aborted": [
+          true,
+        ],
+        "reason": true,
+        "session": undefined,
+      }
+    `)
+  })
+
   test('signIn rejects with the reason of a signal that aborted, before any request or prompt, and keeps the user signed out', async () => {
     const requests: string[] = []
     const accounts = Accounts.create({
