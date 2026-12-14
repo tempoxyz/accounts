@@ -218,9 +218,9 @@ export declare namespace prepare {
      * The ID of the user of the app's session, or `null` for an app without a session. If the user
      * closes the prompt of the passkey step for the passkey that signed in, the call throws an
      * `AbortError` for this user or `null`. For another user, or without `user`, it throws
-     * `webauthn_required` with `signedIn`, since the browser's Tempo ID session changed.
+     * `webauthn_required` with `signedIn`, since the browser's Tempo ID session changed. A callback reads the user when the prompt closes.
      */
-    user?: string | null | undefined
+    user?: Headless.complete.Options['user']
   }
 
   /** The prepared sign-in's handle. */
@@ -1018,6 +1018,6 @@ declare namespace verify {
     /** The options that the assertion signed. */
     prepared: Prepared
     /** The user of the app's session at the sign-in, as `prepare.Options` describes it. */
-    user?: string | null | undefined
+    user?: Headless.complete.Options['user']
   }
 }

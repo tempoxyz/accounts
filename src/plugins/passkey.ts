@@ -74,6 +74,14 @@ export function passkey(options: passkey.Options = {}) {
         return entry.promise
       }
 
+      // Only a closed second prompt needs the session user. Join the saved-session read first,
+      // then inspect the current session in case another sign-in finished during the prompt.
+      async function cancellationUser() {
+        await context.session.load()
+        const session = context.session.get()
+        return session && Session.tempoId(session) ? session.user.id : null
+      }
+
       // Returns the ceremony of a sign-in or of a registration's proof, whose first call throws once
       // a sign-out overtakes the sign-in, also during the prompt. Its commit would throw and revoke
       // the tokens, so an overtaken sign-in shows no prompt, sends no assertion, and `change.fail`
@@ -496,7 +504,7 @@ export function passkey(options: passkey.Options = {}) {
                   credentialId: parameters.credentialId,
                   mediation: parameters.mediation,
                   select: selecting,
-                  user: requested ?? null,
+                  user: cancellationUser,
                 },
               ),
             )
@@ -554,8 +562,6 @@ export function passkey(options: passkey.Options = {}) {
                 const handle = await prepared.handle
                 const getFn = ceremony(change)
                 let call: 'account' | 'assertion' = 'assertion'
-                // A handle with `select: true` or `credentialId` outlives a change of the session's
-                // user, so the sign-in names the user of now.
                 const result = await handle
                   .signIn({
                     getFn: async (parameters) => {
@@ -570,7 +576,6 @@ export function passkey(options: passkey.Options = {}) {
                         if (running === current) running = undefined
                       }
                     },
-                    user: subject() ?? null,
                   })
                   .catch(change.fail)
                 return finish(change, result, resolved.account)
@@ -752,8 +757,6 @@ export function passkey(options: passkey.Options = {}) {
           // An abort during the module load sends no options request.
           if (signal?.aborted) throw reason()
           const account = SignIn.withAccount(context, parameters)
-          // A closed step of the session's user keeps the session. Another user's ends it.
-          const current = context.session.get()
           const requestConfig = signal
             ? {
                 ...config,
@@ -782,7 +785,7 @@ export function passkey(options: passkey.Options = {}) {
             getFn: ceremony(change, signal),
             mediation: parameters.mediation,
             select: selecting,
-            user: current ? Session.subject(current) : null,
+            user: cancellationUser,
           }).catch((error: unknown) =>
             // An abort ends the ceremony, so the call rejects with the signal's reason. A refusal
             // of Tempo ID, such as after an abort that follows the ceremony, stays as it is.

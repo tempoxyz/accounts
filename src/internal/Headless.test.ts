@@ -179,6 +179,18 @@ describe('complete', () => {
   // The ceremony fails before any request, so the instance sends none.
   const cases = [
     {
+      expected: 'webauthn_required true',
+      held: true,
+      name: 'keeps the refusal when another session user arrives during the prompt',
+      user: 'changed',
+    },
+    {
+      expected: 'AbortError',
+      held: true,
+      name: 'reads the matching saved user only after the prompt closes',
+      user: 'loaded',
+    },
+    {
       expected: 'AbortError',
       held: true,
       name: 'throws an `AbortError` for a closed step of the passkey of the sign-in, without a session',
@@ -212,6 +224,14 @@ describe('complete', () => {
 
   for (const entry of cases)
     test(entry.name, async () => {
+      let prompted = false
+      const current = async () => {
+        if (!prompted)
+          throw new Error('Read the session before the prompt closed.')
+        return await Promise.resolve(
+          entry.user === 'changed' ? 'user-2' : 'user-1',
+        )
+      }
       const error: { name: string; reason?: string; signedIn?: boolean } =
         await Headless.complete({} as never, {
           accessKey: undefined,
@@ -237,16 +257,21 @@ describe('complete', () => {
           },
           credential: entry.held ? 'credential-1' : 'credential-2',
           request: {
-            getFn: () =>
-              Promise.reject(
+            getFn: () => {
+              prompted = true
+              return Promise.reject(
                 new DOMException(
                   'The operation was not allowed.',
                   'NotAllowedError',
                 ),
-              ),
+              )
+            },
           },
           sentAt: 0,
-          user: entry.user,
+          user:
+            entry.user === 'changed' || entry.user === 'loaded'
+              ? current
+              : entry.user,
         }).then(
           () => {
             throw new Error('Expected a refusal.')

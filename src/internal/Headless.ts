@@ -112,11 +112,6 @@ export async function complete(
     // The request's own `accessKey.account`, so an access key that the library generates keeps its
     // material.
     return await authorize(auth, { ...options.request, userId: body.user.id })
-  // A closed step of the session's user, or with no session, keeps the session, since Tempo ID
-  // issued no tokens and signed in no other user. Any other sign-in ends the session.
-  const closable =
-    options.credential !== undefined &&
-    (options.user === null || options.user === body.user.id)
   // The `AbortError` of a closed step, which alone skips the `signedIn` refusal.
   let aborted: unknown
   try {
@@ -126,7 +121,7 @@ export async function complete(
       if (!('next' in pending))
         return { sentAt: options.sentAt, signed: pending }
       const held =
-        closable &&
+        options.credential !== undefined &&
         (pending.next.options.publicKey?.allowCredentials ?? []).some(
           (entry) => entry.id === options.credential,
         )
@@ -134,7 +129,7 @@ export async function complete(
         getFn: options.request.getFn,
         json: options.authorize,
         step: pending,
-      }).catch((error: unknown) => {
+      }).catch(async (error: unknown) => {
         // `webauthn_required` of `sign` is only its failed ceremony, before any request. The
         // device holds the step's passkey, so a closed or pending prompt is the user's choice.
         if (
@@ -146,7 +141,12 @@ export async function complete(
         try {
           closed(error.cause)
         } catch (thrown) {
-          if (thrown !== error.cause) aborted = thrown
+          if (thrown === error.cause) throw error
+          const user =
+            typeof options.user === 'function'
+              ? await options.user()
+              : options.user
+          if (user === null || user === body.user.id) aborted = thrown
         }
         throw aborted ?? error
       })
@@ -212,9 +212,13 @@ export declare namespace complete {
     /**
      * The user of the instance's session, or `null` for an instance without a session. A closed
      * passkey step throws an `AbortError` only for this user, or for `null`. Absent, every closed
-     * step throws `webauthn_required` with `signedIn`.
+     * step throws `webauthn_required` with `signedIn`. A callback reads the user after the prompt closes.
      */
-    user?: string | null | undefined
+    user?:
+      | string
+      | null
+      | (() => Promise<string | null | undefined>)
+      | undefined
   }
 }
 
