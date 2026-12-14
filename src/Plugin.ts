@@ -280,6 +280,8 @@ export type Context = {
      */
     load: (options?: {
       locked?: boolean | undefined
+      /** Runs only when this load starts the initial store read. */
+      onRead?: (() => void) | undefined
     }) => Promise<Session.Any | undefined>
     /**
      * The key of the saved session in the instance's `store`. It names the deployment, the app, the
