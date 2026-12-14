@@ -2244,7 +2244,15 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
         if (!context!.session.get()) {
           const ended = disconnects.getSnapshot().matches('settled')
           disconnects.send({ type: 'signOut.end' })
-          if (!ended) endConnection()
+          if (!ended) {
+            try {
+              endConnection()
+            } catch (error) {
+              // A listener can throw before wagmi receives the event. Let the next call retry.
+              disconnects.send({ type: 'dispatch.fail' })
+              throw error
+            }
+          }
           return
         }
         // A sign-in that commits during the sign-out holds a new session, which stays connected.
@@ -2606,6 +2614,7 @@ export namespace machines {
       },
       settled: {
         on: {
+          'dispatch.fail': { target: 'signingOut' },
           'connection.start': { target: 'signingOut' },
           'signOut.end': [
             { actions: 'finish', guard: 'last', target: 'idle' },
@@ -2657,6 +2666,10 @@ export namespace machines {
 
     /** An event of a connector. */
     type Event =
+      | {
+          /** A listener threw before disconnect dispatch finished. */
+          type: 'dispatch.fail'
+        }
       | {
           /** wagmi connected this connector here, at a `connect`, a `reconnect`, or a sign-in. */
           type: 'connection.start'
