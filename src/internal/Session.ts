@@ -124,7 +124,11 @@ function digest(token: string) {
 }
 
 /** Follows completed links by digest, including a predecessor whose successor value is locked. */
-function rotationTail(entries: readonly Rotation[], from: string) {
+function rotationTail(
+  entries: readonly Rotation[],
+  options: { from: string; owners?: Set<string> | undefined },
+) {
+  let { from } = options
   let previous: Rotation | undefined
   let last: Rotation | undefined
   for (const _ of entries) {
@@ -134,6 +138,7 @@ function rotationTail(entries: readonly Rotation[], from: string) {
     last = entry
     const next = entry.toDigest ?? (entry.to && digest(entry.to))
     if (!next || next === from) break
+    options.owners?.add(next)
     from = next
   }
   return { last, previous }
@@ -141,7 +146,7 @@ function rotationTail(entries: readonly Rotation[], from: string) {
 
 /** Returns the last row in a rotation chain, even when it is an unanswered send. */
 export function lastRotation(entries: readonly Rotation[], from: string) {
-  return rotationTail(entries, from).last
+  return rotationTail(entries, { from }).last
 }
 
 /** Returns the opened successor to refresh, including one whose next send was interrupted. */
@@ -150,7 +155,7 @@ export function rotationForRefresh(
   primary: string,
 ) {
   const from = digest(primary)
-  const { last, previous } = rotationTail(entries, from)
+  const { last, previous } = rotationTail(entries, { from })
   if (!last) return primary
   // A pending record bounds the replay of the preceding authenticated successor. A
   // bare revocation mark supplies no such permission, nor does a sealed or retired link.
@@ -1821,8 +1826,10 @@ export function create(options: create.Options): create.ReturnType {
     await exclusive(
       async () => {
         let unread = false
+        // A failed queue write stays in memory. The rotation journal can still prove other
+        // revocations on its own; a stale queue row must not supersede its pending replacement.
         for (const { row, replaced } of unchecked.values())
-          await queueCheck(row, replaced)
+          await queueCheck(row, replaced).catch(() => undefined)
         const [known, stored, digests, queued] = await Promise.all([
           rotations.read(),
           read({
@@ -1831,7 +1838,7 @@ export function create(options: create.Options): create.ReturnType {
             },
           }),
           revoked.read(),
-          readQueue(),
+          unchecked.size ? [] : readQueue(),
         ])
         if (unread || !known) return
         let entries = known
@@ -3895,7 +3902,7 @@ export function create(options: create.Options): create.ReturnType {
       const erased = failed ?? saved
       const ended = ending.session
       // A refresh that the sign-out overtook ended its own new session already.
-      const skipped = ended?.refreshToken
+      let unrevoked = ended?.refreshToken
         ? rotated.get(ended.refreshToken)
         : undefined
       // A refresh token that Tempo ID revoked already, such as at a disconnection, needs no
@@ -3924,10 +3931,11 @@ export function create(options: create.Options): create.ReturnType {
           ? undefined
           : ended
       const owner = ended?.refreshToken && digest(ended.refreshToken)
+      const owners = new Set<string>(owner ? [owner] : [])
       let pendingWrite: { error: unknown } | undefined
       const terminal =
         store?.protectedRotations && entries && owner
-          ? lastRotation(entries, owner)
+          ? rotationTail(entries, { from: owner, owners }).last
           : undefined
       if (revoking?.refreshToken && store?.protectedRotations) {
         // After a crash the saved primary may still name a spent predecessor. The journal is
@@ -3939,8 +3947,18 @@ export function create(options: create.Options): create.ReturnType {
         const last = terminal
         if (last && entries && revoking) {
           if (pendingCheck(last)) {
-            if (!erased && !ending.kept)
+            if (!erased && !ending.kept) {
               pendingWrite = await settle(queueCheck(last))
+              if (!pendingWrite)
+                unrevoked = {
+                  error: new RequestError({
+                    code: 'server_error',
+                    message:
+                      'Revocation could not be confirmed: the refresh received no response.',
+                    status: 0,
+                  }),
+                }
+            }
             revoking = undefined
           } else if (!last.toDigest || digests.includes(last.toDigest))
             revoking = undefined
@@ -3967,11 +3985,7 @@ export function create(options: create.Options): create.ReturnType {
       // A replacement that just signed out no longer owns the store. Keep its queued work
       // recoverable on restart, even when the following remote logout refuses or never dispatches.
       const keptOwner = current?.refreshToken && digest(current.refreshToken)
-      const owners = new Set(
-        [owner, terminal?.toDigest].filter(
-          (id): id is string => !!id && id !== keptOwner,
-        ),
-      )
+      if (keptOwner) owners.delete(keptOwner)
       let housekeeping: { error: unknown } | undefined
       if (
         store?.protectedRotations &&
@@ -4144,7 +4158,7 @@ export function create(options: create.Options): create.ReturnType {
             refreshToken,
           })),
           returnTo: options.returnTo,
-          unrevoked: skipped,
+          unrevoked,
           keepalive,
         }),
       )

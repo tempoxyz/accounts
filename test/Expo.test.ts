@@ -480,7 +480,7 @@ describe('expo', () => {
       globalThis.locked = mode !== 'open'
       const accounts = create()
       await accounts.session.get()
-      await accounts.signOut()
+      const unconfirmed = await accounts.signOut().then(() => false, error => error instanceof Accounts.RequestError && error.status === 0)
       const erased = !(await store.getItem(name))?.state?.session
       const before = requests.length
       globalThis.locked = false
@@ -488,10 +488,11 @@ describe('expo', () => {
       globalThis.activate()
       await context.session.resumeRevocations()
       await context.session.resumeRevocations()
-      console.log(JSON.stringify({before, erased, requests}))
+      console.log(JSON.stringify({before, erased, requests, unconfirmed}))
     `)
       expect(result).toEqual({
         before: mode === 'open' ? 1 : 0,
+        unconfirmed: mode === 'pending',
         erased: true,
         requests:
           mode === 'pending'
@@ -555,8 +556,9 @@ describe('expo', () => {
       await store.setItem(name,saved)
       await store.setItem(journal,sent)
       const accounts = create()
+      let unconfirmed = false
       if (mode === 'expired key') { await context.session.load(); await context.session.exclusive(async()=>{}) }
-      else await accounts.signOut()
+      else unconfirmed = await accounts.signOut().then(() => false, error => error instanceof Accounts.RequestError && error.status === 0 && error.code === 'server_error')
       const erased = !(await store.getItem(name))?.state?.session
       const [pending] = await store.getItem(queue) ?? []
       const keptSend = !!sent[0].id && pending?.id === sent[0].id && pending?.sentAt === sent[0].sentAt &&
@@ -576,7 +578,7 @@ describe('expo', () => {
       const sibling = Store.memory()
       await sibling.setItem(name,{version:0,state:{session:Session.from({accessToken:'other-access',expiresAt:Date.now()+3600000,refreshToken:'other-device',user:{id:'old'}})}})
       const other = await Accounts.create({...config,store:sibling}).session.refresh()
-      console.log(JSON.stringify({beforeProof,erased,keptSend,outstanding,afterProof,other:other.refreshToken,remaining:(await store.getItem(queue))?.length}))
+      console.log(JSON.stringify({beforeProof,erased,keptSend,outstanding,afterProof,unconfirmed,other:other.refreshToken,remaining:(await store.getItem(queue))?.length}))
     `)
       expect(result).toEqual({
         afterProof: [
@@ -589,6 +591,86 @@ describe('expo', () => {
         other: 'other-successor',
         outstanding: true,
         remaining: 0,
+        unconfirmed: mode === 'sign-out',
+      })
+    },
+    20_000,
+  )
+
+  test.each(['completed', 'pending', 'queue refused'] as const)(
+    'releases only the ended lineage after a successor refresh: %s',
+    async (mode) => {
+      const result = await run(`
+      import * as Accounts from './Accounts.ts'
+      import * as Session from './Session.ts'
+      import { Bytes, Hash } from 'ox'
+      import { expo } from './plugins/expo.ts'
+      const mode = ${JSON.stringify(mode)}
+      const name = 'tempo-id:session:' + JSON.stringify(['https://id.example', 'client', 1337])
+      const journal = name + ':rotated'
+      const queue = name + ':unchecked'
+      const digest = token => Hash.sha256(Bytes.fromString(token), {as:'Hex'})
+      const store = expo({redirectUri:'app:/return'})[0].config().store
+      const requests = []
+      let context, dispatched
+      const create = () => Accounts.create({
+        chain:1337, clientId:'client', url:'https://id.example',
+        plugins:[expo({redirectUri:'app:/return'}), {id:'observer',setup(current){context=current}}],
+        async fetch(input,init) {
+          const path = new URL(input).pathname
+          const form = new URLSearchParams(init.body)
+          const token = form.get('refresh_token') ?? form.get('token')
+          requests.push([path,token])
+          if (path === '/oauth2/token') {
+            dispatched = await store.getItem(journal)
+            return Response.json({access_token:'issued',expires_in:3600,refresh_token:token === 'original' ? 'successor' : 'next',token_type:'Bearer'})
+          }
+          return new Response(null,{status:200})
+        },
+      })
+      const accounts = create()
+      const saved = {version:0,state:{session:Session.from({accessToken:'access',expiresAt:Date.now()+3600000,refreshToken:'original',user:{id:'user'}})}}
+      await store.setItem(name,saved)
+      await accounts.session.get()
+      await store.setItem(journal,[
+        {at:Date.now(),from:digest('previous'),to:'prior-terminal',deferred:digest('original')},
+        {at:Date.now(),from:digest('unrelated'),to:'other-terminal',deferred:digest('other-owner')},
+      ])
+      globalThis.locked = true
+      await accounts.session.refresh()
+      if (mode !== 'completed') {
+        await accounts.session.refresh()
+        // Restart from the journal at dispatch, before the response reached the device.
+        await store.setItem(journal,dispatched)
+      }
+      // The primary write did not survive. Only the journal identifies the new owner.
+      await store.setItem(name,saved)
+      const restarted = create()
+      if (mode === 'queue refused')
+        globalThis.beforeWrite = key => { if (key.endsWith('unchecked__journal')) throw new Error('queue unavailable') }
+      const outcome = await restarted.signOut().then(() => 'confirmed', error => error instanceof Accounts.RequestError && error.status === 0 ? 'unconfirmed' : error.message)
+      globalThis.locked = false
+      await context.session.resumeRevocations()
+      const recovered = requests.filter(([path]) => path === '/oauth2/revoke').map(([,token]) => token)
+      globalThis.beforeWrite = undefined
+      await context.session.resumeRevocations()
+      create()
+      await context.session.resumeRevocations()
+      const outstanding = (await store.getItem(queue)).filter(row => row.id)
+      console.log(JSON.stringify({outcome,recovered,revokes:requests.filter(([path])=>path === '/oauth2/revoke').length,kept:outstanding.length === 1 && outstanding[0].id === dispatched.find(row => row.from === digest('successor'))?.id}))
+    `)
+      expect(result).toEqual({
+        kept: mode !== 'completed',
+        outcome: {
+          completed: 'confirmed',
+          pending: 'unconfirmed',
+          'queue refused': 'queue unavailable',
+        }[mode],
+        recovered:
+          mode === 'completed'
+            ? ['prior-terminal', 'successor']
+            : ['prior-terminal'],
+        revokes: mode === 'completed' ? 2 : 1,
       })
     },
     20_000,
