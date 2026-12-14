@@ -264,7 +264,7 @@ export async function clientAuthentication(
   if (auth.clientAssertion)
     return {
       client_assertion: await auth.clientAssertion({
-        audience: auth.url.replace(/\/+$/, ''),
+        audience: auth.issuer ? issuer(auth) : auth.url.replace(/\/+$/, ''),
         clientId: auth.clientId,
       }),
       client_assertion_type: clientAssertionType,
@@ -421,19 +421,38 @@ export async function tokenHeaders(
 }
 
 /**
- * Reads each error parameter of the challenges (RFC 9110 §11.2). Consume quoted strings whole:
- * a description can itself hold a comma or text such as `error=invalid_token`.
+ * Reads an error parameter (RFC 9110 §11.2). A comma in a quoted value never
+ * starts another parameter. Without an error, the caller can inspect the body.
  */
-function challengeErrors(response: Response) {
-  const challenge = response.headers.get('www-authenticate') ?? ''
-  const errors: string[] = []
-  const parameters =
-    /"(?:[^"\\]|\\.)*"|(?:^|[ \t,])error[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^ \t,"]+))/gi
-  for (const match of challenge.matchAll(parameters)) {
-    const value = match[1] ?? match[2]
-    if (value !== undefined) errors.push(value.toLowerCase())
+function challengeError(response: Response, expected: string) {
+  const header = response.headers.get('www-authenticate') ?? ''
+  const delimiters = /[,"\\]/g
+  let found = false
+  let quoted = false
+  let start = 0
+  for (;;) {
+    const delimiter = delimiters.exec(header)
+    const char = delimiter?.[0]
+    if (char === '"') quoted = !quoted
+    if (quoted && char === '\\') delimiters.lastIndex++
+    if (delimiter && (quoted || char !== ',')) continue
+    if (quoted) break
+    const index = delimiter?.index ?? header.length
+    const part = header.slice(start, index).trim()
+    start = index + 1
+    // A challenge's first parameter follows its scheme. Later parameters stand alone.
+    const match =
+      /^(?:[!#$%&'*+.^_\x60|~\w-]+[ \t]+)?error[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~\w-]+))$/i.exec(
+        part,
+      )
+    if (match) {
+      found = true
+      const value = match[2] ?? match[1]!.replace(/\\(.)/g, '$1')
+      if (value.toLowerCase() === expected) return true
+    }
+    if (!delimiter) break
   }
-  return errors
+  return found ? false : undefined
 }
 
 /**
@@ -443,7 +462,7 @@ function challengeErrors(response: Response) {
  */
 export function dpopNonce(response: Response) {
   if (response.status !== 401) return undefined
-  if (!challengeErrors(response).includes('use_dpop_nonce')) return undefined
+  if (!challengeError(response, 'use_dpop_nonce')) return undefined
   return response.headers.get('dpop-nonce') || undefined
 }
 
@@ -557,7 +576,7 @@ export async function tokenFetch(
       (!changes && !resendable(body))
     )
       return final(response, { integrity, redirected: redirects > 0 })
-    await response.body?.cancel()
+    void response.body?.cancel().catch(() => undefined)
     // The message never names the URL: its userinfo, query, or fragment can hold a token.
     const next = (() => {
       try {
@@ -1017,8 +1036,8 @@ export async function refusesToken(response: Response) {
   // A page reads no header of a cross-origin response that the API does not expose, but it reads
   // the body. A challenge without `error`, such as `Bearer resource_metadata="…"`, leaves the
   // decision to the body.
-  const errors = challengeErrors(response)
-  if (errors.length) return errors.includes('invalid_token')
+  const challenge = challengeError(response, 'invalid_token')
+  if (challenge !== undefined) return challenge
   if (!/\bjson\b/i.test(response.headers.get('content-type') ?? ''))
     return false
   const body = await readBody(response)
@@ -1104,7 +1123,7 @@ async function readBody(response: Response): Promise<unknown> {
  * once.
  */
 export function resendable(body: RequestInit['body']) {
-  return (
+  if (
     body === undefined ||
     body === null ||
     typeof body === 'string' ||
@@ -1114,6 +1133,16 @@ export function resendable(body: RequestInit['body']) {
     body instanceof FormData ||
     body instanceof URLSearchParams
   )
+    return true
+
+  // An iframe has its own ArrayBuffer constructor. The getter checks the buffer itself, unlike
+  // a string tag, which a stream can also supply.
+  try {
+    Reflect.get(ArrayBuffer.prototype, 'byteLength', body)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -1414,12 +1443,33 @@ export type TokenResponse = {
 }
 
 /**
+ * Pins the client and issuer through issuance, validation and revocation. Keep the
+ * instance's live chain getter, configured chain symbol and redaction hooks.
+ */
+export function grantConfig(instance: Accounts.Config): Accounts.Config {
+  return Object.defineProperties(
+    {},
+    {
+      ...Object.getOwnPropertyDescriptors(instance),
+      clientId: { enumerable: true, value: instance.clientId },
+      issuer: { enumerable: true, value: instance.issuer },
+      url: { enumerable: true, value: instance.url },
+    },
+  ) as Accounts.Config
+}
+
+/** Returns the public issuer origin, which can differ from the instance's transport URL. */
+export function issuer(auth: Pick<Accounts.Config, 'issuer' | 'url'>) {
+  return new URL(auth.issuer ?? auth.url).origin
+}
+
+/**
  * Reads the signed-in user from the ID token of `tokens`. An ID token whose claims do not parse, whose
- * `exp` passed more than `expirySkew` ago, or whose `aud` names an app other than
+ * issuer, audience or expiry does not match the sign-in, or whose `aud` names an app other than
  * `options.clientId` throws `server_error` with status 200, since the response arrived.
  */
 export function user(tokens: Tokens, options: user.Options = {}): User {
-  const { clientId } = options
+  const { clientId, issuer } = options
   // The parser's error quotes the claims, which are part of the token, so the refusal quotes none
   // of them and has no `cause`.
   const claims = (() => {
@@ -1443,9 +1493,26 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
     if (
       typeof parsed !== 'object' ||
       parsed === null ||
-      typeof (parsed as { sub?: unknown }).sub !== 'string'
+      typeof (parsed as { sub?: unknown }).sub !== 'string' ||
+      (issuer !== undefined &&
+        (!('exp' in parsed) ||
+          typeof parsed.exp !== 'number' ||
+          !Number.isFinite(parsed.exp) ||
+          !('aud' in parsed) ||
+          !clientId))
     )
       throw refusal()
+    if (issuer !== undefined) {
+      if (!('iss' in parsed) || typeof parsed.iss !== 'string') throw refusal()
+      if (parsed.iss !== issuer)
+        throw new RequestError({
+          code: 'server_error',
+          message:
+            'Invalid ID token: the issuer differs from the expected origin. Check the `issuer` and `url` settings.',
+          status: 200,
+        })
+    }
+
     return parsed as Record<string, unknown> & {
       aud?: unknown
       email: string
@@ -1455,12 +1522,12 @@ export function user(tokens: Tokens, options: user.Options = {}): User {
   })()
 
   // Tempo ID sets `exp` and `aud` in each ID token. A token that names another app, or that
-  // expired, names no user of this sign-in. A device clock that runs fast keeps a fresh token
-  // for `expirySkew`, as in `expired`.
+  // expired, names no user of this sign-in. Only a local read outside sign-in allows clock skew.
   if (
     claims.exp !== undefined &&
     (typeof claims.exp !== 'number' ||
-      claims.exp * 1_000 + expirySkew <= Date.now())
+      claims.exp * 1_000 + (issuer === undefined ? expirySkew : 0) <=
+        Date.now())
   )
     throw new RequestError({
       code: 'server_error',
@@ -1517,6 +1584,8 @@ export declare namespace user {
      * Absent, `user` reads an ID token of any `aud`.
      */
     clientId?: string | undefined
+    /** Expected origin at sign-in. Requires an unexpired token for this issuer and app. */
+    issuer?: string | undefined
   }
 }
 
@@ -1628,13 +1697,13 @@ export declare namespace signedIn {
  */
 export function withoutAccessKey(
   body: Omit<Headless, 'type'>,
-  options: challengeSignature.Options & tokens.Options = {},
+  options: challengeSignature.Options & tokens.Options & user.Options = {},
 ): WithoutAccessKey {
   const tokens_ = headlessTokens(body.tokens, { sentAt: options.sentAt })
   return {
     ...tokens_,
     ...challengeSignature(body, options),
-    user: user(tokens_),
+    user: user(tokens_, options),
   }
 }
 

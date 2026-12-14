@@ -8,6 +8,7 @@
  */
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Vm from 'node:vm'
 import { decodeJwt, exportJWK, generateKeyPair } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
@@ -620,7 +621,70 @@ describe('dpopNonce', () => {
   })
 })
 
+describe('resendable', () => {
+  test('accepts an ArrayBuffer from another realm, such as an iframe', () => {
+    const body: ArrayBuffer = Vm.runInNewContext('new ArrayBuffer(8)')
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`true`)
+  })
+
+  test('rejects a stream even with the tag of an ArrayBuffer', () => {
+    const body = new ReadableStream()
+    Object.defineProperty(body, Symbol.toStringTag, { value: 'ArrayBuffer' })
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`false`)
+  })
+})
+
 describe('refusesToken', () => {
+  test('ignores a padded error and an unterminated parameter with escaped quotes', async () => {
+    const response = new Response(null, {
+      headers: {
+        'www-authenticate': `DPoP error =${' '.repeat(15_000)}"invalid_dpop_proof", realm="${String.raw`\"`.repeat(2_000)}, error=invalid_token`,
+      },
+      status: 401,
+    })
+
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`false`)
+  })
+
+  test('reads quoted pairs and ignores error text inside other parameters', async () => {
+    const results = []
+    for (const challenge of [
+      String.raw`Bearer error="invalid\_token"`,
+      'Bearer realm="error = invalid_token"',
+      'Bearer error_description="not closed, error=invalid_token',
+      'Bearer x-error = invalid_token',
+      'Bearer error=invalid_token_suffix',
+    ]) {
+      const response = new Response(null, {
+        headers: { 'www-authenticate': challenge },
+        status: 401,
+      })
+      results.push(await Api.refusesToken(response))
+    }
+    expect(results).toMatchInlineSnapshot(`
+      [
+        true,
+        false,
+        false,
+        false,
+        false,
+      ]
+    `)
+  })
+
+  test('reads the JSON refusal when another parameter contains error text', async () => {
+    const response = Response.json(
+      { error: 'invalid_token' },
+      {
+        headers: { 'www-authenticate': 'Bearer realm="error = another"' },
+        status: 401,
+      },
+    )
+    expect(await Api.refusesToken(response)).toMatchInlineSnapshot(`true`)
+  })
+
   test('accepts a mixed-case token error', async () => {
     const response = new Response(null, {
       headers: { 'www-authenticate': 'Bearer error="Invalid_Token"' },
@@ -868,6 +932,78 @@ describe('user', () => {
       }
     `)
   })
+
+  test('names the issuer setting instead of asking for another sign-in when the issuer differs', () => {
+    const clientId = 'app'
+    const claims = {
+      aud: clientId,
+      exp: Math.floor(Date.now() / 1000) + 60,
+      iss: 'https://id.example.com',
+      sub: 'user',
+    }
+    const payload = Base64.fromString(JSON.stringify(claims), {
+      pad: false,
+      url: true,
+    })
+    const tokens = {
+      accessToken: 'access-token',
+      expiresAt: 0,
+      idToken: `header.${payload}.signature`,
+      refreshToken: 'refresh-token',
+    }
+
+    expect(() =>
+      Api.user(tokens, { clientId, issuer: 'https://proxy.example.com' }),
+    ).toThrowErrorMatchingInlineSnapshot(
+      `[Accounts.RequestError: Invalid ID token: the issuer differs from the expected origin. Check the \`issuer\` and \`url\` settings.]`,
+    )
+  })
+
+  test('requires the issuer, this app alone, and a future expiry at sign-in', () => {
+    const issuer = 'https://id.example.com'
+    const clientId = 'app'
+    const now = Math.floor(Date.now() / 1000)
+    const claims = { aud: clientId, exp: now + 60, iss: issuer, sub: 'user' }
+    const results = [
+      {},
+      { iss: 'https://other.example.com' },
+      { iss: undefined },
+      { aud: undefined },
+      { aud: [clientId, 'other'] },
+      { exp: undefined },
+      { exp: now },
+    ].map((fields) => {
+      const payload = Base64.fromString(
+        JSON.stringify({ ...claims, ...fields }),
+        { pad: false, url: true },
+      )
+      try {
+        return Api.user(
+          {
+            accessToken: 'token',
+            expiresAt: 0,
+            idToken: `e30.${payload}.signature`,
+            refreshToken: 'refresh',
+          },
+          { clientId, issuer },
+        ).id
+      } catch (error) {
+        return (error as RequestError).code
+      }
+    })
+    expect(results).toMatchInlineSnapshot(`
+      [
+        "user",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+        "server_error",
+      ]
+    `)
+  })
+
   test('reads the organization of an ID token from org_id and org_role, and none without them', () => {
     const idToken = (claims: Record<string, unknown>) =>
       `header.${Base64.fromString(JSON.stringify(claims), { pad: false, url: true })}.signature`

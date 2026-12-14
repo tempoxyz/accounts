@@ -223,6 +223,8 @@ export declare namespace url {
     default?: '1'
     /** The options of the page's "Deposit" and "Preload the deposit page" controls. */
     deposit?: Deposit
+    /** `1` for the controls of the wagmi example on the wagmi page. */
+    example?: '1'
     /** The expiry of each access key, such as `10s`. Defaults to a day. */
     expiry?: string
     /** The amount that the page's "Sign in" control needs in the Tempo Account. */
