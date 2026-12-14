@@ -229,7 +229,7 @@ describe('redirect', () => {
       clientId: 'example-mobile',
       plugins: [
         redirect({
-          async open(url) {
+          open(url) {
             const encoded = new URL(url).searchParams.get('key_authorization')!
             const authorization = JSON.parse(
               Buffer.from(encoded, 'base64url').toString(),
@@ -237,7 +237,7 @@ describe('redirect', () => {
               limits: { limit: string }[]
             }
             limits.push(authorization.limits[0]!.limit)
-            return undefined
+            return Promise.resolve(undefined)
           },
         }),
       ],
@@ -269,6 +269,158 @@ describe('redirect', () => {
         ],
       }
     `)
+  })
+
+  test('keeps the selected chain with its default permissions while the sign-out flag loads', async () => {
+    const flag = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    const reads: number[] = []
+    const requests: { chainId: string; limit: string }[] = []
+    const accounts = Accounts.create({
+      accessKey: (): Permissions.Permissions => {
+        const chain = accounts.chain.get()
+        reads.push(chain)
+        return {
+          expiry: '1d',
+          limits: [{ limit: chain === 42431 ? '1' : '100', token: 'ousd' }],
+        }
+      },
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            const encoded = new URL(url).searchParams.get('key_authorization')!
+            const { chainId, limits } = JSON.parse(
+              Buffer.from(encoded, 'base64url').toString(),
+            ) as { chainId: string; limits: { limit: string }[] }
+            requests.push({ chainId, limit: limits[0]!.limit })
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (key.startsWith('tempo-id:signed-out:')) await flag.promise
+          return memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const pending = accounts.redirect.signIn()
+    await expect.poll(() => reads.length).toBe(1)
+    await accounts.switchChain({ chainId: 4217 })
+    flag.resolve()
+    await pending
+
+    expect({ reads, requests }).toMatchInlineSnapshot(`
+      {
+        "reads": [
+          42431,
+        ],
+        "requests": [
+          {
+            "chainId": "0xa5bf",
+            "limit": "0xf4240",
+          },
+        ],
+      }
+    `)
+  })
+
+  test('reads a distinct sign-in’s login hint beside the pending chain selection', async () => {
+    const chain = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    const hints: (string | null)[] = []
+    let reads = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open(url) {
+            hints.push(new URL(url).searchParams.get('login_hint'))
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (key.endsWith(':chain')) await chain.promise
+          if (key.startsWith('tempo-id:login-hint:')) reads++
+          return memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn({
+      challenge: 'first',
+      loginHint: 'alice@example.com',
+    })
+    const second = accounts.redirect.signIn({ challenge: 'second' })
+    const beforeSelection = reads
+    chain.resolve()
+    await Promise.all([first, second])
+
+    expect({
+      beforeSelection,
+      hints: hints.sort((a, b) => String(a).localeCompare(String(b))),
+      reads,
+    }).toMatchInlineSnapshot(`
+      {
+        "beforeSelection": 1,
+        "hints": [
+          "alice@example.com",
+          null,
+        ],
+        "reads": 1,
+      }
+    `)
+  })
+
+  test('joins the original cold sign-in when a retry starts outside its join interval', async () => {
+    const chain = Promise.withResolvers<void>()
+    const memory = Store.memory()
+    let opens = 0
+    const accounts = Accounts.create({
+      chain: 42431,
+      clientId: 'example-mobile',
+      plugins: [
+        redirect({
+          open() {
+            opens++
+            return Promise.resolve(undefined)
+          },
+        }),
+      ],
+      redirectUri: 'com.example.app:/callback',
+      store: Store.from({
+        ...memory,
+        async getItem(key) {
+          if (key.endsWith(':chain')) await chain.promise
+          return memory.getItem(key)
+        },
+      }),
+      url: 'http://127.0.0.1:9',
+    })
+
+    const first = accounts.redirect.signIn()
+    const second = accounts.redirect.signIn()
+    const at = Date.now()
+    await expect
+      .poll(() => Date.now() - at, { interval: 100, timeout: 3000 })
+      .toBeGreaterThanOrEqual(1000)
+    const retry = accounts.redirect.signIn()
+    chain.resolve()
+    await Promise.all([first, second, retry])
+
+    expect(opens).toMatchInlineSnapshot(`2`)
   })
 
   test('reads the access key once for a system browser sign-in', async () => {

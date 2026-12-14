@@ -109,6 +109,8 @@ export function redirect(options: redirect.Options = {}) {
   type Entry = {
     /** The time of the call, in milliseconds since the epoch. */
     at: number
+    /** Store reads in flight across candidates on the same store. */
+    batch: Map<string, Promise<unknown>>
     /** The instance's configuration that shapes the request, at the call. */
     defaults: {
       clientId: unknown
@@ -123,8 +125,13 @@ export function redirect(options: redirect.Options = {}) {
     parameters: redirect.signIn.Parameters
     promise: Promise<Session.GuestSession | Session.Session | undefined>
     /** The chain and matching parameters once the stored selection loads. */
-    selection: { chainId?: number; snapshot?: string | undefined }
+    selection: {
+      chainId?: number
+      permissionsChain?: number
+      snapshot?: string | undefined
+    }
     signOuts: number
+    store: Plugin.Context['config']['store']
   }
   const signingIn = new WeakMap<Plugin.Context['config'], Entry>()
   // The flag of each instance that signed out since its last sign-in through `open`, so a sign-in that
@@ -170,6 +177,76 @@ export function redirect(options: redirect.Options = {}) {
     } catch {
       unhinted.add(context.config)
     }
+  }
+
+  // The saved session names the user, so once the browser's Tempo ID session expires, the
+  // sign-in page holds their address. After a restart, only the store holds it. A refresh
+  // that the server refuses erases the session, so the stored email of the last sign-in
+  // follows it. A failed read only drops the hint. The app's `loginHint` comes first.
+  // The store reads both in one round.
+  async function hint(
+    context: Plugin.Context,
+    parameters: redirect.signIn.Parameters,
+    getItem = (key: string) =>
+      DefaultStore.get(context.config.store)?.getItem(key),
+  ) {
+    if (parameters.loginHint) return parameters.loginHint
+    const current = context.session.get() ?? context.session.renewing()
+    if (current?.user) return current.user.email
+    const [session, email] = await Promise.all([
+      context.session.load().catch(() => undefined),
+      // A pending write of the email settles first. Without one, the read joins the round.
+      (async () => {
+        const pending = hintWrites.get(context.config)
+        if (pending) await pending
+        return getItem(hintKey(context.config))
+      })().catch(() => undefined),
+    ])
+    if (session?.user) return session.user.email
+    if (unhinted.has(context.config)) return undefined
+    return typeof email === 'string' ? email : undefined
+  }
+
+  function browserReads(
+    context: Plugin.Context,
+    parameters: redirect.signIn.Parameters,
+    batch?: Entry['batch'],
+  ) {
+    // The system browser keeps its Tempo ID session after the app signs out, so the first
+    // sign-in after a sign-out asks the user to sign in again, also after a restart of the app.
+    // The flag only adds the prompt, so a failed read or removal of it alone never fails the
+    // sign-in.
+    const store = DefaultStore.get(context.config.store)
+    // The session's sign-out starts in the same tick as `signOut`, before the hook of `redirect`
+    // sets its flag, so a sign-out that runs at the call keeps `ended` pending. The sign-in
+    // opens without waiting for its revocation and logout, and asks for `prompt=login`.
+    const ended = context.session.ended()
+    const landed = written.get(context.config)
+    // Overlapping calls can share a read of the same entry, never a settled value.
+    const getItem = (key: string) => {
+      const pending = batch?.get(key)
+      if (pending) return pending
+      const read = store?.getItem(key)
+      if (batch && read) {
+        batch.set(key, read)
+        const clear = () => batch.delete(key)
+        void read.then(clear, clear)
+      }
+      return read
+    }
+    const values = Promise.all([
+      hint(context, parameters, getItem),
+      getItem(signedOutKey(context.config))?.then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error }),
+      ),
+      // Only a store without an atomic removal holds an answer. A failed read shows no answer,
+      // so the sign-in still sends `prompt=login`.
+      store && !store.update && !DefaultStore.indexedDbOf(context.config.store)
+        ? getItem(answeredKey(context.config))?.catch(() => undefined)
+        : undefined,
+    ])
+    return { ended, landed, store, values }
   }
 
   return Plugin.from({
@@ -447,14 +524,27 @@ export function redirect(options: redirect.Options = {}) {
           // matching calls and the request use the same value.
           const selection: Entry['selection'] = {}
           const prepare = () => {
-            if (copy.accessKey === undefined && copy.prompt !== 'none')
+            selection.chainId = context.config.chainId
+            if (copy.accessKey === undefined && copy.prompt !== 'none') {
               copy.accessKey =
                 SignIn.accessKey(context, undefined, {
                   challenge: copy.challenge !== undefined,
                 }) ?? false
-            selection.chainId = context.config.chainId
+              if (copy.accessKey) selection.permissionsChain = selection.chainId
+            }
             selection.snapshot = snapshotOf(copy, defaults)
           }
+          const eligible =
+            joined &&
+            at - joined.at < joinInterval &&
+            joined.signOuts === started
+              ? joined
+              : undefined
+          const batch =
+            eligible && eligible.store === context.config.store
+              ? eligible.batch
+              : new Map<string, Promise<unknown>>()
+          let reads: ReturnType<typeof browserReads> | undefined
           const start = (ready?: Promise<void>) => {
             const release = () => {
               if (signingIn.get(context.config) === pending)
@@ -463,44 +553,71 @@ export function redirect(options: redirect.Options = {}) {
             // Invalid silent parameters can reject before signIn_ reaches its store reads.
             // In that case a failure to snapshot nested parameters has no other consumer.
             void ready?.catch(() => undefined)
-            const promise = signIn_(copy, { change, loading, ready, release })
+            const promise = signIn_(copy, {
+              batch,
+              change,
+              loading,
+              reads,
+              ready,
+              release,
+              selection,
+            })
             const pending = {
               at,
+              batch,
               defaults,
               parameters: copy,
               promise,
               selection,
               signOuts: started,
+              store: context.config.store,
             }
-            signingIn.set(context.config, pending)
+            const current = signingIn.get(context.config)
+            if (!current || current.at <= at)
+              signingIn.set(context.config, pending)
             void promise.then(release, release)
             return promise
           }
+          if (!eligible) return start(kept.then(prepare))
+
+          // Until the stored chain settles, permissions cannot decide whether to join. Start
+          // the independent reads now, so a distinct request adds no store round.
           if (
-            !joined ||
-            at - joined.at >= joinInterval ||
-            joined.signOuts !== started
-          )
-            return start(kept.then(prepare))
+            eligible.selection.chainId === undefined &&
+            !invalidSilent(copy)
+          ) {
+            try {
+              reads = browserReads(context, copy, batch)
+              // A joining call has no consumer for its own batch if it later shares the browser.
+              void reads.values.catch(() => undefined)
+            } catch (error) {
+              return Promise.reject(error)
+            }
+          }
 
           return kept.then(() => {
             prepare()
             // Other calls waiting on the same load decide in call order. If the browser closed
             // during the read, the entry that was pending at the call can still match.
-            const latest = signingIn.get(context.config) ?? joined
+            const current = signingIn.get(context.config)
             if (
               selection.snapshot !== undefined &&
-              selection.snapshot === latest.selection.snapshot &&
-              selection.chainId === latest.selection.chainId &&
-              at - latest.at < joinInterval &&
-              latest.signOuts === started &&
-              (signOuts.get(context.config) ?? 0) === started &&
-              snapshotOf(latest.parameters, latest.defaults) ===
-                selection.snapshot
-            )
-              return latest.promise
+              (signOuts.get(context.config) ?? 0) === started
+            ) {
+              const matches = (entry: Entry) =>
+                entry.at <= at &&
+                at - entry.at < joinInterval &&
+                entry.signOuts === started &&
+                entry.selection.chainId === selection.chainId &&
+                entry.selection.snapshot === selection.snapshot &&
+                snapshotOf(entry.parameters, entry.defaults) ===
+                  selection.snapshot
+              if (current && current !== eligible && matches(current))
+                return current.promise
+              if (matches(eligible)) return eligible.promise
+            }
             if (selection.snapshot === undefined)
-              return signIn_(copy, { change, loading })
+              return signIn_(copy, { batch, change, loading, reads, selection })
             return start()
           })
         },
@@ -509,10 +626,13 @@ export function redirect(options: redirect.Options = {}) {
       async function signIn_(
         parameters: redirect.signIn.Parameters,
         pendingCall?: {
+          batch: Entry['batch']
           change: ReturnType<typeof context.session.change>
           loading: Promise<void>
+          reads?: ReturnType<typeof browserReads> | undefined
           ready?: Promise<void> | undefined
           release?: () => void
+          selection: Entry['selection']
         },
       ): Promise<Session.GuestSession | Session.Session | undefined> {
         // Without `open`, the sign-in leaves the page, so outside one, such as in Node, React
@@ -536,38 +656,9 @@ export function redirect(options: redirect.Options = {}) {
         const change =
           open &&
           (pendingCall?.change ?? context.session.change({ loading: kept }))
-        // The saved session names the user, so once the browser's Tempo ID session expires, the
-        // sign-in page holds their address. After a restart, only the store holds it. A refresh
-        // that the server refuses erases the session, so the stored email of the last sign-in
-        // follows it. A failed read only drops the hint. The app's `loginHint` comes first.
-        // The store reads both in one round.
-        const hint = async () => {
-          if (parameters.loginHint) return parameters.loginHint
-          const current = context.session.get() ?? context.session.renewing()
-          if (current?.user) return current.user.email
-          const [session, email] = await Promise.all([
-            context.session.load().catch(() => undefined),
-            // A pending write of the email settles first. Without one, the read joins the round.
-            (async () => {
-              const pending = hintWrites.get(context.config)
-              if (pending) await pending
-              return DefaultStore.get(context.config.store)?.getItem(
-                hintKey(context.config),
-              )
-            })().catch(() => undefined),
-          ])
-          if (session?.user) return session.user.email
-          if (unhinted.has(context.config)) return undefined
-          return typeof email === 'string' ? email : undefined
-        }
         // A silent sign-in shows no Tempo ID page, so it requests nothing that needs one.
         const silent = parameters.prompt === 'none'
-        if (
-          silent &&
-          (parameters.accessKey ||
-            parameters.challenge !== undefined ||
-            parameters.funding !== undefined)
-        )
+        if (invalidSilent(parameters))
           throw new TypeError(
             'Invalid `prompt: "none"`: a silent sign-in shows no Tempo ID page, so it takes no `accessKey`, `challenge`, or `funding`. Remove them, or remove `prompt`.',
           )
@@ -607,7 +698,7 @@ export function redirect(options: redirect.Options = {}) {
           // that runs, such as at a switch of account, revokes its refresh token first. The
           // revocation and the logout each settle within their own deadline.
           const [loginHint] = await Promise.all([
-            hint(),
+            hint(context, parameters),
             context.session.ended(),
             kept,
           ])
@@ -692,33 +783,15 @@ export function redirect(options: redirect.Options = {}) {
           }
         }
 
-        // The system browser keeps its Tempo ID session after the app signs out, so the first
-        // sign-in after a sign-out asks the user to sign in again, also after a restart of the app.
-        // The flag only adds the prompt, so a failed read or removal of it alone never fails the
-        // sign-in.
-        const store = DefaultStore.get(context.config.store)
-        // The session's sign-out starts in the same tick as `signOut`, before the hook of `redirect`
-        // sets its flag, so a sign-out that runs at the call keeps `ended` pending. The sign-in
-        // opens without waiting for its revocation and logout, and asks for `prompt=login`.
-        const ended = context.session.ended()
-        const landed = written.get(context.config)
-        const [loginHint, flag, failure, answeredFlag] = await Promise.all([
-          hint(),
-          store?.getItem(signedOutKey(context.config)).then(
-            (value) => ({ value }),
-            (error: unknown) => ({ error }),
-          ),
+        const { ended, landed, store, values } =
+          pendingCall?.reads ??
+          browserReads(context, parameters, pendingCall?.batch)
+        const [[loginHint, flag, answeredFlag], failure] = await Promise.all([
+          values,
           loading.then(
             () => undefined,
             (error: unknown) => ({ error }),
           ),
-          // Only a store without an atomic removal holds an answer. A failed read shows no answer,
-          // so the sign-in still sends `prompt=login`.
-          store &&
-          !store.update &&
-          !DefaultStore.indexedDbOf(context.config.store)
-            ? store.getItem(answeredKey(context.config)).catch(() => undefined)
-            : undefined,
           pendingCall?.ready,
         ])
         // A store that fails the reads of two entries, such as `Store.file` on a file without valid
@@ -773,7 +846,20 @@ export function redirect(options: redirect.Options = {}) {
           return undefined
         }
         const RedirectActions = await (actions ?? load())
-        const { pending, url } = await RedirectActions.createUrl(config, {
+        // Permission selection and pending authorization must name the same chain, even if
+        // the app switches chains while the store or access key is loading.
+        const chainId = pendingCall?.selection.permissionsChain
+        const auth =
+          chainId === undefined
+            ? config
+            : (Object.defineProperties(
+                {},
+                {
+                  ...Object.getOwnPropertyDescriptors(config),
+                  chainId: { enumerable: true, value: chainId },
+                },
+              ) as typeof config)
+        const { pending, url } = await RedirectActions.createUrl(auth, {
           ...request(),
           loginHint,
           ...(signedOut ? { prompt: 'login' as const } : {}),
@@ -1000,6 +1086,15 @@ export function redirect(options: redirect.Options = {}) {
     },
     id: 'redirect',
   })
+}
+
+function invalidSilent(parameters: redirect.signIn.Parameters) {
+  return (
+    parameters.prompt === 'none' &&
+    (parameters.accessKey ||
+      parameters.challenge !== undefined ||
+      parameters.funding !== undefined)
+  )
 }
 
 /** How long a tab waits before another silent sign-in, in milliseconds: an hour. */
