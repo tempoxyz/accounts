@@ -8,6 +8,7 @@
  */
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import * as Vm from 'node:vm'
 import { decodeJwt, exportJWK, generateKeyPair } from 'jose'
 import { Address, Base64, Hex, Secp256k1, Signature } from 'ox'
 import { describe, expect, test } from 'vite-plus/test'
@@ -576,6 +577,21 @@ describe('audience', () => {
         "singleAndArray": true,
       }
     `)
+  })
+})
+
+describe('resendable', () => {
+  test('accepts an ArrayBuffer from another realm, such as an iframe', () => {
+    const body: ArrayBuffer = Vm.runInNewContext('new ArrayBuffer(8)')
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`true`)
+  })
+
+  test('rejects a stream even with the tag of an ArrayBuffer', () => {
+    const body = new ReadableStream()
+    Object.defineProperty(body, Symbol.toStringTag, { value: 'ArrayBuffer' })
+
+    expect(Api.resendable(body)).toMatchInlineSnapshot(`false`)
   })
 })
 
