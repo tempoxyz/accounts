@@ -1258,8 +1258,10 @@ export type Accounts<
      * such as one above its limits, throws `Actions.account.PageRequiredError` once the access key's
      * attempt ends. A payment above what is left of a limit, which only the node knows, throws it
      * with the node's refusal as its `cause`. So does a call outside the access key's scopes, with
-     * a message that names the scopes. A payment of an access key that the chain holds
-     * revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
+     * a message that names the scopes. A payment of a token that the access key's limits leave out
+     * throws it without a viem transaction attempt. Without `session`, resolving the payer can
+     * first read Tempo ID.
+     * A payment of an access key that the chain holds revoked or expired, or does not hold, throws {@link AccessKeyRequiredError}. Its `cause` is
      * the node's refusal. Examples are a revocation on Tempo ID's connections page, and a device
      * whose clock is behind the chain's. On an instance without a plugin that sends a payment,
      * such as `viem`, it throws at once outside a page, with a message that names the missing plugin.
@@ -3768,19 +3770,26 @@ export function create<
                 (error: unknown) => Api.unloaded(error, { noun: 'payment' }),
               )
               Payment.token(parameters.token, { chainId })
-              if (fixed || !current) return sent
-              const live = [
-                current.accessKey,
-                ...(current.accessKeys ?? []),
-              ].some(
-                (entry) =>
-                  entry &&
-                  Number(entry.chainId) === chainId &&
-                  AccessKey_internal.held(entry) &&
-                  !AccessKey_internal.expired(entry),
+              const session = fixed ?? current
+              if (!session) return sent
+              const key = [
+                session.accessKey,
+                ...(session.accessKeys ?? []),
+              ].find((entry) => entry && Number(entry.chainId) === chainId)
+              if (
+                !key ||
+                !AccessKey_internal.held(key) ||
+                AccessKey_internal.expired(key) ||
+                key.account.toLowerCase() !== account.toLowerCase()
               )
-              if (!live) throw new AccessKeyRequiredError()
-              return sent
+                throw new AccessKeyRequiredError()
+              if (Payment.limited(key, { chainId, token: parameters.token }))
+                return sent
+              const AccountActions = await loadActions()
+              throw new AccountActions.PageRequiredError({
+                payment: true,
+                token: false,
+              })
             })
           : attempt
       // Attach a rejection handler synchronously before awaiting the lazy chunk so a fast plugin
