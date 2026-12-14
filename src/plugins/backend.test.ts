@@ -6,7 +6,12 @@
  */
 import { PGlite } from '@electric-sql/pglite'
 import * as Esbuild from 'esbuild'
-import { calculateJwkThumbprint, EmbeddedJWK, jwtVerify } from 'jose'
+import {
+  calculateJwkThumbprint,
+  EmbeddedJWK,
+  jwtVerify,
+  UnsecuredJWT,
+} from 'jose'
 import { convertV4MiniflareOptions, Miniflare } from 'miniflare'
 import * as Http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -2003,6 +2008,15 @@ describe('backend', () => {
   test.for(['session', 'backend'] as const)(
     '%s.fetch renews only the refused redirect hop without repeating the write',
     async (kind) => {
+      const claims = {
+        aud: 'resource',
+        client_id: 'app',
+        iss: 'issuer',
+        sid: 'session',
+        sub: 'user_1',
+      }
+      const original = new UnsecuredJWT({ ...claims, jti: 'original' }).encode()
+      const renewed = new UnsecuredJWT({ ...claims, jti: 'renewed' }).encode()
       const requests: string[] = []
       const api = await listen((request, response) => {
         requests.push(`${request.method} ${request.url}`)
@@ -2013,13 +2027,13 @@ describe('backend', () => {
             .writeHead(200, { 'content-type': 'application/json' })
             .end(
               JSON.stringify({
-                access_token: 'renewed',
+                access_token: renewed,
                 expires_in: 3600,
                 refresh_token: 'refresh-2',
                 token_type: 'Bearer',
               }),
             )
-        if (request.headers.authorization !== 'Bearer renewed')
+        if (request.headers.authorization !== `Bearer ${renewed}`)
           return response
             .writeHead(401, {
               'www-authenticate': 'Bearer error="invalid_token"',
@@ -2028,7 +2042,7 @@ describe('backend', () => {
         response.end('ok')
       })
       const store = Store.memory()
-      const clientId = 'https://app.example.com'
+      const clientId = claims.client_id
       const accounts = Accounts.create({
         chain: 42431,
         clientId,
@@ -2036,7 +2050,11 @@ describe('backend', () => {
         store,
         url: api,
       })
-      const saved = session({ expiry: 3600, refreshToken: 'refresh-1' })
+      const saved = {
+        ...session({ expiry: 3600, refreshToken: 'refresh-1' }),
+        accessToken: original,
+        idToken: new UnsecuredJWT({ sid: claims.sid }).encode(),
+      }
       const parameters = {
         init: { body: 'note', method: 'POST' },
         url: `${api}/notes`,
@@ -2073,6 +2091,108 @@ describe('backend', () => {
             "POST /oauth2/token",
             "GET /final",
           ],
+        }
+      `)
+    },
+  )
+
+  test.for(['new sign-in', 'changed scope', 'opaque', 'untagged'] as const)(
+    'returns the refused Bearer write when the target cannot confirm its grant: %s',
+    async (kind) => {
+      const claims = {
+        aud: 'resource',
+        client_id: 'app',
+        iss: 'issuer',
+        scope: 'read write',
+        sid: 'session',
+        sub: 'user',
+      }
+      const original =
+        kind === 'opaque'
+          ? 'original'
+          : new UnsecuredJWT({ ...claims, jti: 'original' }).encode()
+      const renewed =
+        kind === 'opaque'
+          ? 'renewed'
+          : new UnsecuredJWT({
+              ...claims,
+              jti: 'renewed',
+              scope: kind === 'changed scope' ? 'read' : claims.scope,
+            }).encode()
+      const saved = {
+        ...session({ expiry: 3600, refreshToken: 'refresh' }),
+        ...(kind === 'untagged'
+          ? {}
+          : { idToken: new UnsecuredJWT({ sid: claims.sid }).encode() }),
+      }
+      const requests: string[] = []
+      const id = 'session'
+      const api = await listen((request, response) => {
+        const handle = async () => {
+          if (request.url === '/oauth2/token')
+            return response
+              .writeHead(200, { 'content-type': 'application/json' })
+              .end(
+                JSON.stringify({
+                  access_token: renewed,
+                  expires_in: 3600,
+                  refresh_token: 'next',
+                  token_type: 'Bearer',
+                }),
+              )
+          const token =
+            request.headers.authorization === `Bearer ${original}`
+              ? 'original'
+              : 'other'
+          let body = ''
+          for await (const chunk of request) body += chunk
+          requests.push(`${request.method} ${request.url} ${body} ${token}`)
+          if (request.url === '/start')
+            return response.writeHead(307, { location: '/write' }).end()
+          if (token === 'original') {
+            if (kind === 'new sign-in')
+              await accounts.backend.save({
+                id,
+                session: { ...saved, accessToken: renewed },
+              })
+            return response
+              .writeHead(401, {
+                'www-authenticate': 'Bearer error="invalid_token"',
+              })
+              .end('refused')
+          }
+          return response.end('ok')
+        }
+        handle().catch(() => response.writeHead(500).end())
+      })
+      const accounts = Accounts.create({
+        clientId: 'app',
+        plugins: [backend({ store: Store.memory() })],
+        url: api,
+      })
+      await accounts.backend.save({
+        id,
+        session: { ...saved, accessToken: original },
+      })
+
+      const response = await accounts.backend.fetch({
+        id,
+        init: { body: 'note', method: 'POST' },
+        url: `${api}/start`,
+      })
+
+      expect({
+        body: await response?.text(),
+        requests,
+        status: response?.status,
+      }).toMatchInlineSnapshot(`
+        {
+          "body": "refused",
+          "requests": [
+            "POST /start note original",
+            "POST /write note original",
+          ],
+          "status": 401,
         }
       `)
     },

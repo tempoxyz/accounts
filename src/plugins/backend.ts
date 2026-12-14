@@ -370,7 +370,7 @@ export function backend(options: backend.Options) {
          * response. A refused refresh token ends the session. An abort of `init.signal` rejects at
          * once with its reason, also during a refresh, which continues for the session's other reads.
          *
-         * After a redirect outside a page, only the hop that sent the token retries. A renewed DPoP
+         * After a redirect outside a page, only the hop that sent the token retries. A renewed
          * token may follow only within the original sign-in, with unchanged issuer, app, session, subject,
          * audiences, organization, scopes and proof key. Without a sign-in tag, only the original token may follow.
          * In a page, the browser hides the hops. Only a GET or HEAD that ends at the original origin can retry,
@@ -580,7 +580,7 @@ export function backend(options: backend.Options) {
             target?.init.headers.get('authorization')?.split(' ')[1] ??
             accessTokenOf(sent.headers)
           if (target) {
-            if (first.headers.dpop || sent.headers.dpop) pinned ??= sent
+            pinned ??= sent
             // The adapter supplies fresh token headers. Carry forward only the caller's headers
             // that the redirect kept, not other credentials from the adapter's earlier read.
             const headers = new Headers()

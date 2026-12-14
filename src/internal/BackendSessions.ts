@@ -1917,7 +1917,7 @@ function claims(token: string | undefined) {
 }
 
 /**
- * Returns whether the redirected request can use the next read of its DPoP credential.
+ * Returns whether the redirected request can use the next read of its credential.
  * A changed token needs the original sign-in tag and matching claims. An earlier adapter
  * reports no tag, so only the original token can follow.
  */
@@ -1927,11 +1927,11 @@ export function sameCredential(
 ) {
   const authorization = first.headers.authorization
   const candidate = next.headers.authorization
+  const proof = !!first.headers.dpop
   if (
     !authorization ||
     !candidate ||
-    !first.headers.dpop ||
-    !next.headers.dpop ||
+    proof !== !!next.headers.dpop ||
     first.grant !== next.grant
   )
     return false
@@ -1939,15 +1939,18 @@ export function sameCredential(
   if (!first.grant) return false
 
   const binding = (authorization: string) => {
-    const match = /^DPoP ([^ ]+)$/i.exec(authorization)
+    const scheme = proof ? /^DPoP ([^ ]+)$/i : /^Bearer ([^ ]+)$/i
+    const match = scheme.exec(authorization)
     const value = claims(match?.[1])
     if (!value) return undefined
     const { aud, client_id, cnf, iss, org_id, org_role, scope, sid, sub } =
       value
     const jkt = (cnf as { jkt?: unknown } | null)?.jkt
+    if (proof ? typeof jkt !== 'string' || !jkt : cnf !== undefined)
+      return undefined
     const audiences = Array.isArray(aud) ? aud : [aud]
     if (
-      ![client_id, iss, sid, sub, jkt].every(
+      ![client_id, iss, sid, sub].every(
         (part) => typeof part === 'string' && part.length > 0,
       ) ||
       (org_id !== undefined && (typeof org_id !== 'string' || !org_id)) ||
