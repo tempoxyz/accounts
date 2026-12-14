@@ -5,6 +5,7 @@
  * A virtual authenticator of the browser holds each passkey, and answers each ceremony.
  * @module
  */
+import * as Assert from 'node:assert/strict'
 import type { Page } from '@playwright/test'
 import { generatePrivateKey, privateKeyToAddress } from 'viem/accounts'
 import * as Apps from '../Apps.js'
@@ -81,6 +82,11 @@ async function sent(page: Page) {
   expect(await Chain.balance({ address: recipient, token: Chain.ousd })).toBe(
     2_500_000n,
   )
+}
+
+/** Compares one JSON value with its inline snapshot. Playwright stores text snapshots in separate files. */
+function snapshot(value: unknown, expected: string) {
+  Assert.strictEqual(JSON.stringify(value), expected)
 }
 
 /** Returns the number of assertions that the one passkey of `authenticator` signed. */
@@ -458,20 +464,18 @@ test.describe('custom', () => {
             ),
             Playwright.run(page, { name: 'Prepare a passkey sign-in' }),
           ])
-          expect(prepared).toEqual({
-            state: 'fulfilled',
-            value: { available: true },
-          })
-          expect(response.ok()).toBe(true)
+          snapshot(prepared.state, '"fulfilled"')
+          snapshot(prepared.value.available, 'true')
+          snapshot(response.ok(), 'true')
           const request = response.request().postDataJSON()
           const expiry = Number(
             request.continue.authorize.key_authorization.expiry,
           )
-          expect(Number.isFinite(expiry)).toBe(true)
+          snapshot(Number.isFinite(expiry), 'true')
           await expect
             .poll(() => Date.now(), { timeout: 20_000 })
             .toBeGreaterThanOrEqual(expiry * 1000)
-          expect(requests.splice(0)).toEqual(['POST /v1/auth/passkey/options'])
+          snapshot(requests.splice(0), '["POST /v1/auth/passkey/options"]')
           await capture('prepared access key expired')
         })
 
@@ -480,22 +484,18 @@ test.describe('custom', () => {
             name: 'Sign in with the prepared passkey',
           })
           if (kind === 'duration') {
-            expect(result).toMatchObject({
-              state: 'fulfilled',
-              value: { email },
-            })
-            expect(requests).toEqual([
-              'POST /v1/auth/passkey/options',
-              'POST /v1/auth/passkey/verify',
-            ])
+            snapshot(result.state, '"fulfilled"')
+            snapshot(result.value.email === email, 'true')
+            snapshot(
+              requests,
+              '["POST /v1/auth/passkey/options","POST /v1/auth/passkey/verify"]',
+            )
             expect(await signed(authenticator)).toBeGreaterThan(before!)
           } else {
-            expect(result).toMatchObject({
-              state: 'rejected',
-              value: { reason: 'expiry_passed' },
-            })
-            expect(requests).toEqual([])
-            expect(await signed(authenticator)).toBe(before)
+            snapshot(result.state, '"rejected"')
+            snapshot(result.value.reason, '"expiry_passed"')
+            snapshot(requests, '[]')
+            snapshot((await signed(authenticator)) === before, 'true')
           }
           await capture('sign-in result')
         })
