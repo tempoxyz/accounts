@@ -550,6 +550,102 @@ test.describe('custom', () => {
       })
     })
 
+    for (const switched of [false, true]) {
+      test(`closes the access key prompt after the session user ${switched ? 'changes' : 'stays the same'}`, async ({
+        authenticator,
+        capture,
+        code,
+        email,
+        page,
+      }) => {
+        await Web.enroll(page, { authenticator, capture, code, email })
+        await page.reload()
+        await expect(page.locator('#status')).toHaveText('signedIn')
+        const original = await Playwright.run(page, { name: 'Session' })
+
+        // An app-supplied witness asks Tempo ID for a separate access key assertion.
+        await page.route(`${TempoId.url}/v1/auth/passkey/options`, (route) => {
+          const body = route.request().postDataJSON()
+          body.continue.authorize.key_authorization.witness = `0x${'11'.repeat(32)}`
+          return route.continue({ postData: JSON.stringify(body) })
+        })
+        await page.route(
+          `${TempoId.url}/v1/auth/passkey/verify`,
+          async (route) => {
+            await authenticator.presence(false)
+            await route.continue()
+          },
+        )
+
+        // Both ceremonies run in Chromium. Give the second native request a cancel signal so
+        // the test can leave it open across a sign-in and then dismiss it.
+        await page.evaluate(() => {
+          const get = navigator.credentials.get.bind(navigator.credentials)
+          let count = 0
+          navigator.credentials.get = (options) => {
+            if (++count !== 2) return get(options)
+            const controller = new AbortController()
+            window.addEventListener('close-passkey', () => controller.abort(), {
+              once: true,
+            })
+            const pending = get({ ...options, signal: controller.signal })
+            document.documentElement.dataset.passkey = 'pending'
+            return pending
+          }
+        })
+        const name = switched
+          ? 'Sign in with the prepared passkey'
+          : 'Sign in with a passkey'
+        await test.step('verifies the sign-in passkey and opens the access key prompt', async () => {
+          if (switched)
+            expect(
+              (
+                await Playwright.run(page, {
+                  name: 'Prepare a passkey sign-in',
+                })
+              ).state,
+            ).toBe('fulfilled')
+          await Playwright.start(page, { name })
+          await expect(page.locator('html')).toHaveAttribute(
+            'data-passkey',
+            'pending',
+          )
+          await capture('access key prompt pending')
+        })
+
+        const kept = switched
+          ? await test.step('signs another user in while the prompt is open', async () => {
+              const other = email.replace('@', '+other@')
+              const session = await Playwright.signIn_custom(page, {
+                code,
+                email: other,
+                name: 'Sign in without an access key',
+              })
+              expect(session).toMatchObject({
+                state: 'fulfilled',
+                value: { email: other },
+              })
+              await capture('session switched')
+              return session
+            })
+          : original
+
+        await test.step('dismisses the prompt and keeps the current session', async () => {
+          await page.evaluate(() =>
+            window.dispatchEvent(new Event('close-passkey')),
+          )
+          expect(await Playwright.outcome(page, { name })).toMatchObject({
+            state: 'rejected',
+            value: switched
+              ? { name: 'Accounts.RequestError', reason: 'webauthn_required' }
+              : closed,
+          })
+          expect(await Playwright.run(page, { name: 'Session' })).toEqual(kept)
+          await capture('current session kept')
+        })
+      })
+    }
+
     test('refuses a passkey registration with an access key for an app without `tempo-id:sign`', async ({
       authenticator,
       capture,
