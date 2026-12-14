@@ -393,7 +393,7 @@ type Turn = {
  * [mppx](https://github.com/wevm/mppx). The access key of the instance's session signs every
  * charge, proof, and voucher, so none reaches the account's owner. Each member reads the instance's
  * session at each payment, and `fetch` loads the stored session first, such as after a reload.
- * An abort of the request's signal rejects a charge also while its read of the store stalls.
+ * An abort rejects the request even during the first session read. Other calls still await that read.
  *
  * - `accounts.fetch`: `fetch` that pays each charge an endpoint challenges for, with the access key
  *   of the instance's session, and in a browser each subscription.
@@ -1468,8 +1468,14 @@ export function mpp(options: mpp.Options = {}) {
        * for the second read. A session that the read adopts runs the sign-in hooks of plugins.
        */
       async function load(options: { signal?: AbortSignal | undefined } = {}) {
-        if ((await PaymentSession.empty(context)) || context.session.get())
-          return
+        const { signal } = options
+        if (signal?.aborted) throw Retry.aborted(signal)
+        // Other calls share the first read. An abort ends only this request's wait.
+        const loading = PaymentSession.empty(context)
+        const empty = signal
+          ? await Retry.abortable(loading, { signal })
+          : await loading
+        if (empty || context.session.get()) return
         if (messaged(instance.config.store)) return
         await Retry.abortable(
           context.session.reload({ hooks: true }).catch(() => undefined),
