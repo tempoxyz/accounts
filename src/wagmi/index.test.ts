@@ -1993,6 +1993,9 @@ describe('tempoId', () => {
     const { config, connector, events, store } = await expiring({ owner })
     const key =
       'tempo-id:session:["http://127.0.0.1:9","https://app.example.com",4217]'
+    const named = await connector.getProvider({ chainId: tempo.id })
+    const changes: string[] = []
+    named.on('accountsChanged', (accounts) => changes.push(...accounts))
     const emptied = await connector.getAccounts()
 
     // Another tab saves a valid session of the same account, which a later read adopts.
@@ -2000,6 +2003,9 @@ describe('tempoId', () => {
     const accounts = await connector.getAccounts()
 
     await expect.poll(() => getConnection(config).status).toBe('connected')
+    await expect
+      .poll(() => changes)
+      .toEqual(accounts.map((address) => Address.checksum(address)))
     expect({
       accounts: accounts.length,
       emptied: emptied.length,

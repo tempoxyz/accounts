@@ -1155,7 +1155,9 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       for (const [entry, accountsOf] of named)
         void accountsOf()
           .then((own) => {
-            if (!own[0] || own[0] === reported.get(entry)) return
+            if (!own[0]) return
+            const previous = reported.get(entry)
+            if (previous && Address.isEqual(own[0], previous)) return
             reported.set(entry, own[0])
             entry.emit('accountsChanged', own)
           })
@@ -1517,7 +1519,14 @@ function connector<const plugins extends readonly Plugin.Option[]>(source: {
       if (chainId !== undefined) {
         named.set(listeners, accountsOf)
         // A provider created after connect missed the session's first account notification.
-        if (context?.session.get()) reported.set(listeners, currentAddress())
+        const session = context?.session.get()
+        if (session && !Session.expired(session)) {
+          // Read the chain's address without creating a client or starting its background work.
+          const key = [session.accessKey, ...(session.accessKeys ?? [])].find(
+            (entry) => Number(entry?.chainId) === chainId,
+          )
+          reported.set(listeners, key?.account ?? addressOf(session))
+        }
       }
       const provider = {
         ...listeners,
